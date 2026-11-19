@@ -593,9 +593,10 @@ dim `#6c6c6c`, accent `#ffb000`, error `#ff5f5f`, warning `#d7af5f`, ok `#87af87
 isoline/
 ├─ Cargo.toml                 workspace
 ├─ crates/
-│  ├─ isoline-core/           types, scalar IR, builder (CSE + folding), DCE, scalar semantics
+│  ├─ isoline-core/           types, scalar IR, builder (CSE + folding), DCE, scalar semantics,
+│  │                          reference noise intrinsics (shared by the folder and the CPU backend)
 │  ├─ isoline-lang/           lexer, parser, AST, diagnostics, builtin catalogue, checker, lowering
-│  ├─ isoline-cpu/            batch IR evaluator, noise intrinsics (reference), rayon baking
+│  ├─ isoline-cpu/            batch IR evaluator, rayon baking
 │  ├─ isoline-gpu/            headless wgpu context, WGSL codegen + prelude, banded bake
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
 │  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
@@ -662,3 +663,17 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 10. **Editor as subcommand vs separate binary**: MVP ships **`isoline-editor`
     separately** so the CLI never links windowing code; `isoline edit` could exec it.
 11. **Licensing of example assets/golden images**: same dual licence as code (**yes**)?
+12. **Argument order of `smoothstep`/`step`**: **value first** (`smoothstep(x, e0, e1)`,
+    `step(x, edge)`) so they read naturally in pipes (`h |> smoothstep(0.2, 0.8)`), unlike
+    GLSL's `smoothstep(e0, e1, x)`. Alternative: GLSL order, at the cost of the pipe example.
+13. **`round` overloading**: `round(s: sdf, r)` is the SDF corner-rounding operator and
+    `round(x)` is the math function; the overload is picked by the type of the first
+    argument. Alternative: rename the SDF operator (`rounded`, `inflate`).
+14. **SDF primitives are centred at the origin of `p`** (**math convention**:
+    `circle(uv - 0.5, 0.3)`, `repeat(uv, 4)` returns cell-local coordinates centred on 0).
+    Alternative: centre at (0.5, 0.5) with an explicit `center=` argument.
+15. **`normal_from_height` scale**: slopes are measured in uv units and multiplied by
+    `0.01 * strength` (**resolution-independent**). Alternative: per-pixel differences,
+    which match some DCC tools but make normals flatter at higher resolutions.
+16. **`rand(p)`** hashes the integer cell `floor(p)` (**cell noise**: `rand(cell_id(uv, n))`,
+    or `rand(uv / texel)` for per-pixel white noise). Alternative: hash the float bits.

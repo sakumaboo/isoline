@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0-dev"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 isoline-core = { path = "crates/isoline-core" }
@@ -22,6 +22,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
+result_large_err = "allow"
 
 [profile.dev.package."*"]
 opt-level = 2
