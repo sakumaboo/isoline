@@ -36,7 +36,7 @@ impl Backend {
     }
 }
 
-#[derive(clap::Args, Clone, Debug)]
+#[derive(clap::Args, Clone, Debug, Default)]
 pub struct BuildArgs {
     /// Graph files or directories (default: every target in the nearest isoline.toml)
     pub paths: Vec<PathBuf>,

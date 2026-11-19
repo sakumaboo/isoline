@@ -135,6 +135,36 @@ fn prepare(baked: &Baked, o: &BakedOutput, format: Format) -> Prepared {
     Prepared { planes }
 }
 
+/// 8-bit RGBA pixels showing exactly what the PNG for this output would show
+/// (used by the editor preview).
+pub fn display_rgba8(baked: &Baked, o: &BakedOutput) -> Vec<u8> {
+    let p = prepare(baked, o, Format::Png);
+    let n = baked.plane_len();
+    let mut out = vec![255u8; n * 4];
+    for i in 0..n {
+        let q = |c: usize| quantize(p.planes[c][i], 8) as u8;
+        let px = &mut out[i * 4..i * 4 + 4];
+        match p.planes.len() {
+            1 => {
+                let g = q(0);
+                px[..3].fill(g);
+            }
+            3 => {
+                px[0] = q(0);
+                px[1] = q(1);
+                px[2] = q(2);
+            }
+            _ => {
+                px[0] = q(0);
+                px[1] = q(1);
+                px[2] = q(2);
+                px[3] = q(3);
+            }
+        }
+    }
+    out
+}
+
 /// Encode one output as PNG bytes.
 pub fn encode_png(baked: &Baked, o: &BakedOutput, bits: u8) -> Result<Vec<u8>, Error> {
     validate_bits(Format::Png, bits)?;

@@ -1,0 +1,24 @@
+[package]
+name = "isoline-editor"
+description = "Terminal-styled editor for isoline graphs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "isoline-editor"
+path = "src/main.rs"
+
+[dependencies]
+isoline-core.workspace = true
+isoline-lang.workspace = true
+isoline-cpu.workspace = true
+isoline-gpu.workspace = true
+isoline-io.workspace = true
+isoline-cli = { path = "../isoline-cli" }
+eframe = "0.37"
+egui = "0.37"
+
+[lints]
+workspace = true

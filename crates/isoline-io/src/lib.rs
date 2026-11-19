@@ -5,7 +5,7 @@
 pub mod encode;
 pub mod manifest;
 
-pub use encode::{Error, Format, default_bits, encode, validate_bits};
+pub use encode::{Error, Format, default_bits, display_rgba8, encode, validate_bits};
 pub use manifest::{MANIFEST_NAME, Manifest, find_manifest};
 
 /// Default output file name: `{graph}_{output}.{ext}`.

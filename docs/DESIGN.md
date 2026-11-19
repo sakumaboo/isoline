@@ -606,6 +606,16 @@ dim `#6c6c6c`, accent `#ffb000`, error `#ff5f5f`, warning `#d7af5f`, ok `#87af87
 - **Commands:** `:w`, `:e FILE`, `:q`, `:bake [size]` (full-res bake to disk via the
   same code path as the CLI), `:size N`, `:backend cpu|gpu`, `:fmt`, `:help`.
 
+As built (M4): `isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer).
+The CLI is also a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process
+with a capturing terminal, so editor bakes and `isoline build` cannot diverge. Also:
+`Enter` enters INSERT, arrow keys mirror `j`/`k`/`h`/`l` in NORMAL, `Ctrl+S` saves,
+`F5` bakes, `:wq`/`:q!`/`:e!`, `:tile N`. Params without a declared range get a
+slider range fixed when first seen. While the file has a parse error the preview,
+output tabs and params keep their last good state (read-only). The graph pane
+selects (click a node → cursor jumps to its statement; cursor → node highlighted).
+`:fmt` is wired in M5 with `isoline fmt`.
+
 ## 15. Workspace layout
 
 ```text
@@ -698,3 +708,12 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     or `rand(uv / texel)` for per-pixel white noise). Alternative: hash the float bits.
 17. **SDF outputs in PNG** are stored as **`0.5 + d`** (uv units). Alternative: a
     configurable spread (`0.5 - d / spread`, as in font SDF atlases), or clamping raw `d`.
+18. **Editor preview backend**: **CPU by default**. Because params are compile-time
+    constants (question 7), every slider move recompiles the GPU pipeline (~0.1–0.3 s),
+    while a 512² CPU preview takes tens of milliseconds. `:backend gpu` switches.
+    Revisit once params become uniforms.
+19. **MSRV 1.95**, raised from 1.85 because eframe/egui 0.37 (the editor) require it.
+    Alternative: pin an older egui to keep a lower MSRV for the CLI crates only.
+20. **`:bake` refuses unsaved buffers** ("`:w` first") because it runs the exact CLI
+    path, which reads the file. Alternative: save automatically before baking.
+

@@ -16,6 +16,8 @@ pub enum MessageFormat {
 pub struct Term {
     pub color: bool,
     pub json: bool,
+    /// When set, human output is collected here instead of printed (used by the editor).
+    sink: Option<std::cell::RefCell<Vec<String>>>,
 }
 
 pub const ACCENT: &str = "\x1b[38;5;214m";
@@ -31,7 +33,22 @@ impl Term {
         Term {
             color,
             json: format == MessageFormat::Json,
+            sink: None,
         }
+    }
+
+    /// A terminal that records plain (uncoloured) lines instead of printing them.
+    pub fn capture() -> Term {
+        Term {
+            color: false,
+            json: false,
+            sink: Some(std::cell::RefCell::new(Vec::new())),
+        }
+    }
+
+    /// Lines recorded by a [`Term::capture`] terminal.
+    pub fn take_lines(&self) -> Vec<String> {
+        self.sink.as_ref().map(|s| s.take()).unwrap_or_default()
     }
 
     fn paint(&self, style: &str, s: &str) -> String {
@@ -53,6 +70,11 @@ impl Term {
             "note" | "watching" | "gpu" => DIM,
             _ => ACCENT,
         };
+        if let Some(sink) = &self.sink {
+            sink.borrow_mut()
+                .push(format!("{verb:>10}  {}", msg.as_ref()));
+            return;
+        }
         let v = self.paint(style, &format!("{verb:>10}"));
         let _ = writeln!(std::io::stderr(), "{v}  {}", msg.as_ref());
     }
@@ -74,7 +96,12 @@ impl Term {
             self.emit(diagnostic_json(d, path, src));
         } else {
             let r = isoline_lang::render(d, path, src, self.color);
-            let _ = write!(std::io::stderr(), "{r}");
+            match &self.sink {
+                Some(sink) => sink.borrow_mut().extend(r.lines().map(str::to_string)),
+                None => {
+                    let _ = write!(std::io::stderr(), "{r}");
+                }
+            }
         }
     }
 }

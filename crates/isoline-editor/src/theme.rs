@@ -1,0 +1,148 @@
+//! The terminal look (docs/DESIGN.md §14.1): monospace everywhere, one accent,
+//! square corners, no shadows, box-drawing borders with inset titles.
+
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Shadow, Stroke, StrokeKind,
+    TextStyle, Ui, UiBuilder, pos2, vec2,
+};
+
+pub const BG: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0c);
+pub const PANEL: Color32 = Color32::from_rgb(0x12, 0x12, 0x12);
+pub const BORDER: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
+pub const TEXT: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
+pub const DIM: Color32 = Color32::from_rgb(0x6c, 0x6c, 0x6c);
+pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xb0, 0x00);
+pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
+pub const WARNING: Color32 = Color32::from_rgb(0xd7, 0xaf, 0x5f);
+pub const OK: Color32 = Color32::from_rgb(0x87, 0xaf, 0x87);
+
+pub const FONT_SIZE: f32 = 13.0;
+
+pub fn mono() -> FontId {
+    FontId::new(FONT_SIZE, FontFamily::Monospace)
+}
+
+pub fn apply(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        for style in [
+            TextStyle::Small,
+            TextStyle::Body,
+            TextStyle::Button,
+            TextStyle::Heading,
+            TextStyle::Monospace,
+        ] {
+            s.text_styles.insert(style, mono());
+        }
+        s.spacing.item_spacing = vec2(6.0, 2.0);
+        s.spacing.button_padding = vec2(4.0, 0.0);
+        s.spacing.interact_size.y = 16.0;
+        s.spacing.slider_rail_height = 2.0;
+        let v = &mut s.visuals;
+        v.dark_mode = true;
+        v.panel_fill = BG;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = BG;
+        v.faint_bg_color = PANEL;
+        v.override_text_color = Some(TEXT);
+        v.window_stroke = Stroke::new(1.0, BORDER);
+        v.window_corner_radius = CornerRadius::ZERO;
+        v.menu_corner_radius = CornerRadius::ZERO;
+        v.window_shadow = Shadow::NONE;
+        v.popup_shadow = Shadow::NONE;
+        v.selection.bg_fill = Color32::from_rgb(0x8a, 0x60, 0x00);
+        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.text_cursor.stroke = Stroke::new(2.0, ACCENT);
+        v.hyperlink_color = ACCENT;
+        v.error_fg_color = ERROR;
+        v.warn_fg_color = WARNING;
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.corner_radius = CornerRadius::ZERO;
+            w.expansion = 0.0;
+            w.bg_stroke = Stroke::new(1.0, BORDER);
+            w.fg_stroke = Stroke::new(1.0, TEXT);
+            w.bg_fill = PANEL;
+            w.weak_bg_fill = PANEL;
+        }
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        // Slider rails: `━━━●───` (filled part in the accent colour).
+        v.widgets.inactive.bg_fill = BORDER;
+        v.widgets.hovered.bg_fill = DIM;
+        v.widgets.active.bg_fill = ACCENT;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.slider_trailing_fill = true;
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, DIM);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    });
+}
+
+/// Draw a box-drawing style pane in `rect` with `title` inset in the top
+/// border (and an optional right-aligned `info`), then run `add` inside it.
+pub fn pane<R>(
+    ui: &mut Ui,
+    rect: Rect,
+    title: &str,
+    info: &str,
+    focused: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let p = ui.painter_at(rect.expand(1.0));
+    let ch = char_width(ui);
+    let half = (ch * 0.5).round();
+    let top = rect.top() + half + 4.0;
+    let frame = Rect::from_min_max(pos2(rect.left() + half, top), rect.max - vec2(half, half));
+    let border = if focused { ACCENT } else { BORDER };
+    p.rect_stroke(
+        frame,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    inset(
+        &p,
+        pos2(frame.left() + ch * 1.0, top),
+        &format!(" {title} "),
+        if focused { ACCENT } else { TEXT },
+    );
+    if !info.is_empty() {
+        let w = (info.chars().count() as f32 + 2.0) * ch;
+        inset(
+            &p,
+            pos2(frame.right() - ch - w, top),
+            &format!(" {info} "),
+            DIM,
+        );
+    }
+    let inner = frame
+        .shrink2(vec2(ch, 0.0))
+        .with_min_y(top + 9.0)
+        .with_max_y(frame.bottom() - 4.0);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(inner);
+    add(&mut child)
+}
+
+fn inset(p: &Painter, left_center: egui::Pos2, text: &str, color: Color32) {
+    let galley = p.layout_no_wrap(text.to_string(), mono(), color);
+    let r = Rect::from_min_size(
+        pos2(left_center.x, left_center.y - galley.size().y / 2.0),
+        galley.size(),
+    );
+    p.rect_filled(r, CornerRadius::ZERO, BG);
+    p.galley(r.min, galley, color);
+}
+
+pub fn char_width(ui: &Ui) -> f32 {
+    ui.ctx().fonts_mut(|f| f.glyph_width(&mono(), 'M'))
+}
+
+pub fn row_height(ui: &Ui) -> f32 {
+    ui.ctx().fonts_mut(|f| f.row_height(&mono()))
+}

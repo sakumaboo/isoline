@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0-dev"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [workspace.dependencies]
 isoline-core = { path = "crates/isoline-core" }

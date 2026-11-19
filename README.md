@@ -19,5 +19,10 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 ```
 
 Commands: `build`, `check [--seams]`, `watch`, `ir [--emit wgsl]`, `nodes`, `init`, `edit`.
+
+`isoline edit FILE` (or `isoline-editor FILE`) opens the terminal-styled editor: code
+with inline diagnostics, a live preview with tiling and channel views, params whose
+sliders rewrite the literals in the source, a graph view and a `:`-command line.
+Press `?` inside it for keys.
 `isoline build --backend cpu` is bit-identical on every platform and is what the golden
 tests use.
