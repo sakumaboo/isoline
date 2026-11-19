@@ -48,6 +48,7 @@ pub const PALETTE: &[(&str, &str)] = &[
         "bake",
         "bake every output to disk (same path as `isoline build`)",
     ),
+    ("fmt", "format the graph (also done on save)"),
     ("tile 1", "preview a single tile"),
     ("tile 2", "preview 2×2 tiles (spot seams)"),
     ("tile 3", "preview 3×3 tiles"),

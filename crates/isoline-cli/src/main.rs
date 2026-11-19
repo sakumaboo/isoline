@@ -35,6 +35,16 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         message_format: MessageFormat,
     },
+    /// Rewrite graphs in canonical form (idempotent; keeps comments)
+    Fmt {
+        /// Graph files or directories (default: the manifest's targets)
+        paths: Vec<PathBuf>,
+        /// Don't write; exit 1 if any file is not formatted
+        #[arg(long)]
+        check: bool,
+        #[arg(long, value_enum, default_value_t)]
+        message_format: MessageFormat,
+    },
     /// Rebuild on change (debounced); keeps running through errors
     Watch(cmd::build::BuildArgs),
     /// Dump the optimised IR or the generated WGSL of a graph
@@ -99,6 +109,11 @@ fn main() -> ExitCode {
             compile,
             message_format,
         } => cmd::check::run(&paths, &compile, seams, message_format),
+        Command::Fmt {
+            paths,
+            check,
+            message_format,
+        } => cmd::fmt::run(&paths, check, message_format),
         Command::Watch(args) => cmd::watch::run(&args),
         Command::Ir {
             file,

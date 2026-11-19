@@ -108,6 +108,23 @@ impl Document {
         self.save()
     }
 
+    /// Apply `isoline fmt` to the buffer. `Ok(true)` if the text changed;
+    /// `Err` if it does not parse (the text is left alone).
+    pub fn format(&mut self) -> Result<bool, String> {
+        match isoline_lang::fmt::format(&self.text) {
+            Ok(out) if out == self.text => Ok(false),
+            Ok(out) => {
+                self.text = out;
+                self.changed();
+                Ok(true)
+            }
+            Err(d) => Err(format!(
+                "not formatted: {}",
+                d.first().map_or("parse error", |d| d.message.as_str())
+            )),
+        }
+    }
+
     /// Rewrite the value of param `index` in the source. Returns the new text span end.
     pub fn set_param(&mut self, index: usize, value: f64) -> bool {
         let Some(p) = self.compiled.params.get(index) else {
@@ -218,6 +235,17 @@ mod tests {
         assert!(d.text.contains("param n: int = 7\n"), "{}", d.text);
         assert_eq!(d.compiled.params[1].value, 7.0);
         assert!(d.dirty());
+    }
+
+    #[test]
+    fn format_buffer() {
+        let mut d = Document::with_text(None, "let  a=1\nout o=a\n".into(), String::new(), 64);
+        assert_eq!(d.format(), Ok(true));
+        assert_eq!(d.text, "let a = 1\nout o = a\n");
+        assert_eq!(d.format(), Ok(false));
+        d.text = "let = ".into();
+        assert!(d.format().is_err());
+        assert_eq!(d.text, "let = ", "unparsable text is left alone");
     }
 
     #[test]

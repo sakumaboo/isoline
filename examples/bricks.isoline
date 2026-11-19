@@ -1,7 +1,7 @@
 // examples/bricks.isoline — tileable bricks with chipped edges
 param rows: int = 8
 param cols: int = 4
-param gap = 0.03 in 0.0..0.1
+param gap       = 0.03 in 0.0..0.1
 
 set seed = 7
 

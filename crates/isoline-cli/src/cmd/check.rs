@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::{collect_graphs, load};
+use super::load;
 use crate::term::{MessageFormat, Term, fmt_ms};
-use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
+use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO};
 
 /// Border discontinuity above which `--seams` reports a seam.
 const SEAM_TOLERANCE: f32 = 2e-3;
@@ -13,26 +13,9 @@ const SEAM_SIZE: u32 = 256;
 
 pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFormat) -> u8 {
     let term = Term::new(format);
-    let files = if paths.is_empty() {
-        match super::build::find_manifest(None) {
-            Ok(Some(m)) => m.targets.iter().map(|t| m.graph_path(t)).collect(),
-            Ok(None) => {
-                term.verb("error", "nothing to check: pass .isoline files or directories, or run inside a project with an isoline.toml");
-                return EXIT_USAGE;
-            }
-            Err(e) => {
-                term.verb("error", e);
-                return EXIT_USAGE;
-            }
-        }
-    } else {
-        match collect_graphs(paths) {
-            Ok(f) => f,
-            Err(e) => {
-                term.verb("error", &e);
-                return EXIT_IO;
-            }
-        }
+    let files = match super::graphs_or_manifest(&term, paths, "check") {
+        Ok(f) => f,
+        Err(code) => return code,
     };
     let (mut errors, mut warnings, mut seam_count, mut io) = (0, 0, 0, false);
     for f in &files {

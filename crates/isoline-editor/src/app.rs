@@ -433,19 +433,56 @@ impl App {
             }
             Command::Tile(n) => self.tile = n,
             Command::Fmt => {
-                self.message = Some(("`:fmt` arrives with `isoline fmt` (M5)".into(), WARNING));
+                self.message = Some(match self.format() {
+                    Ok(true) => ("formatted".into(), OK),
+                    Ok(false) => ("already formatted".into(), DIM),
+                    Err(e) => (e, ERROR),
+                });
             }
             Command::Help => self.overlay = Overlay::Help,
         }
     }
 
+    /// Format the buffer, keeping the cursor on the same line and column.
+    fn format(&mut self) -> Result<bool, String> {
+        self.flush();
+        let (line, col) = doc::line_col(&self.doc.text, self.cursor);
+        let changed = self.doc.format()?;
+        if changed {
+            let text = &self.doc.text;
+            let line_start: usize = text
+                .split_inclusive('\n')
+                .take(line - 1)
+                .map(str::len)
+                .sum();
+            let line_text = text[line_start.min(text.len())..]
+                .split('\n')
+                .next()
+                .unwrap_or("");
+            let col_byte = line_text
+                .char_indices()
+                .nth(col - 1)
+                .map_or(line_text.len(), |(b, _)| b);
+            self.cursor = (line_start + col_byte).min(text.len());
+            self.jump = Some(doc::byte_to_char(text, self.cursor));
+            self.after_compile();
+        }
+        Ok(changed)
+    }
+
+    /// Save (formatting first, as the design asks, when the buffer parses).
     fn write(&mut self, path: Option<PathBuf>) {
+        let fmt_note = match self.format() {
+            Ok(true) => " (formatted)",
+            Ok(false) => "",
+            Err(_) => " (not formatted: parse errors)",
+        };
         let r = match path {
             Some(p) => self.doc.save_as(p),
             None => self.doc.save(),
         };
         self.message = Some(match r {
-            Ok(p) => (format!("wrote {}", p.display()), OK),
+            Ok(p) => (format!("wrote {}{fmt_note}", p.display()), OK),
             Err(e) => (e.to_string(), ERROR),
         });
     }

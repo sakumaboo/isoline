@@ -1,5 +1,6 @@
 pub mod build;
 pub mod check;
+pub mod fmt;
 pub mod init;
 pub mod ir;
 pub mod nodes;
@@ -13,6 +14,33 @@ use crate::CompileArgs;
 use crate::term::Term;
 
 /// Expand files and directories (recursively) into `.isoline` files, sorted.
+/// The graphs a command operates on: the given files/directories, or (with no
+/// paths) every target of the project manifest. Errors are printed; the `Err`
+/// value is the exit code.
+pub fn graphs_or_manifest(term: &Term, paths: &[PathBuf], what: &str) -> Result<Vec<PathBuf>, u8> {
+    if paths.is_empty() {
+        match build::find_manifest(None) {
+            Ok(Some(m)) => Ok(m.targets.iter().map(|t| m.graph_path(t)).collect()),
+            Ok(None) => {
+                term.verb(
+                    "error",
+                    format!("nothing to {what}: pass .isoline files or directories, or run inside a project with an isoline.toml"),
+                );
+                Err(crate::EXIT_USAGE)
+            }
+            Err(e) => {
+                term.verb("error", e);
+                Err(crate::EXIT_USAGE)
+            }
+        }
+    } else {
+        collect_graphs(paths).map_err(|e| {
+            term.verb("error", e);
+            crate::EXIT_IO
+        })
+    }
+}
+
 pub fn collect_graphs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for p in paths {

@@ -147,6 +147,34 @@ fn init_then_build_from_manifest() {
 }
 
 #[test]
+fn fmt_rewrites_and_checks() {
+    let dir = scratch("fmt");
+    let f = dir.join("a.isoline");
+    std::fs::write(&f, "let  a=fbm(uv,freq = 3)\nout o=a // keep\n").unwrap();
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(&dir));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("needs fmt"), "{err}");
+    let (code, _, err) = run(bin().arg("fmt").arg(&f));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "let a = fbm(uv, freq=3)\nout o = a // keep\n"
+    );
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(&f));
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(&f, "let = 1\n").unwrap();
+    let (code, _, err) = run(bin().arg("fmt").arg(&f));
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "let = 1\n");
+}
+
+#[test]
+fn examples_are_formatted() {
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(root().join("examples")));
+    assert_eq!(code, 0, "run `isoline fmt examples`: {err}");
+}
+
+#[test]
 fn check_seams() {
     let dir = scratch("seams");
     std::fs::write(dir.join("ok.isoline"), "out a = fbm(uv, freq=3)\n").unwrap();

@@ -13,6 +13,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod diag;
+pub mod fmt;
 pub mod lexer;
 pub mod lower;
 pub mod parser;

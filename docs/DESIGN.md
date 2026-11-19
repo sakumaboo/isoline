@@ -215,6 +215,12 @@ when the line exceeds 90 columns, named args with no spaces around `=`. The edit
 applies the formatter on save. The formatter must be idempotent and preserve
 comments; this is a hard requirement because graph files are reviewed in PRs.
 
+As built (M5): literals are copied from the source rather than re-printed, so
+formatting can never change a value; a statement with a comment *inside* it is kept
+verbatim; trailing comments align within a block (gofmt style); runs of blank lines
+collapse to one. Tests check idempotence and that every example compiles to the
+identical IR before and after formatting.
+
 ## 6. Type system
 
 ### 6.1 Types
@@ -489,6 +495,8 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --seed N               global seed mixed into every node
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
+isoline fmt [PATHS...]         rewrite graphs in canonical form (§5.6)
+        --check                don't write; exit 1 if a file would change
 isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
         --seams                also measure border discontinuity per output (exit 1 on a seam)
 isoline watch [PATHS...]       rebuild on change (debounced), keep going on errors
@@ -614,7 +622,8 @@ with a capturing terminal, so editor bakes and `isoline build` cannot diverge. A
 slider range fixed when first seen. While the file has a parse error the preview,
 output tabs and params keep their last good state (read-only). The graph pane
 selects (click a node → cursor jumps to its statement; cursor → node highlighted).
-`:fmt` is wired in M5 with `isoline fmt`.
+`:fmt` and save both run `isoline fmt` (save skips it while the buffer has parse
+errors).
 
 ## 15. Workspace layout
 
