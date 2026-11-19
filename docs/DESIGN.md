@@ -634,6 +634,14 @@ selects (click a node → cursor jumps to its statement; cursor → node highlig
 `:fmt` and save both run `isoline fmt` (save skips it while the buffer has parse
 errors).
 
+Wiring edits (M5) are text rewrites too. **Connect**: drag a node onto another; the
+target's *source input* (found by following first operands: a call's first argument,
+so the start of a `|>` chain, or a binary operator's left side) is replaced by the
+dragged name. **Bypass**: right-click a node → "bypass X" replaces every reference to
+`X` in it with X's own source input (or a param's literal). Anything that no longer
+type-checks is reported as usual. `u` / `Ctrl+Z` in NORMAL undo param, wiring and
+fmt edits; typing has its own undo in INSERT.
+
 ## 15. Workspace layout
 
 ```text
@@ -734,4 +742,7 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     Alternative: pin an older egui to keep a lower MSRV for the CLI crates only.
 20. **`:bake` refuses unsaved buffers** ("`:w` first") because it runs the exact CLI
     path, which reads the file. Alternative: save automatically before baking.
-
+21. **Graph wiring semantics**: connect replaces the target's *source input* (first
+    operand chain) and bypass splices a node's input into its users (see §14.3).
+    Alternative: per-argument ports on nodes (drop onto a specific argument), which
+    needs a richer node layout; deferred until users ask for it.

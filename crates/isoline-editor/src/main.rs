@@ -8,6 +8,7 @@ mod graph;
 mod highlight;
 mod preview;
 mod theme;
+mod wiring;
 
 use std::path::PathBuf;
 

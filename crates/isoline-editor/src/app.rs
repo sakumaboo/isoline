@@ -21,6 +21,7 @@ use crate::graph;
 use crate::highlight::{Class, classify};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
+use crate::wiring;
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -53,6 +54,14 @@ impl Channel {
             Channel::A => "a",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Wire {
+    /// Make node `from` the source input of node `to` (graph indices).
+    Connect { from: usize, to: usize },
+    /// Replace references to `node` inside `inside` by `node`'s input.
+    Bypass { node: usize, inside: usize },
 }
 
 enum Overlay {
@@ -103,6 +112,10 @@ pub struct App {
     /// while a parse error hides the current ones.
     good_params: Vec<isoline_lang::ParamInfo>,
     good_outputs: Vec<(String, Type)>,
+    /// Graph node being dragged (to connect it to another node).
+    drag_from: Option<usize>,
+    /// Text before each param / wiring / fmt edit, for `u`.
+    history: Vec<String>,
 }
 
 impl App {
@@ -151,6 +164,8 @@ impl App {
             ranges: std::collections::HashMap::new(),
             good_params: Vec::new(),
             good_outputs: Vec::new(),
+            drag_from: None,
+            history: Vec::new(),
         };
         app.remember_good();
         app.submit();
@@ -337,6 +352,7 @@ impl App {
             (hi - lo) / 100.0
         };
         let v = p.value + step * steps;
+        self.checkpoint();
         if self.doc.set_param(self.param, v) {
             self.after_compile();
         }
@@ -447,7 +463,11 @@ impl App {
     fn format(&mut self) -> Result<bool, String> {
         self.flush();
         let (line, col) = doc::line_col(&self.doc.text, self.cursor);
+        let before = self.doc.text.clone();
         let changed = self.doc.format()?;
+        if changed && self.history.last() != Some(&before) {
+            self.history.push(before);
+        }
         if changed {
             let text = &self.doc.text;
             let line_start: usize = text
@@ -550,6 +570,9 @@ impl App {
         if self.insert || !matches!(self.overlay, Overlay::None) {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+            self.undo();
+        }
         // NORMAL mode: keys drive params, outputs and the preview.
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let mut keep = Vec::new();
@@ -612,6 +635,7 @@ impl App {
             'L' => self.nudge_param(10.0),
             'g' if g => self.param = 0,
             'g' => self.pending_g = true,
+            'u' => self.undo(),
             'G' => self.param = self.doc.compiled.params.len().saturating_sub(1),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
             _ => {}
@@ -755,6 +779,7 @@ impl App {
         let size = vec2(col_x[layers] + ch, rows as f32 * row_gap + rh);
         let selected = self.doc.statement_at(self.cursor);
         let mut clicked = None;
+        let mut wire: Option<Wire> = None;
         egui::ScrollArea::both()
             .id_salt("graph-scroll")
             .auto_shrink([false, false])
@@ -791,11 +816,55 @@ impl App {
                         );
                     }
                 }
+                let pointer = ui.ctx().pointer_interact_pos();
+                let hit = |pos: egui::Pos2| {
+                    self.graph
+                        .iter()
+                        .position(|n| node_rect(n).expand(2.0).contains(pos))
+                };
                 for (i, n) in self.graph.iter().enumerate() {
                     let r = node_rect(n);
-                    let resp = ui.interact(r, ui.scope_id().with(("node", i)), Sense::click());
+                    let resp =
+                        ui.interact(r, ui.scope_id().with(("node", i)), Sense::click_and_drag());
+                    // Drag a let/param/uv onto another node to connect it.
+                    let can_source = n.kind != Some(StmtKind::Out);
+                    if can_source && resp.drag_started() {
+                        self.drag_from = Some(i);
+                    }
+                    if self.drag_from == Some(i) {
+                        if let Some(pos) = pointer {
+                            p.line_segment([r.right_center(), pos], Stroke::new(1.0, ACCENT));
+                        }
+                        if resp.drag_stopped() {
+                            self.drag_from = None;
+                            if let Some(t) = pointer.and_then(hit)
+                                && t != i
+                            {
+                                wire = Some(Wire::Connect { from: i, to: t });
+                            }
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        if let Some(s) = n.stmt {
+                            if ui.button("go to definition").clicked() {
+                                clicked = Some(s);
+                                ui.close();
+                            }
+                            for &d in &n.deps {
+                                let dep = &self.graph[d];
+                                if dep.kind.is_some()
+                                    && ui.button(format!("bypass {}", dep.name)).clicked()
+                                {
+                                    wire = Some(Wire::Bypass { node: d, inside: i });
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
                     let is_sel = n.stmt.is_some() && n.stmt == selected;
-                    let color = if is_sel || resp.hovered() {
+                    let is_drop = self.drag_from.is_some_and(|f| f != i)
+                        && pointer.is_some_and(|q| r.expand(2.0).contains(q));
+                    let color = if is_sel || resp.hovered() || is_drop {
                         ACCENT
                     } else {
                         match n.kind {
@@ -822,6 +891,83 @@ impl App {
             });
         if let Some(s) = clicked {
             self.select_stmt(s);
+        }
+        if let Some(w) = wire {
+            self.wire(w);
+        }
+    }
+
+    /// Apply a graph wiring edit as a text edit (undo with `u`).
+    fn wire(&mut self, w: Wire) {
+        self.flush();
+        let file = &self.doc.compiled.file;
+        let name = |i: usize| self.graph[i].name.clone();
+        let result = match w {
+            Wire::Connect { from, to } => match self.graph[to].stmt {
+                Some(s) => wiring::connect(file, &name(from), s)
+                    .map(|e| (e, format!("connected {} → {}", name(from), name(to)))),
+                None => Err("`uv` has no inputs".into()),
+            },
+            Wire::Bypass { node, inside } => match self.graph[inside].stmt {
+                Some(s) => wiring::bypass(&self.doc.text, file, &name(node), s)
+                    .map(|e| (e, format!("bypassed {} in {}", name(node), name(inside)))),
+                None => Err("nothing to bypass".into()),
+            },
+        };
+        match result {
+            Ok((edits, msg)) => {
+                let new = wiring::apply(&self.doc.text, edits);
+                self.replace_text(new);
+                self.message = Some((format!("{msg} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// Replace the whole buffer as one undoable edit.
+    fn replace_text(&mut self, text: String) {
+        if text == self.doc.text {
+            return;
+        }
+        self.checkpoint();
+        self.doc.text = text;
+        self.cursor = self.cursor.min(self.doc.text.len());
+        while !self.doc.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        self.doc.changed();
+        self.after_compile();
+    }
+
+    /// Remember the current text for `u` (param, wiring and fmt edits).
+    fn checkpoint(&mut self) {
+        if self.history.last() != Some(&self.doc.text) {
+            self.history.push(self.doc.text.clone());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.flush();
+        match self.history.pop() {
+            Some(text) => {
+                self.doc.text = text;
+                self.cursor = self.cursor.min(self.doc.text.len());
+                while !self.doc.text.is_char_boundary(self.cursor) {
+                    self.cursor -= 1;
+                }
+                self.doc.changed();
+                self.after_compile();
+                self.message = Some(("undone".into(), DIM));
+            }
+            None => {
+                self.message = Some((
+                    "nothing to undo (in INSERT, Ctrl+Z undoes typing)".into(),
+                    DIM,
+                ))
+            }
         }
     }
 
@@ -926,6 +1072,7 @@ impl App {
             .map(|i| self.range_of(i))
             .collect();
         let mut change: Option<(usize, f64)> = None;
+        let mut start_drag = false;
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
@@ -965,6 +1112,7 @@ impl App {
                         }
                         if r.clicked() || r.drag_started() {
                             select = Some(i);
+                            start_drag = true;
                         }
                         ui.colored_label(DIM, ty);
                     });
@@ -973,8 +1121,15 @@ impl App {
         if let Some(i) = select {
             self.param = i;
         }
+        if start_drag {
+            self.flush();
+            self.checkpoint();
+        }
         if let Some((i, v)) = change {
             self.flush();
+            if !start_drag && !ui.ctx().input(|i| i.pointer.any_down()) {
+                self.checkpoint();
+            }
             self.param = i;
             if self.doc.set_param(i, v) {
                 self.after_compile();
@@ -1237,6 +1392,12 @@ const HELP: &[(&str, &str)] = &[
     ("h / l", "decrease / increase param (H / L ×10)"),
     ("gg / G", "first / last param"),
     ("Space", "force re-bake"),
+    ("u / Ctrl+Z", "undo a param, wiring or fmt edit"),
+    (
+        "drag node",
+        "graph: connect it as another node's source input",
+    ),
+    ("right-click", "graph: go to definition / bypass an input"),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
     (":q  :wq", "quit"),
