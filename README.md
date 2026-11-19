@@ -1,4 +1,4 @@
-# sdforge
+# isoline
 
 A node-based, math-first SDF & procedural texture generator.
 
