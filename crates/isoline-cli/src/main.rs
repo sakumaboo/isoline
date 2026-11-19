@@ -39,6 +39,8 @@ pub struct CompileArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Bake graphs to image files
+    Build(cmd::build::BuildArgs),
     /// Parse and type-check graphs, print diagnostics (no bake)
     Check {
         /// Graph files or directories
@@ -104,6 +106,7 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
+        Command::Build(args) => cmd::build::run(&args),
         Command::Check {
             paths,
             compile,

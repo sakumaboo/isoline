@@ -1,0 +1,129 @@
+//! End-to-end tests of the `isoline` binary: exit codes and files written.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_isoline"));
+    c.env("NO_COLOR", "1");
+    c
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A fresh, empty scratch directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("isoline-cli-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(c: &mut Command) -> (i32, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = c.output().unwrap();
+    (
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+#[test]
+fn build_writes_every_output() {
+    let out = scratch("build");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/bricks.isoline"))
+        .args(["--size", "32", "--backend", "cpu", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    for o in ["height", "normal", "albedo", "orm"] {
+        assert!(out.join(format!("bricks_{o}.png")).is_file(), "missing {o}");
+    }
+    assert!(err.contains("compiled") && err.contains("wrote"), "{err}");
+}
+
+#[test]
+fn build_only_exr_and_params() {
+    let out = scratch("exr");
+    let (code, stdout, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/cells.isoline"))
+        .args([
+            "--size",
+            "16x8",
+            "--backend",
+            "cpu",
+            "--format",
+            "exr",
+            "--only",
+            "height,albedo",
+        ])
+        .args(["--param", "scale=3", "--message-format", "json", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.join("cells_height.exr").is_file());
+    assert!(out.join("cells_albedo.exr").is_file());
+    assert!(!out.join("cells_normal.exr").exists());
+    let artifacts = stdout
+        .lines()
+        .filter(|l| l.contains("\"type\":\"artifact\""))
+        .count();
+    assert_eq!(artifacts, 2, "{stdout}");
+    assert!(stdout.lines().last().unwrap().contains("\"success\":true"));
+}
+
+#[test]
+fn check_reports_errors_with_exit_code_1() {
+    let dir = scratch("check");
+    let f = dir.join("bad.isoline");
+    std::fs::write(&f, "let w = fbm(uv, freq=4, octave=5)\nout o = w\n").unwrap();
+    let (code, _, err) = run(bin().arg("check").arg(&f));
+    assert_eq!(code, 1);
+    assert!(err.contains("error[E0203]"), "{err}");
+    assert!(err.contains("did you mean `octaves`?"), "{err}");
+    // A graph with errors is not baked and nothing is written.
+    let (code, _, _) = run(bin().arg("build").arg(&f).arg("--out").arg(dir.join("o")));
+    assert_eq!(code, 1);
+    assert!(!dir.join("o").join("bad_o.png").exists());
+}
+
+#[test]
+fn usage_and_io_errors() {
+    let (code, _, _) = run(bin().args(["build", "--size", "0"]));
+    assert_eq!(code, 2, "invalid size is a usage error");
+    let (code, _, _) = run(bin().args(["check", "does/not/exist.isoline"]));
+    assert_eq!(code, 3, "missing file is an I/O error");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/tiles.isoline"))
+        .args(["--only", "nope", "--out"])
+        .arg(scratch("only")));
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("outputs: mask, sdf, albedo"), "{err}");
+}
+
+#[test]
+fn ir_and_nodes() {
+    let (code, out, _) = run(bin().arg("ir").arg(root().join("examples/tiles.isoline")));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("coord.u") && out.contains("out albedo: color"),
+        "{out}"
+    );
+    let (code, out, _) = run(bin().args(["nodes", "smooth_union"]));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("smooth_union(a: sdf, b: sdf, k: float = 0.05) -> sdf"),
+        "{out}"
+    );
+    let (code, _, err) = run(bin().args(["nodes", "smoth_union"]));
+    assert_eq!(code, 2);
+    assert!(err.contains("did you mean `smooth_union`?"));
+}

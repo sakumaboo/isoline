@@ -442,7 +442,8 @@ Default encoding by type:
 
 | Output type | Channels | PNG default | EXR |
 |---|---|---|---|
-| `float` / `sdf` | 1 (gray) | 16-bit linear | f32 |
+| `float` | 1 (gray) | 16-bit linear | f32 |
+| `sdf` | 1 (gray) | 16-bit, stored as `0.5 + d` **[default]** | f32, raw `d` |
 | `vec2` | 2 → written as RG(B=0) | 8-bit linear | f32 |
 | `vec3` | 3 | 8-bit linear | f32 |
 | `vec4` | 4 | 8-bit linear | f32 |
@@ -458,6 +459,11 @@ v2: **KTX2** and **DDS** with BC1/3/4/5/7 and ASTC (via an encoder crate such as
 `intel_tex_2`/`basis-universal` bindings, behind a feature flag), mip chains.
 
 File naming: `{out_dir}/{graph}_{output}.{ext}` by default, overridable per output.
+
+Because distances are in uv units, `0.5 + d` maps every distance that fits inside the
+texture into [0, 1], so an `sdf` output survives a 16-bit PNG with ~1.5e-5 uv precision
+and the shape's edge sits at mid-grey. Use EXR for raw signed values. Files whose bytes
+are unchanged are not rewritten, so build systems see no spurious modifications.
 
 ## 13. CLI
 
@@ -677,3 +683,5 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     which match some DCC tools but make normals flatter at higher resolutions.
 16. **`rand(p)`** hashes the integer cell `floor(p)` (**cell noise**: `rand(cell_id(uv, n))`,
     or `rand(uv / texel)` for per-pixel white noise). Alternative: hash the float bits.
+17. **SDF outputs in PNG** are stored as **`0.5 + d`** (uv units). Alternative: a
+    configurable spread (`0.5 - d / spread`, as in font SDF atlases), or clamping raw `d`.
