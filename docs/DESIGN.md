@@ -686,11 +686,11 @@ a windowing crate, so the headless path never links winit.
 | Milestone | Content |
 |---|---|
 | **M0** Design | This document, licences, contributing guide. |
-| **M1** Language | Workspace, CI, lexer, parser, diagnostics, checker, IR + optimiser, `isoline check`, `isoline ir`. |
-| **M2** CPU bake | Noise intrinsics, CPU evaluator, PNG/EXR, `isoline build`, examples, golden + seam tests. |
-| **M3** GPU bake | WGSL codegen, headless wgpu, banded bakes, cross-check tests, `--backend`, `isoline nodes`, manifest, watch. |
-| **M4** Editor | TUI-styled egui editor: text pane, live preview, params, graph view, status line, command palette. |
-| **M5** Polish (MVP release 0.1) | `fmt`, incremental builds, JSON messages, graph-pane wiring edits, docs site generated from the catalogue. |
+| **M1** ✓ Language | Workspace, CI, lexer, parser, diagnostics, checker, IR + optimiser, `isoline check`, `isoline ir`. |
+| **M2** ✓ CPU bake | Noise intrinsics, CPU evaluator, PNG/EXR, `isoline build`, examples, golden + seam tests. |
+| **M3** ✓ GPU bake | WGSL codegen, headless wgpu, banded bakes, cross-check tests, `--backend`, `isoline nodes`, manifest, watch. |
+| **M4** ✓ Editor | TUI-styled egui editor: text pane, live preview, params, graph view, status line, command palette. |
+| **M5** ✓ Polish (MVP release 0.1) | `fmt`, incremental builds, JSON messages, graph-pane wiring edits, docs site generated from the catalogue. |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 

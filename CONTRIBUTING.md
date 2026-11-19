@@ -1,6 +1,6 @@
 # Contributing to isoline
 
-Thanks for your interest! isoline is early (pre-0.1); the design lives in
+Thanks for your interest! isoline is early (0.1 MVP); the design lives in
 [`docs/DESIGN.md`](docs/DESIGN.md). Please read it before proposing larger changes.
 
 ## Ground rules
@@ -13,8 +13,9 @@ Thanks for your interest! isoline is early (pre-0.1); the design lives in
   `libm` for transcendental functions, integer hashes (never `sin`-based hashes), and
   no data-dependent parallel reductions.
 - **One semantics.** New builtins should lower to IR in `isoline-lang`. Only add a new
-  *intrinsic* (implemented twice: Rust in `isoline-cpu`, WGSL in `isoline-gpu`) when a
-  builtin genuinely cannot be expressed in IR, and add a CPU/GPU cross-check test.
+  *intrinsic* (implemented twice: Rust in `isoline-core/src/noise.rs`, WGSL in
+  `isoline-gpu/src/prelude.wgsl`) when a builtin genuinely cannot be expressed in IR,
+  and add a CPU/GPU cross-check test.
 
 ## Workflow
 
@@ -35,7 +36,11 @@ updated PNGs in your PR so reviewers can see the visual diff.
    doc string, category, lowering function).
 2. Add an example or unit graph exercising it, and a periodicity test if it is a
    pattern or noise.
-3. Run `isoline nodes <name>` to check the generated docs read well.
+3. Run `isoline nodes <name>` to check the generated docs read well, then regenerate
+   [`docs/nodes.md`](docs/nodes.md) with
+   `ISOLINE_BLESS=1 cargo test -p isoline-cli nodes_doc` (a test fails if it is stale).
+
+Graphs in `examples/` must be formatted (`isoline fmt examples`); a test checks this.
 
 ## Commit messages
 
