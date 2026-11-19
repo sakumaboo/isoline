@@ -323,6 +323,12 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
   cannot spell as literals) are passed in through the uniform block.
 - Validation errors are captured with error scopes and reported as bake failures,
   never as panics.
+- Measured (M3, RTX 4060 / Vulkan, release build): opening the adapter takes ~0.45 s and
+  compiling the pipeline 0.03–0.9 s per graph (it grows with op count), while the bake
+  itself takes milliseconds. For one-shot CLI bakes at ≤1024² the CPU backend is often
+  faster end to end; the GPU wins for large sizes and for the editor, where the device
+  and pipelines are reused. A persistent pipeline cache (`wgpu::PipelineCache` on disk)
+  and moving params to uniforms (open question 7) are the planned mitigations.
 - Parameters are compile-time constants **[default]**: a param change recompiles. WGSL
   compilation is milliseconds for MVP-sized graphs. Moving non-structural params into
   a uniform buffer is an M6 optimisation.

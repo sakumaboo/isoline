@@ -12,9 +12,9 @@ Status: pre-alpha. The language, CPU and GPU backends, PNG/EXR output and the CL
 see [`docs/DESIGN.md`](docs/DESIGN.md) for the design and roadmap.
 
 ```console
-$ isoline build examples/bricks.isoline --size 1024
-  compiled  examples/bricks.isoline   4 outputs · 336 ops  (0.8 ms)
-     baked  bricks   gpu · 1024×1024  (31 ms)
+$ isoline build examples/bricks.isoline --size 1024 --backend cpu
+  compiled  examples/bricks.isoline   4 outputs · 336 ops  (0.3 ms)
+     baked  bricks   cpu · 1024×1024  (85 ms)
      wrote  out/bricks_height.png  out/bricks_normal.png  out/bricks_albedo.png  out/bricks_orm.png
 ```
 

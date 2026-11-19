@@ -223,9 +223,23 @@ pub struct Baker {
 }
 
 impl Baker {
-    fn gpu(&self) -> Result<&Gpu, &str> {
+    fn gpu(&self, term: &Term) -> Result<&Gpu, &str> {
         self.gpu
-            .get_or_init(|| Gpu::new().map_err(|e| e.to_string()))
+            .get_or_init(|| {
+                let t = Instant::now();
+                let g = Gpu::new().map_err(|e| e.to_string());
+                if let Ok(g) = &g {
+                    term.verb(
+                        "gpu",
+                        format!(
+                            "{}  {}",
+                            g.adapter_name(),
+                            term.dim(&format!("(opened in {})", fmt_ms(t.elapsed())))
+                        ),
+                    );
+                }
+                g
+            })
             .as_ref()
             .map_err(|e| e.as_str())
     }
@@ -241,12 +255,12 @@ impl Baker {
         match backend {
             Backend::Cpu => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
             Backend::Gpu => {
-                let g = self.gpu().map_err(|e| e.to_string())?;
+                let g = self.gpu(term).map_err(|e| e.to_string())?;
                 g.bake(program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string())
             }
-            Backend::Auto => match self.gpu() {
+            Backend::Auto => match self.gpu(term) {
                 Ok(g) => g
                     .bake(program, size.0, size.1)
                     .map(|b| (b, "gpu"))

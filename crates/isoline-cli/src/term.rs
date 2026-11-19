@@ -50,7 +50,7 @@ impl Term {
         let style = match verb {
             "error" => ERR,
             "warning" | "seam" => WARN,
-            "note" | "watching" => DIM,
+            "note" | "watching" | "gpu" => DIM,
             _ => ACCENT,
         };
         let v = self.paint(style, &format!("{verb:>10}"));
