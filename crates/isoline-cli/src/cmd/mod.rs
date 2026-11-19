@@ -1,7 +1,9 @@
 pub mod build;
 pub mod check;
+pub mod init;
 pub mod ir;
 pub mod nodes;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 

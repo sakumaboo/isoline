@@ -1,10 +1,13 @@
 //! `isoline build`: compile, bake and write graphs.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use isoline_core::{Baked, Program};
+use isoline_gpu::Gpu;
+use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
 use serde_json::json;
 
@@ -23,14 +26,24 @@ pub enum Backend {
     Gpu,
 }
 
+impl Backend {
+    fn from_name(s: &str) -> Backend {
+        match s {
+            "cpu" => Backend::Cpu,
+            "gpu" => Backend::Gpu,
+            _ => Backend::Auto,
+        }
+    }
+}
+
 #[derive(clap::Args, Clone, Debug)]
 pub struct BuildArgs {
-    /// Graph files or directories
+    /// Graph files or directories (default: every target in the nearest isoline.toml)
     pub paths: Vec<PathBuf>,
     /// Output size: N or WxH
     #[arg(long, value_parser = crate::parse_size)]
     pub size: Option<(u32, u32)>,
-    /// Output directory (default: ./out)
+    /// Output directory (default: the manifest's out_dir, or ./out)
     #[arg(long)]
     pub out: Option<PathBuf>,
     #[arg(long, value_enum)]
@@ -44,6 +57,9 @@ pub struct BuildArgs {
     /// Bake only these outputs (comma-separated)
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
+    /// Use this manifest instead of searching for isoline.toml
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
     #[command(flatten)]
     pub compile: CompileArgs,
     #[arg(long, value_enum, default_value_t)]
@@ -71,51 +87,188 @@ pub struct Target {
     pub backend: Backend,
     pub format: Format,
     pub bits: Option<u8>,
+    pub seed: Option<i64>,
     pub params: Vec<(String, f64)>,
     pub only: Vec<String>,
     pub outputs: BTreeMap<String, OutputSpec>,
 }
 
+/// Locate the manifest: `--manifest`, else search upwards from the current directory.
+pub fn find_manifest(explicit: Option<&Path>) -> Result<Option<Manifest>, String> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|d| manifest::find_manifest(&d)),
+    };
+    match path {
+        Some(p) => Manifest::load(&p).map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Resolve the targets to build: explicit paths (with manifest defaults), or
+/// every manifest target. CLI flags override manifest values.
+pub fn resolve_targets(
+    args: &BuildArgs,
+    m: Option<&Manifest>,
+) -> Result<Vec<Target>, (u8, String)> {
+    let fmt = |s: &Option<String>| s.as_deref().and_then(Format::from_name);
+    let defaults = m.map(|m| m.defaults.clone()).unwrap_or_default();
+    let base = |mt: Option<&manifest::Target>, graph: PathBuf| Target {
+        size: args
+            .size
+            .or(mt.and_then(|t| t.size).map(|s| s.get()))
+            .or(defaults.size.map(|s| s.get()))
+            .unwrap_or((1024, 1024)),
+        out_dir: args
+            .out
+            .clone()
+            .or_else(|| m.map(|m| m.out_dir(mt)))
+            .unwrap_or_else(|| PathBuf::from("out")),
+        backend: args
+            .backend
+            .or(mt
+                .and_then(|t| t.backend.as_deref())
+                .map(Backend::from_name))
+            .or(defaults.backend.as_deref().map(Backend::from_name))
+            .unwrap_or_default(),
+        format: args
+            .format
+            .or(mt.and_then(|t| fmt(&t.format)))
+            .or(fmt(&defaults.format))
+            .unwrap_or(Format::Png),
+        bits: args.bits.or(mt.and_then(|t| t.bits)).or(defaults.bits),
+        seed: args.compile.seed.or(defaults.seed),
+        params: mt
+            .map(|t| {
+                t.params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_f64()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        only: if args.only.is_empty() {
+            mt.map(|t| t.only.clone()).unwrap_or_default()
+        } else {
+            args.only.clone()
+        },
+        outputs: mt
+            .map(|t| {
+                t.outputs
+                    .iter()
+                    .map(|(k, o)| {
+                        (
+                            k.clone(),
+                            OutputSpec {
+                                format: fmt(&o.format),
+                                bits: o.bits,
+                                file: o.file.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        graph,
+    };
+    if args.paths.is_empty() {
+        let Some(m) = m else {
+            return Err((
+                EXIT_USAGE,
+                "nothing to build: pass .isoline files or directories, or run inside a project with an isoline.toml (see `isoline init`)".into(),
+            ));
+        };
+        if m.targets.is_empty() {
+            return Err((EXIT_USAGE, "the manifest has no [[target]] entries".into()));
+        }
+        return Ok(m
+            .targets
+            .iter()
+            .map(|t| base(Some(t), m.graph_path(t)))
+            .collect());
+    }
+    let files = collect_graphs(&args.paths).map_err(|e| (EXIT_IO, e))?;
+    if files.is_empty() {
+        return Err((EXIT_USAGE, "no .isoline files found".into()));
+    }
+    Ok(files.into_iter().map(|f| base(None, f)).collect())
+}
+
 pub fn run(args: &BuildArgs) -> u8 {
     let term = Term::new(args.message_format);
-    let files = match collect_graphs(&args.paths) {
-        Ok(f) if !f.is_empty() => f,
-        Ok(_) => {
-            term.verb(
-                "error",
-                "no graphs to build (pass .isoline files or directories)",
-            );
+    let m = match find_manifest(args.manifest.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            term.verb("error", e);
             return EXIT_USAGE;
         }
-        Err(e) => {
-            term.verb("error", &e);
-            return EXIT_IO;
+    };
+    let targets = match resolve_targets(args, m.as_ref()) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            term.verb("error", msg);
+            return code;
         }
     };
-    let targets: Vec<Target> = files
-        .into_iter()
-        .map(|graph| Target {
-            graph,
-            size: args.size.unwrap_or((1024, 1024)),
-            out_dir: args.out.clone().unwrap_or_else(|| PathBuf::from("out")),
-            backend: args.backend.unwrap_or_default(),
-            format: args.format.unwrap_or(Format::Png),
-            bits: args.bits,
-            params: Vec::new(),
-            only: args.only.clone(),
-            outputs: BTreeMap::new(),
-        })
-        .collect();
-    build_targets(&term, &targets, &args.compile)
+    let baker = Baker::default();
+    build_targets(&term, &baker, &targets, &args.compile)
+}
+
+/// Bakes programs, opening the GPU lazily (once) when a target asks for it.
+#[derive(Default)]
+pub struct Baker {
+    gpu: OnceCell<Result<Gpu, String>>,
+    warned: std::cell::Cell<bool>,
+}
+
+impl Baker {
+    fn gpu(&self) -> Result<&Gpu, &str> {
+        self.gpu
+            .get_or_init(|| Gpu::new().map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| e.as_str())
+    }
+
+    /// Bake on the requested backend; returns the result and the backend used.
+    pub fn bake(
+        &self,
+        term: &Term,
+        program: &Program,
+        size: (u32, u32),
+        backend: Backend,
+    ) -> Result<(Baked, &'static str), String> {
+        match backend {
+            Backend::Cpu => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
+            Backend::Gpu => {
+                let g = self.gpu().map_err(|e| e.to_string())?;
+                g.bake(program, size.0, size.1)
+                    .map(|b| (b, "gpu"))
+                    .map_err(|e| e.to_string())
+            }
+            Backend::Auto => match self.gpu() {
+                Ok(g) => g
+                    .bake(program, size.0, size.1)
+                    .map(|b| (b, "gpu"))
+                    .map_err(|e| e.to_string()),
+                Err(e) => {
+                    if !self.warned.replace(true) {
+                        term.verb("note", format!("{e}; using the CPU backend"));
+                    }
+                    Ok((isoline_cpu::bake(program, size.0, size.1), "cpu"))
+                }
+            },
+        }
+    }
 }
 
 /// Bake every target; returns the process exit code.
-pub fn build_targets(term: &Term, targets: &[Target], compile: &CompileArgs) -> u8 {
+pub fn build_targets(term: &Term, baker: &Baker, targets: &[Target], compile: &CompileArgs) -> u8 {
     let mut worst = 0u8;
     let mut written = 0usize;
     let t0 = Instant::now();
     for t in targets {
-        let code = build_one(term, t, compile, &mut written);
+        let code = build_one(term, baker, t, compile, &mut written);
         worst = worst.max(code);
     }
     let ok = worst == 0;
@@ -131,9 +284,19 @@ pub fn build_targets(term: &Term, targets: &[Target], compile: &CompileArgs) -> 
     worst
 }
 
-fn build_one(term: &Term, t: &Target, compile: &CompileArgs, written: &mut usize) -> u8 {
+fn build_one(
+    term: &Term,
+    baker: &Baker,
+    t: &Target,
+    compile: &CompileArgs,
+    written: &mut usize,
+) -> u8 {
     let tc = Instant::now();
-    let l = match load(term, &t.graph, compile, t.size, &t.params) {
+    let args = CompileArgs {
+        params: compile.params.clone(),
+        seed: t.seed,
+    };
+    let l = match load(term, &t.graph, &args, t.size, &t.params) {
         Ok(l) => l,
         Err(e) => {
             term.verb("error", e);
@@ -197,7 +360,7 @@ fn build_one(term: &Term, t: &Target, compile: &CompileArgs, written: &mut usize
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
     let tb = Instant::now();
-    let (baked, backend_name) = match bake(&program, t.size, t.backend) {
+    let (baked, backend_name) = match baker.bake(term, &program, t.size, t.backend) {
         Ok(b) => b,
         Err(e) => {
             term.verb("error", format!("{}: {e}", l.display));
@@ -270,18 +433,4 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::write(path, bytes)
-}
-
-/// Bake on the requested backend; returns the result and the backend actually used.
-pub fn bake(
-    program: &Program,
-    size: (u32, u32),
-    backend: Backend,
-) -> Result<(Baked, &'static str), String> {
-    match backend {
-        Backend::Cpu | Backend::Auto => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
-        Backend::Gpu => {
-            Err("the GPU backend is not available in this build yet; use --backend cpu".into())
-        }
-    }
 }

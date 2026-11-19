@@ -318,6 +318,11 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
 - Workgroup 8×8. Large images are baked in row bands so a single binding stays under
   `max_storage_buffer_binding_size`.
 - Shaders are cached by a hash of the WGSL source.
+- Constants are emitted as `f`-suffixed literals printed in shortest round-trip form,
+  so the GPU sees exactly the CPU's `f32` values. Non-finite constants (which WGSL
+  cannot spell as literals) are passed in through the uniform block.
+- Validation errors are captured with error scopes and reported as bake failures,
+  never as panics.
 - Parameters are compile-time constants **[default]**: a param change recompiles. WGSL
   compilation is milliseconds for MVP-sized graphs. Moving non-structural params into
   a uniform buffer is an M6 optimisation.
@@ -477,13 +482,15 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --param NAME=VALUE     override a param (repeatable)
         --seed N               global seed mixed into every node
         --message-format human|json
-isoline check PATHS...         parse + type-check, print diagnostics (no bake)
+        --manifest FILE        use this manifest instead of searching for isoline.toml
+isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
+        --seams                also measure border discontinuity per output (exit 1 on a seam)
 isoline watch [PATHS...]       rebuild on change (debounced), keep going on errors
 isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
-isoline edit [FILE]            launch the editor (separate binary isoline-editor in MVP)
+isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
 ```
 
 Exit codes: `0` success, `1` diagnostics (errors), `2` usage error, `3` I/O or GPU

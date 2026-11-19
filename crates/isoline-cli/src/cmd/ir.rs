@@ -8,6 +8,8 @@ pub enum Emit {
     /// The optimised scalar SSA IR
     #[default]
     Ir,
+    /// The generated WGSL compute shader
+    Wgsl,
 }
 
 pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 {
@@ -24,6 +26,7 @@ pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 
     };
     match emit {
         Emit::Ir => print!("{program}"),
+        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(program)),
     }
     0
 }

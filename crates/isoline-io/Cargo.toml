@@ -11,6 +11,8 @@ isoline-core.workspace = true
 libm.workspace = true
 png = "0.18"
 exr = { version = "1.73", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 
 [lints]
 workspace = true

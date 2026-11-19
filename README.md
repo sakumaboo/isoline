@@ -8,4 +8,16 @@ A node-based, math-first SDF & procedural texture generator.
 - Tileable 2D/3D noise and SDF patterns
 - PNG / EXR / KTX2 / DDS output with channel packing
 
-Status: pre-alpha, design phase. See `docs/DESIGN.md` (in progress).
+Status: pre-alpha. The language, CPU and GPU backends, PNG/EXR output and the CLI work;
+see [`docs/DESIGN.md`](docs/DESIGN.md) for the design and roadmap.
+
+```console
+$ isoline build examples/bricks.isoline --size 1024
+  compiled  examples/bricks.isoline   4 outputs · 336 ops  (0.8 ms)
+     baked  bricks   gpu · 1024×1024  (31 ms)
+     wrote  out/bricks_height.png  out/bricks_normal.png  out/bricks_albedo.png  out/bricks_orm.png
+```
+
+Commands: `build`, `check [--seams]`, `watch`, `ir [--emit wgsl]`, `nodes`, `init`, `edit`.
+`isoline build --backend cpu` is bit-identical on every platform and is what the golden
+tests use.

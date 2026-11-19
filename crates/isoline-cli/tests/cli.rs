@@ -110,7 +110,62 @@ fn usage_and_io_errors() {
 }
 
 #[test]
+fn init_then_build_from_manifest() {
+    let dir = scratch("init");
+    let (code, _, err) = run(bin().arg("init").arg(&dir));
+    assert_eq!(code, 0, "{err}");
+    assert!(dir.join("isoline.toml").is_file());
+    // Re-running refuses to overwrite.
+    let (code, _, _) = run(bin().arg("init").arg(&dir));
+    assert_eq!(code, 3);
+    // `build` with no paths finds the manifest by searching upwards.
+    let sub = dir.join("graphs");
+    let (code, _, err) =
+        run(bin()
+            .current_dir(&sub)
+            .args(["build", "--size", "32", "--backend", "cpu"]));
+    assert_eq!(code, 0, "{err}");
+    let out = dir.join("out");
+    assert!(out.join("example_height.png").is_file(), "{err}");
+    assert!(
+        out.join("example_BaseColor.png").is_file(),
+        "per-output file name from the manifest"
+    );
+    // Manifest params and per-output formats.
+    std::fs::write(
+        dir.join("isoline.toml"),
+        "[defaults]\nsize = 16\nbackend = \"cpu\"\n\n[[target]]\ngraph = \"graphs/example.isoline\"\nparams = { scale = 3 }\nonly = [\"height\"]\n  [target.outputs.height]\n  format = \"exr\"\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().current_dir(&dir).arg("build"));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.join("example_height.exr").is_file(), "{err}");
+    // Bad manifests are usage errors.
+    std::fs::write(dir.join("isoline.toml"), "[defaults]\nsise = 3\n").unwrap();
+    let (code, _, err) = run(bin().current_dir(&dir).arg("build"));
+    assert_eq!(code, 2, "{err}");
+}
+
+#[test]
+fn check_seams() {
+    let dir = scratch("seams");
+    std::fs::write(dir.join("ok.isoline"), "out a = fbm(uv, freq=3)\n").unwrap();
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&dir));
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(dir.join("ramp.isoline"), "out a = uv.x\n").unwrap();
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&dir));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("output `a` jumps by"), "{err}");
+}
+
+#[test]
 fn ir_and_nodes() {
+    let (code, out, _) = run(bin()
+        .arg("ir")
+        .arg(root().join("examples/cells.isoline"))
+        .args(["--emit", "wgsl"]));
+    assert_eq!(code, 0);
+    assert!(out.contains("@compute @workgroup_size(8, 8, 1)") && out.contains("fn n_worley"));
     let (code, out, _) = run(bin().arg("ir").arg(root().join("examples/tiles.isoline")));
     assert_eq!(code, 0);
     assert!(

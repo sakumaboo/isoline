@@ -49,7 +49,8 @@ impl Term {
         }
         let style = match verb {
             "error" => ERR,
-            "warning" => WARN,
+            "warning" | "seam" => WARN,
+            "note" | "watching" => DIM,
             _ => ACCENT,
         };
         let v = self.paint(style, &format!("{verb:>10}"));
