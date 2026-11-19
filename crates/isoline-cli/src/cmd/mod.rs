@@ -4,6 +4,7 @@ pub mod fmt;
 pub mod init;
 pub mod ir;
 pub mod nodes;
+pub mod stamp;
 pub mod watch;
 
 use std::path::{Path, PathBuf};

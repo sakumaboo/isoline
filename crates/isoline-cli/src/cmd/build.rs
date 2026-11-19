@@ -11,7 +11,7 @@ use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
 use serde_json::json;
 
-use super::{collect_graphs, display_path, load};
+use super::{collect_graphs, display_path, load, stamp};
 use crate::term::{MessageFormat, Term, fmt_ms};
 use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
@@ -60,6 +60,9 @@ pub struct BuildArgs {
     /// Use this manifest instead of searching for isoline.toml
     #[arg(long)]
     pub manifest: Option<PathBuf>,
+    /// Bake even if the outputs are up to date
+    #[arg(long)]
+    pub force: bool,
     #[command(flatten)]
     pub compile: CompileArgs,
     #[arg(long, value_enum, default_value_t)]
@@ -91,6 +94,8 @@ pub struct Target {
     pub params: Vec<(String, f64)>,
     pub only: Vec<String>,
     pub outputs: BTreeMap<String, OutputSpec>,
+    /// Ignore the stamp file and always bake.
+    pub force: bool,
 }
 
 /// Locate the manifest: `--manifest`, else search upwards from the current directory.
@@ -170,6 +175,7 @@ pub fn resolve_targets(
                     .collect()
             })
             .unwrap_or_default(),
+        force: args.force,
         graph,
     };
     if args.paths.is_empty() {
@@ -279,23 +285,46 @@ impl Baker {
 /// Bake every target; returns the process exit code.
 pub fn build_targets(term: &Term, baker: &Baker, targets: &[Target], compile: &CompileArgs) -> u8 {
     let mut worst = 0u8;
-    let mut written = 0usize;
+    let mut stats = Stats::default();
     let t0 = Instant::now();
     for t in targets {
-        let code = build_one(term, baker, t, compile, &mut written);
+        let code = build_one(term, baker, t, compile, &mut stats);
         worst = worst.max(code);
     }
     let ok = worst == 0;
-    term.emit(json!({"type": "build-finished", "success": ok, "files": written}));
+    term.emit(json!({
+        "type": "build-finished", "success": ok,
+        "files": stats.written, "fresh_graphs": stats.fresh,
+    }));
     if targets.len() > 1 || !ok {
-        let msg = format!(
-            "{} graph(s) · {written} file(s) {}",
-            targets.len(),
+        let mut msg = format!("{} graph(s) · {} file(s)", targets.len(), stats.written);
+        if stats.fresh > 0 {
+            msg.push_str(&format!(" · {} up to date", stats.fresh));
+        }
+        msg.push_str(&format!(
+            " {}",
             term.dim(&format!("({})", fmt_ms(t0.elapsed())))
-        );
+        ));
         term.verb(if ok { "finished" } else { "error" }, msg);
     }
     worst
+}
+
+#[derive(Default)]
+struct Stats {
+    /// Files written (or confirmed unchanged) by a bake.
+    written: usize,
+    /// Graphs skipped because their stamp was current.
+    fresh: usize,
+}
+
+/// One file a target produces.
+struct Planned {
+    output: String,
+    ty: isoline_core::Type,
+    path: PathBuf,
+    format: Format,
+    bits: Option<u8>,
 }
 
 fn build_one(
@@ -303,7 +332,7 @@ fn build_one(
     baker: &Baker,
     t: &Target,
     compile: &CompileArgs,
-    written: &mut usize,
+    stats: &mut Stats,
 ) -> u8 {
     let tc = Instant::now();
     let args = CompileArgs {
@@ -373,6 +402,62 @@ fn build_one(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
+    let plan: Vec<Planned> = program
+        .outputs
+        .iter()
+        .map(|o| {
+            let (format, bits) = encoding_for(t, &o.name);
+            let file = t
+                .outputs
+                .get(&o.name)
+                .and_then(|s| s.file.clone())
+                .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
+            Planned {
+                output: o.name.clone(),
+                ty: o.ty,
+                path: t.out_dir.join(file),
+                format,
+                bits,
+            }
+        })
+        .collect();
+    // Incremental build: skip if the stamp matches and every file exists.
+    let key = {
+        let mut h = stamp::Fnv::new();
+        h.write(env!("CARGO_PKG_VERSION").as_bytes())
+            .write(program.to_string().as_bytes())
+            .write(&t.size.0.to_le_bytes())
+            .write(&t.size.1.to_le_bytes())
+            .write(format!("{:?}", t.backend).as_bytes());
+        for p in &plan {
+            h.write(p.output.as_bytes())
+                .write(p.path.to_string_lossy().as_bytes())
+                .write(p.format.ext().as_bytes())
+                .write(&[p.bits.unwrap_or(0)]);
+        }
+        h.finish()
+    };
+    let stamp_path = stamp::path(&t.out_dir, &graph_name);
+    let files: Vec<PathBuf> = plan.iter().map(|p| p.path.clone()).collect();
+    if !t.force && stamp::is_fresh(&stamp_path, key, &files) {
+        stats.fresh += 1;
+        for p in &plan {
+            term.emit(json!({
+                "type": "artifact", "graph": l.display, "output": p.output,
+                "path": display_path(&p.path), "format": p.format.ext(),
+                "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, p.ty)),
+                "width": t.size.0, "height": t.size.1, "fresh": true,
+            }));
+        }
+        term.verb(
+            "fresh",
+            format!(
+                "{graph_name}   up to date ({} file(s); --force to rebake)",
+                plan.len()
+            ),
+        );
+        return 0;
+    }
     let tb = Instant::now();
     let (baked, backend_name) = match baker.bake(term, &program, t.size, t.backend) {
         Ok(b) => b,
@@ -395,35 +480,36 @@ fn build_one(
         return EXIT_IO;
     }
     let mut paths = Vec::new();
-    for o in &baked.outputs {
-        let (format, bits) = encoding_for(t, &o.name);
-        let file = t
-            .outputs
-            .get(&o.name)
-            .and_then(|s| s.file.clone())
-            .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
-        let path = t.out_dir.join(file);
-        let bytes = match encode(&baked, o, format, bits) {
-            Ok(b) => b,
-            Err(e) => {
-                term.verb("error", format!("{}: {e}", display_path(&path)));
-                return EXIT_IO;
-            }
+    for (o, p) in baked.outputs.iter().zip(&plan) {
+        debug_assert_eq!(o.name, p.output);
+        let fail = |e: String| {
+            term.verb("error", format!("{}: {e}", display_path(&p.path)));
+            stamp::remove(&stamp_path);
+            EXIT_IO
         };
-        if let Err(e) = write_if_changed(&path, &bytes) {
-            term.verb("error", format!("{}: {e}", display_path(&path)));
-            return EXIT_IO;
+        let bytes = match encode(&baked, o, p.format, p.bits) {
+            Ok(b) => b,
+            Err(e) => return fail(e.to_string()),
+        };
+        if let Err(e) = write_if_changed(&p.path, &bytes) {
+            return fail(e.to_string());
         }
-        *written += 1;
-        let shown = display_path(&path);
+        stats.written += 1;
+        let shown = display_path(&p.path);
         term.emit(json!({
             "type": "artifact", "graph": l.display, "output": o.name, "path": shown,
-            "format": format.ext(), "bits": bits.unwrap_or_else(|| isoline_io::default_bits(format, o.ty)),
-            "width": t.size.0, "height": t.size.1, "backend": backend_name,
+            "format": p.format.ext(), "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, o.ty)),
+            "width": t.size.0, "height": t.size.1, "backend": backend_name, "fresh": false,
         }));
         paths.push(shown);
     }
     term.verb("wrote", paths.join("  "));
+    if let Err(e) = stamp::write(&stamp_path, key, &files) {
+        term.verb(
+            "warning",
+            format!("could not write {}: {e}", display_path(&stamp_path)),
+        );
+    }
     0
 }
 

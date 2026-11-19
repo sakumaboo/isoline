@@ -147,6 +147,41 @@ fn init_then_build_from_manifest() {
 }
 
 #[test]
+fn incremental_builds_skip_fresh_targets() {
+    let dir = scratch("incremental");
+    let g = dir.join("g.isoline");
+    std::fs::write(&g, "param k = 3\nout a = fbm(uv, freq=k)\n").unwrap();
+    let build = |extra: &[&str]| {
+        let mut c = bin();
+        c.arg("build")
+            .arg(&g)
+            .args(["--size", "16", "--backend", "cpu", "--out"])
+            .arg(dir.join("out"))
+            .args(extra);
+        run(&mut c)
+    };
+    let (code, _, err) = build(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("baked"), "{err}");
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("fresh") && !err.contains("baked"), "{err}");
+    // A param override changes the program, so the target is stale.
+    let (_, _, err) = build(&["--param", "k=5"]);
+    assert!(err.contains("baked"), "{err}");
+    // So does an edit, a missing output file, or --force.
+    let (_, _, err) = build(&["--param", "k=5"]);
+    assert!(err.contains("fresh"), "{err}");
+    std::fs::write(&g, "param k = 3\nout a = fbm(uv, freq=k) * 0.5\n").unwrap();
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("baked"), "{err}");
+    std::fs::remove_file(dir.join("out/g_a.png")).unwrap();
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("baked"), "{err}");
+    let (_, _, err) = build(&["--force"]);
+    assert!(err.contains("baked"), "{err}");
+}
+
+#[test]
 fn fmt_rewrites_and_checks() {
     let dir = scratch("fmt");
     let f = dir.join("a.isoline");

@@ -67,7 +67,7 @@ impl Term {
         let style = match verb {
             "error" => ERR,
             "warning" | "seam" | "needs fmt" => WARN,
-            "note" | "watching" | "gpu" => DIM,
+            "note" | "watching" | "gpu" | "fresh" => DIM,
             _ => ACCENT,
         };
         if let Some(sink) = &self.sink {

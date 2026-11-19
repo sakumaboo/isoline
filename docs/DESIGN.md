@@ -495,6 +495,7 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --seed N               global seed mixed into every node
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
+        --force                bake even if the outputs are up to date
 isoline fmt [PATHS...]         rewrite graphs in canonical form (§5.6)
         --check                don't write; exit 1 if a file would change
 isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
@@ -552,8 +553,13 @@ params = { rows = 10, gap = 0.02 }
 
 `isoline build` with no paths builds every target in the nearest manifest (searching
 upwards from the current directory). Paths given explicitly are baked with defaults
-merged from the manifest, if any. Incremental builds (M4) skip targets whose
-`hash(graph source, params, size, format, isoline version)` matches a stamp file.
+merged from the manifest, if any. Incremental builds (M5) skip targets whose
+build key matches a stamp file and whose output files all exist; `--force` bakes
+anyway. As built, the key is FNV-1a 64 over the isoline version, the *optimised IR*
+(which already reflects the source, params, seed and size, so edits that do not change
+the program, such as reformatting or comments, do not trigger a rebake), the
+requested backend, and each output's path, format and bit depth. Stamps live in
+`<out_dir>/.isoline/<graph>.stamp`; a failed write removes the stamp.
 
 ### 13.2 Watch mode
 
