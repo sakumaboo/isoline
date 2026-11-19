@@ -24,5 +24,8 @@ Commands: `build`, `check [--seams]`, `watch`, `ir [--emit wgsl]`, `nodes`, `ini
 with inline diagnostics, a live preview with tiling and channel views, params whose
 sliders rewrite the literals in the source, a graph view and a `:`-command line.
 Press `?` inside it for keys.
+
+Every builtin is documented in [`docs/nodes.md`](docs/nodes.md), which is generated from
+the compiler's catalogue (`isoline nodes NAME` shows one in the terminal).
 `isoline build --backend cpu` is bit-identical on every platform and is what the golden
 tests use.

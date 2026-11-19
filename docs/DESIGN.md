@@ -421,6 +421,9 @@ The editor's preview has a 2×2 / 3×3 "tile view" so seams are visible immediat
 
 ## 11. Node catalogue
 
+The full, generated reference is [`docs/nodes.md`](nodes.md) (`isoline nodes --markdown`;
+a test keeps it in sync with the catalogue).
+
 All noises return values in **[0, 1]** (approximately for gradient noises)
 **[default]** — texture-friendly; `n * 2 - 1` gives the signed form.
 
