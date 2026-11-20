@@ -24,7 +24,7 @@ use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{placement, thumbs, wiring};
+use crate::{placement, ports, thumbs, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -118,6 +118,9 @@ pub struct App {
     slider_run: Option<usize>,
     /// Node thumbnails on `#[preview]` blocks (#14).
     thumbs: thumbs::Thumbs,
+    /// Literals replaced by a wire this session, by `(block, input)`, so
+    /// disconnecting the wire puts them back (`soft: float = 0.004`).
+    replaced: std::collections::HashMap<(String, String), String>,
 }
 
 impl App {
@@ -171,6 +174,7 @@ impl App {
             history: History::default(),
             slider_run: None,
             thumbs: thumbs::Thumbs::default(),
+            replaced: std::collections::HashMap::new(),
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -435,6 +439,7 @@ impl App {
                         // Nothing to keep from another file, even on a parse error.
                         self.graph = graph::build(&self.doc.text, &self.doc.compiled);
                         self.history.clear();
+                        self.replaced.clear();
                         self.after_compile();
                         self.message = Some((format!("opened {}", path.display()), DIM));
                     }
@@ -853,9 +858,26 @@ impl App {
             });
         }
         let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
+        // Whether a wire may go into a block input: the edit is made on a
+        // scratch copy and checked (docs/DESIGN.md §14.3).
+        let (doc, g) = (&self.doc, &self.graph);
+        let mut check = |from: usize, out: usize, to: usize, input: usize| {
+            if g.stale {
+                return Err("fix the parse error to wire nodes".to_string());
+            }
+            let Some(stmt) = g.nodes[to].stmt else {
+                return Err("no such block".to_string());
+            };
+            let src = ports::source(&g.nodes, from, out);
+            let types = (
+                g.nodes[from].outputs.get(out).and_then(|p| p.ty),
+                g.nodes[to].inputs.get(input).and_then(|p| p.ty),
+            );
+            ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
+        };
         let mut out = self
             .canvas
-            .show(ui, rect, &self.graph, &subtitles, selected);
+            .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
         if self.graph.stale {
             let file = &self.doc.compiled.file;
             out.select = out.select.and_then(|s| {
@@ -930,26 +952,85 @@ impl App {
             self.message = Some(("fix the parse error to wire nodes".into(), WARNING));
             return;
         }
+        let text = &self.doc.text;
         let file = &self.doc.compiled.file;
         let nodes = &self.graph.nodes;
         let name = |i: usize| nodes[i].name.clone();
-        let result = match w {
-            Wire::Connect { from, to } => match nodes[to].stmt {
-                Some(s) => wiring::connect(file, &name(from), s)
-                    .map(|e| (e, format!("connected {} → {}", name(from), name(to)))),
-                None => Err("`uv` has no inputs".into()),
+        let port_name = |i: usize, k: usize| {
+            format!(
+                "{}.{}",
+                name(i),
+                nodes[i].inputs.get(k).map_or("?", |p| p.name.as_str())
+            )
+        };
+        // The new text and its undo label, plus a note for the status line.
+        let mut record = None;
+        let result: Result<(String, String, String), String> = match w {
+            Wire::Connect { from, out, to } => match nodes[to].stmt {
+                Some(s) => {
+                    let src = ports::source(nodes, from, out).text();
+                    wiring::connect(file, &name(from), &src, s).map(|e| {
+                        let label = format!("connected {src} → {}", name(to));
+                        (wiring::apply(text, e), label, String::new())
+                    })
+                }
+                None => Err(format!("`{}` has no inputs", name(to))),
+            },
+            Wire::Port {
+                from,
+                out,
+                to,
+                input,
+            } => match nodes[to].stmt {
+                Some(s) => {
+                    let src = ports::source(nodes, from, out);
+                    let types = (
+                        nodes[from].outputs.get(out).and_then(|p| p.ty),
+                        nodes[to].inputs.get(input).and_then(|p| p.ty),
+                    );
+                    let target = port_name(to, input);
+                    ports::try_connect(text, &self.doc.compiled, &src, s, input, types).map(|r| {
+                        let key = (name(to), nodes[to].inputs[input].name.clone());
+                        record = r.replaced.map(|lit| (key, lit));
+                        let note = r
+                            .moved
+                            .map(|m| format!(" · moved {m} above {}", name(to)))
+                            .unwrap_or_default();
+                        (r.text, format!("connected {} → {target}", src.text()), note)
+                    })
+                }
+                None => Err("no such block".into()),
+            },
+            Wire::Disconnect { node, input } => match nodes[node].stmt {
+                Some(s) => {
+                    let key = (name(node), nodes[node].inputs[input].name.clone());
+                    let ty = nodes[node].inputs[input].ty;
+                    let recorded = self.replaced.get(&key).map(String::as_str);
+                    let default = ports::default_for(text, file, s, input, ty, recorded);
+                    let note = match &default {
+                        Some(d) => format!(" · = {d}"),
+                        None => " · now unconnected".to_string(),
+                    };
+                    ports::disconnect(text, file, s, input, default.as_deref())
+                        .map(|t| (t, format!("disconnected {}", port_name(node, input)), note))
+                }
+                None => Err("no such block".into()),
             },
             Wire::Bypass { node, inside } => match nodes[inside].stmt {
-                Some(s) => wiring::bypass(&self.doc.text, file, &name(node), s)
-                    .map(|e| (e, format!("bypassed {} in {}", name(node), name(inside)))),
+                Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
+                    let label = format!("bypassed {} in {}", name(node), name(inside));
+                    (wiring::apply(text, e), label, String::new())
+                }),
                 None => Err("nothing to bypass".into()),
             },
         };
         match result {
-            Ok((edits, msg)) => {
-                let new = wiring::apply(&self.doc.text, edits);
-                self.replace_text_labeled(new, Some(msg.clone()));
-                self.message = Some((format!("{msg} · u to undo"), OK));
+            Ok((new, label, note)) => {
+                if let Some((key, lit)) = record {
+                    self.replaced.insert(key, lit);
+                }
+                self.replace_text_labeled(new, Some(label.clone()));
+                self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
             Err(e) => self.message = Some((e, WARNING)),
         }
@@ -1459,8 +1540,16 @@ const HELP: &[(&str, &str)] = &[
         "canvas: move it (or the selection); writes #[pos], snapped to 20",
     ),
     (
+        "drag port→input",
+        "canvas: wire an output into a block input (rewrites its binding)",
+    ),
+    (
         "drag port→node",
-        "canvas: connect an output as a node's source input",
+        "canvas: connect an output as a let/out's source input",
+    ),
+    (
+        "drag input→empty",
+        "canvas: pull a wire off a block input (reverts it to a literal)",
     ),
     ("right-click", "canvas: go to definition / bypass an input"),
     (":w [FILE]", "save"),

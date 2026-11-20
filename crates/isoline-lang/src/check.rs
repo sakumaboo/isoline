@@ -165,6 +165,9 @@ pub struct Checked {
     pub outputs: Vec<CheckedOutput>,
     pub params: Vec<ParamInfo>,
     pub blocks: Vec<BlockInfo>,
+    /// The type of each top-level `let`, as `(statement index, type)` in
+    /// source order. A `let` whose value has an error is left out.
+    pub let_types: Vec<(usize, Type)>,
     pub tile: bool,
     pub seed: i64,
 }
@@ -615,10 +618,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn let_stmt(&mut self, s: &Stmt, _i: usize) {
+    fn let_stmt(&mut self, s: &Stmt, i: usize) {
+        let errors = self.diags.iter().filter(|d| d.is_error()).count();
         let mut e = self.expr(&s.value);
         if let Some(t) = &s.ty {
             e = self.annotate(e, t);
+        }
+        if self.diags.iter().filter(|d| d.is_error()).count() == errors {
+            self.out.let_types.push((i, e.ty));
         }
         let idx = self.out.lets.len();
         let binding = Binding::Let {

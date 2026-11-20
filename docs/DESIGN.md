@@ -1188,8 +1188,8 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
 - **Per-port wiring** (#11): drag an output port onto an input port to rewrite that
   input's binding in the block header; drag a wire off an input to revert it to a
   literal; live type feedback while dragging; reorder statements when the source is
-  defined after the target (§5.7.5). This replaces the M5 connect/bypass rules
-  (open question 31).
+  defined after the target (§5.7.5). This applies to block inputs; plain `let` and
+  `out` nodes keep the M5 connect/bypass rules (open question 31).
 - **Inline widgets** (#12): inputs bound to literals become drag-values, sliders,
   colour swatches and dropdowns on the node; each change rewrites the literal's span.
 - **Adding nodes** (#13): `+` on an output port, or double-click / Tab on empty
@@ -1346,10 +1346,11 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 30. **Secondary wires**: #8 asks for dashed wires for "secondary links", but none
     are drawn yet and which links count as secondary (for example params, or
     references through `.at()` and field-taking builtins) is undecided.
-31. **M5 wiring rules after #11**: question 21 keeps the M5 connect/bypass rules for
-    plain `let`s, while #11 says per-port wiring *replaces* them and that dropping on
-    a plain `let`/`out` "rewrites the referenced name". Which wins, and what
-    "the referenced name" means for a `let` with several references, is open.
+31. **M5 wiring rules after #11** — *decided (#11)*: per-port wiring applies to
+    **block inputs** only: dropping a wire on a block input rewrites that input's
+    binding in the header. Plain `let` and `out` nodes keep the M5 rules: dropping on
+    one rewrites the name it references through its *source input* (the first
+    operand, followed down from its value), and bypass stays in the node's menu.
 32. **Undo history** — *decided (#18)*: **one history** for the canvas, params and
     code pane, of whole-text snapshots with the cursor, capped at **200 steps**;
     typing is coalesced, with a **1 s** pause ending a step (§14.3). The history is

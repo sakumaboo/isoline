@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use isoline_core::Type;
-use isoline_lang::ast::{CallStyle, Expr, ExprKind, File, StmtKind};
+use isoline_lang::ast::{CallStyle, Expr, ExprKind, StmtKind};
 use isoline_lang::{BlockInfo, Compiled, Span};
 
 /// Implicit values shown as source nodes when referenced.
@@ -165,20 +165,6 @@ fn op_of(e: &Expr) -> String {
     }
 }
 
-/// Types of the top-level `let`s, by statement index, from a re-check of the
-/// file (the compile does not keep them). Matched by value span, which is
-/// unique to each statement.
-fn let_types(file: &File) -> HashMap<usize, Type> {
-    let (checked, _) = isoline_lang::check::check(file, &[]);
-    let by_span: HashMap<Span, Type> = checked.lets.iter().map(|e| (e.span, e.ty)).collect();
-    file.stmts
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.kind == StmtKind::Let)
-        .filter_map(|(i, s)| Some((i, *by_span.get(&s.value.span)?)))
-        .collect()
-}
-
 /// Build the graph from a compile of `src`.
 pub fn build(src: &str, compiled: &Compiled) -> Graph {
     let file = &compiled.file;
@@ -189,11 +175,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         .collect();
     let block_at: HashMap<usize, &BlockInfo> =
         compiled.blocks.iter().map(|b| (b.stmt, b)).collect();
-    let lets = if file.stmts.iter().any(|s| s.kind == StmtKind::Let) {
-        let_types(file)
-    } else {
-        HashMap::new()
-    };
+    let lets: HashMap<usize, Type> = compiled.let_types.iter().copied().collect();
     let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
 
     let mut g = Graph::default();
@@ -396,6 +378,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isoline_lang::ast::File;
 
     fn compile(src: &str) -> Compiled {
         crate::doc::compile_at(src, 16)
