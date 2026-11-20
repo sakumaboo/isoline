@@ -21,6 +21,7 @@ use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::graph;
 use crate::highlight::{Class, classify};
+use crate::history::{self, History, Snapshot};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{placement, wiring};
@@ -110,8 +111,10 @@ pub struct App {
     canvas: Canvas,
     /// Whether the code pane is shown under the canvas.
     code_open: bool,
-    /// Text before each param / wiring / fmt edit, for `u`.
-    history: Vec<String>,
+    /// Undo / redo for every edit: params, wiring, fmt, canvas and typing.
+    history: History,
+    /// The param slider whose press-drag-release gesture is one undo step.
+    slider_run: Option<usize>,
 }
 
 impl App {
@@ -162,7 +165,8 @@ impl App {
             good_outputs: Vec::new(),
             canvas: Canvas::default(),
             code_open: false,
-            history: Vec::new(),
+            history: History::default(),
+            slider_run: None,
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -351,8 +355,10 @@ impl App {
             (hi - lo) / 100.0
         };
         let v = p.value + step * steps;
-        self.checkpoint();
+        let label = format!("set {}", p.name);
+        let before = self.snapshot();
         if self.doc.set_param(self.param, v) {
+            self.history.record(before, Some(label));
             self.after_compile();
         }
     }
@@ -412,6 +418,7 @@ impl App {
                         self.texture = None;
                         self.submitted = u64::MAX;
                         self.canvas.reset();
+                        self.history.clear();
                         self.after_compile();
                         self.message = Some((format!("opened {}", path.display()), DIM));
                     }
@@ -463,12 +470,10 @@ impl App {
     fn format(&mut self) -> Result<bool, String> {
         self.flush();
         let (line, col) = doc::line_col(&self.doc.text, self.cursor);
-        let before = self.doc.text.clone();
+        let before = self.snapshot();
         let changed = self.doc.format()?;
-        if changed && self.history.last() != Some(&before) {
-            self.history.push(before);
-        }
         if changed {
+            self.history.record(before, Some("fmt".into()));
             let text = &self.doc.text;
             let line_start: usize = text
                 .split_inclusive('\n')
@@ -570,11 +575,33 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
             self.toggle_code();
         }
-        if self.insert || !matches!(self.overlay, Overlay::None) {
+        if !self.insert {
+            self.history.end_typing();
+        }
+        if !matches!(self.overlay, Overlay::None) {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+        // Undo / redo in both modes. Consumed here, before the code pane's
+        // TextEdit runs, so its private undoer never touches the buffer.
+        // Most specific first: `consume_key` ignores an extra Shift.
+        let redo = ctx.input_mut(|i| {
+            i.count_and_consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                + i.count_and_consume_key(Modifiers::COMMAND, Key::Y)
+        });
+        let undo = ctx.input_mut(|i| i.count_and_consume_key(Modifiers::COMMAND, Key::Z));
+        let vim_redo = if self.insert {
+            0
+        } else {
+            ctx.input_mut(|i| i.count_and_consume_key(Modifiers::COMMAND, Key::R))
+        };
+        for _ in 0..undo {
             self.undo();
+        }
+        for _ in 0..redo + vim_redo {
+            self.redo();
+        }
+        if self.insert {
+            return;
         }
         // NORMAL mode: keys drive params, outputs and the preview.
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
@@ -707,6 +734,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(gutter_w, g.size().y), Sense::hover());
                     ui.painter().galley(r.min, g, TEXT);
                     let before = self.doc.text.clone();
+                    let cursor_before = self.cursor;
                     let out = egui::TextEdit::multiline(&mut self.doc.text)
                         .id(id)
                         .code_editor()
@@ -728,7 +756,13 @@ impl App {
                         self.cursor = doc::char_to_byte(&self.doc.text, r.primary.index.into());
                     }
                     if self.doc.text != before {
-                        self.pending = Some(Instant::now());
+                        let now = Instant::now();
+                        let before = Snapshot {
+                            text: before,
+                            cursor: cursor_before,
+                        };
+                        self.history.typed(before, &self.doc.text, self.cursor, now);
+                        self.pending = Some(now);
                     }
                     // Inline diagnostics at the end of each offending line.
                     let painter = ui.painter_at(resp.rect);
@@ -813,15 +847,22 @@ impl App {
             return;
         }
         let file = &self.doc.compiled.file;
+        let mut names = Vec::new();
         let moves: Vec<_> = moves
             .into_iter()
-            .filter_map(|(k, x, y)| Some((canvas::stmt_of(file, &k)?, x, y)))
+            .filter_map(|(k, x, y)| {
+                let stmt = canvas::stmt_of(file, &k)?;
+                names.push(k.name);
+                Some((stmt, x, y))
+            })
             .collect();
         let new = placement::set_positions(&self.doc.text, file, &moves);
-        let n = moves.len();
-        self.replace_text(new);
-        let s = if n == 1 { "" } else { "s" };
-        self.message = Some((format!("moved {n} node{s} · u to undo"), OK));
+        let label = match names.as_slice() {
+            [one] => format!("moved {one}"),
+            many => format!("moved {} nodes", many.len()),
+        };
+        self.replace_text_labeled(new, Some(label.clone()));
+        self.message = Some((format!("{label} · u to undo"), OK));
     }
 
     /// Apply a graph wiring edit as a text edit (undo with `u`).
@@ -844,58 +885,66 @@ impl App {
         match result {
             Ok((edits, msg)) => {
                 let new = wiring::apply(&self.doc.text, edits);
-                self.replace_text(new);
+                self.replace_text_labeled(new, Some(msg.clone()));
                 self.message = Some((format!("{msg} · u to undo"), OK));
             }
             Err(e) => self.message = Some((e, WARNING)),
         }
     }
 
-    /// Replace the whole buffer as one undoable edit.
-    fn replace_text(&mut self, text: String) {
+    /// Replace the whole buffer as one undoable edit, with a label shown on
+    /// undo / redo such as "connected a → b" or "moved mask".
+    fn replace_text_labeled(&mut self, text: String, label: Option<String>) {
         if text == self.doc.text {
             return;
         }
-        self.checkpoint();
+        let before = self.snapshot();
+        self.history.record(before, label);
         self.doc.text = text;
-        self.cursor = self.cursor.min(self.doc.text.len());
-        while !self.doc.text.is_char_boundary(self.cursor) {
-            self.cursor -= 1;
-        }
+        self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
         self.doc.changed();
         self.after_compile();
     }
 
-    /// Remember the current text for `u` (param, wiring and fmt edits).
-    fn checkpoint(&mut self) {
-        if self.history.last() != Some(&self.doc.text) {
-            self.history.push(self.doc.text.clone());
-            if self.history.len() > 200 {
-                self.history.remove(0);
-            }
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.doc.text.clone(),
+            cursor: self.cursor,
         }
+    }
+
+    /// Put back a state from the history, cursor included.
+    fn restore(&mut self, state: Snapshot) {
+        self.doc.text = state.text;
+        self.cursor = history::clamp_cursor(&self.doc.text, state.cursor);
+        self.jump = Some(doc::byte_to_char(&self.doc.text, self.cursor));
+        self.slider_run = None;
+        self.doc.changed();
+        self.after_compile();
     }
 
     fn undo(&mut self) {
         self.flush();
-        match self.history.pop() {
-            Some(text) => {
-                self.doc.text = text;
-                self.cursor = self.cursor.min(self.doc.text.len());
-                while !self.doc.text.is_char_boundary(self.cursor) {
-                    self.cursor -= 1;
-                }
-                self.doc.changed();
-                self.after_compile();
-                self.message = Some(("undone".into(), DIM));
+        let current = self.snapshot();
+        self.message = Some(match self.history.undo(current) {
+            Some(r) => {
+                self.restore(r.state);
+                (with_label("undone", r.label), DIM)
             }
-            None => {
-                self.message = Some((
-                    "nothing to undo (in INSERT, Ctrl+Z undoes typing)".into(),
-                    DIM,
-                ))
+            None => ("nothing to undo".into(), DIM),
+        });
+    }
+
+    fn redo(&mut self) {
+        self.flush();
+        let current = self.snapshot();
+        self.message = Some(match self.history.redo(current) {
+            Some(r) => {
+                self.restore(r.state);
+                (with_label("redone", r.label), DIM)
             }
-        }
+            None => ("nothing to redo".into(), DIM),
+        });
     }
 
     fn preview_pane(&mut self, ui: &mut Ui) {
@@ -999,7 +1048,6 @@ impl App {
             .map(|i| self.range_of(i))
             .collect();
         let mut change: Option<(usize, f64)> = None;
-        let mut start_drag = false;
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
@@ -1039,7 +1087,6 @@ impl App {
                         }
                         if r.clicked() || r.drag_started() {
                             select = Some(i);
-                            start_drag = true;
                         }
                         ui.colored_label(DIM, ty);
                     });
@@ -1048,19 +1095,24 @@ impl App {
         if let Some(i) = select {
             self.param = i;
         }
-        if start_drag {
-            self.flush();
-            self.checkpoint();
-        }
+        // One press-drag-release on a slider is one undo step, recorded when
+        // it first changes the value.
+        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some((i, v)) = change {
             self.flush();
-            if !start_drag && !ui.ctx().input(|i| i.pointer.any_down()) {
-                self.checkpoint();
-            }
             self.param = i;
+            let before = self.snapshot();
+            let name = self.doc.compiled.params[i].name.clone();
             if self.doc.set_param(i, v) {
+                if self.slider_run != Some(i) {
+                    self.history.record(before, Some(format!("set {name}")));
+                }
+                self.slider_run = pointer_down.then_some(i);
                 self.after_compile();
             }
+        }
+        if !pointer_down {
+            self.slider_run = None;
         }
     }
 
@@ -1319,7 +1371,8 @@ const HELP: &[(&str, &str)] = &[
     ("h / l", "decrease / increase param (H / L ×10)"),
     ("gg / G", "first / last param"),
     ("Space", "force re-bake"),
-    ("u / Ctrl+Z", "undo a param, wiring, move or fmt edit"),
+    ("u / Ctrl+Z", "undo: params, wiring, moves, fmt and typing"),
+    ("Ctrl+Shift+Z", "redo (also Ctrl+Y; Ctrl+R in NORMAL)"),
     ("e / Ctrl+E", "show / hide the code pane"),
     ("f", "canvas: fit all nodes in view"),
     ("drag empty", "canvas: pan (or drag with the middle button)"),
@@ -1350,6 +1403,14 @@ const HELP: &[(&str, &str)] = &[
     (":backend X", "preview backend: cpu | gpu"),
     (":tile N", "tile view 1 | 2 | 3"),
 ];
+
+/// "undone · connected a → b", or just "undone" when there is no label.
+fn with_label(verb: &str, label: Option<String>) -> String {
+    match label {
+        Some(l) => format!("{verb} · {l}"),
+        None => verb.into(),
+    }
+}
 
 fn fmt(color: Color32) -> TextFormat {
     TextFormat::simple(theme::mono(), color)
