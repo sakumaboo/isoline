@@ -9,7 +9,9 @@
 //!   argument (so the start of a `|>` chain), a binary operator's left side, a
 //!   swizzle's base, a parenthesised or negated expression, until a name or
 //!   literal is reached. `let h = cells |> smoothstep(0, 1)` connected from
-//!   `n` becomes `let h = n |> smoothstep(0, 1)`.
+//!   `n` becomes `let h = n |> smoothstep(0, 1)`. If A is defined after B,
+//!   A moves up above B with what it needs ([`crate::ports::hoist`]); a
+//!   cycle is refused.
 //! - **bypass A in B**: every reference to `A` inside B is replaced by A's own
 //!   source input (or, for a param, its literal value), as if A were removed
 //!   from between its input and B.
@@ -42,8 +44,16 @@ fn find<'a>(file: &'a File, name: &str) -> Option<(usize, &'a Stmt)> {
 }
 
 /// Make `from` (a `let`, `param` or block name) the source input of
-/// statement `to`, written as `with` (`from`, or `from.output`).
-pub fn connect(file: &File, from: &str, with: &str, to: usize) -> Result<Vec<Edit>, String> {
+/// statement `to`, written as `with` (`from`, or `from.output`). When `from`
+/// is defined after `to`, it moves up with what it needs
+/// ([`crate::ports::hoist`]); the second value names what moved.
+pub fn connect(
+    text: &str,
+    file: &File,
+    from: &str,
+    with: &str,
+    to: usize,
+) -> Result<(Vec<Edit>, Option<String>), String> {
     let target = file.stmts.get(to).ok_or("no such statement")?;
     if target.kind == StmtKind::Param || target.kind == StmtKind::Set {
         return Err(format!(
@@ -52,9 +62,15 @@ pub fn connect(file: &File, from: &str, with: &str, to: usize) -> Result<Vec<Edi
             target.kind.keyword()
         ));
     }
-    if crate::graph::IMPLICIT.iter().any(|(n, _)| *n == from) {
-        // Implicit values are always available.
-    } else {
+    let leaf = source_input(&target.value);
+    if let ExprKind::Name(id) = &leaf.kind
+        && id.name == with
+    {
+        return Err(format!("`{}` already takes `{with}`", target.name.name));
+    }
+    let mut edits = vec![(leaf.span.range(), with.to_string())];
+    let mut moved = None;
+    if !crate::graph::IMPLICIT.iter().any(|(n, _)| *n == from) {
         let (i, _) = file
             .stmts
             .iter()
@@ -64,20 +80,16 @@ pub fn connect(file: &File, from: &str, with: &str, to: usize) -> Result<Vec<Edi
                     && matches!(s.kind, StmtKind::Let | StmtKind::Param | StmtKind::Block)
             })
             .ok_or_else(|| format!("`{from}` is not a let, param or block"))?;
-        if i >= to {
-            return Err(format!(
-                "`{from}` is defined after `{}`; move it up first",
-                target.name.name
-            ));
+        if i == to {
+            return Err(format!("can't connect `{from}` to itself"));
         }
+        let h = crate::ports::hoist(text, file, i, to)?;
+        if !h.moved.is_empty() {
+            moved = Some(h.moved.join(", "));
+        }
+        edits.extend(h.edits);
     }
-    let leaf = source_input(&target.value);
-    if let ExprKind::Name(id) = &leaf.kind
-        && id.name == with
-    {
-        return Err(format!("`{}` already takes `{with}`", target.name.name));
-    }
-    Ok(vec![(leaf.span.range(), with.to_string())])
+    Ok((edits, moved))
 }
 
 /// Replace references to `node` inside statement `inside` by `node`'s input.
@@ -145,46 +157,72 @@ out o = h
     #[test]
     fn connect_rewrites_the_source_input() {
         let file = isoline_lang::parser::parse(SRC).file;
-        let e = connect(&file, "n", "n", idx(&file, "h")).unwrap();
+        let c = |from: &str, with: &str, to: &str| connect(SRC, &file, from, with, idx(&file, to));
+        let (e, moved) = c("n", "n", "h").unwrap();
+        assert_eq!(moved, None);
         let out = apply(SRC, e);
         assert!(
             out.contains("let h = n |> smoothstep(0.0, 0.6) |> invert\n"),
             "{out}"
         );
         // Through parens, binary operators and swizzles.
-        let e = connect(&file, "n", "n", idx(&file, "m")).unwrap();
+        let (e, _) = c("n", "n", "m").unwrap();
         assert!(apply(SRC, e).contains("let m = (n * 2.0).x\n"));
         // The first argument of a plain call.
-        let e = connect(&file, "k", "k", idx(&file, "cells")).unwrap();
+        let (e, _) = c("k", "k", "cells").unwrap();
         assert!(apply(SRC, e).contains("let cells = worley(k, freq=4)\n"));
+        let out = apply(SRC, c("n", "n", "h").unwrap().0);
         assert!(
-            isoline_lang::compile(
-                &apply(SRC, connect(&file, "n", "n", idx(&file, "h")).unwrap()),
-                &Default::default()
-            )
-            .program
-            .is_some()
+            isoline_lang::compile(&out, &Default::default())
+                .program
+                .is_some()
         );
     }
 
     #[test]
     fn connect_rejects_bad_targets() {
         let file = isoline_lang::parser::parse(SRC).file;
-        assert!(
-            connect(&file, "h", "h", idx(&file, "n"))
-                .unwrap_err()
-                .contains("defined after")
+        let c = |from: &str, to: &str| connect(SRC, &file, from, from, idx(&file, to));
+        // `m` reads `h`: wiring `m` into `h` would close a cycle.
+        assert!(c("m", "h").unwrap_err().contains("cycle"));
+        assert!(c("n", "k").unwrap_err().contains("constant"));
+        assert!(c("cells", "h").unwrap_err().contains("already"));
+        assert!(c("h", "h").unwrap_err().contains("itself"));
+    }
+
+    #[test]
+    fn connect_moves_a_later_source_up() {
+        // `h` (and `cells`, which it reads) move above `n`; `uv` and `k`
+        // stay. A formatted file stays formatted.
+        let src = isoline_lang::fmt::format(SRC).unwrap();
+        let file = isoline_lang::parser::parse(&src).file;
+        let (e, moved) = connect(&src, &file, "h", "h", idx(&file, "n")).unwrap();
+        assert_eq!(moved.as_deref(), Some("cells, h"));
+        let out = crate::ports::finish(&src, e);
+        assert_eq!(
+            out,
+            "\
+param k   = 3
+let cells = worley(uv, freq=4)
+let h     = cells |> smoothstep(0.0, 0.6) |> invert
+let n     = fbm(h, freq=k)
+let m     = (h * 2.0).x
+out o     = h
+"
         );
-        assert!(
-            connect(&file, "n", "n", idx(&file, "k"))
-                .unwrap_err()
-                .contains("constant")
+        let file = isoline_lang::parser::parse(&out).file;
+        assert_eq!(idx(&file, "h") + 1, idx(&file, "n"));
+        assert_eq!(isoline_lang::fmt::format(&out).unwrap(), out);
+        // A source that type-checks there compiles, too.
+        let src = "let a = perlin(uv, freq=2)\nout o = a\nlet b = a * 0.5\n";
+        let file = isoline_lang::parser::parse(src).file;
+        let (e, _) = connect(src, &file, "b", "b", 1).unwrap();
+        let out = crate::ports::finish(src, e);
+        assert_eq!(
+            out,
+            "let a = perlin(uv, freq=2)\nlet b = a * 0.5\nout o = b\n"
         );
-        assert!(
-            connect(&file, "cells", "cells", idx(&file, "h"))
-                .unwrap_err()
-                .contains("already")
-        );
+        assert!(!isoline_lang::compile(&out, &Default::default()).has_errors());
     }
 
     #[test]
@@ -197,7 +235,7 @@ let m = 0.5 * 2.0
 out o = m
 ";
         let file = isoline_lang::parser::parse(src).file;
-        let e = connect(&file, "t", "t.coast", idx(&file, "m")).unwrap();
+        let (e, _) = connect(src, &file, "t", "t.coast", idx(&file, "m")).unwrap();
         let out = apply(src, e);
         assert!(
             out.contains(
