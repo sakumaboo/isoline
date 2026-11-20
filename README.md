@@ -27,6 +27,35 @@ out normal = normal_from_height(height, strength=2.0)
 out albedo = gradient_map(height, [0.0: #1a1c2c, 0.5: #5d275d, 1.0: #ffcd75])
 ```
 
+### Blocks
+
+A `block` is a node with named, typed **ports**. Its inputs are bound to other nodes
+or to literals in the header, and its body is a closed scope that ends in its output.
+`#[...]` **attributes** carry editor state such as `pos` (where the node sits on the
+canvas) and `preview` (a live thumbnail). The text stays the source of truth: the
+canvas only reads and writes it, and a block graph compiles to exactly the same
+program as its flat form.
+
+```text
+// from examples/bricks_blocks.isoline
+#[pos(320, 80), doc("Chipped brick distance field")]
+block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
+    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
+    let chip = fbm(uv, freq=16, octaves=4) * 0.04
+    (b + chip) |> round(0.01)
+}
+
+#[pos(600, 80), preview]
+block mask(d: sdf = shape, soft: float = 0.004) -> m: float {
+    d |> fill(soft=soft)
+}
+
+#[pos(880, 80)]
+let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
+```
+
+The language, blocks included, is specified in [`docs/DESIGN.md`](docs/DESIGN.md) §5.
+
 ## CLI
 
 ```console
@@ -52,10 +81,33 @@ Every command takes `--message-format json` where it reports results, and exits 
 
 ## Editor
 
-`isoline edit FILE` (or `isoline-editor FILE`) opens a terminal-styled editor: code
-with inline diagnostics, a live preview with tiling and channel views, params whose
-sliders rewrite the literals in the source, a graph view whose wiring edits are text
-edits, and a `:`-command line. Press `?` inside it for keys.
+`isoline edit FILE` (or `isoline-editor FILE`) opens the editor. It has a node canvas
+on the left, a live preview with tiling and channel views, params with sliders, and
+diagnostics. A code pane with inline diagnostics opens with `e`. The canvas, params
+and code pane are three views of one `.isoline` file. Every canvas action (moving a
+node, wiring a port, scrubbing a value, renaming) is one text edit and one undo step,
+so it shows up in git like a hand edit.
+
+![The node canvas: bricks_blocks.isoline with the mask block selected and its thumbnail](docs/img/editor-canvas.png)
+
+| Action | |
+|---|---|
+| drag empty canvas · wheel · `f` | pan · zoom around the cursor · fit everything |
+| click · Shift+click · Shift+drag | select · toggle in selection · box-select |
+| drag a node | move it; writes `#[pos(x, y)]`, snapped to a 20-unit grid |
+| drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
+| drag a wire off an input | revert the input to a literal |
+| drag / double-click a value, click a swatch | edit a literal input in place |
+| `Tab` or double-click empty canvas, `+` on a port | add a node from a searchable list |
+| double-click a node, or `Enter` | edit its block body (or `let` value) on the node |
+| `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
+| right-click a node | preview, edit signature, collapse, promote to block / inline, … |
+| `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
+| `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
+
+Press `?` inside the editor for every key and mouse action.
+
+New files start from a small block graph, and so does `isoline init`.
 
 ## Building
 

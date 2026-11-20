@@ -7,19 +7,32 @@ use std::path::{Path, PathBuf};
 use isoline_core::Type;
 use isoline_lang::{Compiled, Options, compile};
 
-pub const STARTER: &str = "\
-// New graph. Edit me; the preview updates as you type.
+pub const STARTER: &str = r#"// New graph. Edit me; the preview updates as you type.
+#[pos(40, 0)]
 param scale: int = 6 in 1..32
-param soft = 0.004 in 0.0..0.05
+#[pos(40, 120)]
+param soft       = 0.004 in 0.0..0.05
 
-let cells  = worley(uv, freq=scale, jitter=0.9)
-let height = cells |> smoothstep(0.0, 0.6) |> invert
-let shape  = circle(repeat(uv, 4), 0.08) |> fill(soft=soft)
+#[pos(300, 0), preview]
+block cells(freq: int = scale) -> h: float {
+    worley(uv, freq=freq, jitter=0.9) |> smoothstep(0.0, 0.6) |> invert
+}
 
-out height = mix(height, 1.0, shape)
+#[pos(300, 180)]
+block dots(soft: float = soft) -> m: float {
+    circle(repeat(uv, 4), 0.08) |> fill(soft=soft)
+}
+
+#[pos(580, 80)]
+let height = mix(cells, 1.0, dots)
+
+#[pos(860, 0)]
+out height = height
+#[pos(860, 120)]
 out normal = normal_from_height(height, strength=2.0)
+#[pos(860, 240)]
 out albedo = gradient_map(height, [0.0: #1a1c2c, 0.5: #5d275d, 1.0: #ffcd75])
-";
+"#;
 
 pub struct Document {
     pub path: Option<PathBuf>,
@@ -270,9 +283,30 @@ mod tests {
         assert_eq!(char_to_byte(t, 6), 7);
     }
 
+    /// The new-file text compiles with no diagnostics at all, is already
+    /// formatted, and shows the canvas features: blocks, `#[pos]` on every
+    /// node and a `#[preview]` (#20).
     #[test]
     fn starter_compiles() {
         let d = Document::untitled(128);
-        assert!(!d.compiled.has_errors(), "{:?}", d.compiled.diagnostics);
+        assert!(
+            d.compiled.diagnostics.is_empty(),
+            "{:?}",
+            d.compiled.diagnostics
+        );
+        assert_eq!(
+            isoline_lang::fmt::format(STARTER).ok().as_deref(),
+            Some(STARTER)
+        );
+        assert!(STARTER.contains("block ") && STARTER.contains("preview]"));
+        let lines: Vec<&str> = STARTER.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if ["param ", "let ", "out ", "block "]
+                .iter()
+                .any(|k| l.starts_with(k))
+            {
+                assert!(lines[i - 1].starts_with("#[pos("), "no #[pos] on `{l}`");
+            }
+        }
     }
 }

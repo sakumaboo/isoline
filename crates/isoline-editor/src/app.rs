@@ -2091,12 +2091,20 @@ impl App {
                     .show(ctx, |ui| {
                         ui.colored_label(ACCENT, "isoline editor");
                         ui.colored_label(BORDER, "─".repeat(60));
-                        for (k, d) in HELP {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(ACCENT, format!("{k:<14}"));
-                                ui.colored_label(TEXT, *d);
+                        let max_h = ui.ctx().content_rect().height() * 0.75;
+                        egui::ScrollArea::vertical()
+                            .max_height(max_h)
+                            .show(ui, |ui| {
+                                for (group, rows) in HELP {
+                                    ui.colored_label(DIM, *group);
+                                    for (k, d) in *rows {
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(ACCENT, format!("  {k:<30}"));
+                                            ui.colored_label(TEXT, *d);
+                                        });
+                                    }
+                                }
                             });
-                        }
                         ui.colored_label(BORDER, "─".repeat(60));
                         ui.colored_label(DIM, "Esc, ? or q to close");
                         ui.input(|i| {
@@ -2115,107 +2123,148 @@ impl App {
     }
 }
 
-const HELP: &[(&str, &str)] = &[
+/// The `?` help: groups of (keys or mouse action, what it does). Key names
+/// follow one convention so a test can check them against the handlers:
+/// rows are split on ` / `; a mouse action is written in lowercase words
+/// (`click`, `drag`, …); a `:` row is a command `commands::parse` accepts.
+const HELP: &[(&str, &[(&str, &str)])] = &[
     (
-        "i / Enter",
-        "edit text (INSERT); Enter on a selected node expands it",
-    ),
-    ("Esc", "back to NORMAL"),
-    (":", "command line"),
-    ("Ctrl+P", "command palette"),
-    ("Ctrl+S", "save"),
-    ("F5", "bake to disk (:bake)"),
-    ("1–9", "select output"),
-    ("t", "cycle tile view 1×1 / 2×2 / 3×3"),
-    ("c", "cycle channel rgb / r / g / b / a"),
-    ("j / k", "select param"),
-    ("h / l", "decrease / increase param (H / L ×10)"),
-    ("gg / G", "first / last param"),
-    ("Space", "force re-bake"),
-    ("u / Ctrl+Z", "undo: params, wiring, moves, fmt and typing"),
-    ("Ctrl+Shift+Z", "redo (also Ctrl+Y; Ctrl+R in NORMAL)"),
-    ("e / Ctrl+E", "show / hide the code pane"),
-    ("f", "canvas: fit all nodes in view"),
-    ("drag empty", "canvas: pan (or drag with the middle button)"),
-    ("wheel / pinch", "canvas: zoom around the cursor"),
-    ("click node", "canvas: select it, jump to its statement"),
-    (
-        "Shift+click",
-        "canvas: add / remove a node from the selection",
-    ),
-    ("Shift+drag empty", "canvas: box-select nodes"),
-    (
-        "drag node",
-        "canvas: move it (or the selection); writes #[pos], snapped to 20",
-    ),
-    (
-        "drag port→input",
-        "canvas: wire an output into a block input (rewrites its binding)",
+        "canvas",
+        &[
+            ("drag empty / middle-drag", "pan"),
+            ("wheel / pinch", "zoom around the cursor"),
+            (
+                "f",
+                "fit all nodes in view (also right-click on empty canvas)",
+            ),
+            (
+                "click",
+                "select a node and jump to its statement; on empty canvas, clear",
+            ),
+            ("Shift+click", "add / remove a node from the selection"),
+            ("Shift+drag empty", "box-select nodes"),
+            (
+                "drag node",
+                "move it (or the selection); writes #[pos], snapped to 20",
+            ),
+            ("Tab / dbl-click empty", "add a node at the cursor"),
+            (
+                "click + on a port",
+                "add a node wired from that output (hover the port)",
+            ),
+            (
+                "↑ / ↓ / Enter / Esc",
+                "in the add-node list: type to filter, pick, insert, close",
+            ),
+        ],
     ),
     (
-        "drag port→node",
-        "canvas: connect an output as a let/out's source input",
+        "nodes",
+        &[
+            (
+                "dbl-click node / Enter",
+                "edit a block's body (a let's value) on the node",
+            ),
+            (
+                "Enter / Esc",
+                "in a node editor: Enter closes a one-line one; Esc or a click outside closes",
+            ),
+            ("F2", "rename the selected node (updates every reference)"),
+            ("Ctrl+D", "duplicate the selected nodes"),
+            (
+                "Del",
+                "delete the selected nodes (inputs wired to them reset)",
+            ),
+            (
+                "right-click node",
+                "menu: go to definition, edit signature, preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+            ),
+        ],
     ),
     (
-        "drag input→empty",
-        "canvas: pull a wire off a block input (reverts it to a literal)",
+        "wiring",
+        &[
+            (
+                "drag port to input",
+                "wire an output into a block input (rewrites its binding)",
+            ),
+            (
+                "drag port to node",
+                "connect an output as a let / out's source input",
+            ),
+            (
+                "drag input to empty",
+                "pull a wire off a block input (reverts it to a literal)",
+            ),
+            (
+                "drag a value",
+                "scrub a literal input (Shift: finer); one undo step",
+            ),
+            (
+                "dbl-click a value",
+                "type a literal input (Enter sets, Esc cancels)",
+            ),
+            ("click a swatch", "pick a literal colour input"),
+        ],
     ),
     (
-        "drag a value",
-        "canvas: scrub a literal input (Shift: finer); one undo step",
+        "code",
+        &[
+            (
+                "i / Enter",
+                "edit text (INSERT); Enter on a selected node opens its editor",
+            ),
+            ("Esc", "back to NORMAL"),
+            ("e / Ctrl+E", "show / hide the code pane"),
+            ("click a diagnostic", "jump to it"),
+        ],
     ),
     (
-        "dbl-click value",
-        "canvas: type a literal input (Enter sets, Esc cancels)",
-    ),
-    ("click a swatch", "canvas: pick a literal colour input"),
-    (
-        "+ on a port",
-        "canvas: add a node wired from that output (hover the port)",
-    ),
-    (
-        "Tab / dbl-click",
-        "canvas: add a node at the cursor (on empty canvas)",
-    ),
-    (
-        "add-node list",
-        "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
+        "history",
+        &[
+            (
+                "u / Ctrl+Z",
+                "undo: params, wiring, moves, node edits, fmt and typing",
+            ),
+            (
+                "Ctrl+Shift+Z / Ctrl+Y / Ctrl+R",
+                "redo (Ctrl+R in NORMAL only)",
+            ),
+        ],
     ),
     (
-        "dbl-click node",
-        "canvas: edit a block's body (a let's value) on the node",
+        "view",
+        &[
+            ("1–9 / click a tab", "select output"),
+            ("t", "cycle tile view 1×1 / 2×2 / 3×3"),
+            ("c", "cycle channel rgb / r / g / b / a"),
+            ("j / k / ↑ / ↓", "select param"),
+            ("h / l / ← / →", "decrease / increase param"),
+            ("H / L / Shift+← / Shift+→", "the same, ×10"),
+            ("gg / G", "first / last param"),
+            ("Space", "force re-bake"),
+            ("?", "this help"),
+        ],
     ),
     (
-        "Enter on node",
-        "canvas: the same, on the one selected node",
+        "file",
+        &[
+            ("Ctrl+S / :w [FILE]", "save"),
+            (
+                "F5 / :bake [N]",
+                "bake every output to disk (same path as `isoline build`)",
+            ),
+            (":", "command line"),
+            ("Ctrl+P", "command palette"),
+            (":e FILE / :e! FILE", "open (! discards changes)"),
+            (":q / :q! / :wq / :x", "quit"),
+            (":fmt", "format the graph (also done on save)"),
+            (":size N", "preview size"),
+            (":backend cpu|gpu", "preview backend"),
+            (":tile 1|2|3", "tile view"),
+            (":help", "this help"),
+        ],
     ),
-    (
-        "node editor",
-        "types like INSERT · one undo history · Esc or a click outside closes",
-    ),
-    (
-        "F2",
-        "canvas: rename the selected node (updates every reference)",
-    ),
-    ("Ctrl+D", "canvas: duplicate the selected nodes"),
-    (
-        "Del",
-        "canvas: delete the selected nodes (inputs wired to them reset)",
-    ),
-    (
-        "right-click",
-        "canvas: node menu: go to definition, edit signature, rename, duplicate, delete, collapse, bypass, promote / inline",
-    ),
-    (":w [FILE]", "save"),
-    (":e FILE", "open"),
-    (":q  :wq", "quit"),
-    (
-        ":bake [N]",
-        "bake every output (same path as `isoline build`)",
-    ),
-    (":size N", "preview size"),
-    (":backend X", "preview backend: cpu | gpu"),
-    (":tile N", "tile view 1 | 2 | 3"),
 ];
 
 /// "undone · connected a → b", or just "undone" when there is no label.
@@ -2413,5 +2462,156 @@ impl eframe::App for App {
         let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status));
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    //! `HELP` against the handlers (#20). The key and character bindings are
+    //! read from the sources of the modules that handle input, so a binding
+    //! added without a help row, or a help row whose key nothing handles,
+    //! fails here. Mouse rows can't be checked this cheaply (they are
+    //! `Response` checks spread over the canvas), so they are skipped.
+
+    use std::collections::BTreeSet;
+
+    use super::HELP;
+    use crate::commands;
+
+    const SOURCES: &[&str] = &[
+        include_str!("app.rs"),
+        include_str!("canvas.rs"),
+        include_str!("keys.rs"),
+        include_str!("palette.rs"),
+        include_str!("nodecode.rs"),
+        include_str!("refactor.rs"),
+    ];
+
+    const MOUSE: &[&str] = &["click", "drag", "wheel", "pinch"];
+
+    /// A source file without its tests.
+    fn code(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    /// Every `egui::Key` the editor's code names.
+    fn handled_keys() -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for src in SOURCES {
+            let src = code(src);
+            for (at, _) in src.match_indices("Key::") {
+                // `Key::`, not `HistoryKey::`.
+                if src[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    continue;
+                }
+                let name: String = src[at + 5..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                keys.insert(name);
+            }
+        }
+        keys
+    }
+
+    /// The characters `App::normal_char` matches on.
+    fn handled_chars() -> BTreeSet<char> {
+        let src = code(SOURCES[0]);
+        let body = &src[src.find("fn normal_char").expect("normal_char")..];
+        let body = &body[..body.find("\n    }\n").expect("end of normal_char")];
+        let mut chars = BTreeSet::new();
+        for line in body.lines().map(str::trim) {
+            let Some(rest) = line.strip_prefix('\'') else {
+                continue;
+            };
+            let first = rest.chars().next().unwrap();
+            match rest.split_once("..='") {
+                Some((_, to)) => chars.extend(first..=to.chars().next().unwrap()),
+                None => {
+                    chars.insert(first);
+                }
+            }
+        }
+        chars
+    }
+
+    /// The help's (keys, characters, `:` commands).
+    fn help() -> (BTreeSet<String>, BTreeSet<char>, Vec<&'static str>) {
+        let (mut keys, mut chars, mut cmds) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        for (_, rows) in HELP {
+            for (k, _) in *rows {
+                for tok in k.split(" / ").map(str::trim) {
+                    if tok.len() > 1 && tok.starts_with(':') {
+                        cmds.push(tok);
+                        continue;
+                    }
+                    if MOUSE.iter().any(|m| tok.contains(m)) {
+                        continue;
+                    }
+                    let (modded, key) = match tok.rsplit_once('+') {
+                        Some((_, k)) => (true, k),
+                        None => (false, tok),
+                    };
+                    let named = match key {
+                        "Esc" => Some("Escape"),
+                        "Del" => Some("Delete"),
+                        "↑" => Some("ArrowUp"),
+                        "↓" => Some("ArrowDown"),
+                        "←" => Some("ArrowLeft"),
+                        "→" => Some("ArrowRight"),
+                        "Enter" | "Tab" | "Space" | "F2" | "F5" => Some(key),
+                        _ => None,
+                    };
+                    if let Some(n) = named {
+                        keys.insert(n.to_string());
+                    } else if modded {
+                        keys.insert(key.to_string());
+                    } else if let Some((a, b)) = key.split_once('–') {
+                        let c = |s: &str| s.chars().next().unwrap();
+                        chars.extend(c(a)..=c(b));
+                    } else {
+                        chars.extend(key.chars());
+                    }
+                }
+            }
+        }
+        (keys, chars, cmds)
+    }
+
+    #[test]
+    fn help_keys_match_the_handlers() {
+        let (keys, chars, _) = help();
+        assert_eq!(keys, handled_keys(), "help keys vs Key:: in the code");
+        assert_eq!(chars, handled_chars(), "help characters vs normal_char");
+    }
+
+    #[test]
+    fn help_commands_parse_and_cover_the_palette() {
+        let (_, _, cmds) = help();
+        for c in &cmds {
+            let line = c
+                .replace(" [FILE]", "")
+                .replace(" [N]", "")
+                .replace("FILE", "a.isoline")
+                .replace(" N", " 512")
+                .replace("cpu|gpu", "cpu")
+                .replace("1|2|3", "2");
+            assert!(
+                commands::parse(&line).is_ok(),
+                "help row `{c}` does not parse"
+            );
+        }
+        for (p, _) in commands::PALETTE {
+            let head = p.split_whitespace().next().unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| c[1..].split_whitespace().next() == Some(head)),
+                "palette command `{p}` is not in the help"
+            );
+        }
     }
 }

@@ -42,6 +42,45 @@ updated PNGs in your PR so reviewers can see the visual diff.
 
 Graphs in `examples/` must be formatted (`isoline fmt examples`); a test checks this.
 
+## Blocks and the editor: where the tests are
+
+- **Parser:** unit tests at the bottom of `crates/isoline-lang/src/parser.rs`
+  (`single_output_block`, error recovery inside bodies, …); block tokens in
+  `lexer.rs`.
+- **Checker:** `crates/isoline-lang/tests/blocks.rs` covers the closed scope, output
+  references, every block diagnostic, attribute warnings, `Compiled`'s per-block
+  info and error locality. `tests/check.rs` covers attributes in general.
+- **Lowering:** the second half of `tests/blocks.rs`. Blocks are inlined, so **a block
+  graph and its flat equivalent must lower to identical IR** (outputs included);
+  the `*_lowers_to_identical_ir` tests assert that, and any lowering change must keep
+  it.
+- **Goldens:** `examples/bricks_blocks.isoline` has no goldens of its own. The
+  golden test (`crates/isoline-cli/tests/golden.rs`) maps `X_blocks` to `X` when
+  `examples/X.isoline` exists and checks it against `tests/golden/bricks_*.png`, so
+  identical IR has to bake to identical pixels. The GPU cross-check
+  (`isoline-gpu/tests/crosscheck.rs`) covers it too. A new `foo_blocks` example
+  shares `foo`'s goldens by the same rule.
+- **`fmt`:** tests in `crates/isoline-lang/src/fmt.rs` check that formatting is
+  idempotent and keeps the compiled program, on every example and on block
+  fixtures (squashed and sprawled variants must come back to the canonical text).
+  The `isoline init` starter (`crates/isoline-cli/src/cmd/init.rs`) and the
+  editor's new-file `STARTER` (`crates/isoline-editor/src/doc.rs`) are tested the
+  same way: no diagnostics, already formatted, blocks with `#[pos]` and a
+  `#[preview]`.
+- **Editor:** the logic is kept out of egui in pure modules with their own unit
+  tests: `refactor.rs` (promote, inline, rename, duplicate, delete), `placement.rs`
+  (`#[pos]`, `#[preview]`, `#[collapsed]` edits), `ports.rs` and `wiring.rs`
+  (wiring as text edits), `widgets.rs` (literal widgets), `palette.rs` (add-node
+  insertion), `nodecode.rs` (on-node editor regions), `history.rs` (undo), `keys.rs`
+  (same-frame key splitting, tested with synthetic events), `graph.rs` and the pure
+  parts of `canvas.rs` (layout, hit-testing, fit). `app.rs` has a test that checks
+  the `?` help against the key handlers: a new key binding needs a `HELP` row.
+- **GUI checks** are manual. Run `cargo run -p isoline-editor -- <a copy of an
+  example>` and drive the window with synthetic input (on Windows, `SendInput`
+  aimed at the editor's window found by its process id), then compare screenshots.
+  Run one GUI session at a time: synthetic input goes to whichever window has
+  focus, so two sessions interfere. Never point it at a file in `examples/`.
+
 ## Commit messages
 
 Short imperative subject line (≤ 72 chars), body explaining *why*.
