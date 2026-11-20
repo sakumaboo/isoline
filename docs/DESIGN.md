@@ -516,7 +516,7 @@ the source.
 
 | Code | When | Message | Labels and notes |
 |---|---|---|---|
-| E0004 | unterminated string | `unterminated string` | label: "string starts here"; note: "strings end with `\"` on the same line" |
+| E0004 | unterminated string | `unterminated string literal` | label: "the string starts here"; note: "a string must end with `\"` on the same line" |
 | E0005 | invalid escape in a string | ``invalid escape `\X` in string`` | label on the escape: "not a valid escape"; note: "the only escapes are `\"` and `\\`" |
 | E0102 | `#[...]` inside a body, or with no statement after it | `attribute not allowed here` | label: "attributes go before a top-level statement" |
 | E0103 | body has no tail | `block `B` has no output expression` | label at `}`: "expected an expression before `}`"; if the last `let` continued onto a line starting with `-` or `(`: note "the last line was read as part of `let X = …`; bind the output to a `let` and end the body with its name" |
