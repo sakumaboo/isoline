@@ -140,14 +140,14 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
-const KEYWORDS: [&str; 6] = ["param", "let", "out", "set", "block", "in"];
+pub(crate) const KEYWORDS: [&str; 6] = ["param", "let", "out", "set", "block", "in"];
 /// Implicit values and constants, which the checker will not let a
 /// statement redefine.
-const RESERVED: [&str; 6] = ["uv", "texel", "pi", "tau", "true", "false"];
+pub(crate) const RESERVED: [&str; 6] = ["uv", "texel", "pi", "tau", "true", "false"];
 
 /// Whether `name` may name a new node: not a keyword, implicit value,
 /// builtin, swizzle (`xy`, `rgb`) or name already defined in `file`.
-fn free(file: &File, name: &str) -> bool {
+pub(crate) fn free(file: &File, name: &str) -> bool {
     !KEYWORDS.contains(&name)
         && !RESERVED.contains(&name)
         && !is_swizzle(name)

@@ -137,7 +137,7 @@ fn depends_on(file: &File, defs: &HashMap<&str, usize>, i: usize, target: usize)
     false
 }
 
-fn line_start(text: &str, at: usize) -> usize {
+pub(crate) fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |n| n + 1)
 }
 

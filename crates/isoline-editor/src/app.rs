@@ -26,7 +26,7 @@ use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{palette, placement, ports, thumbs, widgets, wiring};
+use crate::{palette, placement, ports, refactor, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -995,6 +995,8 @@ impl App {
             );
             ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
         };
+        self.canvas.keys =
+            !self.insert && self.node_edit.is_none() && matches!(self.overlay, Overlay::None);
         let mut out = self
             .canvas
             .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
@@ -1022,6 +1024,9 @@ impl App {
         }
         if let Some(a) = out.add {
             self.add_node(a);
+        }
+        if let Some(op) = out.op {
+            self.node_op(op);
         }
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
@@ -1381,6 +1386,83 @@ impl App {
                 {
                     self.select_stmt(i);
                 }
+                self.message = Some((format!("{label}{note} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// A node operation from the canvas (#16, #17): one undoable edit with a
+    /// label such as "promoted height to a block".
+    fn node_op(&mut self, op: canvas::NodeOp) {
+        self.flush();
+        if self.graph.stale || !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error first".into(), WARNING));
+            return;
+        }
+        let text = &self.doc.text;
+        let compiled = &self.doc.compiled;
+        let name = |s: usize| {
+            compiled
+                .file
+                .stmts
+                .get(s)
+                .map_or_else(String::new, |s| s.name.name.clone())
+        };
+        let result: Result<(String, String, String), String> = match op {
+            canvas::NodeOp::Promote(s) => refactor::promote(text, compiled, s)
+                .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
+            canvas::NodeOp::Inline(s) => refactor::inline(text, compiled, s)
+                .map(|t| (t, format!("inlined {}", name(s)), String::new())),
+            canvas::NodeOp::Rename { stmt, to } => {
+                refactor::rename(text, compiled, stmt, &to).map(|t| {
+                    (
+                        t,
+                        format!("renamed {} \u{2192} {to}", name(stmt)),
+                        String::new(),
+                    )
+                })
+            }
+            canvas::NodeOp::Duplicate(items) => {
+                let items: Vec<_> = items.into_iter().map(|(s, at)| (s, Some(at))).collect();
+                refactor::duplicate(text, &compiled.file, &items).map(|d| {
+                    let (label, note) = match items.as_slice() {
+                        [(s, _)] => (
+                            format!("duplicated {}", name(*s)),
+                            format!(" as {}", d.names.join(", ")),
+                        ),
+                        many => (format!("duplicated {} nodes", many.len()), String::new()),
+                    };
+                    (d.text, label, note)
+                })
+            }
+            canvas::NodeOp::Delete(stmts) => {
+                let replaced = &self.replaced;
+                let recorded = |b: &str, i: &str| -> Option<String> {
+                    replaced.get(&(b.to_string(), i.to_string())).cloned()
+                };
+                refactor::delete(text, compiled, &stmts, &recorded).map(|d| {
+                    let label = match d.names.as_slice() {
+                        [one] => format!("deleted {one}"),
+                        many => format!("deleted {} nodes", many.len()),
+                    };
+                    let note = if d.reset.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" \u{b7} reset {}", d.reset.join(", "))
+                    };
+                    (d.text, label, note)
+                })
+            }
+            canvas::NodeOp::Collapse { stmt, on } => {
+                let t = placement::set_flag(text, &compiled.file, stmt, "collapsed", on);
+                let verb = if on { "collapsed" } else { "expanded" };
+                Ok((t, format!("{verb} {}", name(stmt)), String::new()))
+            }
+        };
+        match result {
+            Ok((new, label, note)) => {
+                self.replace_text_labeled(new, Some(label.clone()));
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
             Err(e) => self.message = Some((e, WARNING)),
@@ -2112,8 +2194,17 @@ const HELP: &[(&str, &str)] = &[
         "types like INSERT · one undo history · Esc or a click outside closes",
     ),
     (
+        "F2",
+        "canvas: rename the selected node (updates every reference)",
+    ),
+    ("Ctrl+D", "canvas: duplicate the selected nodes"),
+    (
+        "Del",
+        "canvas: delete the selected nodes (inputs wired to them reset)",
+    ),
+    (
         "right-click",
-        "canvas: go to definition / edit signature / bypass an input",
+        "canvas: node menu: go to definition, edit signature, rename, duplicate, delete, collapse, bypass, promote / inline",
     ),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
