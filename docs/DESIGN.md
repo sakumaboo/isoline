@@ -1372,10 +1372,12 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 26. **Canvas grid** — *decided (#10)*: moved nodes snap to a **20-unit grid**, the
     same pitch as the dot grid at 100%, and `#[pos]` is written as integers (§14.3).
     Alternative: a finer grid, or a modifier key that places a node without snapping.
-27. **Box-select modifier** — *decided (#10)*: **Shift+drag on empty canvas** draws
-    the selection box and **adds** to the current selection; a plain drag on empty
-    canvas pans. Alternative (as in n8n): a plain drag box-selects and panning moves
-    to the middle button or Space+drag.
+27. **Box-select modifier** — *decided (#46, replacing #10)*: as in n8n, a **plain
+    left-drag on empty canvas** draws the selection box and makes the nodes it
+    touches the selection; **Shift+drag adds** to it and **Ctrl+drag removes** from
+    it. **Right-drag or middle-drag pans**; a right click without a drag still opens
+    the context menu (§14.3). Earlier (#10), Shift+drag added and a plain drag
+    panned. Alternative: Space+drag to pan.
 28. **Code pane placement** — *decided (#8)*: the code pane is **collapsible, docked
     at the bottom of the left column** under the canvas, closed by default; `e` /
     `Ctrl+E` toggle it and `i` / `Enter` open it (§14.2).
