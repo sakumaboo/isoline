@@ -16,14 +16,14 @@ use isoline_core::{Baked, Type};
 use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
-use crate::canvas::{Canvas, Wire};
+use crate::canvas::{self, Canvas, NodeKey, Wire};
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::graph;
 use crate::highlight::{Class, classify};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::wiring;
+use crate::{placement, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -106,7 +106,7 @@ pub struct App {
     /// while a parse error hides the current ones.
     good_params: Vec<isoline_lang::ParamInfo>,
     good_outputs: Vec<(String, Type)>,
-    /// The node canvas: view and node positions (kept for the session).
+    /// The node canvas: view, session positions, `#[pos]` pins, selection.
     canvas: Canvas,
     /// Whether the code pane is shown under the canvas.
     code_open: bool,
@@ -165,6 +165,7 @@ impl App {
             history: Vec::new(),
         };
         app.remember_good();
+        app.canvas.sync(&app.doc.text, &app.doc.compiled);
         app.submit();
         app
     }
@@ -189,6 +190,7 @@ impl App {
     fn after_compile(&mut self) {
         self.remember_good();
         self.graph = graph::build(&self.doc.compiled.file);
+        self.canvas.sync(&self.doc.text, &self.doc.compiled);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
         self.submit();
@@ -798,6 +800,28 @@ impl App {
         if let Some(w) = out.wire {
             self.wire(w);
         }
+        if !out.place.is_empty() {
+            self.place(out.place);
+        }
+    }
+
+    /// Write moved nodes' positions as `#[pos]` attributes: one undoable edit.
+    fn place(&mut self, moves: Vec<(NodeKey, i64, i64)>) {
+        self.flush();
+        if !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error to move nodes".into(), WARNING));
+            return;
+        }
+        let file = &self.doc.compiled.file;
+        let moves: Vec<_> = moves
+            .into_iter()
+            .filter_map(|(k, x, y)| Some((canvas::stmt_of(file, &k)?, x, y)))
+            .collect();
+        let new = placement::set_positions(&self.doc.text, file, &moves);
+        let n = moves.len();
+        self.replace_text(new);
+        let s = if n == 1 { "" } else { "s" };
+        self.message = Some((format!("moved {n} node{s} · u to undo"), OK));
     }
 
     /// Apply a graph wiring edit as a text edit (undo with `u`).
@@ -1295,13 +1319,21 @@ const HELP: &[(&str, &str)] = &[
     ("h / l", "decrease / increase param (H / L ×10)"),
     ("gg / G", "first / last param"),
     ("Space", "force re-bake"),
-    ("u / Ctrl+Z", "undo a param, wiring or fmt edit"),
+    ("u / Ctrl+Z", "undo a param, wiring, move or fmt edit"),
     ("e / Ctrl+E", "show / hide the code pane"),
     ("f", "canvas: fit all nodes in view"),
     ("drag empty", "canvas: pan (or drag with the middle button)"),
     ("wheel / pinch", "canvas: zoom around the cursor"),
     ("click node", "canvas: select it, jump to its statement"),
-    ("drag node", "canvas: move it (kept for the session)"),
+    (
+        "Shift+click",
+        "canvas: add / remove a node from the selection",
+    ),
+    ("Shift+drag empty", "canvas: box-select nodes"),
+    (
+        "drag node",
+        "canvas: move it (or the selection); writes #[pos], snapped to 20",
+    ),
     (
         "drag port→node",
         "canvas: connect an output as a node's source input",

@@ -6,25 +6,30 @@
 //! so later work (typed ports, per-port wiring, widgets, persisted positions)
 //! can replace one piece at a time. Positions live in canvas units, where one
 //! unit is one screen pixel at 100% zoom.
+//!
+//! A statement's position comes from its `#[pos(x, y)]` attribute when it has
+//! one ([`pins`]); moving nodes asks the app to write those attributes
+//! ([`Output::place`]). Other nodes are auto-laid-out and keep that position
+//! for the session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui::epaint::CubicBezierShape;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Mesh, Painter,
     PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use isoline_lang::ast::StmtKind;
+use isoline_lang::Compiled;
+use isoline_lang::ast::{File, StmtKind};
 
 use crate::graph::Node;
+use crate::placement::{self, GRID};
 use crate::theme::{
     self, ACCENT, CANVAS_BG, CANVAS_DOT, DIM, NODE_BORDER, NODE_FILL, OK, PORT, TEXT, WARNING, WIRE,
 };
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.0;
-/// Dot grid pitch at 100%.
-const GRID: f32 = 20.0;
 const NODE_H: f32 = 32.0;
 const MIN_NODE_W: f32 = 96.0;
 const PAD: f32 = 12.0;
@@ -114,6 +119,30 @@ pub fn key(n: &Node) -> NodeKey {
     }
 }
 
+/// Positions written in the source: every statement with a well-formed
+/// `#[pos(x, y)]`.
+pub fn pins(file: &File) -> HashMap<NodeKey, Pos2> {
+    file.stmts
+        .iter()
+        .filter(|s| s.kind != StmtKind::Set)
+        .filter_map(|s| {
+            let (x, y) = placement::read_pos(s)?;
+            let k = NodeKey {
+                name: s.name.name.clone(),
+                kind: s.kind.keyword(),
+            };
+            Some((k, pos2(x as f32, y as f32)))
+        })
+        .collect()
+}
+
+/// The statement a node key refers to.
+pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
+    file.stmts.iter().position(|s| {
+        s.kind != StmtKind::Set && s.name.name == k.name && s.kind.keyword() == k.kind
+    })
+}
+
 /// Box size in canvas units; `ch` is the monospace advance at 100%.
 pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     let w = n.name.chars().count() as f32 * ch + 2.0 * PAD + STRIPE;
@@ -138,16 +167,23 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
         .collect()
 }
 
-/// Canvas rectangles for `nodes`. Nodes with a stored position keep it; the
-/// rest get their auto-layout position (moved down past any node already
-/// there), which is then stored so later recompiles keep it too.
-pub fn layout(nodes: &[Node], positions: &mut HashMap<NodeKey, Pos2>, ch: f32) -> Vec<Rect> {
+/// Canvas rectangles for `nodes`. Nodes pinned by `#[pos]` go there; nodes
+/// with a stored session position keep it; the rest get their auto-layout
+/// position (moved down past any node already there), which is then stored
+/// so later recompiles keep it too.
+pub fn layout(
+    nodes: &[Node],
+    pins: &HashMap<NodeKey, Pos2>,
+    positions: &mut HashMap<NodeKey, Pos2>,
+    ch: f32,
+) -> Vec<Rect> {
     let auto = auto_layout(nodes, ch);
     let mut rects: Vec<Option<Rect>> = nodes
         .iter()
         .map(|n| {
-            positions
-                .get(&key(n))
+            let k = key(n);
+            pins.get(&k)
+                .or_else(|| positions.get(&k))
                 .map(|&p| Rect::from_min_size(p, node_size(n, ch)))
         })
         .collect();
@@ -235,8 +271,17 @@ pub fn grid_step(zoom: f32) -> (f32, f32) {
 
 enum Drag {
     Pan,
-    Move(NodeKey),
+    /// Move these nodes by `delta` (canvas units) so far.
+    Move {
+        keys: Vec<NodeKey>,
+        delta: Vec2,
+    },
     Connect(usize),
+    /// Box select, corners in canvas units.
+    Select {
+        from: Pos2,
+        to: Pos2,
+    },
 }
 
 /// What the user asked for this frame.
@@ -245,12 +290,22 @@ pub struct Output {
     /// Select this statement (jump the code cursor to it).
     pub select: Option<usize>,
     pub wire: Option<Wire>,
+    /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
+    /// in one edit.
+    pub place: Vec<(NodeKey, i64, i64)>,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
 pub struct Canvas {
     pub view: View,
+    /// Session positions: auto-layout results and nodes without a statement.
     positions: HashMap<NodeKey, Pos2>,
+    /// `#[pos]` positions from the last text that parsed.
+    pins: HashMap<NodeKey, Pos2>,
+    parse_ok: bool,
+    selection: HashSet<NodeKey>,
+    /// Whether Shift was held at the last primary press.
+    press_shift: bool,
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
@@ -262,6 +317,10 @@ impl Default for Canvas {
         Canvas {
             view: View::default(),
             positions: HashMap::new(),
+            pins: HashMap::new(),
+            parse_ok: true,
+            selection: HashSet::new(),
+            press_shift: false,
             drag: None,
             menu: None,
             fit: true,
@@ -280,6 +339,24 @@ impl Canvas {
         *self = Canvas::default();
     }
 
+    /// Read node positions from a fresh compile of `text`. While the text has
+    /// a parse error the last good positions are kept.
+    pub fn sync(&mut self, text: &str, compiled: &Compiled) {
+        self.parse_ok = !compiled.has_errors()
+            || !isoline_lang::parser::parse(text)
+                .diagnostics
+                .iter()
+                .any(|d| d.is_error());
+        if self.parse_ok {
+            self.pins = pins(&compiled.file);
+        }
+    }
+
+    /// Whether the last synced text parsed (so `#[pos]` edits are safe).
+    pub fn parse_ok(&self) -> bool {
+        self.parse_ok
+    }
+
     /// Draw `nodes` in `rect` and handle mouse input. `subtitles[i]` is shown
     /// under node `i`; `selected` is the statement under the code cursor.
     pub fn show(
@@ -293,7 +370,8 @@ impl Canvas {
         let mut out = Output::default();
         let ch = theme::char_width(ui);
         let origin = rect.min;
-        let mut rects = layout(nodes, &mut self.positions, ch);
+        let base = layout(nodes, &self.pins, &mut self.positions, ch);
+        let mut rects = base.clone();
         if self.fit && rect.is_positive() {
             if let Some(b) = bounds(&rects) {
                 self.view = View::fit(b, rect, FIT_MARGIN);
@@ -323,8 +401,26 @@ impl Canvas {
             }
         }
 
-        // Drags: middle button or empty space pans, a body moves its node, an
-        // output port starts a connection.
+        // Drags: middle button or empty space pans, Shift on empty space draws
+        // a selection box, a body moves its node (or the whole selection when
+        // it is selected), an output port starts a connection.
+        // Shift as it was when the primary button went down: a quick click can
+        // press and release Shift before the frame that sees the click runs.
+        let press_shift = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(modifiers.shift),
+                _ => None,
+            })
+        });
+        if let Some(s) = press_shift {
+            self.press_shift = s;
+        }
+        let shift = self.press_shift || ui.input(|i| i.modifiers.shift);
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(pointer);
             let under = press.and_then(|p| hit_at(&self.view, p, &rects));
@@ -335,7 +431,25 @@ impl Canvas {
                     Some(Hit::Output(i)) => Drag::Connect(i),
                     Some(Hit::Body(i) | Hit::Input(i)) => {
                         out.select = nodes[i].stmt;
-                        Drag::Move(key(&nodes[i]))
+                        let k = key(&nodes[i]);
+                        if !self.selection.contains(&k) {
+                            if !shift {
+                                self.selection.clear();
+                            }
+                            self.selection.insert(k);
+                        }
+                        Drag::Move {
+                            keys: nodes
+                                .iter()
+                                .map(key)
+                                .filter(|k| self.selection.contains(k))
+                                .collect(),
+                            delta: Vec2::ZERO,
+                        }
+                    }
+                    None if shift => {
+                        let at = self.view.to_canvas(origin, press.unwrap_or(origin));
+                        Drag::Select { from: at, to: at }
                     }
                     None => Drag::Pan,
                 })
@@ -343,26 +457,48 @@ impl Canvas {
                 None
             };
         }
-        match &self.drag {
+        let view = self.view;
+        match &mut self.drag {
             Some(Drag::Pan) => self.view.pan += resp.drag_delta(),
-            Some(Drag::Move(k)) => {
-                if let Some(p) = self.positions.get_mut(k) {
-                    *p += resp.drag_delta() / self.view.zoom;
+            Some(Drag::Move { delta, .. }) => *delta += resp.drag_delta() / view.zoom,
+            Some(Drag::Select { to, .. }) => {
+                if let Some(p) = pointer {
+                    *to = view.to_canvas(origin, p);
                 }
-                rects = layout(nodes, &mut self.positions, ch);
             }
             _ => {}
         }
-        if resp.drag_stopped() {
-            if let Some(Drag::Connect(from)) = self.drag
-                && let Some(Hit::Body(to) | Hit::Input(to) | Hit::Output(to)) =
-                    pointer.and_then(|p| hit_at(&self.view, p, &rects))
-                && to != from
-                && from < nodes.len()
-            {
-                out.wire = Some(Wire::Connect { from, to });
+        if let Some(Drag::Move { keys, delta }) = &self.drag {
+            for (i, n) in nodes.iter().enumerate() {
+                if keys.contains(&key(n)) {
+                    rects[i] = base[i].translate(*delta);
+                }
             }
-            self.drag = None;
+        }
+        if resp.drag_stopped() {
+            match self.drag.take() {
+                Some(Drag::Connect(from)) => {
+                    if let Some(Hit::Body(to) | Hit::Input(to) | Hit::Output(to)) =
+                        pointer.and_then(|p| hit_at(&self.view, p, &rects))
+                        && to != from
+                        && from < nodes.len()
+                    {
+                        out.wire = Some(Wire::Connect { from, to });
+                    }
+                }
+                Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
+                    out.place = self.release_move(nodes, &base, &keys, delta);
+                }
+                Some(Drag::Select { from, to }) => {
+                    let r = Rect::from_two_pos(from, to);
+                    for (i, n) in nodes.iter().enumerate() {
+                        if rects[i].intersects(r) {
+                            self.selection.insert(key(n));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
         let hover = if resp.hovered() || self.drag.is_some() {
@@ -372,17 +508,29 @@ impl Canvas {
         } else {
             None
         };
-        if resp.clicked()
-            && let Some(h) = hover
-        {
-            out.select = nodes[h.node()].stmt;
+        if resp.clicked() {
+            match hover {
+                Some(h) if shift => {
+                    let k = key(&nodes[h.node()]);
+                    if !self.selection.remove(&k) {
+                        self.selection.insert(k);
+                    }
+                }
+                Some(h) => {
+                    out.select = nodes[h.node()].stmt;
+                    self.selection.clear();
+                    self.selection.insert(key(&nodes[h.node()]));
+                }
+                None if shift => {}
+                None => self.selection.clear(),
+            }
         }
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
         }
         let icon = match (&self.drag, hover) {
-            (Some(Drag::Pan | Drag::Move(_)), _) => Some(CursorIcon::Grabbing),
-            (Some(Drag::Connect(_)), _) | (None, Some(Hit::Output(_))) => {
+            (Some(Drag::Pan | Drag::Move { .. }), _) => Some(CursorIcon::Grabbing),
+            (Some(Drag::Connect(_) | Drag::Select { .. }), _) | (None, Some(Hit::Output(_))) => {
                 Some(CursorIcon::Crosshair)
             }
             (None, Some(_)) => Some(CursorIcon::Grab),
@@ -403,6 +551,10 @@ impl Canvas {
             .map(|&r| view.rect_to_screen(origin, r))
             .collect();
         let is_sel = |i: usize| selected.is_some() && nodes[i].stmt == selected;
+        let picked: Vec<bool> = nodes
+            .iter()
+            .map(|n| self.selection.contains(&key(n)))
+            .collect();
         for hot_pass in [false, true] {
             for (j, n) in nodes.iter().enumerate() {
                 for &d in &n.deps {
@@ -446,7 +598,7 @@ impl Canvas {
             }
             let hovered = hover.is_some_and(|h| h.node() == i);
             let drop = connecting.is_some_and(|f| f != i) && hovered;
-            let accent = is_sel(i) || hovered || drop || connecting == Some(i);
+            let accent = is_sel(i) || picked[i] || hovered || drop || connecting == Some(i);
             // The kind colour shows as a stripe along the left edge: paint the
             // whole box in it, then cover all but the stripe with the fill.
             painter.rect_filled(r, CornerRadius::same(radius), kind_color(n));
@@ -463,7 +615,11 @@ impl Canvas {
             painter.rect_stroke(
                 r,
                 CornerRadius::same(radius),
-                Stroke::new(1.0, if accent { ACCENT } else { NODE_BORDER }),
+                match (picked[i], accent) {
+                    (true, _) => Stroke::new(2.0, ACCENT),
+                    (false, true) => Stroke::new(1.0, ACCENT),
+                    (false, false) => Stroke::new(1.0, NODE_BORDER),
+                },
                 StrokeKind::Inside,
             );
             if z * theme::FONT_SIZE >= 4.0 {
@@ -505,7 +661,21 @@ impl Canvas {
                 );
             }
         }
-        let info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
+        if let Some(Drag::Select { from, to }) = self.drag {
+            let r = Rect::from_two_pos(view.to_screen(origin, from), view.to_screen(origin, to));
+            painter.rect(
+                r,
+                CornerRadius::ZERO,
+                ACCENT.gamma_multiply(0.08),
+                Stroke::new(1.0, ACCENT),
+                StrokeKind::Inside,
+            );
+        }
+        let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
+        let n_picked = picked.iter().filter(|&&p| p).count();
+        if n_picked > 0 {
+            info += &format!(" · {n_picked} selected");
+        }
         painter.text(
             rect.min + vec2(12.0, 8.0),
             Align2::LEFT_TOP,
@@ -555,6 +725,34 @@ impl Canvas {
             self.fit = true;
         }
         out
+    }
+
+    /// A finished move of `keys` by `delta`: snap each node to the grid. Nodes
+    /// without a statement (`uv`) keep the new place for the session; the rest
+    /// are returned for the app to write as `#[pos]`, unless they did not move.
+    fn release_move(
+        &mut self,
+        nodes: &[Node],
+        base: &[Rect],
+        keys: &[NodeKey],
+        delta: Vec2,
+    ) -> Vec<(NodeKey, i64, i64)> {
+        let mut place = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            let k = key(n);
+            if !keys.contains(&k) {
+                continue;
+            }
+            let p = base[i].min + delta;
+            let (x, y) = (placement::snap(p.x), placement::snap(p.y));
+            let snapped = pos2(x as f32, y as f32);
+            if n.stmt.is_none() {
+                self.positions.insert(k, snapped);
+            } else if snapped != base[i].min {
+                place.push((k, x, y));
+            }
+        }
+        place
     }
 
     fn draw_grid(&self, painter: &Painter, rect: Rect) {
@@ -697,7 +895,7 @@ mod tests {
     fn layout_and_hit_testing() {
         let nodes = sample();
         let mut pos = HashMap::new();
-        let rects = layout(&nodes, &mut pos, 8.0);
+        let rects = layout(&nodes, &HashMap::new(), &mut pos, 8.0);
         assert_eq!(pos.len(), nodes.len(), "a let and an out may share a name");
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
@@ -747,7 +945,7 @@ mod tests {
         let a = nodes.iter().position(|n| n.name == "a").unwrap();
         // The user dragged `a` to where `k`'s auto-layout slot is.
         pos.insert(key(&nodes[a]), pos2(0.0, 0.0));
-        let rects = layout(&nodes, &mut pos, 8.0);
+        let rects = layout(&nodes, &HashMap::new(), &mut pos, 8.0);
         assert_eq!(rects[a].min, pos2(0.0, 0.0));
         for (i, r) in rects.iter().enumerate() {
             if i != a {
@@ -755,7 +953,82 @@ mod tests {
             }
         }
         // A recompile keeps every position.
-        assert_eq!(layout(&nodes, &mut pos, 8.0), rects);
+        assert_eq!(layout(&nodes, &HashMap::new(), &mut pos, 8.0), rects);
+    }
+
+    #[test]
+    fn pos_attributes_place_nodes_and_win_over_the_session() {
+        let src =
+            "#[pos(400, -40)]\nparam k = 2\n#[preview, pos(1)]\nlet a = fbm(uv, freq=k)\nout a = a";
+        let p = isoline_lang::parser::parse(src);
+        let nodes = graph::build(&p.file);
+        let pins = pins(&p.file);
+        let find = |name: &str, kind| {
+            nodes
+                .iter()
+                .position(|n| n.name == name && n.kind == Some(kind))
+                .unwrap()
+        };
+        let k = find("k", StmtKind::Param);
+        let a = find("a", StmtKind::Let);
+        let out_a = find("a", StmtKind::Out);
+        // Only the well-formed pos counts; the malformed one is auto-laid-out.
+        assert_eq!(pins.len(), 1);
+        let mut pos = HashMap::new();
+        pos.insert(key(&nodes[k]), pos2(0.0, 0.0));
+        let rects = layout(&nodes, &pins, &mut pos, 8.0);
+        assert_eq!(rects[k].min, pos2(400.0, -40.0));
+        assert!(!rects[a].intersects(rects[out_a]));
+        assert_eq!(stmt_of(&p.file, &key(&nodes[out_a])), Some(2));
+        assert_eq!(stmt_of(&p.file, &key(&nodes[a])), Some(1));
+    }
+
+    #[test]
+    fn a_move_snaps_and_skips_unmoved_nodes() {
+        let p = isoline_lang::parser::parse("#[pos(40, 60)]\nlet a = uv * 2\nlet b = 1\nout a = a");
+        let nodes = graph::build(&p.file);
+        let mut c = Canvas {
+            pins: pins(&p.file),
+            ..Canvas::default()
+        };
+        let base = layout(&nodes, &c.pins, &mut c.positions, 8.0);
+        let keys: Vec<NodeKey> = nodes.iter().map(key).collect();
+        let a = nodes.iter().position(|n| n.name == "a").unwrap();
+        let uv = nodes.iter().position(|n| n.kind.is_none()).unwrap();
+        // `a` snaps back onto its own grid point, so nothing is written for
+        // it; `uv` is session-only; the others move to grid points.
+        let place = c.release_move(&nodes, &base, &keys, vec2(-6.0, 9.0));
+        assert!(place.iter().all(|(k, ..)| k != &keys[a] && k.kind != "uv"));
+        assert!(place.iter().all(|(_, x, y)| x % 20 == 0 && y % 20 == 0));
+        assert_eq!(place.len(), nodes.len() - 2);
+        let want = base[uv].min + vec2(-6.0, 9.0);
+        assert_eq!(
+            c.positions[&keys[uv]],
+            pos2(
+                placement::snap(want.x) as f32,
+                placement::snap(want.y) as f32
+            )
+        );
+        let place = c.release_move(&nodes, &base, &keys[a..=a], vec2(31.0, 0.0));
+        assert_eq!(place, [(keys[a].clone(), 80, 60)]);
+    }
+
+    #[test]
+    fn sync_keeps_the_last_good_pins_through_parse_errors() {
+        let compile = |t: &str| crate::doc::compile_at(t, 16);
+        let good = "#[pos(20, 40)]\nlet a = 1\nout a = a";
+        let mut c = Canvas::default();
+        c.sync(good, &compile(good));
+        assert!(c.parse_ok());
+        let broken = "#[pos(60, 80)]\nlet a = (1\nout a = a";
+        c.sync(broken, &compile(broken));
+        assert!(!c.parse_ok());
+        assert_eq!(c.pins.values().next(), Some(&pos2(20.0, 40.0)));
+        // A name error is not a parse error.
+        let unknown = "#[pos(60, 80)]\nlet a = nope\nout a = a";
+        c.sync(unknown, &compile(unknown));
+        assert!(c.parse_ok());
+        assert_eq!(c.pins.values().next(), Some(&pos2(60.0, 80.0)));
     }
 
     #[test]

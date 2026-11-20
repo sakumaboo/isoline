@@ -7,6 +7,7 @@ mod commands;
 mod doc;
 mod graph;
 mod highlight;
+mod placement;
 mod preview;
 mod theme;
 mod wiring;
