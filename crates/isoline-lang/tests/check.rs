@@ -179,3 +179,74 @@ fn color_outputs_and_packing() {
     assert_eq!(v[0], vec![1.0, 0.0, 0.0, 1.0]);
     assert_eq!(v[1], vec![0.25, 0.0, 0.0, 1.0]);
 }
+
+/// `examples/bricks.isoline` with editor attributes on every statement. Kept here,
+/// not in `examples/`, because the golden tests bake every example.
+const BRICKS_WITH_ATTRIBUTES: &str = r#"// bricks, as laid out on the node canvas
+#[pos(40, 40)]
+param rows: int = 8
+#[pos(40, 120)] param cols: int = 4
+#[pos(40, 200), doc("mortar width")]
+param gap       = 0.03 in 0.0..0.1
+
+#[collapsed]
+set seed = 7
+
+#[pos(320, 40), preview]
+#[color(#ffb000)]
+let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
+#[pos(320, 160)]
+let chip   = fbm(uv, freq=16, octaves=4) * 0.04
+#[pos(560, 80),]
+let shape  = (b + chip) |> round(0.01)
+#[pos(800, 80)]
+let mask   = shape |> fill(soft=0.004)
+#[pos(-40, -8), doc("the \"final\" height")]
+let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
+
+#[pos(1040, 0)]
+out height = height
+#[pos(1040, 80)]
+out normal = normal_from_height(height, strength=3.0)
+#[pos(1040, 160)]
+out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
+#[pos(1040, 240)]
+out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+"#;
+
+#[test]
+fn attributes_are_ignored_by_the_compiler() {
+    let opts = Options {
+        width: 32,
+        height: 32,
+        ..Options::default()
+    };
+    let plain = std::fs::read_to_string(examples_dir().join("bricks.isoline")).unwrap();
+    let a = compile(&plain, &opts);
+    let b = compile(BRICKS_WITH_ATTRIBUTES, &opts);
+    assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+    assert_eq!(
+        a.program.unwrap().to_string(),
+        b.program.unwrap().to_string()
+    );
+    let n: usize = b.file.stmts.iter().map(|s| s.attrs.len()).sum();
+    assert_eq!(n, 17);
+
+    // Formatting keeps the attributes, is idempotent, and still compiles the same.
+    let once = isoline_lang::fmt::format(BRICKS_WITH_ATTRIBUTES).unwrap();
+    assert_eq!(isoline_lang::fmt::format(&once).unwrap(), once);
+    assert!(once.contains("#[pos(40, 120)]\nparam cols: int = 4\n"));
+    assert!(once.contains("#[pos(-40, -8), doc(\"the \\\"final\\\" height\")]\n"));
+    let c = compile(&once, &opts);
+    let names = |f: &isoline_lang::ast::File| -> Vec<Vec<String>> {
+        f.stmts
+            .iter()
+            .map(|s| s.attrs.iter().map(|a| a.name.name.clone()).collect())
+            .collect()
+    };
+    assert_eq!(names(&c.file), names(&b.file));
+    assert_eq!(
+        c.program.unwrap().to_string(),
+        compile(&plain, &opts).program.unwrap().to_string()
+    );
+}

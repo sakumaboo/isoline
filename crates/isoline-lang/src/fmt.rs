@@ -9,12 +9,18 @@
 //! - comments are preserved: own-line comments stay on their own lines, trailing
 //!   comments stay after their statement, and a statement with a comment *inside*
 //!   it is kept verbatim;
-//! - runs of blank lines collapse to one; the file ends with one newline.
+//! - runs of blank lines collapse to one; the file ends with one newline;
+//! - each `#[...]` attribute group goes on its own line directly above its
+//!   statement, as `#[name(arg, arg), name]` (empty parens are dropped); stacked
+//!   groups stay separate lines. Attributes belong to their statement, so they do
+//!   not end an `=`-alignment block, and a comment anywhere between the first `#[`
+//!   and the end of the statement keeps the whole thing (attributes included)
+//!   verbatim, like any other comment inside a statement.
 //!
-//! Literals (numbers, colours) are copied from the source, never re-printed, so
+//! Literals (numbers, colours, attribute strings) are copied from the source, never re-printed, so
 //! formatting cannot change a value. The output is idempotent (tested).
 
-use crate::ast::{CallStyle, Expr, ExprKind, File, Stmt};
+use crate::ast::{AttrArg, CallStyle, Expr, ExprKind, File, Stmt};
 use crate::diag::{Diagnostic, Severity, Span};
 
 pub const MAX_WIDTH: usize = 90;
@@ -46,7 +52,7 @@ enum Item<'a> {
 impl Item<'_> {
     fn start(&self) -> u32 {
         match self {
-            Item::Stmt { stmt, .. } => stmt.span.start,
+            Item::Stmt { stmt, .. } => stmt.full_span().start,
             Item::Comment(c) => c.start,
         }
     }
@@ -73,7 +79,7 @@ impl Printer<'_> {
         let mut comments = f.comments.iter().copied().peekable();
         for stmt in &f.stmts {
             while let Some(&c) = comments.peek()
-                && c.start < stmt.span.start
+                && c.start < stmt.full_span().start
             {
                 items.push(Item::Comment(c));
                 comments.next();
@@ -171,17 +177,22 @@ impl Printer<'_> {
             else {
                 continue;
             };
-            let line = if *verbatim {
-                self.text(stmt.span).to_string()
-            } else {
-                let pad = width - head.chars().count();
-                let prefix = format!("{head}{} = ", " ".repeat(pad));
-                let mut s = self.value(stmt, &prefix);
-                if let Some((lo, hi)) = &stmt.range {
-                    s.push_str(&format!(" in {}..{}", self.expr(lo), self.expr(hi)));
-                }
-                s
-            };
+            if *verbatim {
+                lines.push((self.text(stmt.full_span()).to_string(), *trailing));
+                continue;
+            }
+            // Attribute lines sit inside the alignment block: they belong to the
+            // statement below them, so they neither end the block nor count
+            // towards its `=` column.
+            for &group in &stmt.attr_groups {
+                lines.push((self.attr_group(stmt, group), None));
+            }
+            let pad = width - head.chars().count();
+            let prefix = format!("{head}{} = ", " ".repeat(pad));
+            let mut line = self.value(stmt, &prefix);
+            if let Some((lo, hi)) = &stmt.range {
+                line.push_str(&format!(" in {}..{}", self.expr(lo), self.expr(hi)));
+            }
             lines.push((line, *trailing));
         }
         // Trailing comments line up (gofmt style) across single-line statements.
@@ -204,6 +215,30 @@ impl Printer<'_> {
             out.push_str(&line);
             out.push('\n');
         }
+    }
+
+    /// `#[a(1, 2), b]`: the attributes of `stmt` that lie inside `group`.
+    fn attr_group(&self, stmt: &Stmt, group: Span) -> String {
+        let attrs: Vec<String> = stmt
+            .attrs
+            .iter()
+            .filter(|a| group.start <= a.span.start && a.span.end <= group.end)
+            .map(|a| {
+                if a.args.is_empty() {
+                    return a.name.name.clone();
+                }
+                let args: Vec<String> = a
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        AttrArg::Expr(e) => self.expr(e),
+                        AttrArg::Str(_, span) => self.text(*span).to_string(),
+                    })
+                    .collect();
+                format!("{}({})", a.name.name, args.join(", "))
+            })
+            .collect();
+        format!("#[{}]", attrs.join(", "))
     }
 
     /// `let name`, `param k: int`, …
@@ -376,6 +411,77 @@ mod tests {
             let b = crate::compile(&once, &opts).program.unwrap().to_string();
             assert_eq!(a, b, "formatting changed the program: {}", path.display());
         }
+    }
+
+    #[test]
+    fn attributes_canonical_form() {
+        let src = "#[ pos( 320 ,-120 , ) ,preview,collapsed() ]\n  #[color(#FFB000),doc( \"a \\\"b\\\"\" )]\nlet a=1\n";
+        let out = fmt(src);
+        assert_eq!(
+            out,
+            "#[pos(320, -120), preview, collapsed]\n#[color(#FFB000), doc(\"a \\\"b\\\"\")]\nlet a = 1\n"
+        );
+        assert_eq!(fmt(&out), out);
+        // Same-line attributes move above their statement.
+        assert_eq!(fmt("#[pos(0,0)] out o = 1"), "#[pos(0, 0)]\nout o = 1\n");
+    }
+
+    #[test]
+    fn attributes_do_not_break_alignment() {
+        let src = "let a = 1\n#[pos(0, 0)]\nlet long = 2\n#[x]\n\n#[y]\nlet c = 3\n";
+        assert_eq!(
+            fmt(src),
+            "let a    = 1\n#[pos(0, 0)]\nlet long = 2\n#[x]\n#[y]\nlet c    = 3\n"
+        );
+        // A blank line before the attributes still ends the block.
+        assert_eq!(
+            fmt("let a = 1\n\n#[x]\nlet long = 2\n"),
+            "let a = 1\n\n#[x]\nlet long = 2\n"
+        );
+    }
+
+    #[test]
+    fn comments_around_attributes() {
+        // Own-line comments above the attributes stay above; trailing comments on
+        // the statement stay put.
+        let src = "// about a\n#[pos(1,2)]\nlet a=1 // one\nlet bb=2\n";
+        assert_eq!(
+            fmt(src),
+            "// about a\n#[pos(1, 2)]\nlet a  = 1 // one\nlet bb = 2\n"
+        );
+        // A comment between the attributes and the statement (or inside a group)
+        // keeps the whole statement verbatim.
+        for src in [
+            "#[pos(1,2)] // node\nlet a=1\nlet bb = 2\n",
+            "#[pos(1,2)]\n// node\n#[x]\nlet a=1\nlet bb = 2\n",
+            "#[pos(1, // x\n 2)]\nlet a=1\nlet bb = 2\n",
+        ] {
+            let out = fmt(src);
+            let verbatim = src.split_once("\nlet bb").unwrap().0;
+            assert_eq!(out, format!("{verbatim}\nlet bb = 2\n"), "{src}");
+            assert_eq!(fmt(&out), out);
+        }
+    }
+
+    #[test]
+    fn attributes_do_not_change_the_program() {
+        let opts = crate::Options {
+            width: 16,
+            height: 16,
+            ..Default::default()
+        };
+        let plain =
+            "param f = 4 in 1..8\nlet n = perlin(uv, freq=f)\nout height = n\nset seed = 2\n";
+        let tagged = "#[pos(0, 0)]\nparam f = 4 in 1..8\n#[pos(-40, 8), preview]\n#[color(#ffb000), doc(\"noise\")]\nlet n = perlin(uv, freq=f)\n#[collapsed]\nout height = n\n#[x(1 + 2 * uv.x)] set seed = 2\n";
+        let a = crate::compile(plain, &opts);
+        let b = crate::compile(tagged, &opts);
+        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        assert_eq!(
+            a.program.unwrap().to_string(),
+            b.program.unwrap().to_string()
+        );
+        let once = fmt(tagged);
+        assert_eq!(fmt(&once), once);
     }
 
     #[test]

@@ -37,7 +37,56 @@ pub struct Stmt {
     pub value: Expr,
     /// `in LO..HI` (params only).
     pub range: Option<(Expr, Expr)>,
+    /// The statement itself, from its keyword; attributes are not included.
     pub span: Span,
+    /// Attributes from every `#[...]` group above the statement, in source order.
+    /// The compiler ignores them; they carry editor metadata (`#[pos(x, y)]`).
+    pub attrs: Vec<Attr>,
+    /// The span of each `#[...]` group, `#[` to `]`, in source order. Every attr
+    /// in `attrs` lies inside exactly one of these.
+    pub attr_groups: Vec<Span>,
+}
+
+impl Stmt {
+    /// From the first `#[` to the last `]`, if the statement has attributes.
+    pub fn attrs_span(&self) -> Option<Span> {
+        Some(self.attr_groups.first()?.to(*self.attr_groups.last()?))
+    }
+
+    /// The statement including its attributes.
+    pub fn full_span(&self) -> Span {
+        self.attrs_span().map_or(self.span, |a| a.to(self.span))
+    }
+
+    /// The first attribute called `name`.
+    pub fn attr(&self, name: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|a| a.name.name == name)
+    }
+}
+
+/// One attribute, `name` or `name(arg, ...)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attr {
+    pub name: Ident,
+    pub args: Vec<AttrArg>,
+    /// From the name to the closing `)` (or just the name).
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttrArg {
+    Expr(Expr),
+    /// A string literal: the unescaped value, and the span including the quotes.
+    Str(String, Span),
+}
+
+impl AttrArg {
+    pub fn span(&self) -> Span {
+        match self {
+            AttrArg::Expr(e) => e.span,
+            AttrArg::Str(_, s) => *s,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

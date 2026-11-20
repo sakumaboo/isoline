@@ -1,5 +1,5 @@
-//! Recursive-descent parser. Recovers at statement keywords so that one typo
-//! produces one error.
+//! Recursive-descent parser. Recovers at statement keywords (and `#[`, which
+//! starts a statement's attributes) so that one typo produces one error.
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
@@ -20,8 +20,8 @@ pub fn parse(src: &str) -> Parsed {
     };
     let mut stmts = Vec::new();
     while p.peek() != Tok::Eof {
-        if p.peek().is_stmt_keyword() {
-            match p.stmt() {
+        if p.peek().starts_item() {
+            match p.item() {
                 Ok(s) => stmts.push(s),
                 Err(d) => {
                     p.diags.push(d);
@@ -118,11 +118,69 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Skip to the next statement keyword.
+    /// Skip to the next statement keyword or `#[`.
     fn recover(&mut self) {
-        while self.peek() != Tok::Eof && !self.peek().is_stmt_keyword() {
+        while self.peek() != Tok::Eof && !self.peek().starts_item() {
             self.pos += 1;
         }
+    }
+
+    /// `attrs stmt`: zero or more `#[...]` groups, then the statement they belong to.
+    fn item(&mut self) -> PResult<Stmt> {
+        let mut attrs = Vec::new();
+        let mut attr_groups = Vec::new();
+        while let Some(open) = self.eat(Tok::HashBracket) {
+            loop {
+                attrs.push(self.attr()?);
+                if self.eat(Tok::Comma).is_none() || self.peek() == Tok::RBracket {
+                    break;
+                }
+            }
+            if self.peek() != Tok::RBracket {
+                return Err(self.unexpected("`,` or `]`"));
+            }
+            let close = self.bump();
+            attr_groups.push(open.span.to(close.span));
+        }
+        if !self.peek().is_stmt_keyword() {
+            let groups = attr_groups[0].to(*attr_groups.last().unwrap());
+            let d = if self.peek() == Tok::Eof {
+                Diagnostic::error("E0101", "attributes must be followed by a statement")
+                    .at(groups, "these attributes are not attached to a statement")
+            } else {
+                self.unexpected("a statement after the attributes")
+                    .with(groups, "attributes must be followed by a statement")
+            };
+            return Err(d);
+        }
+        let mut stmt = self.stmt()?;
+        stmt.attrs = attrs;
+        stmt.attr_groups = attr_groups;
+        Ok(stmt)
+    }
+
+    /// `name` or `name(arg, ...)`; each arg is an expression or a string.
+    fn attr(&mut self) -> PResult<Attr> {
+        let name = self.ident("an attribute name")?;
+        let mut args = Vec::new();
+        let mut span = name.span;
+        if self.eat(Tok::LParen).is_some() {
+            while self.peek() != Tok::RParen {
+                let arg = match self.eat(Tok::Str) {
+                    Some(t) => AttrArg::Str(unescape(self.text(t)), t.span),
+                    None => AttrArg::Expr(self.expr()?),
+                };
+                args.push(arg);
+                if self.eat(Tok::Comma).is_none() {
+                    break;
+                }
+            }
+            if self.peek() != Tok::RParen {
+                return Err(self.unexpected("`,` or `)`"));
+            }
+            span = span.to(self.bump().span);
+        }
+        Ok(Attr { name, args, span })
     }
 
     fn stmt(&mut self) -> PResult<Stmt> {
@@ -150,7 +208,7 @@ impl<'a> Parser<'a> {
             None
         };
         let end = self.toks[self.pos.saturating_sub(1)].span;
-        if !self.peek().is_stmt_keyword() && self.peek() != Tok::Eof {
+        if !self.peek().starts_item() && self.peek() != Tok::Eof {
             let mut d = self.unexpected("the end of the statement");
             if self.peek() == Tok::In && kind != StmtKind::Param {
                 d = d.note("ranges (`in LO..HI`) are only allowed on `param`");
@@ -164,6 +222,8 @@ impl<'a> Parser<'a> {
             value,
             range,
             span: kw.span.to(end),
+            attrs: Vec::new(),
+            attr_groups: Vec::new(),
         })
     }
 
@@ -368,6 +428,12 @@ impl<'a> Parser<'a> {
                     span: t.span.to(close.span),
                 })
             }
+            Tok::Str => Err(Diagnostic::error(
+                "E0101",
+                "string literals are only allowed as attribute arguments",
+            )
+            .at(t.span, "a string is not an expression")
+            .note("attributes look like `#[doc(\"...\")]`, on the line above a statement")),
             _ => Err(self.unexpected("an expression")),
         }
     }
@@ -397,6 +463,28 @@ impl<'a> Parser<'a> {
         self.bump();
         Ok((args, close.span))
     }
+}
+
+/// The value of a string token: quotes stripped, `\"` and `\\` unescaped. Invalid
+/// escapes and a missing closing quote were already reported by the lexer.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().skip(1);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some(e @ ('"' | '\\')) => out.push(e),
+                Some(e) => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
@@ -489,6 +577,211 @@ mod tests {
         assert_eq!(p.diagnostics.len(), 2, "{:?}", p.diagnostics);
         let names: Vec<_> = p.file.stmts.iter().map(|s| s.name.name.as_str()).collect();
         assert_eq!(names, ["b", "d"]);
+    }
+
+    fn clean(src: &str) -> File {
+        let p = parse(src);
+        assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+        p.file
+    }
+
+    fn codes(p: &Parsed) -> Vec<&'static str> {
+        p.diagnostics.iter().map(|d| d.code).collect()
+    }
+
+    #[test]
+    fn single_attribute() {
+        let src = "#[pos(320, 120)]\nlet a = 1";
+        let f = clean(src);
+        let s = &f.stmts[0];
+        assert_eq!(&src[s.span.range()], "let a = 1");
+        assert_eq!(s.attrs.len(), 1);
+        let a = &s.attrs[0];
+        assert_eq!(a.name.name, "pos");
+        assert_eq!(&src[a.span.range()], "pos(320, 120)");
+        assert_eq!(&src[a.name.span.range()], "pos");
+        let spans: Vec<&str> = a.args.iter().map(|x| &src[x.span().range()]).collect();
+        assert_eq!(spans, ["320", "120"]);
+        assert!(matches!(
+            a.args[0],
+            AttrArg::Expr(Expr {
+                kind: ExprKind::Number {
+                    value: 320.0,
+                    is_int: true
+                },
+                ..
+            })
+        ));
+        assert_eq!(s.attr_groups.len(), 1);
+        assert_eq!(&src[s.attrs_span().unwrap().range()], "#[pos(320, 120)]");
+        assert_eq!(&src[s.full_span().range()], src);
+        assert!(s.attr("pos").is_some() && s.attr("preview").is_none());
+    }
+
+    #[test]
+    fn stacked_groups_and_arg_kinds() {
+        let src = "// c\n#[pos(-40, 8), preview]\n  #[color(#ffb000)]\n#[doc(\"the \\\"brick\\\" mask\"), collapsed,]\nout height = 1";
+        let f = clean(src);
+        let s = &f.stmts[0];
+        let names: Vec<&str> = s.attrs.iter().map(|a| a.name.name.as_str()).collect();
+        assert_eq!(names, ["pos", "preview", "color", "doc", "collapsed"]);
+        let groups: Vec<&str> = s.attr_groups.iter().map(|g| &src[g.range()]).collect();
+        assert_eq!(
+            groups,
+            [
+                "#[pos(-40, 8), preview]",
+                "#[color(#ffb000)]",
+                "#[doc(\"the \\\"brick\\\" mask\"), collapsed,]"
+            ]
+        );
+        let AttrArg::Expr(neg) = &s.attrs[0].args[0] else {
+            panic!()
+        };
+        assert!(matches!(neg.kind, ExprKind::Neg(_)));
+        assert_eq!(&src[neg.span.range()], "-40");
+        assert!(s.attrs[1].args.is_empty());
+        assert_eq!(&src[s.attrs[1].span.range()], "preview");
+        let AttrArg::Expr(c) = &s.attrs[2].args[0] else {
+            panic!()
+        };
+        assert!(matches!(c.kind, ExprKind::Color(_)));
+        let AttrArg::Str(text, span) = &s.attrs[3].args[0] else {
+            panic!()
+        };
+        assert_eq!(text, "the \"brick\" mask");
+        assert_eq!(&src[span.range()], "\"the \\\"brick\\\" mask\"");
+        assert_eq!(&src[s.span.range()], "out height = 1");
+    }
+
+    #[test]
+    fn trailing_commas_and_empty_parens() {
+        let f = clean("#[pos(1, 2,), a(), b,]\nset seed = 3");
+        let a = &f.stmts[0].attrs;
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0].args.len(), 2);
+        assert!(a[1].args.is_empty() && a[2].args.is_empty());
+    }
+
+    #[test]
+    fn attributes_on_every_statement_kind() {
+        let src = "#[a]\nparam p: int = 4 in 1..8\n#[b(1)] let l = p\n#[c]\nout o = l\n#[d] set seed = 1\nlet plain = 2";
+        let f = clean(src);
+        let got: Vec<(StmtKind, Vec<&str>)> = f
+            .stmts
+            .iter()
+            .map(|s| {
+                (
+                    s.kind,
+                    s.attrs.iter().map(|a| a.name.name.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (StmtKind::Param, vec!["a"]),
+                (StmtKind::Let, vec!["b"]),
+                (StmtKind::Out, vec!["c"]),
+                (StmtKind::Set, vec!["d"]),
+                (StmtKind::Let, vec![]),
+            ]
+        );
+        // `#[` ends the previous statement, like a keyword does.
+        assert_eq!(&src[f.stmts[0].span.range()], "param p: int = 4 in 1..8");
+        assert!(f.stmts[4].attr_groups.is_empty() && f.stmts[4].attrs_span().is_none());
+    }
+
+    #[test]
+    fn missing_close_bracket_recovers() {
+        let p = parse("#[pos(1, 2)\nlet a = 1\nlet b = 2");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert!(p.diagnostics[0].message.contains("expected `,` or `]`"));
+        let names: Vec<_> = p.file.stmts.iter().map(|s| s.name.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        // Missing `)`: one error; the rest of the file, attributes included, survives.
+        let p = parse("#[pos(1, 2]\nlet a = 1\n#[pos(3, 4)]\nlet b = 2");
+        assert_eq!(codes(&p), ["E0101"], "{:?}", p.diagnostics);
+        assert!(p.diagnostics[0].message.contains("expected `,` or `)`"));
+        assert_eq!(p.file.stmts.len(), 2);
+        assert_eq!(p.file.stmts[1].attrs[0].name.name, "pos");
+
+        // Malformed attributes: empty group, non-name, junk.
+        for src in [
+            "#[]\nlet a = 1",
+            "#[3]\nlet a = 1",
+            "#[a b]\nlet a = 1",
+            "#[a(=)]\nlet a = 1",
+        ] {
+            let p = parse(&format!("{src}\nout o = a"));
+            assert_eq!(codes(&p), ["E0101"], "{src}: {:?}", p.diagnostics);
+            assert_eq!(p.file.stmts.last().unwrap().name.name, "o", "{src}");
+        }
+    }
+
+    #[test]
+    fn attributes_without_a_statement() {
+        let p = parse("let a = 1\n#[pos(0, 0)]\n");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert!(
+            p.diagnostics[0]
+                .message
+                .contains("must be followed by a statement")
+        );
+        assert_eq!(
+            p.diagnostics[0].primary.as_ref().unwrap().span,
+            Span::new(10, 22)
+        );
+        assert_eq!(p.file.stmts.len(), 1);
+
+        let p = parse("#[pos(0, 0)] a = 1\nlet b = 2");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert!(
+            p.diagnostics[0]
+                .message
+                .contains("a statement after the attributes")
+        );
+        assert_eq!(p.file.stmts.len(), 1);
+        assert!(p.file.stmts[0].attrs.is_empty());
+    }
+
+    #[test]
+    fn strings_only_in_attributes() {
+        let p = parse("let a = \"hello\"\nlet b = f(\"x\")\n#[doc(\"ok\")]\nlet c = 1");
+        assert_eq!(codes(&p), ["E0101", "E0101"]);
+        for d in &p.diagnostics {
+            assert_eq!(
+                d.message,
+                "string literals are only allowed as attribute arguments"
+            );
+        }
+        assert_eq!(p.file.stmts.len(), 1);
+        assert_eq!(p.file.stmts[0].name.name, "c");
+        // A string as an attribute *name* is also rejected.
+        assert_eq!(codes(&parse("#[\"x\"]\nlet a = 1")), ["E0101"]);
+    }
+
+    #[test]
+    fn examples_have_no_attributes() {
+        // The examples predate attributes: they must parse exactly as before, with
+        // every statement found (one per statement keyword) and no attributes.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let src = std::fs::read_to_string(&path).unwrap();
+            let f = clean(&src);
+            let keywords = lex(&src)
+                .tokens
+                .iter()
+                .filter(|t| t.tok.is_stmt_keyword())
+                .count();
+            assert_eq!(f.stmts.len(), keywords, "{}", path.display());
+            for s in &f.stmts {
+                assert!(s.attrs.is_empty() && s.attr_groups.is_empty());
+                assert_eq!(s.full_span(), s.span);
+                assert!(src[s.span.range()].starts_with(s.kind.keyword()));
+            }
+        }
     }
 
     #[test]

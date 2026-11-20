@@ -8,6 +8,8 @@ pub enum Tok {
     Int,
     Float,
     Color,
+    /// `"..."`; valid only as an attribute argument (the parser enforces this).
+    Str,
     // keywords
     Param,
     Let,
@@ -30,6 +32,8 @@ pub enum Tok {
     RParen,
     LBracket,
     RBracket,
+    /// `#[`, opening an attribute group.
+    HashBracket,
     Eof,
 }
 
@@ -39,6 +43,7 @@ impl Tok {
             Tok::Ident => "identifier",
             Tok::Int | Tok::Float => "number",
             Tok::Color => "colour literal",
+            Tok::Str => "string literal",
             Tok::Param => "`param`",
             Tok::Let => "`let`",
             Tok::Out => "`out`",
@@ -59,12 +64,19 @@ impl Tok {
             Tok::RParen => "`)`",
             Tok::LBracket => "`[`",
             Tok::RBracket => "`]`",
+            Tok::HashBracket => "`#[`",
             Tok::Eof => "end of file",
         }
     }
 
     pub fn is_stmt_keyword(self) -> bool {
         matches!(self, Tok::Param | Tok::Let | Tok::Out | Tok::Set)
+    }
+
+    /// Can this token begin a top-level item (a statement or its attributes)?
+    /// Statements end, and error recovery resyncs, at these tokens.
+    pub fn starts_item(self) -> bool {
+        self.is_stmt_keyword() || self == Tok::HashBracket
     }
 }
 
@@ -145,6 +157,47 @@ pub fn lex(src: &str) -> Lexed {
                 }
             }
             if is_float { Tok::Float } else { Tok::Int }
+        } else if c == b'#' && b.get(i + 1) == Some(&b'[') {
+            i += 2;
+            Tok::HashBracket
+        } else if c == b'"' {
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None | Some(b'\n') | Some(b'\r') => {
+                        diagnostics.push(
+                            Diagnostic::error("E0004", "unterminated string literal")
+                                .at(Span::new(start, i), "the string starts here")
+                                .note("a string must end with `\"` on the same line"),
+                        );
+                        break;
+                    }
+                    Some(b'"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(b'\\') => match src[i + 1..].chars().next() {
+                        Some('"' | '\\') => i += 2,
+                        next => {
+                            // `\` at the end of a line: only flag the backslash.
+                            let len = 1 + next
+                                .filter(|&ch| ch != '\n' && ch != '\r')
+                                .map_or(0, char::len_utf8);
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "E0005",
+                                    format!("invalid escape `{}` in string", &src[i..i + len]),
+                                )
+                                .at(Span::new(i, i + len), "not a valid escape")
+                                .note(r#"the only escapes are `\"` and `\\`"#),
+                            );
+                            i += len;
+                        }
+                    },
+                    Some(_) => i += src[i..].chars().next().unwrap().len_utf8(),
+                }
+            }
+            Tok::Str
         } else if c == b'#' {
             i += 1;
             while i < b.len() && b[i].is_ascii_alphanumeric() {
@@ -286,6 +339,87 @@ mod tests {
     fn bad_chars() {
         let l = lex("let a = 1 $ 2 #ggg");
         assert_eq!(l.diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn attribute_opener_vs_colours() {
+        use Tok::*;
+        let l = lex("#[color(#ffb000), pos(-4, 8)] #fff #[x]");
+        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+        let k: Vec<Tok> = l.tokens.iter().map(|t| t.tok).collect();
+        assert_eq!(
+            k,
+            vec![
+                HashBracket,
+                Ident,
+                LParen,
+                Color,
+                RParen,
+                Comma,
+                Ident,
+                LParen,
+                Minus,
+                Int,
+                Comma,
+                Int,
+                RParen,
+                RBracket,
+                Color,
+                HashBracket,
+                Ident,
+                RBracket,
+                Eof
+            ]
+        );
+        assert_eq!(l.tokens[0].span.len(), 2);
+        // `# [` (with a space) is not an opener: it is a bad colour then a `[`.
+        let l = lex("# [");
+        assert_eq!(l.diagnostics[0].code, "E0003");
+        assert_eq!(l.tokens[1].tok, LBracket);
+    }
+
+    #[test]
+    fn strings_with_escapes() {
+        let src = r#""plain" "say \"hi\"" "back\\slash" "ünï""#;
+        let l = lex(src);
+        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+        let texts: Vec<&str> = l.tokens[..4]
+            .iter()
+            .inspect(|t| assert_eq!(t.tok, Tok::Str))
+            .map(|t| &src[t.span.range()])
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                r#""plain""#,
+                r#""say \"hi\"""#,
+                r#""back\\slash""#,
+                r#""ünï""#
+            ]
+        );
+
+        let l = lex(r#""bad \n escape""#);
+        assert_eq!(l.diagnostics.len(), 1);
+        assert_eq!(l.diagnostics[0].code, "E0005");
+        assert_eq!(l.tokens[0].tok, Tok::Str);
+        assert_eq!(l.tokens[1].tok, Tok::Eof);
+    }
+
+    #[test]
+    fn unterminated_string() {
+        use Tok::*;
+        let src = "#[doc(\"no end)]\nlet a = 1";
+        let l = lex(src);
+        assert_eq!(l.diagnostics.len(), 1);
+        assert_eq!(l.diagnostics[0].code, "E0004");
+        let k: Vec<Tok> = l.tokens.iter().map(|t| t.tok).collect();
+        // The string stops at the end of the line, so the next line lexes normally.
+        assert_eq!(
+            k,
+            vec![HashBracket, Ident, LParen, Str, Let, Ident, Eq, Int, Eof]
+        );
+        assert_eq!(&src[l.tokens[3].span.range()], "\"no end)]");
+        assert_eq!(lex("\"").diagnostics[0].code, "E0004");
     }
 
     #[test]
