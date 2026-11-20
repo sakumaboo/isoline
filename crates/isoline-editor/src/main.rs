@@ -9,11 +9,13 @@ mod graph;
 mod highlight;
 mod history;
 mod keys;
+mod palette;
 mod placement;
 mod ports;
 mod preview;
 mod theme;
 mod thumbs;
+mod widgets;
 mod wiring;
 
 use std::path::PathBuf;

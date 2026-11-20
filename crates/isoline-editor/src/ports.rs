@@ -142,11 +142,11 @@ fn line_start(text: &str, at: usize) -> usize {
 }
 
 /// Just past the newline ending the line that contains `at`.
-fn line_end(text: &str, at: usize) -> usize {
+pub(crate) fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |n| at + n + 1)
 }
 
-fn newline(text: &str) -> &'static str {
+pub(crate) fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
@@ -174,7 +174,7 @@ fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
 
 /// `text` after `edits`; if `text` was `fmt`-clean, the result is formatted
 /// too (a no-op for the edited lines when they are already canonical).
-fn finish(text: &str, edits: Vec<crate::wiring::Edit>) -> String {
+pub(crate) fn finish(text: &str, edits: Vec<crate::wiring::Edit>) -> String {
     let new = crate::wiring::apply(text, edits);
     let was_clean = isoline_lang::fmt::format(text).is_ok_and(|f| f == text);
     match isoline_lang::fmt::format(&new) {
@@ -329,7 +329,10 @@ pub fn disconnect(
 }
 
 /// Error diagnostics whose primary span lies in `span`.
-fn errors_in(diags: &[isoline_lang::Diagnostic], span: Span) -> Vec<&isoline_lang::Diagnostic> {
+pub(crate) fn errors_in(
+    diags: &[isoline_lang::Diagnostic],
+    span: Span,
+) -> Vec<&isoline_lang::Diagnostic> {
     diags
         .iter()
         .filter(|d| d.is_error())

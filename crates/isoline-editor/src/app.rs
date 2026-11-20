@@ -25,7 +25,7 @@ use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{placement, ports, thumbs, wiring};
+use crate::{palette, placement, ports, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -125,6 +125,8 @@ pub struct App {
     /// Input typed in the same frame as a mode change, replayed next frame
     /// so it is handled in order (#27, see [`keys`]).
     replay: Vec<Event>,
+    /// The literal widget gesture that is one undo step (#12).
+    literal_run: widgets::Run,
 }
 
 impl App {
@@ -180,6 +182,7 @@ impl App {
             thumbs: thumbs::Thumbs::default(),
             replaced: std::collections::HashMap::new(),
             replay: Vec::new(),
+            literal_run: widgets::Run::default(),
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -613,7 +616,7 @@ impl App {
         if !self.insert {
             self.history.end_typing();
         }
-        if !matches!(self.overlay, Overlay::None) {
+        if !matches!(self.overlay, Overlay::None) || self.canvas.wants_keys() {
             return;
         }
         if self.insert {
@@ -668,11 +671,16 @@ impl App {
     /// code pane (#27).
     fn normal_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+        // Tab may open the add-node palette (#13): what follows it waits a
+        // frame, for the palette's text field.
+        let (events, after_tab) = keys::split_at_tab(events);
         let split = keys::split_normal(events, |e| self.normal_event(e));
         let mut queue = split.keep;
         queue.extend(split.insert);
         ctx.input_mut(|i| i.events = queue);
-        self.defer(ctx, split.later);
+        let mut later = split.later;
+        later.extend(after_tab);
+        self.defer(ctx, later);
     }
 
     /// Replays `events` next frame.
@@ -972,6 +980,86 @@ impl App {
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
         }
+        if let Some(a) = out.add {
+            self.add_node(a);
+        }
+        let down = ui.ctx().input(|i| i.pointer.any_down());
+        if let Some(c) = out.literal {
+            self.set_literal(c, down);
+        }
+        if !down {
+            self.literal_run.end();
+        }
+    }
+
+    /// Insert a node chosen in the add-node palette (#13): one undoable edit,
+    /// labelled "added fbm2". The cursor moves to the new statement.
+    fn add_node(&mut self, a: canvas::AddNode) {
+        self.flush();
+        if self.graph.stale {
+            self.message = Some(("fix the parse error to add nodes".into(), WARNING));
+            return;
+        }
+        let nodes = &self.graph.nodes;
+        let from = a.from.and_then(|(i, k)| {
+            Some(palette::From {
+                src: ports::source(nodes, i, k),
+                ty: nodes.get(i)?.outputs.get(k)?.ty,
+            })
+        });
+        let file = &self.doc.compiled.file;
+        match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
+            Ok(r) => {
+                let label = format!("added {}", r.name);
+                let note = from
+                    .map(|f| format!(" ← {}", f.src.text()))
+                    .unwrap_or_default();
+                self.replace_text_labeled(r.text, Some(label.clone()));
+                if let Some(i) = self
+                    .doc
+                    .compiled
+                    .file
+                    .stmts
+                    .iter()
+                    .position(|s| s.name.name == r.name && s.kind != StmtKind::Out)
+                {
+                    self.select_stmt(i);
+                }
+                self.message = Some((format!("{label}{note} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// Rewrite a literal from its inline widget (#12). One press-drag-release
+    /// is one undo step, labelled like "set mask.soft".
+    fn set_literal(&mut self, c: canvas::LitChange, down: bool) {
+        self.flush();
+        if self.graph.stale {
+            return;
+        }
+        let Some(n) = self.graph.nodes.get(c.node) else {
+            return;
+        };
+        let (Some(stmt), Some(p)) = (n.stmt, n.inputs.get(c.input)) else {
+            return;
+        };
+        let label = format!("set {}.{}", n.name, p.name);
+        let file = &self.doc.compiled.file;
+        match widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text) {
+            Ok(new) if new != self.doc.text => {
+                let before = self.snapshot();
+                self.literal_run
+                    .edit(&mut self.history, before, label.clone(), down);
+                self.doc.text = new;
+                self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
+                self.doc.changed();
+                self.after_compile();
+                self.message = Some((format!("{label} = {} · u to undo", c.text), OK));
+            }
+            Ok(_) => {}
+            Err(e) => self.message = Some((e, WARNING)),
+        }
     }
 
     /// Add, remove or retarget `#[preview]` on a block: one undoable edit.
@@ -1139,6 +1227,7 @@ impl App {
         self.cursor = history::clamp_cursor(&self.doc.text, state.cursor);
         self.jump = Some(doc::byte_to_char(&self.doc.text, self.cursor));
         self.slider_run = None;
+        self.literal_run.end();
         self.doc.changed();
         self.after_compile();
     }
@@ -1626,6 +1715,27 @@ const HELP: &[(&str, &str)] = &[
     (
         "drag input→empty",
         "canvas: pull a wire off a block input (reverts it to a literal)",
+    ),
+    (
+        "drag a value",
+        "canvas: scrub a literal input (Shift: finer); one undo step",
+    ),
+    (
+        "dbl-click value",
+        "canvas: type a literal input (Enter sets, Esc cancels)",
+    ),
+    ("click a swatch", "canvas: pick a literal colour input"),
+    (
+        "+ on a port",
+        "canvas: add a node wired from that output (hover the port)",
+    ),
+    (
+        "Tab / dbl-click",
+        "canvas: add a node at the cursor (on empty canvas)",
+    ),
+    (
+        "add-node list",
+        "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
     ),
     ("right-click", "canvas: go to definition / bypass an input"),
     (":w [FILE]", "save"),

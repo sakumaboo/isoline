@@ -18,6 +18,13 @@
 //! dropping on a plain node uses the M5 rules ([`crate::wiring`]). Dragging a
 //! wire off a block input and dropping it on empty canvas disconnects it.
 //!
+//! Literal inputs (#12): a block input bound to a number or `#rrggbb` literal
+//! is drawn as an editable widget in its row ([`crate::widgets`]): a
+//! drag-value or a colour swatch. The widget takes its own input, so using it
+//! never moves a node or pans; it is still a drop target for wires (the whole
+//! row up to the widget's right edge counts as the port). Below
+//! [`crate::widgets::MIN_ZOOM`] widgets are plain text again.
+//!
 //! A statement's position comes from its `#[pos(x, y)]` attribute when it has
 //! one ([`pins`]); moving nodes asks the app to write those attributes
 //! ([`Output::place`]). Other nodes are auto-laid-out and keep that position
@@ -27,18 +34,20 @@ use std::collections::{HashMap, HashSet};
 
 use egui::epaint::CubicBezierShape;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Mesh, Painter,
-    PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Mesh, Modifiers,
+    Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
 
 use crate::graph::{Binding, Graph, Node, Port};
+use crate::palette;
 use crate::placement::{self, GRID};
 use crate::theme::{
     self, ACCENT, CANVAS_BG, CANVAS_DOT, DIM, ERROR, NODE_BORDER, NODE_FILL, OK, PANEL, TEXT,
     WARNING,
 };
+use crate::widgets::{self, Lit};
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.0;
@@ -55,6 +64,8 @@ const PAD: f32 = 12.0;
 const STRIPE: f32 = 3.0;
 const RADIUS: f32 = 7.0;
 pub const PORT_R: f32 = 4.5;
+/// Radius of the `+` beside a hovered output port (screen pixels).
+const PLUS_R: f32 = 7.0;
 /// Horizontal space between auto-layout columns.
 const COL_GAP: f32 = 72.0;
 /// Vertical pitch of auto-layout rows of compact nodes (box, subtitle and a
@@ -64,6 +75,12 @@ const ROW_PITCH: f32 = 72.0;
 const FIT_MARGIN: f32 = 48.0;
 /// Longest binding text shown on a block input before it is cut with `…`.
 const BINDING_CHARS: usize = 12;
+/// Width of a number widget, in characters.
+const NUMBER_CHARS: f32 = 9.0;
+/// Width of a colour swatch, in characters.
+const SWATCH_CHARS: f32 = 3.0;
+/// Fill of an inline widget.
+const WIDGET_FILL: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
 
 /// A wiring edit requested from the canvas (graph indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +210,50 @@ pub fn binding_label(p: &Port) -> Option<String> {
     }
 }
 
+/// The literal an inline widget edits for this block input, if it has one.
+pub fn widget_lit(p: &Port) -> Option<Lit> {
+    match &p.binding {
+        Binding::Expr(t) => widgets::parse(t, p.ty),
+        _ => None,
+    }
+}
+
+/// Width of the widget for `lit`, in characters.
+fn widget_chars(lit: Lit) -> f32 {
+    match lit {
+        Lit::Color(..) => SWATCH_CHARS,
+        _ => NUMBER_CHARS,
+    }
+}
+
+/// Where the widget of input `k` of block `n` sits on its rectangle `r`
+/// (canvas units); `pch` is the port font's advance at 100%. `None` unless
+/// the input is bound to a widget literal.
+pub fn widget_rect(n: &Node, r: Rect, k: usize, pch: f32) -> Option<Rect> {
+    if !n.is_block() {
+        return None;
+    }
+    let p = n.inputs.get(k)?;
+    let lit = widget_lit(p)?;
+    let x = r.left() + STRIPE + PAD + (p.name.chars().count() as f32 + 1.0) * pch;
+    let y = in_port(n, r, k, 1.0).y;
+    Some(Rect::from_min_max(
+        pos2(x, y - PORT_ROW * 0.5 + 2.0),
+        pos2(x + widget_chars(lit) * pch, y + PORT_ROW * 0.5 - 2.0),
+    ))
+}
+
+/// The input of block `n` (rectangle `r`, canvas units) whose widget row
+/// contains `p`: from the node's left edge to the widget's right edge, so a
+/// wire may be dropped on the widget as on the port.
+pub fn widget_row(n: &Node, r: Rect, p: Pos2, pch: f32) -> Option<usize> {
+    (0..n.inputs.len()).find(|&k| {
+        widget_rect(n, r, k, pch).is_some_and(|w| {
+            Rect::from_min_max(pos2(r.left(), w.top() - 2.0), w.max + vec2(0.0, 2.0)).contains(p)
+        })
+    })
+}
+
 /// Number of port rows in a block (0 for compact nodes).
 pub fn port_rows(n: &Node) -> usize {
     if n.is_block() {
@@ -213,7 +274,13 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     let in_w = n
         .inputs
         .iter()
-        .map(|p| chars(&p.name) + binding_label(p).map_or(0.0, |b| chars(&b)))
+        .map(|p| {
+            let binding = match widget_lit(p) {
+                Some(lit) => (1.0 + widget_chars(lit)) * ch,
+                None => binding_label(p).map_or(0.0, |b| chars(&b)),
+            };
+            chars(&p.name) + binding
+        })
         .fold(0.0, f32::max);
     let out_w = n.outputs.iter().map(|p| chars(&p.name)).fold(0.0, f32::max);
     let ports_w = STRIPE + 2.0 * PAD + in_w + out_w + 3.0 * ch;
@@ -340,6 +407,17 @@ pub fn hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
         }
     }
     rects.iter().rposition(|r| r.contains(p)).map(Hit::Body)
+}
+
+/// What a dragged wire would be dropped on at `p`: as [`hit`], except that a
+/// block's widget row counts as its input port ([`widget_row`]).
+pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32, pch: f32) -> Option<Hit> {
+    match hit(nodes, rects, p, slop) {
+        Some(Hit::Body(i)) => {
+            Some(widget_row(&nodes[i], rects[i], p, pch).map_or(Hit::Body(i), |k| Hit::Input(i, k)))
+        }
+        h => h,
+    }
 }
 
 /// Whether a wire from node `from` may be dropped on the body of node `to`.
@@ -474,9 +552,58 @@ enum Drag {
     },
 }
 
+/// A sideways drag on a number widget.
+struct LitDrag {
+    key: NodeKey,
+    input: usize,
+    /// The literal when the drag started; steps are scaled to it.
+    start: Lit,
+    /// Screen pixels dragged so far.
+    dx: f32,
+}
+
+/// A number widget being typed into, after a double-click.
+struct LitType {
+    key: NodeKey,
+    input: usize,
+    buf: String,
+    like: Lit,
+    /// The text field has not had focus yet.
+    fresh: bool,
+}
+
+/// The colour picker open on a swatch.
+struct Picker {
+    key: NodeKey,
+    input: usize,
+    /// Opened this frame: the opening click is not a click elsewhere.
+    fresh: bool,
+}
+
+/// A literal widget changed: input `input` of block node `node` is now
+/// `text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LitChange {
+    pub node: usize,
+    pub input: usize,
+    pub text: String,
+}
+
+/// A node chosen in the add-node palette (#13).
+#[derive(Clone, Debug)]
+pub struct AddNode {
+    pub entry: palette::Entry,
+    /// Where it goes: canvas units, snapped to the grid.
+    pub at: (i64, i64),
+    /// The output port it is wired from: `(node, output)`.
+    pub from: Option<(usize, usize)>,
+}
+
 /// What the user asked for this frame.
 #[derive(Default)]
 pub struct Output {
+    /// A literal widget edit (#12), as a span rewrite of the binding.
+    pub literal: Option<LitChange>,
     /// Select this statement (jump the code cursor to it).
     pub select: Option<usize>,
     pub wire: Option<Wire>,
@@ -488,6 +615,8 @@ pub struct Output {
     /// Set `#[preview]` on this block statement: off, or showing an output
     /// (#14, #33).
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
+    /// Insert a node from the add-node palette (#13).
+    pub add: Option<AddNode>,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -505,6 +634,16 @@ pub struct Canvas {
     /// The node the context menu was opened on.
     menu: Option<usize>,
     fit: bool,
+    lit_drag: Option<LitDrag>,
+    lit_type: Option<LitType>,
+    picker: Option<Picker>,
+    /// The add-node palette, when open.
+    palette: Option<palette::State>,
+    /// The palette's entries.
+    items: Vec<palette::Item>,
+    /// The output port showing a `+`: it was hovered, and the pointer has
+    /// not left the port or the `+` since.
+    plus: Option<(NodeKey, usize)>,
 }
 
 impl Default for Canvas {
@@ -519,6 +658,12 @@ impl Default for Canvas {
             drag: None,
             menu: None,
             fit: true,
+            lit_drag: None,
+            lit_type: None,
+            picker: None,
+            palette: None,
+            items: palette::items(),
+            plus: None,
         }
     }
 }
@@ -541,6 +686,12 @@ impl Canvas {
         if self.parse_ok {
             self.pins = pins(&compiled.file);
         }
+    }
+
+    /// Whether a canvas text field (a widget being typed into) wants the
+    /// keyboard, so NORMAL-mode keys must not see it.
+    pub fn wants_keys(&self) -> bool {
+        self.lit_type.is_some() || self.palette.is_some()
     }
 
     /// Whether the last synced text parsed (so `#[pos]` edits are safe).
@@ -579,12 +730,23 @@ impl Canvas {
 
         let resp = ui.interact(rect, Id::unique("isoline-canvas"), Sense::click_and_drag());
         let pointer = ui.ctx().pointer_latest_pos();
+        let port_font_1 = FontId::new(theme::FONT_SIZE - 1.0, FontFamily::Monospace);
+        let pch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font_1, 'M'));
         let hit_at = |view: &View, s: Pos2, rects: &[Rect]| {
             hit(
                 nodes,
                 rects,
                 view.to_canvas(origin, s),
                 PORT_R + 5.0 / view.zoom,
+            )
+        };
+        let drop_at = |view: &View, s: Pos2, rects: &[Rect]| {
+            drop_hit(
+                nodes,
+                rects,
+                view.to_canvas(origin, s),
+                PORT_R + 5.0 / view.zoom,
+                pch,
             )
         };
 
@@ -694,7 +856,7 @@ impl Canvas {
         if resp.drag_stopped() {
             match self.drag.take() {
                 Some(Drag::Connect(from, k, targets)) if from < nodes.len() => {
-                    match pointer.and_then(|p| hit_at(&self.view, p, &rects)) {
+                    match pointer.and_then(|p| drop_at(&self.view, p, &rects)) {
                         Some(Hit::Input(to, input)) if nodes[to].is_block() => {
                             match targets.get(&(to, input)) {
                                 Some(Ok(())) => {
@@ -747,10 +909,15 @@ impl Canvas {
             }
         }
 
+        let connecting_now = matches!(self.drag, Some(Drag::Connect(..)));
         let hover = if resp.hovered() || self.drag.is_some() {
-            pointer
-                .filter(|p| rect.contains(*p))
-                .and_then(|p| hit_at(&self.view, p, &rects))
+            pointer.filter(|p| rect.contains(*p)).and_then(|p| {
+                if connecting_now {
+                    drop_at(&self.view, p, &rects)
+                } else {
+                    hit_at(&self.view, p, &rects)
+                }
+            })
         } else {
             None
         };
@@ -879,6 +1046,9 @@ impl Canvas {
         let port_ch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
         let radius = (RADIUS * z).round().clamp(1.0, 255.0) as u8;
         let text_ok = z * theme::FONT_SIZE >= 4.0;
+        // Inline literal widgets, drawn and handled after the nodes.
+        let live = z >= widgets::MIN_ZOOM && !graph.stale;
+        let mut lit_widgets: Vec<(usize, usize, Rect)> = Vec::new();
         // Thumbnails go under every node, so one never hides another node's
         // border, error marks or port highlights.
         for (i, n) in nodes.iter().enumerate() {
@@ -1024,7 +1194,9 @@ impl Canvas {
                         port_font.clone(),
                         label,
                     );
-                    if let Some(b) = binding_label(p) {
+                    if live && let Some(w) = widget_rect(n, rects[i], k, pch) {
+                        lit_widgets.push((i, k, view.rect_to_screen(origin, w)));
+                    } else if let Some(b) = binding_label(p) {
                         painter.text(
                             pos2(x + p.name.chars().count() as f32 * port_ch, at.y),
                             Align2::LEFT_CENTER,
@@ -1084,6 +1256,16 @@ impl Canvas {
             );
             painter.galley(at, galley, TEXT);
         }
+        self.literal_widgets(
+            ui,
+            &painter,
+            rect,
+            nodes,
+            &lit_widgets,
+            &port_font,
+            &mut out,
+        );
+        self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
         if n_picked > 0 {
@@ -1178,6 +1360,341 @@ impl Canvas {
             self.fit = true;
         }
         out
+    }
+
+    /// The add-node palette (#13): the `+` on a hovered output port, opening
+    /// with a double-click or Tab on empty canvas, and the popup itself.
+    #[allow(clippy::too_many_arguments)]
+    fn add_node_ui(
+        &mut self,
+        ui: &mut Ui,
+        resp: &egui::Response,
+        clip: Rect,
+        nodes: &[Node],
+        screen: &[Rect],
+        hover: Option<Hit>,
+        pointer: Option<Pos2>,
+        out: &mut Output,
+    ) {
+        let view = self.view;
+        let origin = clip.min;
+        let z = view.zoom;
+        let index = |nk: &NodeKey| nodes.iter().position(|n| key(n) == *nk);
+        let plus_at = |i: usize, k: usize| {
+            out_port(&nodes[i], screen[i], k, z) + vec2((PORT_R * z).max(2.0) + PLUS_R + 5.0, 0.0)
+        };
+        let near = |c: Pos2, r: f32| pointer.is_some_and(|p| p.distance(c) <= r);
+        // The `+` shows on a hovered output port and stays while the pointer
+        // is on the port or the `+`.
+        let keep = self.plus.take().filter(|(nk, k)| {
+            index(nk).is_some_and(|i| {
+                *k < nodes[i].outputs.len()
+                    && (near(plus_at(i, *k), PLUS_R + 6.0)
+                        || near(out_port(&nodes[i], screen[i], *k, z), PLUS_R + 6.0))
+            })
+        });
+        self.plus = if self.drag.is_some() || self.palette.is_some() {
+            None
+        } else {
+            match hover {
+                Some(Hit::Output(i, k)) => Some((key(&nodes[i]), k)),
+                _ => keep,
+            }
+        };
+        let mut open: Option<(Pos2, Option<(usize, usize)>)> = None;
+        if let Some((nk, k)) = &self.plus
+            && let Some(i) = index(nk)
+        {
+            let c = plus_at(i, *k);
+            if clip.contains(c) {
+                let r = ui.interact(
+                    Rect::from_center_size(c, Vec2::splat(PLUS_R * 2.0 + 4.0)),
+                    Id::unique("isoline-plus"),
+                    Sense::click(),
+                );
+                let painter = ui.painter_at(clip);
+                let color = if r.hovered() { ACCENT } else { DIM };
+                painter.circle(c, PLUS_R, NODE_FILL, Stroke::new(1.5, color));
+                let arm = PLUS_R * 0.55;
+                for d in [vec2(arm, 0.0), vec2(0.0, arm)] {
+                    painter.line_segment([c - d, c + d], Stroke::new(1.5, color));
+                }
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    open = Some((c, Some((i, *k))));
+                }
+            }
+        }
+        // Double-click or Tab on empty canvas (Tab only while no text field
+        // has the keyboard).
+        if self.palette.is_none()
+            && open.is_none()
+            && resp.hovered()
+            && hover.is_none()
+            && let Some(p) = pointer.filter(|p| clip.contains(*p))
+        {
+            // egui's own Tab navigation may have just focused some widget,
+            // so only text fields count as having the keyboard.
+            let typing = ui.ctx().memory(|m| {
+                m.focused().is_some_and(|f| {
+                    f == Id::unique("isoline-code") || f == Id::unique("isoline-cmdline")
+                })
+            });
+            let tab = !typing
+                && self.lit_type.is_none()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+            if tab || resp.double_clicked() {
+                open = Some((p, None));
+            }
+        }
+        if let Some((p, from)) = open {
+            // From a port, the node goes a little to the right of the `+`.
+            let shift = if from.is_some() {
+                vec2(60.0, -10.0)
+            } else {
+                Vec2::ZERO
+            };
+            let at = view.to_canvas(origin, p) + shift;
+            self.palette = Some(palette::State::new(p + vec2(8.0, 8.0), at, from));
+            self.lit_type = None;
+            self.picker = None;
+        }
+        let Some(st) = self.palette.as_mut() else {
+            return;
+        };
+        match palette::show(ui, st, &self.items, clip) {
+            palette::Action::Stay => {}
+            palette::Action::Close => self.palette = None,
+            palette::Action::Choose(i) => {
+                out.add = Some(AddNode {
+                    entry: self.items[i].entry,
+                    at: (placement::snap(st.at.x), placement::snap(st.at.y)),
+                    from: st.from,
+                });
+                self.palette = None;
+            }
+        }
+    }
+
+    /// Draw and handle the inline literal widgets: `list` holds each one's
+    /// node, input and screen rectangle (#12).
+    #[allow(clippy::too_many_arguments)]
+    fn literal_widgets(
+        &mut self,
+        ui: &mut Ui,
+        painter: &Painter,
+        clip: Rect,
+        nodes: &[Node],
+        list: &[(usize, usize, Rect)],
+        font: &FontId,
+        out: &mut Output,
+    ) {
+        let radius = CornerRadius::same(3);
+        let mut picker_at: Option<(usize, usize, Lit, Pos2)> = None;
+        let mut typing_seen = false;
+        for &(i, k, wr) in list {
+            let n = &nodes[i];
+            let p = &n.inputs[k];
+            let (Binding::Expr(t), Some(lit)) = (&p.binding, widget_lit(p)) else {
+                continue;
+            };
+            let vis = wr.intersect(clip);
+            if !vis.is_positive() {
+                continue;
+            }
+            let nk = key(n);
+            let mine = |key: &NodeKey, input: usize| *key == nk && input == k;
+            let change = |text: String| LitChange {
+                node: i,
+                input: k,
+                text,
+            };
+            // Typing a value after a double-click.
+            if let Some(ty) = self.lit_type.as_mut().filter(|s| mine(&s.key, s.input)) {
+                typing_seen = true;
+                let r = ui.put(
+                    wr.expand2(vec2(8.0, 2.0)),
+                    egui::TextEdit::singleline(&mut ty.buf)
+                        .font(font.clone())
+                        .align(Align2::CENTER_CENTER)
+                        .margin(vec2(2.0, 0.0)),
+                );
+                if std::mem::take(&mut ty.fresh) {
+                    r.request_focus();
+                    continue;
+                }
+                let (enter, esc) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if esc {
+                    self.lit_type = None;
+                } else if enter || !r.has_focus() {
+                    if let Some(text) = widgets::typed(&ty.buf, ty.like)
+                        && text != *t
+                    {
+                        out.literal = Some(change(text));
+                    }
+                    self.lit_type = None;
+                }
+                continue;
+            }
+            let id = Id::unique(("isoline-lit", &nk.name, nk.kind, k));
+            match lit {
+                Lit::Color([r, g, b], _) => {
+                    let resp = ui.interact(vis, id, Sense::click());
+                    let open = self.picker.as_ref().is_some_and(|s| mine(&s.key, s.input));
+                    let stroke = if open || resp.hovered() {
+                        Stroke::new(1.5, ACCENT)
+                    } else {
+                        Stroke::new(1.0, NODE_BORDER)
+                    };
+                    painter.rect(
+                        wr,
+                        radius,
+                        Color32::from_rgb(r, g, b),
+                        stroke,
+                        StrokeKind::Inside,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.picker = (!open).then(|| Picker {
+                            key: nk.clone(),
+                            input: k,
+                            fresh: true,
+                        });
+                    }
+                    if self.picker.as_ref().is_some_and(|s| mine(&s.key, s.input)) {
+                        picker_at = Some((i, k, lit, wr.left_bottom()));
+                    }
+                }
+                Lit::Int(_) | Lit::Float(_) => {
+                    let resp = ui.interact(vis, id, Sense::click_and_drag());
+                    if resp.drag_started() {
+                        self.lit_drag = Some(LitDrag {
+                            key: nk.clone(),
+                            input: k,
+                            start: lit,
+                            dx: 0.0,
+                        });
+                    }
+                    let dragging = self
+                        .lit_drag
+                        .as_ref()
+                        .is_some_and(|d| mine(&d.key, d.input));
+                    if dragging && resp.dragged() {
+                        let fine = ui.input(|i| i.modifiers.shift);
+                        if let Some(d) = self.lit_drag.as_mut() {
+                            d.dx += resp.drag_delta().x;
+                            if let Some(text) = widgets::dragged(d.start, d.dx, fine)
+                                && text != *t
+                            {
+                                out.literal = Some(change(text));
+                            }
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.lit_drag = None;
+                    }
+                    if resp.double_clicked() {
+                        self.lit_drag = None;
+                        self.lit_type = Some(LitType {
+                            key: nk.clone(),
+                            input: k,
+                            buf: t.clone(),
+                            like: lit,
+                            fresh: true,
+                        });
+                    }
+                    let hot = resp.hovered() || dragging;
+                    if hot {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    painter.rect(
+                        wr,
+                        radius,
+                        WIDGET_FILL,
+                        Stroke::new(1.0, if hot { ACCENT } else { NODE_BORDER }),
+                        StrokeKind::Inside,
+                    );
+                    let fits = (wr.width() / (font.size * 0.6)).floor() as usize;
+                    painter.text(
+                        wr.center(),
+                        Align2::CENTER_CENTER,
+                        cut(t, fits.max(1)),
+                        font.clone(),
+                        if dragging { ACCENT } else { TEXT },
+                    );
+                    if hot {
+                        let arrow = |at: Pos2, a: Align2, s: &str| {
+                            painter.text(at, a, s, font.clone(), DIM);
+                        };
+                        arrow(wr.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, "‹");
+                        arrow(
+                            wr.right_center() - vec2(2.0, 0.0),
+                            Align2::RIGHT_CENTER,
+                            "›",
+                        );
+                    }
+                }
+            }
+        }
+        if !typing_seen {
+            // The widget scrolled away, zoomed out or lost its literal.
+            self.lit_type = None;
+        }
+        // The colour picker, under its swatch.
+        let Some((i, k, Lit::Color(_, upper), at)) = picker_at else {
+            self.picker = None;
+            return;
+        };
+        let Some(mut c) = nodes[i]
+            .inputs
+            .get(k)
+            .and_then(widget_lit)
+            .and_then(|l| match l {
+                Lit::Color([r, g, b], _) => Some(Color32::from_rgb(r, g, b)),
+                _ => None,
+            })
+        else {
+            self.picker = None;
+            return;
+        };
+        let area = egui::Area::new(Id::unique("isoline-lit-picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        egui::color_picker::color_picker_color32(
+                            ui,
+                            &mut c,
+                            egui::color_picker::Alpha::Opaque,
+                        )
+                    })
+                    .inner
+            });
+        if area.inner {
+            out.literal = Some(LitChange {
+                node: i,
+                input: k,
+                text: widgets::text(Lit::Color([c.r(), c.g(), c.b()], upper)),
+            });
+        }
+        let fresh = self
+            .picker
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.fresh));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc || (!fresh && area.response.clicked_elsewhere()) {
+            self.picker = None;
+        }
     }
 
     /// A finished move of `keys` by `delta`: snap each node to the grid. Nodes
@@ -1575,6 +2092,38 @@ out o = mix2
         let p1 = in_port(&nodes[m], rects[m], 2, 1.0) - rects[m].min;
         let p2 = in_port(&nodes[m], r2, 2, z) - r2.min;
         assert!((p2 - p1 * z).length() < 1e-3, "{p1:?} {p2:?}");
+    }
+
+    #[test]
+    fn literal_inputs_get_widgets_that_take_wire_drops() {
+        let nodes = nodes_of(BLOCKS);
+        let idx = |n: &str| nodes.iter().position(|x| x.name == n).unwrap();
+        let (t, m) = (idx("terrain"), idx("mix2"));
+        let rects = layout(&nodes, &HashMap::new(), &mut HashMap::new(), 8.0);
+        let pch = 7.0;
+        // `t: float = 0.5` is a literal; `a` and `b` are wired.
+        assert_eq!(widget_lit(&nodes[m].inputs[2]), Some(Lit::Float(0.5)));
+        assert!(widget_rect(&nodes[m], rects[m], 0, pch).is_none());
+        let w = widget_rect(&nodes[m], rects[m], 2, pch).unwrap();
+        assert!(rects[m].contains_rect(w), "{w:?} in {:?}", rects[m]);
+        let port = in_port(&nodes[m], rects[m], 2, 1.0);
+        assert!(w.top() < port.y && port.y < w.bottom());
+        // Dropping on the widget is dropping on its port; elsewhere in the
+        // body it is still the body.
+        let slop = PORT_R + 2.0;
+        assert_eq!(
+            drop_hit(&nodes, &rects, w.center(), slop, pch),
+            Some(Hit::Input(m, 2))
+        );
+        assert_eq!(hit(&nodes, &rects, w.center(), slop), Some(Hit::Body(m)));
+        let header = rects[m].center_top() + vec2(0.0, 4.0);
+        assert_eq!(
+            drop_hit(&nodes, &rects, header, slop, pch),
+            Some(Hit::Body(m))
+        );
+        // `freq: int = 6` is an int widget; `sea` is wired from the param.
+        assert_eq!(widget_lit(&nodes[t].inputs[0]), Some(Lit::Int(6)));
+        assert!(widget_rect(&nodes[t], rects[t], 1, pch).is_none());
     }
 
     #[test]
