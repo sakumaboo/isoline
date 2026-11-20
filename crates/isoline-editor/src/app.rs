@@ -1234,7 +1234,10 @@ impl App {
             ctx.request_repaint();
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
-        let esc = focused_before && ctx.input(|i| i.key_pressed(Key::Escape));
+        // egui drops a text field's focus on Esc before the frame starts, so
+        // an Esc with nothing focused is the editor's too.
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape))
+            && (focused_before || ctx.memory(|m| m.focused().is_none()));
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
