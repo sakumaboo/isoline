@@ -1,0 +1,495 @@
+//! Editing a node's code on the canvas (#15).
+//!
+//! Expanding a block node opens an editor holding only the block's body: the
+//! lets and the tail between `{` and `}`. A plain `let` node opens a one-line
+//! editor for its value, and "edit signature" one for a block's header, from
+//! `block` to just before `{`. Every keystroke rewrites only that region of
+//! the file, through the shared history, so the full-file code pane, the
+//! canvas and the preview follow as they do for typing in the code pane.
+//!
+//! The pure parts live here. A [`Region`] is the part of the file an editor
+//! shows: a byte range plus the indentation the editor hides. A body is
+//! shown de-indented ([`display`]) and written back re-indented
+//! ([`write`]); [`to_file`] and [`to_display`] map cursors between the two,
+//! so the code pane's cursor can mirror the node editor's. [`shift`] follows
+//! a region through an edit made elsewhere (an undo, a canvas edit), which
+//! matters while a parse error leaves no fresh spans to read it from.
+
+use std::ops::Range;
+
+use isoline_lang::{Severity, Span};
+
+/// The egui id of the node editor's text field.
+pub const NODE_CODE_ID: &str = "isoline-node-code";
+
+/// What a node editor edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A block's body, between `{` and `}`.
+    Body,
+    /// A plain `let`'s value, after `=`.
+    Value,
+    /// A block's header, from `block` to just before `{`.
+    Signature,
+}
+
+impl Kind {
+    /// One-line editors close on Enter; the body editor types a newline.
+    pub fn one_line(self) -> bool {
+        self != Kind::Body
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Body => "body",
+            Kind::Value => "value",
+            Kind::Signature => "signature",
+        }
+    }
+}
+
+/// The file bytes `start..end` an editor shows, with `indent` taken off the
+/// front of every line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub start: usize,
+    pub end: usize,
+    pub indent: String,
+}
+
+impl Region {
+    /// A region shown as it is (a let's value, a block header).
+    pub fn plain(start: usize, end: usize) -> Region {
+        Region {
+            start,
+            end,
+            indent: String::new(),
+        }
+    }
+}
+
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// The region of a block body whose braces span `body` (`{` to `}`). In the
+/// usual formatted layout it is the lines between the brace lines, without
+/// the newline before `}`: the editor shows `let …` to the tail, nothing
+/// else. A body written on the brace lines (`{ a }`) is shown from its first
+/// to its last non-blank character.
+pub fn body_region(text: &str, body: Span) -> Region {
+    let open = body.start as usize;
+    let close = (body.end as usize).saturating_sub(1).max(open);
+    let inner = open + 1;
+    let mut start = inner;
+    let after = &text[inner..close];
+    let lead = after.len() - after.trim_start_matches(is_blank).len();
+    start += lead;
+    if text[start..].starts_with("\r\n") {
+        start += 2;
+    } else if text[start..].starts_with('\n') {
+        start += 1;
+    }
+    let before = &text[start.min(close)..close];
+    let mut end = start.min(close) + before.trim_end_matches(is_blank).len();
+    if text[..end].ends_with('\n') && end > start {
+        end -= 1;
+        if text[..end].ends_with('\r') && end > start {
+            end -= 1;
+        }
+    }
+    let end = end.max(start);
+    let start = start.min(end);
+    Region {
+        start,
+        end,
+        indent: common_indent(&text[start..end]),
+    }
+}
+
+/// The region of a block's signature: from `header_start` (`block`) to the
+/// last non-blank character before `body_start` (`{`).
+pub fn header_region(text: &str, header_start: usize, body_start: usize) -> Region {
+    let s = &text[header_start..body_start];
+    Region::plain(header_start, header_start + s.trim_end().len())
+}
+
+/// The longest run of spaces and tabs that starts every non-blank line.
+fn common_indent(s: &str) -> String {
+    let mut common: Option<&str> = None;
+    for line in s.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ws = &line[..line.len() - line.trim_start_matches(is_blank).len()];
+        common = Some(match common {
+            None => ws,
+            Some(c) => {
+                let n = c
+                    .bytes()
+                    .zip(ws.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                &c[..n]
+            }
+        });
+    }
+    common.unwrap_or("").to_owned()
+}
+
+/// How many bytes of `line` the editor hides: the indent, or the line's
+/// leading blanks when it has fewer (a blank line).
+fn cut(line: &str, indent: &str) -> usize {
+    if line.starts_with(indent) {
+        indent.len()
+    } else {
+        let lead = line.len() - line.trim_start_matches(is_blank).len();
+        lead.min(indent.len())
+    }
+}
+
+/// Each line of the region's file text: its byte range relative to
+/// `r.start` (without the `\n`) and the bytes [`cut`] off its front.
+fn lines(text: &str, r: &Region) -> Vec<(Range<usize>, usize)> {
+    let s = &text[r.start..r.end];
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in s.split('\n') {
+        out.push((at..at + line.len(), cut(line, &r.indent)));
+        at += line.len() + 1;
+    }
+    out
+}
+
+/// The region's text as the editor shows it: de-indented.
+pub fn display(text: &str, r: &Region) -> String {
+    let s = &text[r.start..r.end];
+    lines(text, r)
+        .into_iter()
+        .map(|(l, c)| &s[l.start + c..l.end])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The editor's text as file text: `indent` put back on every non-empty line.
+pub fn reindent(shown: &str, indent: &str) -> String {
+    shown
+        .split('\n')
+        .map(|l| {
+            if l.is_empty() {
+                String::new()
+            } else {
+                format!("{indent}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Replace the region with the editor's text `shown`: the new file text and
+/// the region it now covers. Bytes outside the region never change.
+pub fn write(text: &str, r: &Region, shown: &str) -> (String, Region) {
+    let body = reindent(shown, &r.indent);
+    // Text typed into an empty `{\n}` body gets its own line.
+    let own_line = r.start == r.end
+        && !body.is_empty()
+        && text[..r.start].ends_with('\n')
+        && text[r.end..].trim_start_matches(is_blank).starts_with('}');
+    let mut out = String::with_capacity(text.len() + body.len() + 1);
+    out.push_str(&text[..r.start]);
+    out.push_str(&body);
+    if own_line {
+        out.push('\n');
+    }
+    out.push_str(&text[r.end..]);
+    let region = Region {
+        start: r.start,
+        end: r.start + body.len(),
+        indent: r.indent.clone(),
+    };
+    (out, region)
+}
+
+/// A byte offset in the editor's text → the file offset it shows.
+pub fn to_file(text: &str, r: &Region, shown: usize) -> usize {
+    let mut d = 0;
+    for (l, c) in lines(text, r) {
+        let len = l.len() - c;
+        if shown <= d + len {
+            return r.start + l.start + c + (shown - d);
+        }
+        d += len + 1;
+    }
+    r.end
+}
+
+/// A file offset → the byte offset in the editor's text that shows it.
+/// Offsets before or after the region clamp to its ends; one inside a
+/// line's hidden indent goes to the start of the line.
+pub fn to_display(text: &str, r: &Region, file: usize) -> usize {
+    let f = file.clamp(r.start, r.end) - r.start;
+    let mut d = 0;
+    for (l, c) in lines(text, r) {
+        if f <= l.end {
+            return d + f.saturating_sub(l.start + c).min(l.len() - c);
+        }
+        d += l.len() - c + 1;
+    }
+    d.saturating_sub(1)
+}
+
+/// A diagnostic as the code pane draws it: byte range, severity, message.
+pub type Diag = (Range<usize>, Severity, String);
+
+/// The diagnostics whose span lies inside the region, with their ranges
+/// moved into the editor's text.
+pub fn diags_in(text: &str, r: &Region, diags: &[Diag]) -> Vec<Diag> {
+    diags
+        .iter()
+        .filter(|(s, _, _)| s.start >= r.start && s.end <= r.end && s.end <= text.len())
+        .map(|(s, sev, m)| {
+            let a = to_display(text, r, s.start);
+            let b = to_display(text, r, s.end).max(a);
+            (a..b, *sev, m.clone())
+        })
+        .collect()
+}
+
+/// Follow a region through an edit made elsewhere: `old` became `new`. The
+/// edit is found as the bytes between the common prefix and suffix. An edit
+/// before the region moves it, one inside it grows or shrinks it, one after
+/// it leaves it alone; `None` when the edit straddles a boundary.
+pub fn shift(r: &Region, old: &str, new: &str) -> Option<Region> {
+    if old == new {
+        return Some(r.clone());
+    }
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let p = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    let max_q = o.len().min(n.len()) - p;
+    let q = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take(max_q)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = o.len() - q;
+    let new_end = n.len() - q;
+    let delta = new_end as isize - old_end as isize;
+    let moved = |x: usize| x.saturating_add_signed(delta);
+    if old_end <= r.start {
+        Some(Region {
+            start: moved(r.start),
+            end: moved(r.end),
+            indent: r.indent.clone(),
+        })
+    } else if p >= r.end {
+        Some(r.clone())
+    } else if p >= r.start && old_end <= r.end {
+        Some(Region {
+            start: r.start,
+            end: moved(r.end),
+            indent: r.indent.clone(),
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = "param rows: int = 8\n\
+        \n\
+        block shape(rows: int = rows) -> s: sdf {\n    \
+        let b = bricks(uv, rows=rows)\n\
+        \n    \
+        let chip = fbm(uv) * 0.04\n    \
+        (b + chip) |> round(0.01)\n\
+        }\n\
+        \n\
+        out o = shape\n";
+
+    fn body_span(text: &str) -> Span {
+        let open = text.find('{').unwrap();
+        let close = text.rfind('}').unwrap();
+        Span::new(open, close + 1)
+    }
+
+    fn body(text: &str) -> Region {
+        body_region(text, body_span(text))
+    }
+
+    #[test]
+    fn body_shows_only_the_lines_between_the_braces_de_indented() {
+        let r = body(SRC);
+        assert_eq!(r.indent, "    ");
+        assert!(SRC[r.start..r.end].starts_with("    let b"));
+        assert!(SRC[r.start..r.end].ends_with("round(0.01)"));
+        assert_eq!(
+            display(SRC, &r),
+            "let b = bricks(uv, rows=rows)\n\nlet chip = fbm(uv) * 0.04\n(b + chip) |> round(0.01)"
+        );
+    }
+
+    #[test]
+    fn de_indent_and_re_indent_round_trip() {
+        let r = body(SRC);
+        let shown = display(SRC, &r);
+        assert_eq!(reindent(&shown, &r.indent), SRC[r.start..r.end]);
+        let (text, r2) = write(SRC, &r, &shown);
+        assert_eq!(text, SRC);
+        assert_eq!(r2, r);
+        // And the other way: a shown text survives a write and a re-read.
+        let edited = "let b = 1.0\n\n  (b)";
+        let (text, r3) = write(SRC, &r, edited);
+        assert_eq!(display(&text, &r3), edited);
+        assert_eq!(body(&text), r3);
+    }
+
+    #[test]
+    fn an_edit_changes_only_bytes_inside_the_body() {
+        let r = body(SRC);
+        let shown = display(SRC, &r).replace("0.04", "0.08") + "\nlet extra = 1";
+        let (text, r2) = write(SRC, &r, &shown);
+        assert_eq!(text[..r.start], SRC[..r.start]);
+        assert_eq!(text[r2.end..], SRC[r.end..]);
+        assert!(text[r2.start..r2.end].contains("    let chip = fbm(uv) * 0.08"));
+        assert!(text[r2.start..r2.end].ends_with("\n    let extra = 1"));
+        // The body's braces and the header are untouched.
+        let header = &SRC[..SRC.find('{').unwrap() + 1];
+        assert!(text.starts_with(header));
+        assert!(text.ends_with("\n}\n\nout o = shape\n"));
+    }
+
+    #[test]
+    fn cursor_maps_between_the_editor_and_the_file() {
+        let r = body(SRC);
+        let shown = display(SRC, &r);
+        // Every shown offset maps to the file byte showing the same char.
+        for (d, ch) in shown.char_indices() {
+            let f = to_file(SRC, &r, d);
+            assert_eq!(SRC[f..].chars().next(), Some(ch), "at {d}");
+            assert_eq!(to_display(SRC, &r, f), d);
+        }
+        // The end of the shown text is the end of the region.
+        assert_eq!(to_file(SRC, &r, shown.len()), r.end);
+        assert_eq!(to_display(SRC, &r, r.end), shown.len());
+        // Inside a hidden indent: the start of that line.
+        let chip = SRC.find("    let chip").unwrap();
+        let line = shown.find("let chip").unwrap();
+        assert_eq!(to_display(SRC, &r, chip + 2), line);
+        // Outside the region: clamped.
+        assert_eq!(to_display(SRC, &r, 0), 0);
+        assert_eq!(to_display(SRC, &r, SRC.len()), shown.len());
+    }
+
+    #[test]
+    fn cursor_mapping_follows_typed_newlines() {
+        let r = body(SRC);
+        let mut shown = display(SRC, &r);
+        let at = shown.find("let chip").unwrap();
+        shown.insert_str(at, "let z = 2\n");
+        let (text, r2) = write(SRC, &r, &shown);
+        let after = at + "let z = 2\n".len();
+        let f = to_file(&text, &r2, after);
+        assert!(text[f..].starts_with("let chip"));
+        assert_eq!(&text[f - 4..f], "    ");
+    }
+
+    #[test]
+    fn diagnostics_inside_the_body_only() {
+        let r = body(SRC);
+        let chip = SRC.find("fbm").unwrap();
+        let rows = SRC.find("rows: int").unwrap();
+        let diags = vec![
+            (chip..chip + 3, Severity::Error, "in body".to_string()),
+            (rows..rows + 4, Severity::Error, "in header".to_string()),
+            (0..SRC.len(), Severity::Warning, "everywhere".to_string()),
+        ];
+        let got = diags_in(SRC, &r, &diags);
+        assert_eq!(got.len(), 1);
+        let shown = display(SRC, &r);
+        assert_eq!(&shown[got[0].0.clone()], "fbm");
+        assert_eq!(got[0].2, "in body");
+    }
+
+    #[test]
+    fn one_line_bodies_and_empty_bodies() {
+        let t = "block f(a = 1) -> o { a * 2 }\n";
+        let r = body(t);
+        assert_eq!(&t[r.start..r.end], "a * 2");
+        assert_eq!(display(t, &r), "a * 2");
+        let t = "block f(a = 1) -> o {\n}\n";
+        let r = body(t);
+        assert_eq!(r.start, r.end);
+        let (text, _) = write(t, &r, "a");
+        assert_eq!(text, "block f(a = 1) -> o {\na\n}\n");
+    }
+
+    #[test]
+    fn signature_runs_from_block_to_the_brace() {
+        let start = SRC.find("block").unwrap();
+        let r = header_region(SRC, start, SRC.find('{').unwrap());
+        assert_eq!(
+            &SRC[r.start..r.end],
+            "block shape(rows: int = rows) -> s: sdf"
+        );
+        assert_eq!(display(SRC, &r), &SRC[r.start..r.end]);
+    }
+
+    #[test]
+    fn typing_in_the_node_editor_is_one_undo_step() {
+        use crate::history::{History, Snapshot};
+        use std::time::{Duration, Instant};
+        let mut text = SRC.to_string();
+        let mut r = body(&text);
+        let mut shown = display(&text, &r);
+        let mut d = shown.find("0.04").unwrap() + 4;
+        let mut cursor = to_file(&text, &r, d);
+        let mut history = History::default();
+        let t0 = Instant::now();
+        for (k, c) in "\nlet z = 1".chars().enumerate() {
+            shown.insert(d, c);
+            d += c.len_utf8();
+            let (new, r2) = write(&text, &r, &shown);
+            let after = to_file(&new, &r2, d);
+            let before = Snapshot {
+                text: text.clone(),
+                cursor,
+            };
+            history.typed(
+                before,
+                &new,
+                after,
+                t0 + Duration::from_millis(k as u64 * 20),
+            );
+            (text, r, cursor) = (new, r2, after);
+        }
+        assert!(text.contains("* 0.04\n    let z = 1\n    (b + chip)"));
+        let back = history.undo(Snapshot { text, cursor }).expect("one step");
+        assert_eq!(back.state.text, SRC);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn regions_follow_edits_made_elsewhere() {
+        let r = body(SRC);
+        // Before the region: it moves.
+        let new = SRC.replacen("= 8", "= 12", 1);
+        let s = shift(&r, SRC, &new).unwrap();
+        assert_eq!(display(&new, &s), display(SRC, &r));
+        // Inside: it grows.
+        let new = SRC.replacen("0.04", "0.0400", 1);
+        let s = shift(&r, SRC, &new).unwrap();
+        assert_eq!(s.end, r.end + 2);
+        // After: unchanged.
+        let new = SRC.replacen("out o", "out oo", 1);
+        assert_eq!(shift(&r, SRC, &new), Some(r.clone()));
+        // Across the start: unknown.
+        let new = format!("{}{}", &SRC[..r.start - 3], &SRC[r.start + 3..]);
+        assert_eq!(shift(&r, SRC, &new), None);
+    }
+}

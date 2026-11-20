@@ -617,6 +617,19 @@ pub struct Output {
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
     /// Insert a node from the add-node palette (#13).
     pub add: Option<AddNode>,
+    /// Open the code editor on this node (#15).
+    pub expand: Option<(usize, Expand)>,
+    /// Each node's box on screen, by graph index.
+    pub screen: Vec<Rect>,
+}
+
+/// Which code a node editor opens on (#15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expand {
+    /// A block's body, or a plain `let`'s value.
+    Code,
+    /// A block's header ("edit signature").
+    Signature,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -692,6 +705,13 @@ impl Canvas {
     /// keyboard, so NORMAL-mode keys must not see it.
     pub fn wants_keys(&self) -> bool {
         self.lit_type.is_some() || self.palette.is_some()
+    }
+
+    /// The selected node, when exactly one is selected.
+    pub fn single_pick(&self) -> Option<&NodeKey> {
+        let mut it = self.selection.iter();
+        let one = it.next();
+        if it.next().is_some() { None } else { one }
     }
 
     /// Whether the last synced text parsed (so `#[pos]` edits are safe).
@@ -937,6 +957,11 @@ impl Canvas {
                 None if shift => {}
                 None => self.selection.clear(),
             }
+        }
+        if resp.double_clicked()
+            && let Some(Hit::Body(i) | Hit::Input(i, _)) = hover
+        {
+            out.expand = Some((i, Expand::Code));
         }
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
@@ -1329,6 +1354,10 @@ impl Canvas {
                         }
                     }
                 }
+                if ui.button("edit signature").clicked() {
+                    out.expand = Some((i, Expand::Signature));
+                    ui.close();
+                }
                 let label = match shown {
                     Some(_) => "hide preview",
                     None if n.outputs.len() > 1 => "",
@@ -1359,6 +1388,7 @@ impl Canvas {
         if fit {
             self.fit = true;
         }
+        out.screen = screen;
         out
     }
 
@@ -1439,7 +1469,9 @@ impl Canvas {
             // so only text fields count as having the keyboard.
             let typing = ui.ctx().memory(|m| {
                 m.focused().is_some_and(|f| {
-                    f == Id::unique("isoline-code") || f == Id::unique("isoline-cmdline")
+                    f == Id::unique("isoline-code")
+                        || f == Id::unique("isoline-cmdline")
+                        || f == Id::unique(crate::nodecode::NODE_CODE_ID)
                 })
             });
             let tab = !typing
