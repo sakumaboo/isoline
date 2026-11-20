@@ -1,0 +1,247 @@
+//! End-to-end tests of the `isoline` binary: exit codes and files written.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_isoline"));
+    c.env("NO_COLOR", "1");
+    c
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A fresh, empty scratch directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("isoline-cli-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(c: &mut Command) -> (i32, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = c.output().unwrap();
+    (
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+#[test]
+fn build_writes_every_output() {
+    let out = scratch("build");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/bricks.isoline"))
+        .args(["--size", "32", "--backend", "cpu", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    for o in ["height", "normal", "albedo", "orm"] {
+        assert!(out.join(format!("bricks_{o}.png")).is_file(), "missing {o}");
+    }
+    assert!(err.contains("compiled") && err.contains("wrote"), "{err}");
+}
+
+#[test]
+fn build_only_exr_and_params() {
+    let out = scratch("exr");
+    let (code, stdout, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/cells.isoline"))
+        .args([
+            "--size",
+            "16x8",
+            "--backend",
+            "cpu",
+            "--format",
+            "exr",
+            "--only",
+            "height,albedo",
+        ])
+        .args(["--param", "scale=3", "--message-format", "json", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.join("cells_height.exr").is_file());
+    assert!(out.join("cells_albedo.exr").is_file());
+    assert!(!out.join("cells_normal.exr").exists());
+    let artifacts = stdout
+        .lines()
+        .filter(|l| l.contains("\"type\":\"artifact\""))
+        .count();
+    assert_eq!(artifacts, 2, "{stdout}");
+    assert!(stdout.lines().last().unwrap().contains("\"success\":true"));
+}
+
+#[test]
+fn check_reports_errors_with_exit_code_1() {
+    let dir = scratch("check");
+    let f = dir.join("bad.isoline");
+    std::fs::write(&f, "let w = fbm(uv, freq=4, octave=5)\nout o = w\n").unwrap();
+    let (code, _, err) = run(bin().arg("check").arg(&f));
+    assert_eq!(code, 1);
+    assert!(err.contains("error[E0203]"), "{err}");
+    assert!(err.contains("did you mean `octaves`?"), "{err}");
+    // A graph with errors is not baked and nothing is written.
+    let (code, _, _) = run(bin().arg("build").arg(&f).arg("--out").arg(dir.join("o")));
+    assert_eq!(code, 1);
+    assert!(!dir.join("o").join("bad_o.png").exists());
+}
+
+#[test]
+fn usage_and_io_errors() {
+    let (code, _, _) = run(bin().args(["build", "--size", "0"]));
+    assert_eq!(code, 2, "invalid size is a usage error");
+    let (code, _, _) = run(bin().args(["check", "does/not/exist.isoline"]));
+    assert_eq!(code, 3, "missing file is an I/O error");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/tiles.isoline"))
+        .args(["--only", "nope", "--out"])
+        .arg(scratch("only")));
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("outputs: mask, sdf, albedo"), "{err}");
+}
+
+#[test]
+fn init_then_build_from_manifest() {
+    let dir = scratch("init");
+    let (code, _, err) = run(bin().arg("init").arg(&dir));
+    assert_eq!(code, 0, "{err}");
+    assert!(dir.join("isoline.toml").is_file());
+    // Re-running refuses to overwrite.
+    let (code, _, _) = run(bin().arg("init").arg(&dir));
+    assert_eq!(code, 3);
+    // `build` with no paths finds the manifest by searching upwards.
+    let sub = dir.join("graphs");
+    let (code, _, err) =
+        run(bin()
+            .current_dir(&sub)
+            .args(["build", "--size", "32", "--backend", "cpu"]));
+    assert_eq!(code, 0, "{err}");
+    let out = dir.join("out");
+    assert!(out.join("example_height.png").is_file(), "{err}");
+    assert!(
+        out.join("example_BaseColor.png").is_file(),
+        "per-output file name from the manifest"
+    );
+    // Manifest params and per-output formats.
+    std::fs::write(
+        dir.join("isoline.toml"),
+        "[defaults]\nsize = 16\nbackend = \"cpu\"\n\n[[target]]\ngraph = \"graphs/example.isoline\"\nparams = { scale = 3 }\nonly = [\"height\"]\n  [target.outputs.height]\n  format = \"exr\"\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().current_dir(&dir).arg("build"));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.join("example_height.exr").is_file(), "{err}");
+    // Bad manifests are usage errors.
+    std::fs::write(dir.join("isoline.toml"), "[defaults]\nsise = 3\n").unwrap();
+    let (code, _, err) = run(bin().current_dir(&dir).arg("build"));
+    assert_eq!(code, 2, "{err}");
+}
+
+#[test]
+fn incremental_builds_skip_fresh_targets() {
+    let dir = scratch("incremental");
+    let g = dir.join("g.isoline");
+    std::fs::write(&g, "param k = 3\nout a = fbm(uv, freq=k)\n").unwrap();
+    let build = |extra: &[&str]| {
+        let mut c = bin();
+        c.arg("build")
+            .arg(&g)
+            .args(["--size", "16", "--backend", "cpu", "--out"])
+            .arg(dir.join("out"))
+            .args(extra);
+        run(&mut c)
+    };
+    let (code, _, err) = build(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("baked"), "{err}");
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("fresh") && !err.contains("baked"), "{err}");
+    // A param override changes the program, so the target is stale.
+    let (_, _, err) = build(&["--param", "k=5"]);
+    assert!(err.contains("baked"), "{err}");
+    // So does an edit, a missing output file, or --force.
+    let (_, _, err) = build(&["--param", "k=5"]);
+    assert!(err.contains("fresh"), "{err}");
+    std::fs::write(&g, "param k = 3\nout a = fbm(uv, freq=k) * 0.5\n").unwrap();
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("baked"), "{err}");
+    std::fs::remove_file(dir.join("out/g_a.png")).unwrap();
+    let (_, _, err) = build(&[]);
+    assert!(err.contains("baked"), "{err}");
+    let (_, _, err) = build(&["--force"]);
+    assert!(err.contains("baked"), "{err}");
+}
+
+#[test]
+fn fmt_rewrites_and_checks() {
+    let dir = scratch("fmt");
+    let f = dir.join("a.isoline");
+    std::fs::write(&f, "let  a=fbm(uv,freq = 3)\nout o=a // keep\n").unwrap();
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(&dir));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("needs fmt"), "{err}");
+    let (code, _, err) = run(bin().arg("fmt").arg(&f));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "let a = fbm(uv, freq=3)\nout o = a // keep\n"
+    );
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(&f));
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(&f, "let = 1\n").unwrap();
+    let (code, _, err) = run(bin().arg("fmt").arg(&f));
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "let = 1\n");
+}
+
+#[test]
+fn examples_are_formatted() {
+    let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(root().join("examples")));
+    assert_eq!(code, 0, "run `isoline fmt examples`: {err}");
+}
+
+#[test]
+fn check_seams() {
+    let dir = scratch("seams");
+    std::fs::write(dir.join("ok.isoline"), "out a = fbm(uv, freq=3)\n").unwrap();
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&dir));
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(dir.join("ramp.isoline"), "out a = uv.x\n").unwrap();
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&dir));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("output `a` jumps by"), "{err}");
+}
+
+#[test]
+fn ir_and_nodes() {
+    let (code, out, _) = run(bin()
+        .arg("ir")
+        .arg(root().join("examples/cells.isoline"))
+        .args(["--emit", "wgsl"]));
+    assert_eq!(code, 0);
+    assert!(out.contains("@compute @workgroup_size(8, 8, 1)") && out.contains("fn n_worley"));
+    let (code, out, _) = run(bin().arg("ir").arg(root().join("examples/tiles.isoline")));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("coord.u") && out.contains("out albedo: color"),
+        "{out}"
+    );
+    let (code, out, _) = run(bin().args(["nodes", "smooth_union"]));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("smooth_union(a: sdf, b: sdf, k: float = 0.05) -> sdf"),
+        "{out}"
+    );
+    let (code, _, err) = run(bin().args(["nodes", "smoth_union"]));
+    assert_eq!(code, 2);
+    assert!(err.contains("did you mean `smooth_union`?"));
+}

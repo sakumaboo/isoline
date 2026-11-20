@@ -1,0 +1,14 @@
+// examples/tiles.isoline — SDF shapes on a repeated grid
+param n: int = 4
+param radius = 0.3 in 0.05..0.5
+
+let p     = repeat(uv, n) // local coords per cell, uv units
+let r     = radius / n
+let ring  = circle(p, r) |> onion(0.012)
+let star  = ngon(rotate(p, 0.3), r * 0.6, n=5) |> round(0.004)
+let shape = smooth_union(ring, star, k=0.01)
+let tint  = rand(cell_id(uv, n), seed=2)
+
+out mask   = shape |> fill(soft=0.002)
+out sdf    = shape
+out albedo = mix(#20232a, mix(#61dafb, #ffb000, tint), shape |> fill(soft=0.002))

@@ -1,0 +1,536 @@
+//! `isoline build`: compile, bake and write graphs.
+
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use isoline_core::{Baked, Program};
+use isoline_gpu::Gpu;
+use isoline_io::manifest::{self, Manifest};
+use isoline_io::{Format, encode, output_file_name, validate_bits};
+use serde_json::json;
+
+use super::{collect_graphs, display_path, load, stamp};
+use crate::term::{MessageFormat, Term, fmt_ms};
+use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum Backend {
+    /// GPU if an adapter is available, else CPU
+    #[default]
+    Auto,
+    /// Deterministic reference backend (bit-identical everywhere)
+    Cpu,
+    /// Headless wgpu compute
+    Gpu,
+}
+
+impl Backend {
+    fn from_name(s: &str) -> Backend {
+        match s {
+            "cpu" => Backend::Cpu,
+            "gpu" => Backend::Gpu,
+            _ => Backend::Auto,
+        }
+    }
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct BuildArgs {
+    /// Graph files or directories (default: every target in the nearest isoline.toml)
+    pub paths: Vec<PathBuf>,
+    /// Output size: N or WxH
+    #[arg(long, value_parser = crate::parse_size)]
+    pub size: Option<(u32, u32)>,
+    /// Output directory (default: the manifest's out_dir, or ./out)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    pub backend: Option<Backend>,
+    /// Image format
+    #[arg(long, value_parser = parse_format)]
+    pub format: Option<Format>,
+    /// Bits per channel: 8|16 for PNG, 16|32 for EXR (default depends on output type)
+    #[arg(long)]
+    pub bits: Option<u8>,
+    /// Bake only these outputs (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Use this manifest instead of searching for isoline.toml
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// Bake even if the outputs are up to date
+    #[arg(long)]
+    pub force: bool,
+    #[command(flatten)]
+    pub compile: CompileArgs,
+    #[arg(long, value_enum, default_value_t)]
+    pub message_format: MessageFormat,
+}
+
+pub fn parse_format(s: &str) -> Result<Format, String> {
+    Format::from_name(s).ok_or_else(|| format!("unknown format `{s}` (expected png or exr)"))
+}
+
+/// Per-output overrides (from the manifest).
+#[derive(Clone, Debug, Default)]
+pub struct OutputSpec {
+    pub format: Option<Format>,
+    pub bits: Option<u8>,
+    pub file: Option<String>,
+}
+
+/// One graph to bake, with all settings resolved.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub graph: PathBuf,
+    pub size: (u32, u32),
+    pub out_dir: PathBuf,
+    pub backend: Backend,
+    pub format: Format,
+    pub bits: Option<u8>,
+    pub seed: Option<i64>,
+    pub params: Vec<(String, f64)>,
+    pub only: Vec<String>,
+    pub outputs: BTreeMap<String, OutputSpec>,
+    /// Ignore the stamp file and always bake.
+    pub force: bool,
+}
+
+/// Locate the manifest: `--manifest`, else search upwards from the current directory.
+pub fn find_manifest(explicit: Option<&Path>) -> Result<Option<Manifest>, String> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|d| manifest::find_manifest(&d)),
+    };
+    match path {
+        Some(p) => Manifest::load(&p).map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Resolve the targets to build: explicit paths (with manifest defaults), or
+/// every manifest target. CLI flags override manifest values.
+pub fn resolve_targets(
+    args: &BuildArgs,
+    m: Option<&Manifest>,
+) -> Result<Vec<Target>, (u8, String)> {
+    let fmt = |s: &Option<String>| s.as_deref().and_then(Format::from_name);
+    let defaults = m.map(|m| m.defaults.clone()).unwrap_or_default();
+    let base = |mt: Option<&manifest::Target>, graph: PathBuf| Target {
+        size: args
+            .size
+            .or(mt.and_then(|t| t.size).map(|s| s.get()))
+            .or(defaults.size.map(|s| s.get()))
+            .unwrap_or((1024, 1024)),
+        out_dir: args
+            .out
+            .clone()
+            .or_else(|| m.map(|m| m.out_dir(mt)))
+            .unwrap_or_else(|| PathBuf::from("out")),
+        backend: args
+            .backend
+            .or(mt
+                .and_then(|t| t.backend.as_deref())
+                .map(Backend::from_name))
+            .or(defaults.backend.as_deref().map(Backend::from_name))
+            .unwrap_or_default(),
+        format: args
+            .format
+            .or(mt.and_then(|t| fmt(&t.format)))
+            .or(fmt(&defaults.format))
+            .unwrap_or(Format::Png),
+        bits: args.bits.or(mt.and_then(|t| t.bits)).or(defaults.bits),
+        seed: args.compile.seed.or(defaults.seed),
+        params: mt
+            .map(|t| {
+                t.params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_f64()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        only: if args.only.is_empty() {
+            mt.map(|t| t.only.clone()).unwrap_or_default()
+        } else {
+            args.only.clone()
+        },
+        outputs: mt
+            .map(|t| {
+                t.outputs
+                    .iter()
+                    .map(|(k, o)| {
+                        (
+                            k.clone(),
+                            OutputSpec {
+                                format: fmt(&o.format),
+                                bits: o.bits,
+                                file: o.file.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        force: args.force,
+        graph,
+    };
+    if args.paths.is_empty() {
+        let Some(m) = m else {
+            return Err((
+                EXIT_USAGE,
+                "nothing to build: pass .isoline files or directories, or run inside a project with an isoline.toml (see `isoline init`)".into(),
+            ));
+        };
+        if m.targets.is_empty() {
+            return Err((EXIT_USAGE, "the manifest has no [[target]] entries".into()));
+        }
+        return Ok(m
+            .targets
+            .iter()
+            .map(|t| base(Some(t), m.graph_path(t)))
+            .collect());
+    }
+    let files = collect_graphs(&args.paths).map_err(|e| (EXIT_IO, e))?;
+    if files.is_empty() {
+        return Err((EXIT_USAGE, "no .isoline files found".into()));
+    }
+    Ok(files.into_iter().map(|f| base(None, f)).collect())
+}
+
+pub fn run(args: &BuildArgs) -> u8 {
+    let term = Term::new(args.message_format);
+    let m = match find_manifest(args.manifest.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            term.verb("error", e);
+            return EXIT_USAGE;
+        }
+    };
+    let targets = match resolve_targets(args, m.as_ref()) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            term.verb("error", msg);
+            return code;
+        }
+    };
+    let baker = Baker::default();
+    build_targets(&term, &baker, &targets, &args.compile)
+}
+
+/// Bakes programs, opening the GPU lazily (once) when a target asks for it.
+#[derive(Default)]
+pub struct Baker {
+    gpu: OnceCell<Result<Gpu, String>>,
+    warned: std::cell::Cell<bool>,
+}
+
+impl Baker {
+    fn gpu(&self, term: &Term) -> Result<&Gpu, &str> {
+        self.gpu
+            .get_or_init(|| {
+                let t = Instant::now();
+                let g = Gpu::new().map_err(|e| e.to_string());
+                if let Ok(g) = &g {
+                    term.verb(
+                        "gpu",
+                        format!(
+                            "{}  {}",
+                            g.adapter_name(),
+                            term.dim(&format!("(opened in {})", fmt_ms(t.elapsed())))
+                        ),
+                    );
+                }
+                g
+            })
+            .as_ref()
+            .map_err(|e| e.as_str())
+    }
+
+    /// Bake on the requested backend; returns the result and the backend used.
+    pub fn bake(
+        &self,
+        term: &Term,
+        program: &Program,
+        size: (u32, u32),
+        backend: Backend,
+    ) -> Result<(Baked, &'static str), String> {
+        match backend {
+            Backend::Cpu => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
+            Backend::Gpu => {
+                let g = self.gpu(term).map_err(|e| e.to_string())?;
+                g.bake(program, size.0, size.1)
+                    .map(|b| (b, "gpu"))
+                    .map_err(|e| e.to_string())
+            }
+            Backend::Auto => match self.gpu(term) {
+                Ok(g) => g
+                    .bake(program, size.0, size.1)
+                    .map(|b| (b, "gpu"))
+                    .map_err(|e| e.to_string()),
+                Err(e) => {
+                    if !self.warned.replace(true) {
+                        term.verb("note", format!("{e}; using the CPU backend"));
+                    }
+                    Ok((isoline_cpu::bake(program, size.0, size.1), "cpu"))
+                }
+            },
+        }
+    }
+}
+
+/// Bake every target; returns the process exit code.
+pub fn build_targets(term: &Term, baker: &Baker, targets: &[Target], compile: &CompileArgs) -> u8 {
+    let mut worst = 0u8;
+    let mut stats = Stats::default();
+    let t0 = Instant::now();
+    for t in targets {
+        let code = build_one(term, baker, t, compile, &mut stats);
+        worst = worst.max(code);
+    }
+    let ok = worst == 0;
+    term.emit(json!({
+        "type": "build-finished", "success": ok,
+        "files": stats.written, "fresh_graphs": stats.fresh,
+    }));
+    if targets.len() > 1 || !ok {
+        let mut msg = format!("{} graph(s) · {} file(s)", targets.len(), stats.written);
+        if stats.fresh > 0 {
+            msg.push_str(&format!(" · {} up to date", stats.fresh));
+        }
+        msg.push_str(&format!(
+            " {}",
+            term.dim(&format!("({})", fmt_ms(t0.elapsed())))
+        ));
+        term.verb(if ok { "finished" } else { "error" }, msg);
+    }
+    worst
+}
+
+#[derive(Default)]
+struct Stats {
+    /// Files written (or confirmed unchanged) by a bake.
+    written: usize,
+    /// Graphs skipped because their stamp was current.
+    fresh: usize,
+}
+
+/// One file a target produces.
+struct Planned {
+    output: String,
+    ty: isoline_core::Type,
+    path: PathBuf,
+    format: Format,
+    bits: Option<u8>,
+}
+
+fn build_one(
+    term: &Term,
+    baker: &Baker,
+    t: &Target,
+    compile: &CompileArgs,
+    stats: &mut Stats,
+) -> u8 {
+    let tc = Instant::now();
+    let args = CompileArgs {
+        params: compile.params.clone(),
+        seed: t.seed,
+    };
+    let l = match load(term, &t.graph, &args, t.size, &t.params) {
+        Ok(l) => l,
+        Err(e) => {
+            term.verb("error", e);
+            return EXIT_IO;
+        }
+    };
+    let Some(program) = &l.compiled.program else {
+        term.verb(
+            "error",
+            format!(
+                "{}   {} error(s), not baked",
+                l.display,
+                l.compiled.error_count()
+            ),
+        );
+        return EXIT_DIAGNOSTICS;
+    };
+    for name in &t.only {
+        if !program.outputs.iter().any(|o| &o.name == name) {
+            let names: Vec<&str> = program.outputs.iter().map(|o| o.name.as_str()).collect();
+            term.verb(
+                "error",
+                format!(
+                    "{}: no output named `{name}` (outputs: {})",
+                    l.display,
+                    names.join(", ")
+                ),
+            );
+            return EXIT_USAGE;
+        }
+    }
+    let program = if t.only.is_empty() {
+        program.clone()
+    } else {
+        let names: Vec<&str> = t.only.iter().map(String::as_str).collect();
+        program.select_outputs(&names)
+    };
+    // Validate encodings before spending time baking.
+    for o in &program.outputs {
+        let (format, bits) = encoding_for(t, &o.name);
+        if let Some(b) = bits
+            && let Err(e) = validate_bits(format, b)
+        {
+            term.verb("error", format!("{}: output `{}`: {e}", l.display, o.name));
+            return EXIT_USAGE;
+        }
+    }
+    term.verb(
+        "compiled",
+        format!(
+            "{}   {} outputs · {} ops  {}",
+            l.display,
+            program.outputs.len(),
+            program.ops.len(),
+            term.dim(&format!("({})", fmt_ms(tc.elapsed())))
+        ),
+    );
+    let graph_name = t
+        .graph
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "graph".into());
+    let plan: Vec<Planned> = program
+        .outputs
+        .iter()
+        .map(|o| {
+            let (format, bits) = encoding_for(t, &o.name);
+            let file = t
+                .outputs
+                .get(&o.name)
+                .and_then(|s| s.file.clone())
+                .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
+            Planned {
+                output: o.name.clone(),
+                ty: o.ty,
+                path: t.out_dir.join(file),
+                format,
+                bits,
+            }
+        })
+        .collect();
+    // Incremental build: skip if the stamp matches and every file exists.
+    let key = {
+        let mut h = stamp::Fnv::new();
+        h.write(env!("CARGO_PKG_VERSION").as_bytes())
+            .write(program.to_string().as_bytes())
+            .write(&t.size.0.to_le_bytes())
+            .write(&t.size.1.to_le_bytes())
+            .write(format!("{:?}", t.backend).as_bytes());
+        for p in &plan {
+            h.write(p.output.as_bytes())
+                .write(p.path.to_string_lossy().as_bytes())
+                .write(p.format.ext().as_bytes())
+                .write(&[p.bits.unwrap_or(0)]);
+        }
+        h.finish()
+    };
+    let stamp_path = stamp::path(&t.out_dir, &graph_name);
+    let files: Vec<PathBuf> = plan.iter().map(|p| p.path.clone()).collect();
+    if !t.force && stamp::is_fresh(&stamp_path, key, &files) {
+        stats.fresh += 1;
+        for p in &plan {
+            term.emit(json!({
+                "type": "artifact", "graph": l.display, "output": p.output,
+                "path": display_path(&p.path), "format": p.format.ext(),
+                "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, p.ty)),
+                "width": t.size.0, "height": t.size.1, "fresh": true,
+            }));
+        }
+        term.verb(
+            "fresh",
+            format!(
+                "{graph_name}   up to date ({} file(s); --force to rebake)",
+                plan.len()
+            ),
+        );
+        return 0;
+    }
+    let tb = Instant::now();
+    let (baked, backend_name) = match baker.bake(term, &program, t.size, t.backend) {
+        Ok(b) => b,
+        Err(e) => {
+            term.verb("error", format!("{}: {e}", l.display));
+            return EXIT_IO;
+        }
+    };
+    term.verb(
+        "baked",
+        format!(
+            "{graph_name}   {backend_name} · {}×{}  {}",
+            t.size.0,
+            t.size.1,
+            term.dim(&format!("({})", fmt_ms(tb.elapsed())))
+        ),
+    );
+    if let Err(e) = std::fs::create_dir_all(&t.out_dir) {
+        term.verb("error", format!("{}: {e}", t.out_dir.display()));
+        return EXIT_IO;
+    }
+    let mut paths = Vec::new();
+    for (o, p) in baked.outputs.iter().zip(&plan) {
+        debug_assert_eq!(o.name, p.output);
+        let fail = |e: String| {
+            term.verb("error", format!("{}: {e}", display_path(&p.path)));
+            stamp::remove(&stamp_path);
+            EXIT_IO
+        };
+        let bytes = match encode(&baked, o, p.format, p.bits) {
+            Ok(b) => b,
+            Err(e) => return fail(e.to_string()),
+        };
+        if let Err(e) = write_if_changed(&p.path, &bytes) {
+            return fail(e.to_string());
+        }
+        stats.written += 1;
+        let shown = display_path(&p.path);
+        term.emit(json!({
+            "type": "artifact", "graph": l.display, "output": o.name, "path": shown,
+            "format": p.format.ext(), "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, o.ty)),
+            "width": t.size.0, "height": t.size.1, "backend": backend_name, "fresh": false,
+        }));
+        paths.push(shown);
+    }
+    term.verb("wrote", paths.join("  "));
+    if let Err(e) = stamp::write(&stamp_path, key, &files) {
+        term.verb(
+            "warning",
+            format!("could not write {}: {e}", display_path(&stamp_path)),
+        );
+    }
+    0
+}
+
+fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {
+    let spec = t.outputs.get(output);
+    let format = spec
+        .and_then(|s| s.format)
+        .or_else(|| {
+            spec.and_then(|s| s.file.as_deref())
+                .and_then(|f| Path::new(f).extension())
+                .and_then(|e| Format::from_name(&e.to_string_lossy()))
+        })
+        .unwrap_or(t.format);
+    let bits = spec.and_then(|s| s.bits).or(t.bits);
+    (format, bits)
+}
+
+/// Avoid touching files whose content is unchanged (keeps build systems quiet).
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    std::fs::write(path, bytes)
+}

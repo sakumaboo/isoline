@@ -1,0 +1,17 @@
+[package]
+name = "isoline-cpu"
+description = "Deterministic CPU reference backend for isoline programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+isoline-core.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+isoline-lang.workspace = true
+
+[lints]
+workspace = true

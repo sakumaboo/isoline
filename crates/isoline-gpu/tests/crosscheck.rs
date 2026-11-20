@@ -1,0 +1,146 @@
+//! CPU/GPU cross-check: the same programs baked on both backends must agree
+//! within tolerance (docs/DESIGN.md §8.3). Skipped with a notice when no GPU
+//! adapter (hardware or software) is available.
+
+use std::path::Path;
+use std::sync::OnceLock;
+
+use isoline_core::{Baked, Program};
+use isoline_gpu::Gpu;
+use isoline_lang::{Options, compile};
+
+fn gpu() -> Option<&'static Gpu> {
+    static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
+    GPU.get_or_init(|| match Gpu::new() {
+        Ok(g) => {
+            eprintln!("cross-check: using {}", g.adapter_name());
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("cross-check: SKIPPED, no GPU adapter: {e}");
+            None
+        }
+    })
+    .as_ref()
+}
+
+fn program(src: &str, w: u32, h: u32) -> Program {
+    let c = compile(
+        src,
+        &Options {
+            width: w,
+            height: h,
+            ..Options::default()
+        },
+    );
+    assert!(!c.has_errors(), "{src}: {:?}", c.diagnostics);
+    c.program.unwrap()
+}
+
+/// Max |Δ| per output between CPU and GPU.
+fn compare(gpu: &Gpu, p: &Program, w: u32, h: u32) -> Vec<(String, f32)> {
+    let a = isoline_cpu::bake(p, w, h);
+    let b = gpu.bake(p, w, h).expect("gpu bake");
+    diff(&a, &b)
+}
+
+fn diff(a: &Baked, b: &Baked) -> Vec<(String, f32)> {
+    a.outputs
+        .iter()
+        .map(|o| {
+            let mut m = 0f32;
+            for c in o.first_channel..o.first_channel + o.channels {
+                for (x, y) in a.plane(c).iter().zip(b.plane(c)) {
+                    let d = (x - y).abs();
+                    if d.is_nan() || d > m {
+                        m = if d.is_nan() { f32::INFINITY } else { d };
+                    }
+                }
+            }
+            (o.name.clone(), m)
+        })
+        .collect()
+}
+
+#[test]
+fn intrinsics_agree_tightly() {
+    let Some(g) = gpu() else { return };
+    let src = "
+        out h = rand(uv / texel, seed=3)
+        out v = value(uv, freq=7)
+        out p = perlin(uv, freq=9, seed=2)
+        out s = simplex(uv, freq=6)
+        out w1 = worley(uv, freq=5, jitter=0.8)
+        out w2 = worley_f2(uv, freq=5)
+    ";
+    // Non-square, not a multiple of the workgroup size.
+    let p = program(src, 61, 37);
+    for (name, d) in compare(g, &p, 61, 37) {
+        assert!(d <= 1e-5, "intrinsic `{name}` differs by {d}");
+    }
+}
+
+#[test]
+fn scalar_ops_agree() {
+    let Some(g) = gpu() else { return };
+    let src = "
+        let x = uv.x * 4 - 2
+        out a = vec4(abs(x), floor(x), ceil(x), fract(x))
+        out b = vec4(sign(x), round(x * 3), mod(x, 0.7), step(x, 0.25))
+        out c = vec4(min(x, uv.y), max(x, uv.y), clamp(x, -1, 1), smoothstep(x, -1, 1))
+        out d = vec4(sqrt(uv.x), exp(uv.y), log(uv.x + 1), atan2(uv.y - 0.5, uv.x - 0.5) / tau)
+        out e = vec3(sin(x), cos(x), pow(uv.x, 2.2))
+    ";
+    let p = program(src, 40, 24);
+    for (name, d) in compare(g, &p, 40, 24) {
+        assert!(d <= 1e-4, "`{name}` differs by {d}");
+    }
+}
+
+#[test]
+fn examples_agree() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "isoline"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let p = program(&src, 96, 80);
+        for (name, d) in compare(g, &p, 96, 80) {
+            // SDF outputs are distances in uv units, not normalised; same bound applies.
+            assert!(
+                d <= 1e-3,
+                "{}: output `{name}` differs by {d}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn banded_bake_matches_single_band() {
+    if gpu().is_none() {
+        return;
+    }
+    let p = program("out a = fbm(uv, freq=3)\nout b = uv", 50, 45);
+    let whole = gpu().unwrap().bake(&p, 50, 45).unwrap();
+    // 3 channels * 50 px * 4 bytes * 7 rows: forces 7 bands of up to 7 rows.
+    let small = Gpu::new().unwrap().with_max_binding(3 * 50 * 4 * 7);
+    let banded = small.bake(&p, 50, 45).unwrap();
+    let bits = |b: &Baked| b.data.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&whole), bits(&banded));
+}
+
+#[test]
+fn gpu_is_deterministic_on_one_device() {
+    let Some(g) = gpu() else { return };
+    let p = program("out a = ridged(uv, freq=4, octaves=6)", 64, 64);
+    let a = g.bake(&p, 64, 64).unwrap();
+    let b = g.bake(&p, 64, 64).unwrap();
+    assert_eq!(a, b);
+}

@@ -1,0 +1,144 @@
+//! `:` commands and the command palette.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewBackend {
+    Cpu,
+    Gpu,
+}
+
+impl PreviewBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            PreviewBackend::Cpu => "cpu",
+            PreviewBackend::Gpu => "gpu",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// `:w [FILE]`
+    Write(Option<PathBuf>),
+    /// `:e[!] FILE`
+    Edit { path: PathBuf, force: bool },
+    /// `:q[!]`
+    Quit { force: bool },
+    /// `:wq` / `:x`
+    WriteQuit,
+    /// `:bake [SIZE]`: full-resolution bake to disk via the CLI build path.
+    Bake(Option<(u32, u32)>),
+    /// `:size N`: preview size.
+    Size(u32),
+    /// `:backend cpu|gpu`: preview backend.
+    Backend(PreviewBackend),
+    /// `:tile 1|2|3`
+    Tile(u32),
+    /// `:fmt`
+    Fmt,
+    /// `:help`
+    Help,
+}
+
+/// Palette entries: (command text, description).
+pub const PALETTE: &[(&str, &str)] = &[
+    ("w", "save the graph"),
+    (
+        "bake",
+        "bake every output to disk (same path as `isoline build`)",
+    ),
+    ("fmt", "format the graph (also done on save)"),
+    ("tile 1", "preview a single tile"),
+    ("tile 2", "preview 2×2 tiles (spot seams)"),
+    ("tile 3", "preview 3×3 tiles"),
+    ("size 256", "preview at 256²"),
+    ("size 512", "preview at 512²"),
+    ("size 1024", "preview at 1024²"),
+    ("backend cpu", "preview on the CPU (deterministic; default)"),
+    ("backend gpu", "preview on the GPU (faster at large sizes)"),
+    ("help", "keys and commands"),
+    ("q", "quit"),
+];
+
+pub fn parse(input: &str) -> Result<Command, String> {
+    let input = input.trim().trim_start_matches(':').trim();
+    let (cmd, arg) = match input.split_once(char::is_whitespace) {
+        Some((c, a)) => (c, Some(a.trim()).filter(|a| !a.is_empty())),
+        None => (input, None),
+    };
+    let size = |a: &str| isoline_io::manifest::parse_size(a);
+    Ok(match cmd {
+        "w" | "write" => Command::Write(arg.map(PathBuf::from)),
+        "e" | "edit" | "e!" | "edit!" => Command::Edit {
+            path: PathBuf::from(arg.ok_or("usage: :e FILE")?),
+            force: cmd.ends_with('!'),
+        },
+        "q" | "quit" => Command::Quit { force: false },
+        "q!" | "quit!" => Command::Quit { force: true },
+        "wq" | "x" => Command::WriteQuit,
+        "bake" => Command::Bake(arg.map(size).transpose()?),
+        "size" => {
+            let (w, h) = size(arg.ok_or("usage: :size N")?)?;
+            if w != h {
+                return Err("the preview is square; use :size N".into());
+            }
+            Command::Size(w.min(4096))
+        }
+        "backend" => match arg {
+            Some("cpu") => Command::Backend(PreviewBackend::Cpu),
+            Some("gpu") => Command::Backend(PreviewBackend::Gpu),
+            _ => return Err("usage: :backend cpu|gpu".into()),
+        },
+        "tile" => match arg.and_then(|a| a.parse::<u32>().ok()) {
+            Some(n @ 1..=3) => Command::Tile(n),
+            _ => return Err("usage: :tile 1|2|3".into()),
+        },
+        "fmt" => Command::Fmt,
+        "help" | "h" => Command::Help,
+        "" => return Err(String::new()),
+        other => return Err(format!("unknown command `:{other}` (try :help)")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses() {
+        assert_eq!(parse(":w").unwrap(), Command::Write(None));
+        assert_eq!(
+            parse("w out/x.isoline").unwrap(),
+            Command::Write(Some("out/x.isoline".into()))
+        );
+        assert_eq!(parse(":q!").unwrap(), Command::Quit { force: true });
+        assert_eq!(
+            parse(":bake 2048").unwrap(),
+            Command::Bake(Some((2048, 2048)))
+        );
+        assert_eq!(parse(":bake").unwrap(), Command::Bake(None));
+        assert_eq!(parse(":size 256").unwrap(), Command::Size(256));
+        assert_eq!(
+            parse(":backend gpu").unwrap(),
+            Command::Backend(PreviewBackend::Gpu)
+        );
+        assert!(parse(":tile 4").is_err());
+        assert!(
+            parse(":frobnicate")
+                .unwrap_err()
+                .contains("unknown command")
+        );
+        assert!(matches!(
+            parse(":e! a.isoline").unwrap(),
+            Command::Edit { force: true, .. }
+        ));
+    }
+
+    #[test]
+    fn palette_entries_parse() {
+        for (c, _) in PALETTE {
+            assert!(parse(c).is_ok(), "{c}");
+        }
+    }
+}

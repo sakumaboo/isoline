@@ -1,0 +1,18 @@
+[package]
+name = "isoline-io"
+description = "Image writers (PNG, OpenEXR), channel encodings and the project manifest for isoline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+isoline-core.workspace = true
+libm.workspace = true
+png = "0.18"
+exr = { version = "1.73", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[lints]
+workspace = true
