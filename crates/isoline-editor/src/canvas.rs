@@ -485,8 +485,9 @@ pub struct Output {
     /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
     /// in one edit.
     pub place: Vec<(NodeKey, i64, i64)>,
-    /// Turn `#[preview]` on (`true`) or off on this block statement (#14).
-    pub preview: Option<(usize, bool)>,
+    /// Set `#[preview]` on this block statement: off, or showing an output
+    /// (#14, #33).
+    pub preview: Option<(usize, crate::placement::PreviewAttr)>,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -1133,12 +1134,30 @@ impl Canvas {
             if n.is_block()
                 && let Some(s) = n.stmt
             {
-                let on = crate::thumbs::is_previewed(ui.ctx(), n);
-                if ui
-                    .button(if on { "hide preview" } else { "show preview" })
-                    .clicked()
-                {
-                    out.preview = Some((s, !on));
+                use crate::placement::PreviewAttr;
+                let shown = crate::thumbs::previewed_output(ui.ctx(), n);
+                if n.outputs.len() > 1 {
+                    // One entry per output; the first is plain `preview`.
+                    for (o, port) in n.outputs.iter().enumerate() {
+                        let b = egui::Button::new(format!("preview {}", port.name));
+                        if ui.add_enabled(shown != Some(o), b).clicked() {
+                            let arg = (o > 0).then(|| port.name.clone());
+                            out.preview = Some((s, PreviewAttr::On(arg)));
+                            ui.close();
+                        }
+                    }
+                }
+                let label = match shown {
+                    Some(_) => "hide preview",
+                    None if n.outputs.len() > 1 => "",
+                    None => "show preview",
+                };
+                if !label.is_empty() && ui.button(label).clicked() {
+                    let want = match shown {
+                        Some(_) => PreviewAttr::Off,
+                        None => PreviewAttr::On(None),
+                    };
+                    out.preview = Some((s, want));
                     ui.close();
                 }
             }

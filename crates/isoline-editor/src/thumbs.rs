@@ -1,13 +1,14 @@
 //! Live preview thumbnails on `#[preview]` blocks (#14, DESIGN §5.7.1).
 //!
-//! The first output of every block marked `#[preview]` is lowered as an output
+//! The chosen output (`#[preview(name)]`, else the first, #33) of every
+//! block marked `#[preview]` is lowered as an output
 //! of one extra program, sharing the parse and check of the main compile
 //! ([`isoline_lang::compile_with_extra_outputs`]), at [`SIZE`]². The preview
 //! worker bakes it right after the main preview (throttled while a slider
 //! drags), and the canvas draws each result under its node. The last good
 //! thumbnails stay up through bake and compile errors.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,17 +38,29 @@ pub fn wants(b: &BlockInfo) -> bool {
     b.attrs.iter().any(|(n, _)| n == ATTR)
 }
 
-/// The block outputs to thumbnail: the first output of every `#[preview]`
-/// block, named after the block in the thumbnail program.
+/// Which output of `b` its thumbnail shows: the one `#[preview(name)]`
+/// names, else the first. `None` without `#[preview]` or outputs.
+pub fn output_index(b: &BlockInfo) -> Option<usize> {
+    if !wants(b) || b.outputs.is_empty() {
+        return None;
+    }
+    let named = b
+        .preview_output
+        .as_ref()
+        .and_then(|name| b.outputs.iter().position(|o| &o.name == name));
+    Some(named.unwrap_or(0))
+}
+
+/// The block outputs to thumbnail: the chosen output ([`output_index`]) of
+/// every `#[preview]` block, named after the block in the thumbnail program.
 pub fn select(blocks: &[BlockInfo]) -> Vec<ExtraOutput> {
     blocks
         .iter()
-        .filter(|b| wants(b))
         .filter_map(|b| {
             Some(ExtraOutput {
                 name: b.name.clone(),
                 block: b.name.clone(),
-                output: b.outputs.first()?.name.clone(),
+                output: b.outputs[output_index(b)?].name.clone(),
             })
         })
         .collect()
@@ -78,7 +91,7 @@ pub fn rgba(baked: &Baked, o: &BakedOutput) -> Vec<u8> {
 #[derive(Default)]
 struct Shown {
     textures: HashMap<String, TextureId>,
-    previewed: HashSet<String>,
+    previewed: HashMap<String, usize>,
 }
 
 fn id() -> Id {
@@ -89,8 +102,9 @@ fn id() -> Id {
 #[derive(Default)]
 pub struct Thumbs {
     textures: HashMap<String, TextureHandle>,
-    /// Blocks marked `#[preview]` in the last text that parsed.
-    previewed: HashSet<String>,
+    /// Blocks marked `#[preview]` in the last text that parsed, with the
+    /// index of the output each shows.
+    previewed: HashMap<String, usize>,
     /// A finished bake waiting to be uploaded.
     pending: Option<Baked>,
     /// Time of the last thumbnail bake.
@@ -105,11 +119,10 @@ impl Thumbs {
         if !parse_ok {
             return;
         }
-        let now: HashSet<String> = compiled
+        let now: HashMap<String, usize> = compiled
             .blocks
             .iter()
-            .filter(|b| wants(b))
-            .map(|b| b.name.clone())
+            .filter_map(|b| Some((b.name.clone(), output_index(b)?)))
             .collect();
         if now != self.previewed {
             if now.is_empty() {
@@ -171,7 +184,15 @@ fn shown(ctx: &Context) -> Option<Arc<Shown>> {
 
 /// Whether node `n` currently shows a thumbnail (for its menu label).
 pub fn is_previewed(ctx: &Context, n: &Node) -> bool {
-    n.is_block() && shown(ctx).is_some_and(|s| s.previewed.contains(&n.name))
+    previewed_output(ctx, n).is_some()
+}
+
+/// The index of the output node `n`'s thumbnail shows, if it has one.
+pub fn previewed_output(ctx: &Context, n: &Node) -> Option<usize> {
+    if !n.is_block() {
+        return None;
+    }
+    shown(ctx)?.previewed.get(&n.name).copied()
 }
 
 /// Where the thumbnail of a node drawn at screen rect `r` goes, at zoom `z`:
@@ -188,7 +209,7 @@ pub fn rect_under(r: Rect, z: f32) -> Rect {
 /// last good bake, or an empty frame until the first arrives.
 pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     let Some(s) = shown(ctx) else { return };
-    if !n.is_block() || !s.previewed.contains(&n.name) {
+    if !n.is_block() || !s.previewed.contains_key(&n.name) {
         return;
     }
     let t = rect_under(r, z);
@@ -254,10 +275,85 @@ mod tests {
         assert_eq!(select(&c.blocks)[0].output, "lo");
         assert_eq!(extra.unwrap().outputs[0].ty, Type::Float);
 
+        // `#[preview(dir)]` shows that output instead.
+        let named = src.replace("#[preview]", "#[preview(dir)]");
+        let (c, extra) = compile(&named, 16);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        assert_eq!(select(&c.blocks)[0].output, "dir");
+        assert_eq!(extra.unwrap().outputs[0].ty, Type::Vec2);
+
         // No `#[preview]`: no thumbnail program.
         let off = SRC.replace(", preview]", "]");
         let (c, extra) = compile(&off, 16);
         assert!(!c.has_errors() && extra.is_none());
+    }
+
+    #[test]
+    fn the_named_output_is_previewed() {
+        let index = |attrs: &str| {
+            let src = format!(
+                "{attrs}block t() -> (a: float, b: float, c: float) {{
+    (a: 1, b: 2, c: 3)
+}}
+out o = t.a
+"
+            );
+            let c = isoline_lang::compile(&src, &Options::default());
+            output_index(&c.blocks[0])
+        };
+        assert_eq!(index(""), None);
+        assert_eq!(
+            index(
+                "#[preview]
+"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            index(
+                "#[preview(a)]
+"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            index(
+                "#[preview(c)]
+"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            index(
+                "#[pos(0, 0), preview(b)]
+"
+            ),
+            Some(1)
+        );
+        // An unknown or malformed argument (W0006) falls back to the first.
+        assert_eq!(
+            index(
+                "#[preview(z)]
+"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            index(
+                "#[preview(\"c\")]
+"
+            ),
+            Some(0)
+        );
+        // The last one wins (W0007).
+        assert_eq!(
+            index(
+                "#[preview(c)]
+#[preview(b)]
+"
+            ),
+            Some(1)
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! positions, as one edit.
 
 use isoline_lang::ast::{AttrArg, ExprKind, File, Stmt};
+use isoline_lang::parser::parse;
 
 /// The canvas grid pitch at 100% zoom, in canvas units. Moved nodes snap to it.
 pub const GRID: f32 = 20.0;
@@ -163,6 +164,47 @@ pub fn set_flag(text: &str, file: &File, stmt: usize, name: &str, on: bool) -> S
         out.replace_range(range, "");
     }
     out
+}
+
+/// What a block's `preview` attribute should say (#14, #33).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewAttr {
+    /// No `preview`.
+    Off,
+    /// `preview`, or `preview(output)` naming the output to show.
+    On(Option<String>),
+}
+
+/// `text` with statement `stmt` of `file` (parsed from `text`) carrying
+/// `preview` as `want` says, as one string. An existing `preview` is
+/// rewritten in place; one given twice is replaced by a single one, added as
+/// [`set_flag`] adds it. `Off` removes it as [`set_flag`] does.
+pub fn set_preview(text: &str, file: &File, stmt: usize, want: &PreviewAttr) -> String {
+    const NAME: &str = "preview";
+    let PreviewAttr::On(output) = want else {
+        return set_flag(text, file, stmt, NAME, false);
+    };
+    let Some(s) = file.stmts.get(stmt) else {
+        return text.to_string();
+    };
+    let attr = match output {
+        Some(o) => format!("{NAME}({o})"),
+        None => NAME.to_string(),
+    };
+    let found: Vec<_> = s.attrs.iter().filter(|a| a.name.name == NAME).collect();
+    match found.as_slice() {
+        // `set_flag` never finds `preview(o)` by name, so it always adds it.
+        [] => set_flag(text, file, stmt, &attr, true),
+        [one] => {
+            let mut out = text.to_string();
+            out.replace_range(one.span.range(), &attr);
+            out
+        }
+        _ => {
+            let off = set_flag(text, file, stmt, NAME, false);
+            set_flag(&off, &parse(&off).file, stmt, &attr, true)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -435,5 +477,105 @@ mod tests {
             on.contains("#[pos(320, 80), doc(\"Chipped brick distance field\"), preview]"),
             "{on}"
         );
+    }
+
+    /// Set `preview` on statement `i` of `src` to `want`; check the result
+    /// parses with exactly that attribute, keeps the IR, and is fmt-stable.
+    fn previewed(src: &str, i: usize, want: PreviewAttr) -> String {
+        let out = set_preview(src, &parse(src).file, i, &want);
+        let after = parse(&out);
+        assert!(
+            after.diagnostics.is_empty(),
+            "{out}
+{:?}",
+            after.diagnostics
+        );
+        let got: Vec<String> = after.file.stmts[i]
+            .attrs
+            .iter()
+            .filter(|a| a.name.name == "preview")
+            .map(|a| out[a.span.range()].to_string())
+            .collect();
+        let expect: Vec<String> = match &want {
+            PreviewAttr::Off => vec![],
+            PreviewAttr::On(None) => vec!["preview".into()],
+            PreviewAttr::On(Some(o)) => vec![format!("preview({o})")],
+        };
+        assert_eq!(got, expect, "{out}");
+        let opts = isoline_lang::Options::default();
+        let c = isoline_lang::compile(&out, &opts);
+        assert!(
+            c.diagnostics.is_empty(),
+            "{out}
+{:?}",
+            c.diagnostics
+        );
+        assert_eq!(c.program, isoline_lang::compile(src, &opts).program);
+        let f = isoline_lang::fmt::format(&out).expect("formats");
+        assert_eq!(f, out, "not fmt-stable");
+        out
+    }
+
+    const TWO: &str = "block two() -> (lo: float, hi: float) {
+    (lo: uv.x, hi: uv.y)
+}
+
+out o = two.lo
+";
+
+    #[test]
+    fn chooses_the_previewed_output() {
+        let on = |o: &str| PreviewAttr::On(Some(o.into()));
+        // Add the argument.
+        let src = format!(
+            "#[pos(0, 0), preview]
+{TWO}"
+        );
+        let out = previewed(&src, 0, on("hi"));
+        assert_eq!(
+            out,
+            format!(
+                "#[pos(0, 0), preview(hi)]
+{TWO}"
+            )
+        );
+        // Change it.
+        let out = previewed(&out, 0, on("lo"));
+        assert_eq!(
+            out,
+            format!(
+                "#[pos(0, 0), preview(lo)]
+{TWO}"
+            )
+        );
+        // Remove it (the first output is plain `preview`).
+        let out = previewed(&out, 0, PreviewAttr::On(None));
+        assert_eq!(out, src);
+        // From nothing, and off again.
+        let out = previewed(TWO, 0, on("hi"));
+        assert_eq!(
+            out,
+            format!(
+                "#[preview(hi)]
+{TWO}"
+            )
+        );
+        assert_eq!(previewed(&out, 0, PreviewAttr::Off), TWO);
+        // Given twice: one is left.
+        let src = format!(
+            "#[preview, pos(0, 0)]
+#[preview(lo)]
+{TWO}"
+        );
+        let out = previewed(&src, 0, on("hi"));
+        assert_eq!(
+            out,
+            format!(
+                "#[pos(0, 0), preview(hi)]
+{TWO}"
+            )
+        );
+        // Already as wanted: unchanged.
+        assert_eq!(previewed(&out, 0, on("hi")), out);
     }
 }

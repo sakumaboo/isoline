@@ -568,6 +568,66 @@ fn attribute_warnings() {
     assert!(r.program.is_some());
 }
 
+#[test]
+fn preview_names_a_block_output() {
+    let block = |attr: &str| {
+        format!(
+            "#[{attr}]
+block two() -> (lo: float, dir: vec2) {{
+    (lo: uv.x, dir: uv)
+}}
+out o = two.lo"
+        )
+    };
+    let chosen = |attr: &str| c(&block(attr)).blocks[0].preview_output.clone();
+    // No argument, or an output's name: no warning.
+    clean(&block("preview"));
+    assert_eq!(chosen("preview"), None);
+    clean(&block("preview(dir)"));
+    assert_eq!(chosen("preview(dir)"), Some("dir".into()));
+    clean(&block("preview(lo)"));
+
+    // An unknown output: a warning on the argument; the first output shows.
+    let src = block("preview(hi)");
+    let d = one(&src);
+    assert_eq!(d.code, "W0006");
+    assert_eq!(d.message, "attribute `preview` expects an output of `two`");
+    assert_eq!(primary_text(&src, &d), "hi");
+    assert_eq!(label(&d), "ignored");
+    assert_eq!(d.notes, ["outputs: `lo`, `dir`"]);
+    assert_eq!(chosen("preview(hi)"), None);
+
+    // Any other form.
+    for (attr, at) in [
+        ("preview(\"lo\")", "\"lo\""),
+        ("preview(lo, dir)", "lo, dir"),
+        ("preview(1)", "1"),
+    ] {
+        let src = block(attr);
+        let d = one(&src);
+        assert_eq!(d.code, "W0006", "{attr}");
+        assert_eq!(
+            d.message,
+            "attribute `preview` expects no arguments or an output name"
+        );
+        assert_eq!(primary_text(&src, &d), at);
+        assert_eq!(label(&d), "ignored");
+        assert_eq!(chosen(attr), None);
+    }
+
+    // The last `preview` wins.
+    let src = block("preview(dir), preview(lo)");
+    assert_eq!(one(&src).code, "W0007");
+    assert_eq!(chosen("preview(dir), preview(lo)"), Some("lo".into()));
+
+    // Not on a block: no arguments, as before.
+    let d = one("#[preview(a)]
+let a = 1
+out o = a");
+    assert_eq!(d.code, "W0006");
+    assert_eq!(d.message, "attribute `preview` expects no arguments");
+}
+
 /// Errors introduced inside one block body are reported only inside that body
 /// or at the wires that use its outputs (issue #4).
 #[test]
