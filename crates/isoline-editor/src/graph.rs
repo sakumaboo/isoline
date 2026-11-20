@@ -1,124 +1,704 @@
-//! The graph view model, derived from the AST: one node per `param`, `let`
-//! and `out` (plus `uv` when referenced), edges from name references, laid
-//! out in layers by dependency depth.
+//! The graph view model, derived from a compile (docs/DESIGN.md §5.7, §14.3).
+//!
+//! Node kinds:
+//!
+//! - **block**: one input port per declared input and one output port per
+//!   declared output, typed by the checker ([`isoline_lang::BlockInfo`]);
+//! - **plain `let`**: a compact expression node with one output; every name it
+//!   references feeds its single input;
+//! - **`param`**: a source, one output (and an input if it references other
+//!   params);
+//! - **`out`**: a sink, one input;
+//! - **implicit values** (`uv`, `texel`): sources, added when referenced.
+//!
+//! Edges come from block input bindings that are wires (`d = shape`,
+//! `h = terrain.height`), each to the exact output port it names, and from
+//! name references in plain statements. Nodes are laid out in layers by
+//! dependency depth. While the text has a parse error the last good graph is
+//! kept ([`Graph::sync`]).
 
 use std::collections::HashMap;
 
-use isoline_lang::Span;
-use isoline_lang::ast::{ExprKind, File, StmtKind};
+use isoline_core::Type;
+use isoline_lang::ast::{CallStyle, Expr, ExprKind, File, StmtKind};
+use isoline_lang::{BlockInfo, Compiled, Span};
+
+/// Implicit values shown as source nodes when referenced.
+pub const IMPLICIT: [(&str, Type); 2] = [("uv", Type::Vec2), ("texel", Type::Vec2)];
+
+/// What feeds an input port.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Binding {
+    /// An edge arrives here.
+    Wire,
+    /// A literal or an expression, with its source text (no edge).
+    Expr(String),
+    /// Nothing: an unconnected block input (E0220), or a plain node's input.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    pub name: String,
+    /// The checker's type; `None` when it is not known.
+    pub ty: Option<Type>,
+    pub binding: Binding,
+}
+
+impl Port {
+    fn new(name: impl Into<String>, ty: Option<Type>) -> Port {
+        Port {
+            name: name.into(),
+            ty,
+            binding: Binding::None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub name: String,
-    /// `None` for the implicit `uv` node.
+    /// `None` for an implicit value (`uv`, `texel`).
     pub kind: Option<StmtKind>,
     /// Statement index in the file.
     pub stmt: Option<usize>,
+    /// The statement, from its keyword to its end (a block's closing `}`).
     pub span: Span,
-    /// What the node computes, e.g. `fbm` or `*`.
+    /// What the node computes, e.g. `fbm` or `*` (empty for blocks).
     pub op: String,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
+    /// Source nodes, each once, in first-reference order.
     pub deps: Vec<usize>,
     pub layer: usize,
     pub row: usize,
+    /// An error diagnostic lies inside [`Node::span`].
+    pub error: bool,
 }
 
-pub fn build(file: &File) -> Vec<Node> {
-    let mut nodes: Vec<Node> = Vec::new();
+impl Node {
+    pub fn is_block(&self) -> bool {
+        self.kind == Some(StmtKind::Block)
+    }
+}
+
+/// From output port `out` of node `from` to input port `input` of node `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub from: usize,
+    pub out: usize,
+    pub to: usize,
+    pub input: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    /// The text has a parse error; this is the last graph that parsed, so its
+    /// statement indices may not match the current file.
+    pub stale: bool,
+}
+
+/// Whether `text` parses. A compile without errors parses; otherwise the
+/// parser is asked, since a name or type error is not a parse error.
+pub fn parses(text: &str, compiled: &Compiled) -> bool {
+    !compiled.has_errors()
+        || !isoline_lang::parser::parse(text)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_error())
+}
+
+impl Graph {
+    /// Rebuild from a fresh compile of `text`, or keep the last good graph
+    /// (marked stale) while the text has a parse error.
+    pub fn sync(&mut self, text: &str, compiled: &Compiled) {
+        if parses(text, compiled) {
+            *self = build(text, compiled);
+        } else {
+            self.stale = true;
+        }
+    }
+}
+
+/// A name referenced by an expression: `name`, or `block.output`.
+fn refs(e: &Expr, blocks: &HashMap<&str, &BlockInfo>, out: &mut Vec<(String, Option<String>)>) {
+    match &e.kind {
+        ExprKind::Name(id) => out.push((id.name.clone(), None)),
+        ExprKind::Call {
+            func,
+            args,
+            style: CallStyle::Method { parens: false },
+        } if args.len() == 1
+            && matches!(&args[0].value.kind, ExprKind::Name(r)
+                if blocks.get(r.name.as_str())
+                    .is_some_and(|b| b.outputs.iter().any(|o| o.name == func.name))) =>
+        {
+            let ExprKind::Name(r) = &args[0].value.kind else {
+                unreachable!()
+            };
+            out.push((r.name.clone(), Some(func.name.clone())));
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| refs(&a.value, blocks, out)),
+        ExprKind::Neg(x) | ExprKind::Paren(x) => refs(x, blocks, out),
+        ExprKind::Swizzle { base, .. } => refs(base, blocks, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            refs(lhs, blocks, out);
+            refs(rhs, blocks, out);
+        }
+        ExprKind::Stops(s) => s.iter().for_each(|(a, b)| {
+            refs(a, blocks, out);
+            refs(b, blocks, out);
+        }),
+        _ => {}
+    }
+}
+
+fn op_of(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Call { func, .. } => func.name.clone(),
+        ExprKind::Binary { op, .. } => op.symbol().to_string(),
+        ExprKind::Color(_) => "#".into(),
+        ExprKind::Stops(_) => "[]".into(),
+        _ => String::new(),
+    }
+}
+
+/// Types of the top-level `let`s, by statement index, from a re-check of the
+/// file (the compile does not keep them). Matched by value span, which is
+/// unique to each statement.
+fn let_types(file: &File) -> HashMap<usize, Type> {
+    let (checked, _) = isoline_lang::check::check(file, &[]);
+    let by_span: HashMap<Span, Type> = checked.lets.iter().map(|e| (e.span, e.ty)).collect();
+    file.stmts
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == StmtKind::Let)
+        .filter_map(|(i, s)| Some((i, *by_span.get(&s.value.span)?)))
+        .collect()
+}
+
+/// Build the graph from a compile of `src`.
+pub fn build(src: &str, compiled: &Compiled) -> Graph {
+    let file = &compiled.file;
+    let blocks: HashMap<&str, &BlockInfo> = compiled
+        .blocks
+        .iter()
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+    let block_at: HashMap<usize, &BlockInfo> =
+        compiled.blocks.iter().map(|b| (b.stmt, b)).collect();
+    let lets = if file.stmts.iter().any(|s| s.kind == StmtKind::Let) {
+        let_types(file)
+    } else {
+        HashMap::new()
+    };
+    let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
+
+    let mut g = Graph::default();
     let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut uv: Option<usize> = None;
+    let mut implicit: HashMap<&str, usize> = HashMap::new();
+    // The node and output port that `name` (or `name.output`) refers to,
+    // adding an implicit node on first use.
+    let mut source = |nodes: &mut Vec<Node>,
+                      by_name: &HashMap<String, usize>,
+                      name: &str,
+                      output: Option<&str>|
+     -> Option<(usize, usize)> {
+        if let Some(&(iname, ty)) = IMPLICIT.iter().find(|(n, _)| *n == name) {
+            let i = *implicit.entry(iname).or_insert_with(|| {
+                nodes.push(Node {
+                    name: iname.into(),
+                    kind: None,
+                    stmt: None,
+                    span: Span::default(),
+                    op: String::new(),
+                    inputs: Vec::new(),
+                    outputs: vec![Port::new(iname, Some(ty))],
+                    deps: Vec::new(),
+                    layer: 0,
+                    row: 0,
+                    error: false,
+                });
+                nodes.len() - 1
+            });
+            return Some((i, 0));
+        }
+        let &i = by_name.get(name)?;
+        let port = match output {
+            Some(o) => nodes[i].outputs.iter().position(|p| p.name == o)?,
+            None => 0,
+        };
+        Some((i, port))
+    };
+
     for (i, s) in file.stmts.iter().enumerate() {
         if s.kind == StmtKind::Set {
             continue;
         }
-        let mut deps = Vec::new();
-        s.value.walk(&mut |e| {
-            if let ExprKind::Name(id) = &e.kind {
-                let d = if id.name == "uv" {
-                    Some(*uv.get_or_insert_with(|| {
-                        nodes.push(Node {
-                            name: "uv".into(),
-                            kind: None,
-                            stmt: None,
-                            span: Span::default(),
-                            op: String::new(),
-                            deps: Vec::new(),
-                            layer: 0,
-                            row: 0,
-                        });
-                        nodes.len() - 1
-                    }))
-                } else {
-                    by_name.get(&id.name).copied()
-                };
-                if let Some(d) = d
-                    && !deps.contains(&d)
-                {
-                    deps.push(d);
-                }
-            }
-        });
-        let op = match &s.value.kind {
-            ExprKind::Call { func, .. } => func.name.clone(),
-            ExprKind::Binary { op, .. } => op.symbol().to_string(),
-            ExprKind::Number { .. } => String::new(),
-            ExprKind::Color(_) => "#".into(),
-            ExprKind::Stops(_) => "[]".into(),
-            _ => String::new(),
-        };
-        let layer = deps.iter().map(|&d| nodes[d].layer + 1).max().unwrap_or(0);
-        nodes.push(Node {
+        let mut node = Node {
             name: s.name.name.clone(),
             kind: Some(s.kind),
             stmt: Some(i),
             span: s.span,
-            op,
-            deps,
-            layer,
+            op: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            deps: Vec::new(),
+            layer: 0,
             row: 0,
-        });
+            error: false,
+        };
+        let mut edges: Vec<Edge> = Vec::new();
+        match s.kind {
+            StmtKind::Block => {
+                // Ports from the checker's block info, or from the AST (untyped)
+                // if the checker never saw the block.
+                if let Some(b) = block_at.get(&i) {
+                    for (k, inp) in b.inputs.iter().enumerate() {
+                        let mut port = Port::new(&inp.name, inp.ty);
+                        let wired = match (&inp.wire, inp.binding_span) {
+                            (Some(w), _) => {
+                                source(&mut g.nodes, &by_name, &w.node, w.output.as_deref())
+                            }
+                            // A bare implicit name (`p = uv`) is a wire too.
+                            (None, Some(sp)) if IMPLICIT.iter().any(|(n, _)| *n == text(sp)) => {
+                                source(&mut g.nodes, &by_name, &text(sp), None)
+                            }
+                            _ => None,
+                        };
+                        port.binding = match (wired, inp.binding_span) {
+                            (Some((from, out)), _) => {
+                                edges.push(Edge {
+                                    from,
+                                    out,
+                                    to: 0,
+                                    input: k,
+                                });
+                                Binding::Wire
+                            }
+                            (None, Some(sp)) => Binding::Expr(text(sp)),
+                            (None, None) => Binding::None,
+                        };
+                        node.inputs.push(port);
+                    }
+                    node.outputs = b.outputs.iter().map(|o| Port::new(&o.name, o.ty)).collect();
+                } else if let Some(b) = &s.block {
+                    let ty = |t: &Option<isoline_lang::ast::Ident>| {
+                        t.as_ref().and_then(|t| Type::from_name(&t.name))
+                    };
+                    for inp in &b.inputs {
+                        let mut port = Port::new(&inp.name.name, ty(&inp.ty));
+                        if let Some(x) = &inp.binding {
+                            port.binding = Binding::Expr(text(x.span));
+                        }
+                        node.inputs.push(port);
+                    }
+                    node.outputs = b
+                        .outputs
+                        .iter()
+                        .map(|o| Port::new(&o.name.name, ty(&o.ty)))
+                        .collect();
+                }
+            }
+            kind => {
+                let ty = match kind {
+                    StmtKind::Param => compiled
+                        .params
+                        .iter()
+                        .find(|p| p.name == s.name.name)
+                        .map(|p| p.ty),
+                    StmtKind::Out => compiled
+                        .outputs
+                        .iter()
+                        .find(|(n, _)| *n == s.name.name)
+                        .map(|(_, t)| *t),
+                    _ => lets.get(&i).copied(),
+                };
+                node.op = op_of(&s.value);
+                let mut names = Vec::new();
+                refs(&s.value, &blocks, &mut names);
+                for (name, output) in &names {
+                    if let Some((from, out)) =
+                        source(&mut g.nodes, &by_name, name, output.as_deref())
+                    {
+                        edges.push(Edge {
+                            from,
+                            out,
+                            to: 0,
+                            input: 0,
+                        });
+                    }
+                }
+                if !edges.is_empty() {
+                    let mut port = Port::new("in", if kind == StmtKind::Out { ty } else { None });
+                    port.binding = Binding::Wire;
+                    node.inputs.push(port);
+                }
+                if kind != StmtKind::Out {
+                    node.outputs.push(Port::new(&s.name.name, ty));
+                }
+            }
+        }
+        // Implicit nodes may have been added while resolving inputs, so this
+        // node's index is only known now.
+        let me = g.nodes.len();
+        let mut unique: Vec<Edge> = Vec::new();
+        for mut e in edges {
+            e.to = me;
+            if !unique.contains(&e) {
+                unique.push(e);
+            }
+            if !node.deps.contains(&e.from) {
+                node.deps.push(e.from);
+            }
+        }
+        node.layer = node
+            .deps
+            .iter()
+            .map(|&d| g.nodes[d].layer + 1)
+            .max()
+            .unwrap_or(0);
+        g.nodes.push(node);
+        g.edges.extend(unique);
         if s.kind != StmtKind::Out {
-            by_name
-                .entry(s.name.name.clone())
-                .or_insert(nodes.len() - 1);
+            by_name.entry(s.name.name.clone()).or_insert(me);
         }
     }
+
+    // Error marks: an error diagnostic whose primary span lies in the node.
+    for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
+        let Some(l) = &d.primary else { continue };
+        for n in g.nodes.iter_mut().filter(|n| n.stmt.is_some()) {
+            if n.span.start <= l.span.start && l.span.end <= n.span.end {
+                n.error = true;
+            }
+        }
+    }
+
     // Outputs go in the last layer so they line up on the right.
-    let last = nodes.iter().map(|n| n.layer).max().unwrap_or(0);
-    for n in &mut nodes {
+    let last = g.nodes.iter().map(|n| n.layer).max().unwrap_or(0);
+    for n in &mut g.nodes {
         if n.kind == Some(StmtKind::Out) {
             n.layer = last.max(1);
         }
     }
     let mut rows: HashMap<usize, usize> = HashMap::new();
-    for n in &mut nodes {
+    for n in &mut g.nodes {
         let r = rows.entry(n.layer).or_default();
         n.row = *r;
         *r += 1;
     }
-    nodes
+    g
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn compile(src: &str) -> Compiled {
+        crate::doc::compile_at(src, 16)
+    }
+
+    fn graph(src: &str) -> Graph {
+        build(src, &compile(src))
+    }
+
+    fn find<'a>(g: &'a Graph, name: &str, kind: Option<StmtKind>) -> (usize, &'a Node) {
+        let i = g
+            .nodes
+            .iter()
+            .position(|n| n.name == name && n.kind == kind)
+            .unwrap_or_else(|| panic!("no node {name} {kind:?}"));
+        (i, &g.nodes[i])
+    }
+
+    /// A block-form graph: a two-output block, wires to specific output ports,
+    /// a literal binding, an expression binding and an implicit-value wire.
+    pub const BLOCKS: &str = "\
+param scale: int = 6 in 1..32
+param sea = 0.45
+
+#[pos(40, 60)]
+block terrain(freq: int = scale, sea: float = sea) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=freq, octaves=5)
+    (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
+}
+
+block shade(h: float = terrain.height, m: float = terrain.coast, p = uv, soft: float = 0.004, k: float = sea * 2) -> (c: color, d: sdf) {
+    (c: mix(#000000, #ffffff, h * m), d: as_sdf(length(p) - soft * k))
+}
+
+let warp = curl(uv, freq=3) * 0.02
+let lit  = terrain.height.at(uv + warp)
+
+out height = lit
+out coast  = terrain.coast
+out albedo = shade.c
+";
+
+    #[test]
+    fn block_graph_kinds_ports_and_edges() {
+        let c = compile(BLOCKS);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let g = build(BLOCKS, &c);
+        let (uv, uvn) = find(&g, "uv", None);
+        assert_eq!(uvn.outputs[0].ty, Some(Type::Vec2));
+        let (scale, sn) = find(&g, "scale", Some(StmtKind::Param));
+        assert_eq!(sn.outputs[0].ty, Some(Type::Int));
+        assert!(sn.inputs.is_empty());
+        let (sea, _) = find(&g, "sea", Some(StmtKind::Param));
+
+        let (t, tn) = find(&g, "terrain", Some(StmtKind::Block));
+        assert!(tn.is_block());
+        let names = |ps: &[Port]| ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let types = |ps: &[Port]| ps.iter().map(|p| p.ty).collect::<Vec<_>>();
+        assert_eq!(names(&tn.inputs), ["freq", "sea"]);
+        assert_eq!(types(&tn.inputs), [Some(Type::Int), Some(Type::Float)]);
+        assert_eq!(names(&tn.outputs), ["height", "coast"]);
+        assert_eq!(types(&tn.outputs), [Some(Type::Float), Some(Type::Float)]);
+        assert!(tn.inputs.iter().all(|p| p.binding == Binding::Wire));
+
+        let (sh, shn) = find(&g, "shade", Some(StmtKind::Block));
+        assert_eq!(shn.inputs.len(), 5);
+        assert_eq!(
+            types(&shn.inputs),
+            [
+                Some(Type::Float),
+                Some(Type::Float),
+                Some(Type::Vec2),
+                Some(Type::Float),
+                Some(Type::Float)
+            ]
+        );
+        assert_eq!(types(&shn.outputs), [Some(Type::Color), Some(Type::Sdf)]);
+        assert_eq!(shn.inputs[3].binding, Binding::Expr("0.004".into()));
+        assert_eq!(shn.inputs[4].binding, Binding::Expr("sea * 2".into()));
+
+        let (warp, wn) = find(&g, "warp", Some(StmtKind::Let));
+        assert_eq!(wn.outputs[0].ty, Some(Type::Vec2));
+        assert_eq!(wn.op, "*");
+        let (lit, ln) = find(&g, "lit", Some(StmtKind::Let));
+        assert_eq!(ln.inputs.len(), 1);
+        assert_eq!(ln.outputs[0].ty, Some(Type::Float));
+        let (o_h, ohn) = find(&g, "height", Some(StmtKind::Out));
+        assert!(ohn.outputs.is_empty());
+        assert_eq!(ohn.inputs[0].ty, Some(Type::Float));
+        let (o_c, _) = find(&g, "coast", Some(StmtKind::Out));
+        let (o_a, oan) = find(&g, "albedo", Some(StmtKind::Out));
+        assert_eq!(oan.inputs[0].ty, Some(Type::Color));
+
+        let e = |from, out, to, input| Edge {
+            from,
+            out,
+            to,
+            input,
+        };
+        let want = [
+            e(scale, 0, t, 0),
+            e(sea, 0, t, 1),
+            // Each to its own output port of `terrain`.
+            e(t, 0, sh, 0),
+            e(t, 1, sh, 1),
+            e(uv, 0, sh, 2),
+            e(uv, 0, warp, 0),
+            e(t, 0, lit, 0),
+            e(uv, 0, lit, 0),
+            e(warp, 0, lit, 0),
+            e(lit, 0, o_h, 0),
+            e(t, 1, o_c, 0),
+            e(sh, 0, o_a, 0),
+        ];
+        for w in &want {
+            assert!(g.edges.contains(w), "missing {w:?} in {:?}", g.edges);
+        }
+        assert_eq!(g.edges.len(), want.len(), "{:?}", g.edges);
+        // No edge for the literal or expression bindings.
+        assert!(!g.edges.iter().any(|e| e.to == sh && e.input >= 3));
+        assert!(g.nodes.iter().all(|n| !n.error));
+        assert!(g.nodes[o_a].layer > g.nodes[sh].layer);
+    }
+
+    #[test]
+    fn errors_mark_their_node() {
+        let src = BLOCKS.replace("length(p) - soft * k", "length(p) - nope");
+        let g = graph(&src);
+        let (_, shade) = find(&g, "shade", Some(StmtKind::Block));
+        assert!(shade.error);
+        assert!(g.nodes.iter().filter(|n| n.error).count() == 1);
+        // An unconnected input: no binding, still typed by its annotation.
+        let src = BLOCKS.replace("soft: float = 0.004", "soft: float");
+        let g = graph(&src);
+        let (_, shade) = find(&g, "shade", Some(StmtKind::Block));
+        assert!(shade.error);
+        assert_eq!(shade.inputs[3].binding, Binding::None);
+        assert_eq!(shade.inputs[3].ty, Some(Type::Float));
+    }
+
+    #[test]
+    fn last_good_graph_is_kept_through_parse_errors() {
+        let mut g = Graph::default();
+        g.sync(BLOCKS, &compile(BLOCKS));
+        let good = g.clone();
+        assert!(!good.stale);
+        let broken = BLOCKS.replace("(height: h,", "(height: h,,");
+        g.sync(&broken, &compile(&broken));
+        assert!(g.stale);
+        assert_eq!(g.nodes, good.nodes);
+        assert_eq!(g.edges, good.edges);
+        // A name error is not a parse error: the graph follows the text.
+        let unknown = BLOCKS.replace("shade.c", "shade.nope");
+        g.sync(&unknown, &compile(&unknown));
+        assert!(!g.stale);
+        assert!(find(&g, "albedo", Some(StmtKind::Out)).1.error);
+        assert!(g.nodes.len() == good.nodes.len());
+    }
+
+    /// The graph builder before blocks, kept to check that flat files give
+    /// the same graph.
+    type Legacy = (
+        String,
+        Option<StmtKind>,
+        Option<usize>,
+        String,
+        Vec<usize>,
+        usize,
+        usize,
+    );
+
+    fn legacy(file: &File) -> Vec<Legacy> {
+        struct N {
+            name: String,
+            kind: Option<StmtKind>,
+            stmt: Option<usize>,
+            op: String,
+            deps: Vec<usize>,
+            layer: usize,
+            row: usize,
+        }
+        let mut nodes: Vec<N> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut uv: Option<usize> = None;
+        for (i, s) in file.stmts.iter().enumerate() {
+            if s.kind == StmtKind::Set {
+                continue;
+            }
+            let mut deps = Vec::new();
+            s.value.walk(&mut |e| {
+                if let ExprKind::Name(id) = &e.kind {
+                    let d = if id.name == "uv" {
+                        Some(*uv.get_or_insert_with(|| {
+                            nodes.push(N {
+                                name: "uv".into(),
+                                kind: None,
+                                stmt: None,
+                                op: String::new(),
+                                deps: Vec::new(),
+                                layer: 0,
+                                row: 0,
+                            });
+                            nodes.len() - 1
+                        }))
+                    } else {
+                        by_name.get(&id.name).copied()
+                    };
+                    if let Some(d) = d
+                        && !deps.contains(&d)
+                    {
+                        deps.push(d);
+                    }
+                }
+            });
+            let layer = deps.iter().map(|&d| nodes[d].layer + 1).max().unwrap_or(0);
+            nodes.push(N {
+                name: s.name.name.clone(),
+                kind: Some(s.kind),
+                stmt: Some(i),
+                op: op_of(&s.value),
+                deps,
+                layer,
+                row: 0,
+            });
+            if s.kind != StmtKind::Out {
+                by_name
+                    .entry(s.name.name.clone())
+                    .or_insert(nodes.len() - 1);
+            }
+        }
+        let last = nodes.iter().map(|n| n.layer).max().unwrap_or(0);
+        for n in &mut nodes {
+            if n.kind == Some(StmtKind::Out) {
+                n.layer = last.max(1);
+            }
+        }
+        let mut rows: HashMap<usize, usize> = HashMap::new();
+        for n in &mut nodes {
+            let r = rows.entry(n.layer).or_default();
+            n.row = *r;
+            *r += 1;
+        }
+        nodes
+            .into_iter()
+            .map(|n| (n.name, n.kind, n.stmt, n.op, n.deps, n.layer, n.row))
+            .collect()
+    }
+
+    #[test]
+    fn flat_examples_give_the_same_graph_as_before() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+        for name in ["bricks", "cells", "marble", "tiles"] {
+            let src = std::fs::read_to_string(format!("{dir}/{name}.isoline")).unwrap();
+            let c = compile(&src);
+            let g = build(&src, &c);
+            let now: Vec<_> = g
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.name.clone(),
+                        n.kind,
+                        n.stmt,
+                        n.op.clone(),
+                        n.deps.clone(),
+                        n.layer,
+                        n.row,
+                    )
+                })
+                .collect();
+            assert_eq!(now, legacy(&c.file), "{name}");
+            // One edge per dependency, into the single input.
+            let deps: usize = g.nodes.iter().map(|n| n.deps.len()).sum();
+            assert_eq!(g.edges.len(), deps, "{name}");
+            assert!(g.edges.iter().all(|e| e.out == 0 && e.input == 0));
+            assert!(g.nodes.iter().all(|n| !n.error));
+            // Every let, param and out is typed.
+            for n in &g.nodes {
+                for p in n
+                    .outputs
+                    .iter()
+                    .chain(n.inputs.iter().filter(|_| n.kind == Some(StmtKind::Out)))
+                {
+                    assert!(p.ty.is_some(), "{name}: {} {:?} untyped", n.name, n.kind);
+                }
+            }
+        }
+    }
+
     #[test]
     fn layers_follow_dependencies() {
-        let p = isoline_lang::parser::parse(
-            "param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout x = b\nout y = a",
+        let g = graph("param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout x = b\nout y = a");
+        let layer = |n: &str, k| find(&g, n, k).1.layer;
+        assert_eq!(layer("uv", None), 0);
+        assert_eq!(layer("k", Some(StmtKind::Param)), 0);
+        assert_eq!(layer("a", Some(StmtKind::Let)), 1);
+        assert_eq!(find(&g, "a", Some(StmtKind::Let)).1.op, "fbm");
+        assert_eq!(layer("b", Some(StmtKind::Let)), 2);
+        assert_eq!(layer("x", Some(StmtKind::Out)), 3);
+        assert_eq!(
+            layer("y", Some(StmtKind::Out)),
+            3,
+            "outputs align in the last layer"
         );
-        let g = build(&p.file);
-        let find = |n: &str, out: bool| {
-            g.iter()
-                .find(|x| x.name == n && (x.kind == Some(StmtKind::Out)) == out)
-                .unwrap()
-        };
-        assert_eq!(find("uv", false).layer, 0);
-        assert_eq!(find("k", false).layer, 0);
-        assert_eq!(find("a", false).layer, 1);
-        assert_eq!(find("a", false).op, "fbm");
-        assert_eq!(find("b", false).layer, 2);
-        assert_eq!(find("x", true).layer, 3);
-        assert_eq!(find("y", true).layer, 3, "outputs align in the last layer");
     }
 }

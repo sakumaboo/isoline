@@ -91,7 +91,8 @@ pub struct App {
     channel: Channel,
     param: usize,
     backend: PreviewBackend,
-    graph: Vec<graph::Node>,
+    /// The canvas graph; the last good one while the text has a parse error.
+    graph: graph::Graph,
     cursor: usize,
     /// Move the code cursor here (char index) on the next frame.
     jump: Option<usize>,
@@ -134,7 +135,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let preview = Preview::spawn(move || ctx.request_repaint());
         let mut app = App {
-            graph: graph::build(&doc.compiled.file),
+            graph: graph::build(&doc.text, &doc.compiled),
             doc,
             preview,
             texture: None,
@@ -193,7 +194,7 @@ impl App {
 
     fn after_compile(&mut self) {
         self.remember_good();
-        self.graph = graph::build(&self.doc.compiled.file);
+        self.graph.sync(&self.doc.text, &self.doc.compiled);
         self.canvas.sync(&self.doc.text, &self.doc.compiled);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
@@ -418,6 +419,8 @@ impl App {
                         self.texture = None;
                         self.submitted = u64::MAX;
                         self.canvas.reset();
+                        // Nothing to keep from another file, even on a parse error.
+                        self.graph = graph::build(&self.doc.text, &self.doc.compiled);
                         self.history.clear();
                         self.after_compile();
                         self.message = Some((format!("opened {}", path.display()), DIM));
@@ -802,37 +805,59 @@ impl App {
             });
     }
 
-    /// What a node computes, shown under it on the canvas.
+    /// What a node computes, shown under it on the canvas. Types come from
+    /// the graph's ports, so they stay while a parse error keeps the last
+    /// good graph.
     fn subtitle(&self, n: &graph::Node) -> String {
-        let c = &self.doc.compiled;
+        let ty = |p: Option<&graph::Port>| p.and_then(|p| p.ty);
         match n.kind {
             None => "input".into(),
-            Some(StmtKind::Param) => c
-                .params
-                .iter()
-                .find(|p| p.name == n.name)
-                .map_or("param".into(), |p| format!("param {}", p.ty)),
-            Some(StmtKind::Out) => c
-                .outputs
-                .iter()
-                .find(|(name, _)| *name == n.name)
-                .map_or("out".into(), |(_, ty)| format!("out {ty}")),
+            Some(StmtKind::Param) => {
+                ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
+            }
+            Some(StmtKind::Out) => {
+                ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}"))
+            }
+            Some(StmtKind::Block) => String::new(),
             _ if n.op.is_empty() => "let".into(),
             _ => n.op.clone(),
         }
     }
 
     fn graph_canvas(&mut self, ui: &mut Ui, rect: Rect) {
-        let selected = self.doc.statement_at(self.cursor);
-        let subtitles: Vec<String> = self.graph.iter().map(|n| self.subtitle(n)).collect();
-        let out = self
+        let file = &self.doc.compiled.file;
+        let mut selected = self.doc.statement_at(self.cursor);
+        if self.graph.stale {
+            // The graph's statement indices are from the last text that
+            // parsed: go through the node's name and kind.
+            selected = selected.and_then(|s| {
+                let st = file.stmts.get(s)?;
+                self.graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == st.name.name && n.kind == Some(st.kind))?
+                    .stmt
+            });
+        }
+        let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
+        let mut out = self
             .canvas
             .show(ui, rect, &self.graph, &subtitles, selected);
+        if self.graph.stale {
+            let file = &self.doc.compiled.file;
+            out.select = out.select.and_then(|s| {
+                let n = self.graph.nodes.iter().find(|n| n.stmt == Some(s))?;
+                canvas::stmt_of(file, &canvas::key(n))
+            });
+        }
         if let Some(s) = out.select {
             self.select_stmt(s);
         }
         if let Some(w) = out.wire {
             self.wire(w);
+        }
+        if let Some(why) = out.refused {
+            self.message = Some((why, WARNING));
         }
         if !out.place.is_empty() {
             self.place(out.place);
@@ -868,15 +893,20 @@ impl App {
     /// Apply a graph wiring edit as a text edit (undo with `u`).
     fn wire(&mut self, w: Wire) {
         self.flush();
+        if self.graph.stale {
+            self.message = Some(("fix the parse error to wire nodes".into(), WARNING));
+            return;
+        }
         let file = &self.doc.compiled.file;
-        let name = |i: usize| self.graph[i].name.clone();
+        let nodes = &self.graph.nodes;
+        let name = |i: usize| nodes[i].name.clone();
         let result = match w {
-            Wire::Connect { from, to } => match self.graph[to].stmt {
+            Wire::Connect { from, to } => match nodes[to].stmt {
                 Some(s) => wiring::connect(file, &name(from), s)
                     .map(|e| (e, format!("connected {} → {}", name(from), name(to)))),
                 None => Err("`uv` has no inputs".into()),
             },
-            Wire::Bypass { node, inside } => match self.graph[inside].stmt {
+            Wire::Bypass { node, inside } => match nodes[inside].stmt {
                 Some(s) => wiring::bypass(&self.doc.text, file, &name(node), s)
                     .map(|e| (e, format!("bypassed {} in {}", name(node), name(inside)))),
                 None => Err("nothing to bypass".into()),

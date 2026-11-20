@@ -24,7 +24,35 @@ pub const CANVAS_DOT: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x2c);
 pub const NODE_FILL: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
 pub const NODE_BORDER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
 pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
-pub const WIRE: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x4a);
+
+/// The stripe on a block node's left edge.
+pub const BLOCK: Color32 = Color32::from_rgb(0x5f, 0x87, 0xaf);
+
+// Port colours by type: muted, so the amber accent stays for selection.
+pub const TY_FLOAT: Color32 = Color32::from_rgb(0xa0, 0xa8, 0xb0);
+pub const TY_INT: Color32 = Color32::from_rgb(0x7f, 0x8a, 0x96);
+pub const TY_VEC2: Color32 = Color32::from_rgb(0x8f, 0xb0, 0x8f);
+pub const TY_VEC3: Color32 = Color32::from_rgb(0x6f, 0xa8, 0xa8);
+pub const TY_VEC4: Color32 = Color32::from_rgb(0xa5, 0x93, 0xc0);
+pub const TY_COLOR: Color32 = Color32::from_rgb(0xc0, 0x8a, 0x9e);
+pub const TY_SDF: Color32 = Color32::from_rgb(0x87, 0xaf, 0xd7);
+/// A port whose type the checker could not tell.
+pub const TY_UNKNOWN: Color32 = PORT;
+
+/// The colour of a port carrying `ty` (`None`: unknown).
+pub fn type_color(ty: Option<isoline_core::Type>) -> Color32 {
+    use isoline_core::Type;
+    match ty {
+        Some(Type::Float) => TY_FLOAT,
+        Some(Type::Int) => TY_INT,
+        Some(Type::Vec2) => TY_VEC2,
+        Some(Type::Vec3) => TY_VEC3,
+        Some(Type::Vec4) => TY_VEC4,
+        Some(Type::Color) => TY_COLOR,
+        Some(Type::Sdf) => TY_SDF,
+        None => TY_UNKNOWN,
+    }
+}
 
 pub const FONT_SIZE: f32 = 13.0;
 
@@ -155,4 +183,52 @@ pub fn char_width(ui: &Ui) -> f32 {
 
 pub fn row_height(ui: &Ui) -> f32 {
     ui.ctx().fonts_mut(|f| f.row_height(&mono()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isoline_core::Type;
+
+    #[test]
+    fn every_type_has_its_own_muted_port_colour() {
+        let all = [
+            Type::Float,
+            Type::Int,
+            Type::Vec2,
+            Type::Vec3,
+            Type::Vec4,
+            Type::Color,
+            Type::Sdf,
+        ];
+        // Exhaustive: a new checker type fails to compile here until it is
+        // added to the palette.
+        for t in all {
+            match t {
+                Type::Float
+                | Type::Int
+                | Type::Vec2
+                | Type::Vec3
+                | Type::Vec4
+                | Type::Color
+                | Type::Sdf => {}
+            }
+        }
+        let mut colors: Vec<Color32> = all.iter().map(|&t| type_color(Some(t))).collect();
+        colors.push(type_color(None));
+        for (i, a) in colors.iter().enumerate() {
+            assert_ne!(*a, ACCENT, "the accent is reserved for selection");
+            assert_ne!(*a, ERROR);
+            for b in &colors[i + 1..] {
+                assert_ne!(a, b, "two types share a colour");
+            }
+            // Muted: no channel near full saturation like the accent.
+            let [r, g, b, _] = a.to_array();
+            assert!(
+                r.max(g).max(b) - r.min(g).min(b) < 0x70,
+                "{a:?} is not muted"
+            );
+        }
+        assert_eq!(type_color(None), TY_UNKNOWN);
+    }
 }
