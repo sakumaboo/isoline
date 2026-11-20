@@ -15,6 +15,7 @@ pub enum Tok {
     Let,
     Out,
     Set,
+    Block,
     In,
     // punctuation
     Plus,
@@ -32,6 +33,10 @@ pub enum Tok {
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
+    /// `->`, between a block's inputs and its outputs.
+    Arrow,
     /// `#[`, opening an attribute group.
     HashBracket,
     Eof,
@@ -48,6 +53,7 @@ impl Tok {
             Tok::Let => "`let`",
             Tok::Out => "`out`",
             Tok::Set => "`set`",
+            Tok::Block => "`block`",
             Tok::In => "`in`",
             Tok::Plus => "`+`",
             Tok::Minus => "`-`",
@@ -64,13 +70,19 @@ impl Tok {
             Tok::RParen => "`)`",
             Tok::LBracket => "`[`",
             Tok::RBracket => "`]`",
+            Tok::LBrace => "`{`",
+            Tok::RBrace => "`}`",
+            Tok::Arrow => "`->`",
             Tok::HashBracket => "`#[`",
             Tok::Eof => "end of file",
         }
     }
 
     pub fn is_stmt_keyword(self) -> bool {
-        matches!(self, Tok::Param | Tok::Let | Tok::Out | Tok::Set)
+        matches!(
+            self,
+            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block
+        )
     }
 
     /// Can this token begin a top-level item (a statement or its attributes)?
@@ -128,6 +140,7 @@ pub fn lex(src: &str) -> Lexed {
                 "let" => Tok::Let,
                 "out" => Tok::Out,
                 "set" => Tok::Set,
+                "block" => Tok::Block,
                 "in" => Tok::In,
                 _ => Tok::Ident,
             }
@@ -222,6 +235,7 @@ pub fn lex(src: &str) -> Lexed {
             let (t, n) = match (c, two) {
                 (b'|', Some(b'>')) => (Some(Tok::Pipe), 2),
                 (b'.', Some(b'.')) => (Some(Tok::DotDot), 2),
+                (b'-', Some(b'>')) => (Some(Tok::Arrow), 2),
                 (b'+', _) => (Some(Tok::Plus), 1),
                 (b'-', _) => (Some(Tok::Minus), 1),
                 (b'*', _) => (Some(Tok::Star), 1),
@@ -235,6 +249,8 @@ pub fn lex(src: &str) -> Lexed {
                 (b')', _) => (Some(Tok::RParen), 1),
                 (b'[', _) => (Some(Tok::LBracket), 1),
                 (b']', _) => (Some(Tok::RBracket), 1),
+                (b'{', _) => (Some(Tok::LBrace), 1),
+                (b'}', _) => (Some(Tok::RBrace), 1),
                 _ => (None, 1),
             };
             match t {
@@ -420,6 +436,25 @@ mod tests {
         );
         assert_eq!(&src[l.tokens[3].span.range()], "\"no end)]");
         assert_eq!(lex("\"").diagnostics[0].code, "E0004");
+    }
+
+    #[test]
+    fn block_tokens() {
+        use Tok::*;
+        let l = lex("block m(d = s) -> (a: float, b) { a->b - >c }");
+        assert!(l.diagnostics.len() == 1, "{:?}", l.diagnostics); // the lone `>`
+        let k: Vec<Tok> = l.tokens.iter().map(|t| t.tok).collect();
+        assert_eq!(
+            k,
+            vec![
+                Block, Ident, LParen, Ident, Eq, Ident, RParen, Arrow, LParen, Ident, Colon, Ident,
+                Comma, Ident, RParen, LBrace, Ident, Arrow, Ident, Minus, Ident, RBrace, Eof
+            ]
+        );
+        assert_eq!(l.tokens[7].span.len(), 2);
+        assert!(Block.is_stmt_keyword() && Block.starts_item());
+        // `blocks` and `block_1` are ordinary names.
+        assert_eq!(kinds("blocks block_1"), vec![Ident, Ident, Eof]);
     }
 
     #[test]

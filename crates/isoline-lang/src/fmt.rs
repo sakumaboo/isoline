@@ -17,10 +17,13 @@
 //!   and the end of the statement keeps the whole thing (attributes included)
 //!   verbatim, like any other comment inside a statement.
 //!
+//! `block` items are not laid out yet: each is kept verbatim, from its first
+//! `#[` to its `}` (the block layout of §5.6 is #6).
+//!
 //! Literals (numbers, colours, attribute strings) are copied from the source, never re-printed, so
 //! formatting cannot change a value. The output is idempotent (tested).
 
-use crate::ast::{AttrArg, CallStyle, Expr, ExprKind, File, Stmt};
+use crate::ast::{AttrArg, CallStyle, Expr, ExprKind, File, Stmt, StmtKind};
 use crate::diag::{Diagnostic, Severity, Span};
 
 pub const MAX_WIDTH: usize = 90;
@@ -84,7 +87,9 @@ impl Printer<'_> {
                 items.push(Item::Comment(c));
                 comments.next();
             }
-            let mut verbatim = false;
+            // Blocks are not laid out yet (#6): keep each one, attributes
+            // included, exactly as written.
+            let mut verbatim = stmt.kind == StmtKind::Block;
             while let Some(&c) = comments.peek()
                 && c.start < stmt.span.end
             {
@@ -482,6 +487,27 @@ mod tests {
         );
         let once = fmt(tagged);
         assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn blocks_are_kept_verbatim() {
+        let block = "#[pos( 40,80 )]\nblock   shape(rows: int=rows,\n   gap = 0.03 ,) -> ( s:sdf ) {\n  let b=bricks(uv, rows=rows, gap=gap) // sdf\n\n\n    (s: b|>round(0.01))\n}";
+        let src = format!("param rows: int=8\nlet aa=1\n{block}\nlet b=2 // two\n");
+        let out = fmt(&src);
+        assert_eq!(
+            out,
+            format!(
+                "param rows: int = 8\nlet aa{0} = 1\n{block}\nlet b{0}  = 2 // two\n",
+                " ".repeat(9)
+            )
+        );
+        assert_eq!(fmt(&out), out);
+        // A trailing comment after the `}` stays on that line.
+        let src = "block m(d = 1) -> m {\n    d\n}   // node\nout o=m\n";
+        assert_eq!(
+            fmt(src),
+            "block m(d = 1) -> m {\n    d\n} // node\nout o = m\n"
+        );
     }
 
     #[test]
