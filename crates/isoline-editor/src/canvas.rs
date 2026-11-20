@@ -432,6 +432,8 @@ pub struct Output {
     /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
     /// in one edit.
     pub place: Vec<(NodeKey, i64, i64)>,
+    /// Turn `#[preview]` on (`true`) or off on this block statement (#14).
+    pub preview: Option<(usize, bool)>,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -827,6 +829,7 @@ impl Canvas {
                     DIM,
                 );
             }
+            crate::thumbs::draw(ui.ctx(), &painter, n, r, z);
             let port_r = (PORT_R * z).max(2.0);
             let port = |at: Pos2, p: &Port, lit: bool, hollow: bool| {
                 let c = theme::type_color(p.ty);
@@ -949,6 +952,18 @@ impl Canvas {
             {
                 out.select = Some(s);
                 ui.close();
+            }
+            if n.is_block()
+                && let Some(s) = n.stmt
+            {
+                let on = crate::thumbs::is_previewed(ui.ctx(), n);
+                if ui
+                    .button(if on { "hide preview" } else { "show preview" })
+                    .clicked()
+                {
+                    out.preview = Some((s, !on));
+                    ui.close();
+                }
             }
             // Bypass rewrites a plain statement's value; blocks come with #11.
             if n.stmt.is_some() && !n.is_block() {

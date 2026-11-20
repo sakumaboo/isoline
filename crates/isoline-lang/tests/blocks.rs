@@ -761,3 +761,46 @@ fn bricks_blocks_example_lowers_like_bricks() {
         assert!(s.attr("pos").is_some(), "`{}` has no #[pos]", s.name.name);
     }
 }
+
+/// Thumbnails (#14): block outputs lowered as a second program share the
+/// compile and never change the main program.
+#[test]
+fn extra_outputs_leave_the_main_program_unchanged() {
+    use isoline_lang::{ExtraOutput, compile_with_extra_outputs};
+    let src = BRICKS_BLOCKS;
+    let main = clean(src);
+    let pick = |blocks: &[isoline_lang::BlockInfo]| {
+        blocks
+            .iter()
+            .map(|b| ExtraOutput {
+                name: b.name.clone(),
+                block: b.name.clone(),
+                output: b.outputs[0].name.clone(),
+            })
+            .chain([ExtraOutput {
+                name: "nope".into(),
+                block: "shape".into(),
+                output: "missing".into(),
+            }])
+            .collect()
+    };
+    let (c, extra) = compile_with_extra_outputs(src, &opts(), (8, 8), pick);
+    assert_eq!(c.program, main.program);
+    assert_eq!(c.outputs, main.outputs);
+    assert!(c.diagnostics.is_empty());
+    let extra = extra.expect("an extra program");
+    let got: Vec<_> = extra
+        .outputs
+        .iter()
+        .map(|o| (o.name.as_str(), o.ty))
+        .collect();
+    assert_eq!(got, [("shape", Type::Sdf), ("mask", Type::Float)]);
+
+    // Nothing selected, or errors: no extra program, same main result.
+    let (c, extra) = compile_with_extra_outputs(src, &opts(), (8, 8), |_| Vec::new());
+    assert!(extra.is_none());
+    assert_eq!(c.program, main.program);
+    let broken = format!("{src}\nout bad = nope\n");
+    let (c, extra) = compile_with_extra_outputs(&broken, &opts(), (8, 8), pick);
+    assert!(c.has_errors() && extra.is_none());
+}

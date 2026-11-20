@@ -81,6 +81,21 @@ impl Compiled {
 
 /// Parse, check and lower `src`.
 pub fn compile(src: &str, opts: &Options) -> Compiled {
+    compile_with_extra_outputs(src, opts, (0, 0), |_| Vec::new()).0
+}
+
+/// Parse, check and lower `src` like [`compile`], and also lower the block
+/// outputs that `select` picks as a second program at `extra_size` (the
+/// editor's node thumbnails, #14). The two share the parse and the check; the
+/// main program is exactly what [`compile`] gives. The extra program is `None`
+/// when there are errors or nothing was selected.
+pub fn compile_with_extra_outputs(
+    src: &str,
+    opts: &Options,
+    extra_size: (u32, u32),
+    select: impl FnOnce(&[BlockInfo]) -> Vec<ExtraOutput>,
+) -> (Compiled, Option<Program>) {
+    let mut extra = None;
     let parsed = parser::parse(src);
     let mut diagnostics = parsed.diagnostics;
     let mut out = Compiled {
@@ -96,7 +111,7 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
     // Parse errors drop whole statements; checking would only cascade.
     if diagnostics.iter().any(|d| d.is_error()) {
         out.diagnostics = diagnostics;
-        return out;
+        return (out, extra);
     }
     let (checked, check_diags) = check::check(&out.file, &opts.params);
     diagnostics.extend(check_diags);
@@ -113,7 +128,38 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
         let (program, lower_diags) = lower::lower(&checked, opts.width, opts.height, opts.seed);
         diagnostics.extend(lower_diags);
         out.program = Some(program);
+        extra = lower_extra(&checked, opts, extra_size, select);
     }
     out.diagnostics = diagnostics;
-    out
+    (out, extra)
+}
+
+/// One extra output for [`compile_with_extra_outputs`]: output `output` of
+/// block `block`, named `name` in the extra program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraOutput {
+    pub name: String,
+    pub block: String,
+    pub output: String,
+}
+
+fn lower_extra(
+    checked: &check::Checked,
+    opts: &Options,
+    (width, height): (u32, u32),
+    select: impl FnOnce(&[BlockInfo]) -> Vec<ExtraOutput>,
+) -> Option<Program> {
+    // The checker names a block output's let `block.output`.
+    let lets: Vec<(String, usize)> = select(&checked.blocks)
+        .into_iter()
+        .filter_map(|x| {
+            let full = format!("{}.{}", x.block, x.output);
+            let i = checked.let_names.iter().rposition(|n| *n == full)?;
+            Some((x.name, i))
+        })
+        .collect();
+    if lets.is_empty() {
+        return None;
+    }
+    Some(lower::lower_lets(checked, &lets, width, height, opts.seed))
 }
