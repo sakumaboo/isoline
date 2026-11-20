@@ -1,5 +1,6 @@
-//! The editor window: code, graph, preview, params, diagnostics and a status
-//! line, laid out as box-drawn panes (docs/DESIGN.md §14.2).
+//! The editor window: a node canvas filling the left of the window, a
+//! collapsible code pane under it, preview, params and diagnostics as
+//! box-drawn panes on the right, and a status line (docs/DESIGN.md §14.2).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use isoline_core::{Baked, Type};
 use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
+use crate::canvas::{Canvas, Wire};
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::graph;
@@ -54,14 +56,6 @@ impl Channel {
             Channel::A => "a",
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Wire {
-    /// Make node `from` the source input of node `to` (graph indices).
-    Connect { from: usize, to: usize },
-    /// Replace references to `node` inside `inside` by `node`'s input.
-    Bypass { node: usize, inside: usize },
 }
 
 enum Overlay {
@@ -112,8 +106,10 @@ pub struct App {
     /// while a parse error hides the current ones.
     good_params: Vec<isoline_lang::ParamInfo>,
     good_outputs: Vec<(String, Type)>,
-    /// Graph node being dragged (to connect it to another node).
-    drag_from: Option<usize>,
+    /// The node canvas: view and node positions (kept for the session).
+    canvas: Canvas,
+    /// Whether the code pane is shown under the canvas.
+    code_open: bool,
     /// Text before each param / wiring / fmt edit, for `u`.
     history: Vec<String>,
 }
@@ -164,7 +160,8 @@ impl App {
             ranges: std::collections::HashMap::new(),
             good_params: Vec::new(),
             good_outputs: Vec::new(),
-            drag_from: None,
+            canvas: Canvas::default(),
+            code_open: false,
             history: Vec::new(),
         };
         app.remember_good();
@@ -412,6 +409,7 @@ impl App {
                         self.last = None;
                         self.texture = None;
                         self.submitted = u64::MAX;
+                        self.canvas.reset();
                         self.after_compile();
                         self.message = Some((format!("opened {}", path.display()), DIM));
                     }
@@ -567,6 +565,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
             self.bake(None);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
+            self.toggle_code();
+        }
         if self.insert || !matches!(self.overlay, Overlay::None) {
             return;
         }
@@ -612,8 +613,17 @@ impl App {
 
     fn insert_mode(&mut self) {
         self.insert = true;
+        self.code_open = true;
         self.jump
             .get_or_insert(doc::byte_to_char(&self.doc.text, self.cursor));
+    }
+
+    /// Show or hide the code pane; hiding it leaves INSERT.
+    fn toggle_code(&mut self) {
+        self.code_open = !self.code_open;
+        if !self.code_open {
+            self.insert = false;
+        }
     }
 
     fn normal_char(&mut self, c: char) {
@@ -636,6 +646,8 @@ impl App {
             'g' if g => self.param = 0,
             'g' => self.pending_g = true,
             'u' => self.undo(),
+            'f' => self.canvas.request_fit(),
+            'e' => self.toggle_code(),
             'G' => self.param = self.doc.compiled.params.len().saturating_sub(1),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
             _ => {}
@@ -754,145 +766,36 @@ impl App {
             });
     }
 
-    fn graph_pane(&mut self, ui: &mut Ui) {
-        let ch = theme::char_width(ui);
-        let rh = theme::row_height(ui);
-        let layers = self
-            .graph
-            .iter()
-            .map(|n| n.layer)
-            .max()
-            .map_or(0, |l| l + 1);
-        let mut col_x = vec![0.0f32; layers + 1];
-        for l in 0..layers {
-            let w = self
-                .graph
+    /// What a node computes, shown under it on the canvas.
+    fn subtitle(&self, n: &graph::Node) -> String {
+        let c = &self.doc.compiled;
+        match n.kind {
+            None => "input".into(),
+            Some(StmtKind::Param) => c
+                .params
                 .iter()
-                .filter(|n| n.layer == l)
-                .map(|n| n.label().chars().count())
-                .max()
-                .unwrap_or(0);
-            col_x[l + 1] = col_x[l] + (w as f32 + 4.0) * ch;
+                .find(|p| p.name == n.name)
+                .map_or("param".into(), |p| format!("param {}", p.ty)),
+            Some(StmtKind::Out) => c
+                .outputs
+                .iter()
+                .find(|(name, _)| *name == n.name)
+                .map_or("out".into(), |(_, ty)| format!("out {ty}")),
+            _ if n.op.is_empty() => "let".into(),
+            _ => n.op.clone(),
         }
-        let rows = self.graph.iter().map(|n| n.row + 1).max().unwrap_or(0);
-        let row_gap = rh * 1.6;
-        let size = vec2(col_x[layers] + ch, rows as f32 * row_gap + rh);
+    }
+
+    fn graph_canvas(&mut self, ui: &mut Ui, rect: Rect) {
         let selected = self.doc.statement_at(self.cursor);
-        let mut clicked = None;
-        let mut wire: Option<Wire> = None;
-        egui::ScrollArea::both()
-            .id_salt("graph-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let p = ui.painter_at(ui.clip_rect());
-                let node_rect = |n: &graph::Node| {
-                    let w = n.label().chars().count() as f32 * ch;
-                    Rect::from_min_size(
-                        rect.min + vec2(col_x[n.layer] + ch, n.row as f32 * row_gap + 2.0),
-                        vec2(w, rh),
-                    )
-                };
-                // Edges first, orthogonal like box drawing.
-                for n in &self.graph {
-                    let to = node_rect(n);
-                    for &d in &n.deps {
-                        let from = node_rect(&self.graph[d]);
-                        let hot = selected.is_some()
-                            && (n.stmt == selected || self.graph[d].stmt == selected);
-                        let stroke = Stroke::new(1.0, if hot { ACCENT } else { BORDER });
-                        let a = from.right_center() + vec2(ch * 0.5, 0.0);
-                        let b = to.left_center() - vec2(ch * 0.5, 0.0);
-                        let mx = b.x - ch;
-                        p.line_segment([a, pos2(mx, a.y)], stroke);
-                        p.line_segment([pos2(mx, a.y), pos2(mx, b.y)], stroke);
-                        p.line_segment([pos2(mx, b.y), b], stroke);
-                        p.text(
-                            b,
-                            egui::Align2::RIGHT_CENTER,
-                            "►",
-                            theme::mono(),
-                            stroke.color,
-                        );
-                    }
-                }
-                let pointer = ui.ctx().pointer_interact_pos();
-                let hit = |pos: egui::Pos2| {
-                    self.graph
-                        .iter()
-                        .position(|n| node_rect(n).expand(2.0).contains(pos))
-                };
-                for (i, n) in self.graph.iter().enumerate() {
-                    let r = node_rect(n);
-                    let resp =
-                        ui.interact(r, ui.scope_id().with(("node", i)), Sense::click_and_drag());
-                    // Drag a let/param/uv onto another node to connect it.
-                    let can_source = n.kind != Some(StmtKind::Out);
-                    if can_source && resp.drag_started() {
-                        self.drag_from = Some(i);
-                    }
-                    if self.drag_from == Some(i) {
-                        if let Some(pos) = pointer {
-                            p.line_segment([r.right_center(), pos], Stroke::new(1.0, ACCENT));
-                        }
-                        if resp.drag_stopped() {
-                            self.drag_from = None;
-                            if let Some(t) = pointer.and_then(hit)
-                                && t != i
-                            {
-                                wire = Some(Wire::Connect { from: i, to: t });
-                            }
-                        }
-                    }
-                    resp.context_menu(|ui| {
-                        if let Some(s) = n.stmt {
-                            if ui.button("go to definition").clicked() {
-                                clicked = Some(s);
-                                ui.close();
-                            }
-                            for &d in &n.deps {
-                                let dep = &self.graph[d];
-                                if dep.kind.is_some()
-                                    && ui.button(format!("bypass {}", dep.name)).clicked()
-                                {
-                                    wire = Some(Wire::Bypass { node: d, inside: i });
-                                    ui.close();
-                                }
-                            }
-                        }
-                    });
-                    let is_sel = n.stmt.is_some() && n.stmt == selected;
-                    let is_drop = self.drag_from.is_some_and(|f| f != i)
-                        && pointer.is_some_and(|q| r.expand(2.0).contains(q));
-                    let color = if is_sel || resp.hovered() || is_drop {
-                        ACCENT
-                    } else {
-                        match n.kind {
-                            Some(StmtKind::Out) => OK,
-                            Some(StmtKind::Param) => WARNING,
-                            None => DIM,
-                            _ => TEXT,
-                        }
-                    };
-                    p.rect_filled(r.expand(1.0), CornerRadius::ZERO, BG);
-                    p.text(
-                        r.left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        n.label(),
-                        theme::mono(),
-                        color,
-                    );
-                    if resp.clicked()
-                        && let Some(s) = n.stmt
-                    {
-                        clicked = Some(s);
-                    }
-                }
-            });
-        if let Some(s) = clicked {
+        let subtitles: Vec<String> = self.graph.iter().map(|n| self.subtitle(n)).collect();
+        let out = self
+            .canvas
+            .show(ui, rect, &self.graph, &subtitles, selected);
+        if let Some(s) = out.select {
             self.select_stmt(s);
         }
-        if let Some(w) = wire {
+        if let Some(w) = out.wire {
             self.wire(w);
         }
     }
@@ -1188,7 +1091,7 @@ impl App {
         if let Some(at) = jump {
             self.cursor = at;
             self.jump = Some(doc::byte_to_char(&self.doc.text, at));
-            self.insert = true;
+            self.insert_mode();
         }
     }
 
@@ -1393,11 +1296,17 @@ const HELP: &[(&str, &str)] = &[
     ("gg / G", "first / last param"),
     ("Space", "force re-bake"),
     ("u / Ctrl+Z", "undo a param, wiring or fmt edit"),
+    ("e / Ctrl+E", "show / hide the code pane"),
+    ("f", "canvas: fit all nodes in view"),
+    ("drag empty", "canvas: pan (or drag with the middle button)"),
+    ("wheel / pinch", "canvas: zoom around the cursor"),
+    ("click node", "canvas: select it, jump to its statement"),
+    ("drag node", "canvas: move it (kept for the session)"),
     (
-        "drag node",
-        "graph: connect it as another node's source input",
+        "drag port→node",
+        "canvas: connect an output as a node's source input",
     ),
-    ("right-click", "graph: go to definition / bypass an input"),
+    ("right-click", "canvas: go to definition / bypass an input"),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
     (":q  :wq", "quit"),
@@ -1504,12 +1413,16 @@ impl eframe::App for App {
         let status_h = theme::row_height(ui) + 6.0;
         let body = full.with_max_y(full.bottom() - status_h);
         let status = full.with_min_y(body.bottom());
-        let split_x = body.left() + (body.width() * 0.56).round();
+        let split_x = body.left() + (body.width() * 0.62).round();
         let left = body.with_max_x(split_x);
         let right = body.with_min_x(split_x);
-        let code_h = (left.height() * 0.66).round();
-        let code = left.with_max_y(left.top() + code_h);
-        let graph_r = left.with_min_y(code.bottom());
+        let code_h = if self.code_open {
+            (left.height() * 0.42).round()
+        } else {
+            0.0
+        };
+        let graph_r = left.with_max_y(left.bottom() - code_h);
+        let code = left.with_min_y(graph_r.bottom());
         let preview_h = right.width().min(right.height() * 0.62) + theme::row_height(ui) * 2.0;
         let preview_r = right.with_max_y(right.top() + preview_h);
         let params_h = ((self.doc.compiled.params.len().max(1) as f32 + 1.5)
@@ -1525,8 +1438,10 @@ impl eframe::App for App {
         let name = self.doc.name();
         let lines = format!("{} lines", self.doc.text.matches('\n').count() + 1);
         let insert = self.insert;
-        theme::pane(ui, code, &name, &lines, insert, |ui| self.code_pane(ui));
-        theme::pane(ui, graph_r, "graph", "", false, |ui| self.graph_pane(ui));
+        self.graph_canvas(ui, graph_r);
+        if self.code_open {
+            theme::pane(ui, code, &name, &lines, insert, |ui| self.code_pane(ui));
+        }
         let out_name = self
             .output_names()
             .get(self.output)

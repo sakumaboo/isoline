@@ -22,18 +22,6 @@ pub struct Node {
     pub row: usize,
 }
 
-impl Node {
-    /// Display label, e.g. `[fbm chip]`, `(out normal)`, `[uv]`.
-    pub fn label(&self) -> String {
-        match self.kind {
-            Some(StmtKind::Out) => format!("(out {})", self.name),
-            Some(StmtKind::Param) => format!("<{}>", self.name),
-            _ if self.op.is_empty() || self.op == self.name => format!("[{}]", self.name),
-            _ => format!("[{} {}]", self.op, self.name),
-        }
-    }
-}
-
 pub fn build(file: &File) -> Vec<Node> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -128,10 +116,9 @@ mod tests {
         assert_eq!(find("uv", false).layer, 0);
         assert_eq!(find("k", false).layer, 0);
         assert_eq!(find("a", false).layer, 1);
-        assert_eq!(find("a", false).label(), "[fbm a]");
+        assert_eq!(find("a", false).op, "fbm");
         assert_eq!(find("b", false).layer, 2);
         assert_eq!(find("x", true).layer, 3);
         assert_eq!(find("y", true).layer, 3, "outputs align in the last layer");
-        assert_eq!(find("x", true).label(), "(out x)");
     }
 }

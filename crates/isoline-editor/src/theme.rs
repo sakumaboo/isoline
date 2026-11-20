@@ -1,5 +1,6 @@
 //! The terminal look (docs/DESIGN.md §14.1): monospace everywhere, one accent,
-//! square corners, no shadows, box-drawing borders with inset titles.
+//! square corners, no shadows, box-drawing borders with inset titles. The node
+//! canvas is the exception: rounded node boxes on a dotted field.
 
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Shadow, Stroke, StrokeKind,
@@ -15,6 +16,15 @@ pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xb0, 0x00);
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
 pub const WARNING: Color32 = Color32::from_rgb(0xd7, 0xaf, 0x5f);
 pub const OK: Color32 = Color32::from_rgb(0x87, 0xaf, 0x87);
+
+// The node canvas ("modern console", after n8n): a near-black field with a
+// faint dot grid, dark-grey rounded nodes with a thin border.
+pub const CANVAS_BG: Color32 = Color32::from_rgb(0x08, 0x08, 0x08);
+pub const CANVAS_DOT: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x2c);
+pub const NODE_FILL: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
+pub const NODE_BORDER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
+pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
+pub const WIRE: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x4a);
 
 pub const FONT_SIZE: f32 = 13.0;
 
