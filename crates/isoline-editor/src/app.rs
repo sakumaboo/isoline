@@ -897,13 +897,13 @@ impl App {
         if !out.place.is_empty() {
             self.place(out.place);
         }
-        if let Some((stmt, on)) = out.preview {
-            self.toggle_preview(stmt, on);
+        if let Some((stmt, want)) = out.preview {
+            self.set_preview(stmt, want);
         }
     }
 
-    /// Add or remove `#[preview]` on a block: one undoable edit.
-    fn toggle_preview(&mut self, stmt: usize, on: bool) {
+    /// Add, remove or retarget `#[preview]` on a block: one undoable edit.
+    fn set_preview(&mut self, stmt: usize, want: placement::PreviewAttr) {
         self.flush();
         if !self.canvas.parse_ok() {
             self.message = Some(("fix the parse error to change previews".into(), WARNING));
@@ -913,8 +913,12 @@ impl App {
         let Some(name) = file.stmts.get(stmt).map(|s| s.name.name.clone()) else {
             return;
         };
-        let new = placement::set_flag(&self.doc.text, file, stmt, thumbs::ATTR, on);
-        let label = format!("{} preview on {name}", if on { "showed" } else { "hid" });
+        let new = placement::set_preview(&self.doc.text, file, stmt, &want);
+        let label = match want {
+            placement::PreviewAttr::Off => format!("hid preview on {name}"),
+            placement::PreviewAttr::On(None) => format!("showed preview on {name}"),
+            placement::PreviewAttr::On(Some(o)) => format!("showed preview of {name}.{o}"),
+        };
         self.replace_text_labeled(new, Some(label.clone()));
         self.message = Some((format!("{label} · u to undo"), OK));
     }

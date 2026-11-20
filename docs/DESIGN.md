@@ -378,7 +378,7 @@ a node on the canvas is a one-line diff **[decided]**.
 | Attribute | Arguments | Meaning (for the editor) |
 |---|---|---|
 | `pos(x, y)` | two number literals, possibly negated (`int` or `float`) | Node position on the canvas, in canvas units (logical pixels at 100% zoom). The editor writes integers. |
-| `preview` | none | Show a preview thumbnail on the node (#14). |
+| `preview`, `preview(name)` | none; on a block, optionally one bare name of its outputs | Show a preview thumbnail on the node (#14): of output `name`, else the block's first output (#33). An unknown output name is W0006 (`` attribute `preview` expects an output of `B` ``, on the name) and the first output is shown; any other argument is W0006 as usual. |
 | `collapsed` | none | Draw the node collapsed to its header. |
 | `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
 | `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |

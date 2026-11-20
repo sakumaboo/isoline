@@ -119,6 +119,9 @@ pub struct BlockInfo {
     pub attr_groups: Vec<Span>,
     /// Each attribute: its name and its span (name to `)`).
     pub attrs: Vec<(String, Span)>,
+    /// The output chosen by the last `#[preview(name)]`, when `name` is one of
+    /// the block's outputs (otherwise the editor shows the first output).
+    pub preview_output: Option<String>,
     pub inputs: Vec<BlockInputInfo>,
     pub outputs: Vec<BlockOutputInfo>,
 }
@@ -899,6 +902,13 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|a| (a.name.name.clone(), a.span))
                 .collect(),
+            preview_output: s
+                .attrs
+                .iter()
+                .rfind(|a| a.name.name == "preview")
+                .and_then(preview_arg)
+                .filter(|o| b.output(&o.name).is_some())
+                .map(|o| o.name.clone()),
             inputs: input_info,
             outputs: output_info,
         });
@@ -989,6 +999,32 @@ impl<'a> Checker<'a> {
                     "a colour literal",
                 ),
                 "doc" => (matches!(args.as_slice(), [AttrArg::Str(..)]), "a string"),
+                // On a block, `preview(name)` picks the output to show.
+                "preview" if let Some(b) = &s.block => match preview_arg(a) {
+                    Some(o) if b.output(&o.name).is_none() => {
+                        let outputs: Vec<String> = b
+                            .outputs
+                            .iter()
+                            .map(|o| format!("`{}`", o.name.name))
+                            .collect();
+                        self.diags.push(
+                            Diagnostic::warning(
+                                "W0006",
+                                format!(
+                                    "attribute `preview` expects an output of `{}`",
+                                    s.name.name
+                                ),
+                            )
+                            .at(o.span, "ignored")
+                            .note(format!("outputs: {}", outputs.join(", "))),
+                        );
+                        // The thumbnail still shows, of the first output.
+                        valid.push(a);
+                        continue;
+                    }
+                    Some(_) => (true, ""),
+                    None => (args.is_empty(), "no arguments or an output name"),
+                },
                 _ => (args.is_empty(), "no arguments"),
             };
             if ok {
@@ -1789,6 +1825,19 @@ impl<'a> Checker<'a> {
 }
 
 /// "`a`", "`a` or `b`", "`a`, `b` or `c`".
+/// The single bare name in `preview(name)`, if the attribute has that form.
+fn preview_arg(a: &Attr) -> Option<&Ident> {
+    match a.args.as_slice() {
+        [
+            AttrArg::Expr(Expr {
+                kind: ExprKind::Name(id),
+                ..
+            }),
+        ] => Some(id),
+        _ => None,
+    }
+}
+
 fn or_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
