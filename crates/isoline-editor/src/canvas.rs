@@ -665,8 +665,11 @@ pub struct Output {
 /// Which code a node editor opens on (#15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expand {
-    /// A block's body, or a plain `let`'s value.
+    /// Double-click or Enter: a block's body, or a plain `let`, `param` or
+    /// `out`'s whole statement.
     Code,
+    /// "edit": the whole statement, a block's included (#47).
+    Whole,
     /// A block's header ("edit signature").
     Signature,
 }
@@ -685,6 +688,9 @@ pub struct Canvas {
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
+    /// Where the context menu was opened (canvas units), for the nodes its
+    /// empty-canvas entries add (#47).
+    menu_at: Pos2,
     fit: bool,
     lit_drag: Option<LitDrag>,
     lit_type: Option<LitType>,
@@ -714,6 +720,7 @@ impl Default for Canvas {
             press_shift: false,
             drag: None,
             menu: None,
+            menu_at: Pos2::ZERO,
             fit: true,
             lit_drag: None,
             lit_type: None,
@@ -1011,6 +1018,9 @@ impl Canvas {
         }
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
+            if let Some(p) = pointer {
+                self.menu_at = self.view.to_canvas(origin, p);
+            }
         }
         let (connecting, targets) = match &self.drag {
             Some(Drag::Connect(i, k, t)) if *i < nodes.len() => (Some((*i, *k)), Some(t)),
@@ -1372,11 +1382,27 @@ impl Canvas {
         // ---- context menu -------------------------------------------------
         let menu = self.menu.filter(|&i| i < nodes.len());
         let mut fit = false;
+        let menu_at = (
+            placement::snap(self.menu_at.x),
+            placement::snap(self.menu_at.y),
+        );
         resp.context_menu(|ui| {
             let Some(i) = menu else {
                 if ui.button("fit view           f").clicked() {
                     fit = true;
                     ui.close();
+                }
+                // Add a param or an out where the menu was opened (#47).
+                ui.separator();
+                for (name, entry) in palette::IO_ENTRIES {
+                    if ui.button(format!("add {name}")).clicked() {
+                        out.add = Some(AddNode {
+                            entry,
+                            at: menu_at,
+                            from: None,
+                        });
+                        ui.close();
+                    }
                 }
                 return;
             };
@@ -1385,6 +1411,11 @@ impl Canvas {
                 && ui.button("go to definition").clicked()
             {
                 out.select = Some(s);
+                ui.close();
+            }
+            // The whole statement, a block's header and body included (#47).
+            if n.stmt.is_some() && ui.button("edit").clicked() {
+                out.expand = Some((i, Expand::Whole));
                 ui.close();
             }
             if n.is_block()
@@ -1632,8 +1663,9 @@ impl Canvas {
             .collect()
     }
 
-    /// Open the inline name editor on node `n` (#17).
-    fn start_rename(&mut self, n: &Node) {
+    /// Open the inline name editor on node `n` (#17); also on a param just
+    /// added from the palette (#47).
+    pub fn start_rename(&mut self, n: &Node) {
         if n.stmt.is_some() {
             self.renaming = Some(Renaming {
                 key: key(n),

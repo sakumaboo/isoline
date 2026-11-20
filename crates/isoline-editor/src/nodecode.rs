@@ -1,9 +1,10 @@
 //! Editing a node's code on the canvas (#15).
 //!
 //! Expanding a block node opens an editor holding only the block's body: the
-//! lets and the tail between `{` and `}`. A plain `let` node opens a one-line
-//! editor for its value, and "edit signature" one for a block's header, from
-//! `block` to just before `{`. Every keystroke rewrites only that region of
+//! lets and the tail between `{` and `}`. A plain `let`, `param` or `out`
+//! node opens a one-line editor on its whole statement (#47); "edit" on a
+//! block opens the whole item, header and body; "edit signature" opens the
+//! header, from `block` to just before `{`. Every keystroke rewrites only that region of
 //! the file, through the shared history, so the full-file code pane, the
 //! canvas and the preview follow as they do for typing in the code pane.
 //!
@@ -27,23 +28,27 @@ pub const NODE_CODE_ID: &str = "isoline-node-code";
 pub enum Kind {
     /// A block's body, between `{` and `}`.
     Body,
-    /// A plain `let`'s value, after `=`.
-    Value,
     /// A block's header, from `block` to just before `{`.
     Signature,
+    /// A whole plain `let`, `param` or `out` statement, from its keyword
+    /// (attributes are not shown).
+    Statement,
+    /// A whole block item, from `block` to `}`.
+    Item,
 }
 
 impl Kind {
-    /// One-line editors close on Enter; the body editor types a newline.
+    /// One-line editors close on Enter; the others type a newline.
     pub fn one_line(self) -> bool {
-        self != Kind::Body
+        matches!(self, Kind::Signature | Kind::Statement)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Body => "body",
-            Kind::Value => "value",
             Kind::Signature => "signature",
+            Kind::Statement => "statement",
+            Kind::Item => "block",
         }
     }
 }
@@ -491,5 +496,43 @@ mod tests {
         // Across the start: unknown.
         let new = format!("{}{}", &SRC[..r.start - 3], &SRC[r.start + 3..]);
         assert_eq!(shift(&r, SRC, &new), None);
+    }
+
+    #[test]
+    fn whole_statement_editors() {
+        assert!(Kind::Statement.one_line() && Kind::Signature.one_line());
+        assert!(!Kind::Body.one_line() && !Kind::Item.one_line());
+        // A statement region is shown as it is and written back in place.
+        let at = SRC.find("out o").unwrap();
+        let r = Region::plain(at, at + "out o = shape".len());
+        assert_eq!(display(SRC, &r), "out o = shape");
+        let (text, r2) = write(SRC, &r, "out oo = shape * 2.0");
+        assert!(text.ends_with(
+            "
+
+out oo = shape * 2.0
+"
+        ));
+        assert_eq!(display(&text, &r2), "out oo = shape * 2.0");
+        // A whole block, multi-line.
+        let b = SRC.find("block").unwrap();
+        let end = SRC
+            .find(
+                "}
+",
+            )
+            .unwrap()
+            + 1;
+        let r = Region::plain(b, end);
+        let shown = display(SRC, &r);
+        assert!(
+            shown.starts_with("block shape(")
+                && shown.ends_with(
+                    "round(0.01)
+}"
+                )
+        );
+        let (text, _) = write(SRC, &r, &shown.replace("0.04", "0.05"));
+        assert_eq!(text, SRC.replace("0.04", "0.05"));
     }
 }

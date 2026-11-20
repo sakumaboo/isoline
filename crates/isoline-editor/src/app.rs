@@ -784,13 +784,14 @@ impl App {
         })
     }
 
-    /// The one selected canvas node, when it has code to expand (a block or
-    /// a plain `let`).
+    /// The one selected canvas node, when it has code to edit (any node
+    /// but `uv`).
     fn picked_node(&self) -> Option<usize> {
         let k = self.canvas.single_pick()?;
-        self.graph.nodes.iter().position(|n| {
-            canvas::key(n) == *k && matches!(n.kind, Some(StmtKind::Block | StmtKind::Let))
-        })
+        self.graph
+            .nodes
+            .iter()
+            .position(|n| canvas::key(n) == *k && n.stmt.is_some())
     }
 
     fn next_param(&mut self, by: usize) {
@@ -1043,8 +1044,9 @@ impl App {
 
     // ---- node editor (#15) ------------------------------------------------
 
-    /// Open the code editor on node `i`: its body (a block), its value (a
-    /// plain `let`) or its signature. It takes the keyboard in INSERT.
+    /// Open the code editor on node `i`: a block's body, signature or whole
+    /// item, or a plain `let`, `param` or `out`'s whole statement (#47). It
+    /// takes the keyboard in INSERT.
     fn open_node_edit(&mut self, i: usize, e: Expand) {
         self.flush();
         if self.graph.stale || !self.canvas.parse_ok() {
@@ -1069,19 +1071,18 @@ impl App {
                 );
                 (Kind::Signature, r)
             }),
-            (Some(StmtKind::Let), Expand::Code) => {
-                n.stmt.and_then(|s| c.file.stmts.get(s)).map(|s| {
-                    let v = s.value.span;
-                    (Kind::Value, Region::plain(v.start as usize, v.end as usize))
-                })
-            }
+            (Some(StmtKind::Block), Expand::Whole) => n
+                .stmt
+                .and_then(|s| c.file.stmts.get(s))
+                .map(|s| (Kind::Item, stmt_region(s))),
+            (Some(StmtKind::Let | StmtKind::Param | StmtKind::Out), _) => n
+                .stmt
+                .and_then(|s| c.file.stmts.get(s))
+                .map(|s| (Kind::Statement, stmt_region(s))),
             _ => None,
         };
         let Some((kind, region)) = found else {
-            self.message = Some((
-                format!("`{}` has no code to edit here (blocks and lets do)", n.name),
-                DIM,
-            ));
+            self.message = Some((format!("`{}` has no code to edit here", n.name), DIM));
             return;
         };
         self.message = Some((
@@ -1143,23 +1144,20 @@ impl App {
                         };
                         (r, b.name.clone(), "block")
                     }),
-                Kind::Value => c
+                Kind::Statement | Kind::Item => c
                     .file
                     .stmts
                     .iter()
                     .find(|s| {
-                        s.kind == StmtKind::Let
-                            && s.span.start as usize <= at
-                            && at <= s.span.end as usize
+                        let fits = match ne.kind {
+                            Kind::Item => s.kind == StmtKind::Block,
+                            _ => {
+                                matches!(s.kind, StmtKind::Let | StmtKind::Param | StmtKind::Out)
+                            }
+                        };
+                        fits && s.span.start as usize <= at && at <= s.span.end as usize
                     })
-                    .map(|s| {
-                        let v = s.value.span;
-                        (
-                            Region::plain(v.start as usize, v.end as usize),
-                            s.name.name.clone(),
-                            "let",
-                        )
-                    }),
+                    .map(|s| (stmt_region(s), s.name.name.clone(), s.kind.keyword())),
             };
             match found {
                 Some((r, name, kind)) => {
@@ -1369,6 +1367,7 @@ impl App {
             })
         });
         let file = &self.doc.compiled.file;
+        let param = matches!(a.entry, palette::Entry::Param { .. });
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
             Ok(r) => {
                 let label = format!("added {}", r.name);
@@ -1385,6 +1384,16 @@ impl App {
                     .position(|s| s.name.name == r.name && s.kind != StmtKind::Out)
                 {
                     self.select_stmt(i);
+                }
+                // A new param is named on the spot (#47).
+                if param
+                    && let Some(n) = self
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|n| n.name == r.name && n.kind == Some(StmtKind::Param))
+                {
+                    self.canvas.start_rename(n);
                 }
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
@@ -2147,10 +2156,17 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "drag node",
                 "move it (or the selection); writes #[pos], snapped to 20",
             ),
-            ("Tab / dbl-click empty", "add a node at the cursor"),
+            (
+                "Tab / dbl-click empty",
+                "add a node, a param or an out at the cursor",
+            ),
+            (
+                "right-click empty",
+                "menu: fit view, add param int / param float / out",
+            ),
             (
                 "click + on a port",
-                "add a node wired from that output (hover the port)",
+                "add a node or an out wired from that output (hover the port)",
             ),
             (
                 "↑ / ↓ / Enter / Esc",
@@ -2163,7 +2179,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "dbl-click node / Enter",
-                "edit a block's body (a let's value) on the node",
+                "edit a block's body, or a let / param / out's whole statement",
             ),
             (
                 "Enter / Esc",
@@ -2177,7 +2193,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit signature, preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), edit signature, preview, rename, duplicate, delete, collapse, promote / inline, bypass",
             ),
         ],
     ),
@@ -2290,6 +2306,11 @@ fn fmt_ms(d: Duration) -> String {
 
 /// Each diagnostic's message at the end of its line, in a laid-out text field
 /// showing `text` (once per line).
+/// The region of a whole statement, from its keyword (attributes left out).
+fn stmt_region(s: &isoline_lang::ast::Stmt) -> Region {
+    Region::plain(s.span.start as usize, s.span.end as usize)
+}
+
 fn paint_diags(
     ui: &Ui,
     out: &egui::text_edit::TextEditOutput,
