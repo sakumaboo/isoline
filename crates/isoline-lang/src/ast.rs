@@ -16,6 +16,8 @@ pub enum StmtKind {
     Let,
     Out,
     Set,
+    /// `block NAME(inputs) -> outputs { body }`; the item is in [`Stmt::block`].
+    Block,
 }
 
 impl StmtKind {
@@ -25,6 +27,7 @@ impl StmtKind {
             StmtKind::Let => "let",
             StmtKind::Out => "out",
             StmtKind::Set => "set",
+            StmtKind::Block => "block",
         }
     }
 }
@@ -33,7 +36,11 @@ impl StmtKind {
 pub struct Stmt {
     pub kind: StmtKind,
     pub name: Ident,
+    /// The `: TYPE` annotation (`None` for `set` and `block`).
     pub ty: Option<Ident>,
+    /// The value after `=`. For a `block` this is a placeholder
+    /// ([`ExprKind::Error`], with an empty span at the end of the block's name):
+    /// a block's code lives in [`Stmt::block`].
     pub value: Expr,
     /// `in LO..HI` (params only).
     pub range: Option<(Expr, Expr)>,
@@ -45,6 +52,9 @@ pub struct Stmt {
     /// The span of each `#[...]` group, `#[` to `]`, in source order. Every attr
     /// in `attrs` lies inside exactly one of these.
     pub attr_groups: Vec<Span>,
+    /// The header and body of a `block` item (`Some` exactly when
+    /// `kind == StmtKind::Block`).
+    pub block: Option<Box<Block>>,
 }
 
 impl Stmt {
@@ -62,6 +72,82 @@ impl Stmt {
     pub fn attr(&self, name: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name.name == name)
     }
+}
+
+/// A `block` item (docs/DESIGN.md §5.7). Every piece keeps its exact span, so
+/// the editor can rewrite a header, a binding, the body or a single `let` by span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub inputs: Vec<BlockInput>,
+    /// From `(` to `)` of the input list.
+    pub inputs_span: Span,
+    /// The `->` token.
+    pub arrow: Span,
+    pub outputs: Vec<BlockOutput>,
+    /// The output list after `->`, including its parentheses if written.
+    pub outputs_span: Span,
+    /// Whether the outputs were written in parentheses (`-> (m: float)`).
+    pub outputs_parens: bool,
+    /// From `block` to the end of the output list (the `{` is not included).
+    pub header: Span,
+    /// From `{` to `}`.
+    pub body: Span,
+    /// The body's `let`s, in order (`kind == StmtKind::Let`, no attributes).
+    pub lets: Vec<Stmt>,
+    pub tail: Tail,
+}
+
+impl Block {
+    /// The output called `name`.
+    pub fn output(&self, name: &str) -> Option<&BlockOutput> {
+        self.outputs.iter().find(|o| o.name.name == name)
+    }
+}
+
+/// `name [: type] [= binding]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockInput {
+    pub name: Ident,
+    pub ty: Option<Ident>,
+    /// `None` for an unconnected input (a checker error, E0220).
+    pub binding: Option<Expr>,
+    /// From the name to the end of the binding (or type, or name).
+    pub span: Span,
+}
+
+/// `name [: type]` after `->`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockOutput {
+    pub name: Ident,
+    pub ty: Option<Ident>,
+    pub span: Span,
+}
+
+/// The body's last expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tail {
+    pub kind: TailKind,
+    /// The whole tail; for a named tail, `(` to `)`.
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TailKind {
+    /// A plain expression (single-output blocks).
+    Expr(Expr),
+    /// `(height: h, mask: m)`.
+    Named(Vec<TailEntry>),
+    /// Missing or unparsable (after a parse error).
+    Error,
+}
+
+/// `name: value` in a named tail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TailEntry {
+    pub name: Ident,
+    pub value: Expr,
+    /// From the name to the end of the value.
+    pub span: Span,
 }
 
 /// One attribute, `name` or `name(arg, ...)`.

@@ -1,5 +1,7 @@
 //! Recursive-descent parser. Recovers at statement keywords (and `#[`, which
 //! starts a statement's attributes) so that one typo produces one error.
+//! Inside a block body it recovers at `let` or at the `}` that closes the body
+//! (docs/DESIGN.md §5.3).
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
@@ -37,7 +39,7 @@ pub fn parse(src: &str) -> Parsed {
                 )
                 .at(
                     t.span,
-                    "statements start with `param`, `let`, `out` or `set`",
+                    "statements start with `param`, `let`, `out`, `set` or `block`",
                 ),
             );
             p.pos += 1;
@@ -54,6 +56,18 @@ pub fn parse(src: &str) -> Parsed {
 }
 
 type PResult<T> = Result<T, Diagnostic>;
+
+/// A parsed block header, before the body.
+struct Header {
+    name: Ident,
+    inputs: Vec<BlockInput>,
+    inputs_span: Span,
+    arrow: Span,
+    outputs: Vec<BlockOutput>,
+    outputs_span: Span,
+    outputs_parens: bool,
+    header: Span,
+}
 
 struct Parser<'a> {
     src: &'a str,
@@ -102,6 +116,23 @@ impl<'a> Parser<'a> {
             .at(t.span, format!("expected {what}"))
     }
 
+    /// Is the next token a `(` that may continue an expression as a call's
+    /// argument list? `( IDENT :` never does: it starts a block's named tail
+    /// (docs/DESIGN.md §5.3).
+    fn call_parens_ahead(&self) -> bool {
+        self.peek() == Tok::LParen && !self.named_tail_ahead()
+    }
+
+    /// `( IDENT :`
+    fn named_tail_ahead(&self) -> bool {
+        self.peek() == Tok::LParen && self.peek_at(1) == Tok::Ident && self.peek_at(2) == Tok::Colon
+    }
+
+    /// The span of the last token consumed.
+    fn prev_span(&self) -> Span {
+        self.toks[self.pos.saturating_sub(1)].span
+    }
+
     fn expect(&mut self, tok: Tok) -> PResult<Token> {
         self.eat(tok).ok_or_else(|| self.unexpected(tok.describe()))
     }
@@ -144,16 +175,21 @@ impl<'a> Parser<'a> {
         }
         if !self.peek().is_stmt_keyword() {
             let groups = attr_groups[0].to(*attr_groups.last().unwrap());
-            let d = if self.peek() == Tok::Eof {
-                Diagnostic::error("E0101", "attributes must be followed by a statement")
-                    .at(groups, "these attributes are not attached to a statement")
-            } else {
-                self.unexpected("a statement after the attributes")
-                    .with(groups, "attributes must be followed by a statement")
-            };
+            let mut d = attr_not_allowed(groups);
+            let t = self.toks[self.pos];
+            if t.tok != Tok::Eof {
+                d = d.with(
+                    t.span,
+                    format!("expected a statement, found {}", t.tok.describe()),
+                );
+            }
             return Err(d);
         }
-        let mut stmt = self.stmt()?;
+        let mut stmt = if self.peek() == Tok::Block {
+            self.block_item()?
+        } else {
+            self.stmt()?
+        };
         stmt.attrs = attrs;
         stmt.attr_groups = attr_groups;
         Ok(stmt)
@@ -224,6 +260,384 @@ impl<'a> Parser<'a> {
             span: kw.span.to(end),
             attrs: Vec::new(),
             attr_groups: Vec::new(),
+            block: None,
+        })
+    }
+
+    /// `block NAME(inputs) -> outputs { body }`. A malformed header skips the
+    /// body that follows it (if any) so its `let`s are not read as top-level
+    /// statements; errors inside the body are recovered there.
+    fn block_item(&mut self) -> PResult<Stmt> {
+        let kw = self.bump();
+        let mut h = match self.block_header() {
+            Ok(h) => h,
+            Err(d) => {
+                self.skip_block();
+                return Err(d);
+            }
+        };
+        h.header = kw.span.to(self.prev_span());
+        let open = match self.expect(Tok::LBrace) {
+            Ok(t) => t,
+            Err(d) => {
+                self.skip_block();
+                return Err(d);
+            }
+        };
+        let (lets, tail, close) = self.body(&h.name, open.span);
+        let end = h.name.span.end as usize;
+        Ok(Stmt {
+            kind: StmtKind::Block,
+            name: h.name,
+            ty: None,
+            value: Expr {
+                kind: ExprKind::Error,
+                span: Span::new(end, end),
+            },
+            range: None,
+            span: kw.span.to(close),
+            attrs: Vec::new(),
+            attr_groups: Vec::new(),
+            block: Some(Box::new(Block {
+                inputs: h.inputs,
+                inputs_span: h.inputs_span,
+                arrow: h.arrow,
+                outputs: h.outputs,
+                outputs_span: h.outputs_span,
+                outputs_parens: h.outputs_parens,
+                header: h.header,
+                body: open.span.to(close),
+                lets,
+                tail,
+            })),
+        })
+    }
+
+    /// `NAME(inputs) -> outputs`, after `block`.
+    fn block_header(&mut self) -> PResult<Header> {
+        let name = self.ident("a block name")?;
+        let open = self.expect(Tok::LParen)?;
+        let mut inputs = Vec::new();
+        while self.peek() != Tok::RParen {
+            let iname = self.ident("an input name")?;
+            let ty = if self.eat(Tok::Colon).is_some() {
+                Some(self.ident("a type")?)
+            } else {
+                None
+            };
+            let binding = if self.eat(Tok::Eq).is_some() {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            let span = iname.span.to(self.prev_span());
+            inputs.push(BlockInput {
+                name: iname,
+                ty,
+                binding,
+                span,
+            });
+            if self.eat(Tok::Comma).is_none() {
+                break;
+            }
+        }
+        if self.peek() != Tok::RParen {
+            return Err(self.unexpected("`,` or `)`"));
+        }
+        let inputs_span = open.span.to(self.bump().span);
+        let Some(arrow) = self.eat(Tok::Arrow) else {
+            return Err(self.unexpected("`->`").note(
+                "a block declares its outputs after `->`: `block NAME(...) -> out: float { ... }`",
+            ));
+        };
+        let start = self.toks[self.pos].span;
+        let parens = self.eat(Tok::LParen).is_some();
+        let mut outputs = Vec::new();
+        loop {
+            let oname = self.ident("an output name")?;
+            let ty = if self.eat(Tok::Colon).is_some() {
+                Some(self.ident("a type")?)
+            } else {
+                None
+            };
+            let span = oname.span.to(self.prev_span());
+            outputs.push(BlockOutput {
+                name: oname,
+                ty,
+                span,
+            });
+            if !parens || self.eat(Tok::Comma).is_none() || self.peek() == Tok::RParen {
+                break;
+            }
+        }
+        if parens && self.eat(Tok::RParen).is_none() {
+            return Err(self.unexpected("`,` or `)`"));
+        }
+        Ok(Header {
+            name,
+            inputs,
+            inputs_span,
+            arrow: arrow.span,
+            outputs,
+            outputs_span: start.to(self.prev_span()),
+            outputs_parens: parens,
+            header: Span::default(),
+        })
+    }
+
+    /// After a malformed header: skip the block's body if one follows before the
+    /// next statement, so its `let`s are not read as top-level statements.
+    fn skip_block(&mut self) {
+        while !matches!(
+            self.peek(),
+            Tok::Eof | Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::HashBracket
+        ) {
+            if self.bump().tok == Tok::LBrace {
+                while !matches!(
+                    self.peek(),
+                    Tok::Eof | Tok::RBrace | Tok::Block | Tok::LBrace
+                ) {
+                    self.pos += 1;
+                }
+                self.eat(Tok::RBrace);
+                return;
+            }
+        }
+    }
+
+    /// `{` has been read: `let*`, the tail, `}`. Returns the lets, the tail and
+    /// the span of the closing `}` (or of the block's last token if the `}` is
+    /// missing). Never fails: errors are recorded and recovered here.
+    fn body(&mut self, name: &Ident, open: Span) -> (Vec<Stmt>, Tail, Span) {
+        let mut lets: Vec<Stmt> = Vec::new();
+        let error_tail = |span: Span| Tail {
+            kind: TailKind::Error,
+            span,
+        };
+        loop {
+            let at = self.pos;
+            let t = self.toks[at];
+            match t.tok {
+                Tok::Let => match self.body_let() {
+                    Ok(s) => lets.push(s),
+                    Err(d) => {
+                        self.diags.push(d);
+                        if !self.body_recover(at, true) {
+                            let end = self.prev_span();
+                            return (lets, error_tail(end), end);
+                        }
+                    }
+                },
+                Tok::HashBracket => {
+                    // Skip the group and carry on with the body.
+                    self.bump();
+                    while !matches!(
+                        self.peek(),
+                        Tok::RBracket | Tok::Let | Tok::RBrace | Tok::Eof
+                    ) {
+                        self.pos += 1;
+                    }
+                    self.eat(Tok::RBracket);
+                    self.diags
+                        .push(attr_not_allowed(t.span.to(self.prev_span())));
+                }
+                Tok::Param | Tok::Out | Tok::Set | Tok::Block => {
+                    self.diags.push(
+                        self.unexpected("`let` or the block's output expression")
+                            .note("a block body contains only `let`s and its output expression"),
+                    );
+                    self.bump();
+                    if t.tok == Tok::Block {
+                        // Skip a nested block whole, unless the outer body is
+                        // unclosed and this is really the next top-level block.
+                        self.skip_block();
+                        if self.body_closed_ahead() {
+                            continue;
+                        }
+                        self.pos = at;
+                        let end = self.prev_span();
+                        return (lets, error_tail(end), end);
+                    }
+                    if !self.body_recover(at, true) {
+                        let end = self.prev_span();
+                        return (lets, error_tail(end), end);
+                    }
+                }
+                Tok::RBrace => {
+                    let mut d = Diagnostic::error(
+                        "E0103",
+                        format!("block `{}` has no output expression", name.name),
+                    )
+                    .at(t.span, "expected an expression before `}`");
+                    if let Some(l) = lets.last()
+                        && self.continued_line(&l.value)
+                    {
+                        d = d.note(format!(
+                            "the last line was read as part of `let {} = …`; bind the output to a `let` and end the body with its name",
+                            l.name.name
+                        ));
+                    }
+                    self.diags.push(d);
+                    self.bump();
+                    return (lets, error_tail(t.span), t.span);
+                }
+                Tok::Eof => {
+                    self.diags.push(
+                        self.unexpected("the block's output expression")
+                            .with(open, "this body is never closed"),
+                    );
+                    let end = self.prev_span();
+                    return (lets, error_tail(t.span), end);
+                }
+                _ => {
+                    return match self.tail() {
+                        Ok(tail) => self.close_body(lets, tail, open),
+                        Err(d) => {
+                            self.diags.push(d);
+                            if !self.body_recover(at, true) {
+                                let end = self.prev_span();
+                                return (lets, error_tail(end), end);
+                            }
+                            if self.peek() == Tok::Let {
+                                continue;
+                            }
+                            let close = self.bump().span;
+                            (lets, error_tail(close), close)
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// The tail has been read: expect the `}`.
+    fn close_body(&mut self, lets: Vec<Stmt>, tail: Tail, open: Span) -> (Vec<Stmt>, Tail, Span) {
+        if let Some(close) = self.eat(Tok::RBrace) {
+            return (lets, tail, close.span);
+        }
+        let d = self
+            .unexpected("`}`")
+            .with(open, "the body starts here")
+            .note("the output expression is the last thing in a block body");
+        self.diags.push(d);
+        // A top-level item right after the tail: only the `}` is missing.
+        if matches!(
+            self.peek(),
+            Tok::Eof | Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::HashBracket
+        ) {
+            let end = self.prev_span();
+            return (lets, tail, end);
+        }
+        let at = self.pos;
+        if self.body_recover(at, false) {
+            let close = self.bump().span;
+            return (lets, tail, close);
+        }
+        let end = self.prev_span();
+        (lets, tail, end)
+    }
+
+    /// After an error inside a body: skip to the next `let` (if `at_let`) or to
+    /// the `}` that closes the body, and return `true`. If the body turns out to
+    /// have no `}` (the scan reaches `block`, a `{` or the end of the file
+    /// first), rewind to token `from`, where the failed piece started, resume at
+    /// the next top-level item after it and return `false`, so nothing after the
+    /// block is lost.
+    fn body_recover(&mut self, from: usize, at_let: bool) -> bool {
+        if self.body_closed_ahead() {
+            while !(self.peek() == Tok::RBrace || at_let && self.peek() == Tok::Let) {
+                self.pos += 1;
+            }
+            return true;
+        }
+        self.pos = from;
+        // A misplaced `param`/`out`/`set`/`block` is the top-level statement
+        // that follows the unclosed body: parse it there.
+        if !matches!(self.peek(), Tok::Param | Tok::Out | Tok::Set | Tok::Block) {
+            self.pos += 1;
+            self.recover();
+        }
+        false
+    }
+
+    /// Is there a `}` ahead before the next `block`, `{` or the end of the
+    /// file? Bodies cannot nest, so if not, the current body is never closed.
+    fn body_closed_ahead(&self) -> bool {
+        self.toks[self.pos..]
+            .iter()
+            .map(|t| t.tok)
+            .take_while(|t| !matches!(t, Tok::Block | Tok::LBrace | Tok::Eof))
+            .any(|t| t == Tok::RBrace)
+    }
+
+    /// A body `let`: like a top-level one, but it ends at any token that cannot
+    /// continue its value (the next `let`, the tail or `}`).
+    fn body_let(&mut self) -> PResult<Stmt> {
+        let kw = self.bump();
+        let name = self.ident("a name")?;
+        let ty = if self.eat(Tok::Colon).is_some() {
+            Some(self.ident("a type")?)
+        } else {
+            None
+        };
+        self.expect(Tok::Eq)?;
+        let value = self.expr()?;
+        Ok(Stmt {
+            kind: StmtKind::Let,
+            name,
+            ty,
+            value,
+            range: None,
+            span: kw.span.to(self.prev_span()),
+            attrs: Vec::new(),
+            attr_groups: Vec::new(),
+            block: None,
+        })
+    }
+
+    /// The named tail `( IDENT : expr, ... )`, or an expression.
+    fn tail(&mut self) -> PResult<Tail> {
+        if !self.named_tail_ahead() {
+            let e = self.expr()?;
+            let span = e.span;
+            return Ok(Tail {
+                kind: TailKind::Expr(e),
+                span,
+            });
+        }
+        let open = self.bump();
+        let mut entries = Vec::new();
+        loop {
+            let name = self.ident("an output name")?;
+            self.expect(Tok::Colon)?;
+            let value = self.expr()?;
+            let span = name.span.to(value.span);
+            entries.push(TailEntry { name, value, span });
+            if self.eat(Tok::Comma).is_none() || self.peek() == Tok::RParen {
+                break;
+            }
+        }
+        if self.peek() != Tok::RParen {
+            return Err(self.unexpected("`,` or `)`"));
+        }
+        let close = self.bump();
+        Ok(Tail {
+            kind: TailKind::Named(entries),
+            span: open.span.to(close.span),
+        })
+    }
+
+    /// Does a line inside `value` (other than its first) start with `-` or `(`?
+    /// Then that line was probably meant as the block's tail (E0103's note).
+    fn continued_line(&self, value: &Expr) -> bool {
+        let inside: Vec<&Token> = self
+            .toks
+            .iter()
+            .filter(|t| value.span.start <= t.span.start && t.span.end <= value.span.end)
+            .collect();
+        inside.windows(2).any(|w| {
+            matches!(w[1].tok, Tok::Minus | Tok::LParen)
+                && self.src[w[0].span.end as usize..w[1].span.start as usize].contains('\n')
         })
     }
 
@@ -231,7 +645,7 @@ impl<'a> Parser<'a> {
         let mut lhs = self.additive()?;
         while self.eat(Tok::Pipe).is_some() {
             let func = self.ident("a function name after `|>`")?;
-            let (mut args, parens, end) = if self.peek() == Tok::LParen {
+            let (mut args, parens, end) = if self.call_parens_ahead() {
                 let (a, end) = self.args()?;
                 (a, true, end)
             } else {
@@ -302,7 +716,7 @@ impl<'a> Parser<'a> {
         let mut e = self.primary()?;
         while self.eat(Tok::Dot).is_some() {
             let name = self.ident("a method or swizzle after `.`")?;
-            if self.peek() == Tok::LParen {
+            if self.call_parens_ahead() {
                 let (mut args, end) = self.args()?;
                 let span = e.span.to(end);
                 args.insert(
@@ -379,7 +793,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident => {
                 let name = self.ident("a name")?;
-                if self.peek() == Tok::LParen {
+                if self.call_parens_ahead() {
                     let (args, end) = self.args()?;
                     let span = name.span.to(end);
                     Ok(Expr {
@@ -463,6 +877,12 @@ impl<'a> Parser<'a> {
         self.bump();
         Ok((args, close.span))
     }
+}
+
+/// E0102: `#[...]` inside a block body, or with no statement after it.
+fn attr_not_allowed(span: Span) -> Diagnostic {
+    Diagnostic::error("E0102", "attribute not allowed here")
+        .at(span, "attributes go before a top-level statement")
 }
 
 /// The value of a string token: quotes stripped, `\"` and `\\` unescaped. Invalid
@@ -722,24 +1142,22 @@ mod tests {
     #[test]
     fn attributes_without_a_statement() {
         let p = parse("let a = 1\n#[pos(0, 0)]\n");
-        assert_eq!(codes(&p), ["E0101"]);
-        assert!(
-            p.diagnostics[0]
-                .message
-                .contains("must be followed by a statement")
-        );
+        assert_eq!(codes(&p), ["E0102"]);
+        let d = &p.diagnostics[0];
+        assert_eq!(d.message, "attribute not allowed here");
+        let primary = d.primary.as_ref().unwrap();
+        assert_eq!(primary.span, Span::new(10, 22));
         assert_eq!(
-            p.diagnostics[0].primary.as_ref().unwrap().span,
-            Span::new(10, 22)
+            primary.message,
+            "attributes go before a top-level statement"
         );
         assert_eq!(p.file.stmts.len(), 1);
 
         let p = parse("#[pos(0, 0)] a = 1\nlet b = 2");
-        assert_eq!(codes(&p), ["E0101"]);
-        assert!(
-            p.diagnostics[0]
-                .message
-                .contains("a statement after the attributes")
+        assert_eq!(codes(&p), ["E0102"]);
+        assert_eq!(
+            p.diagnostics[0].secondary[0].message,
+            "expected a statement, found identifier"
         );
         assert_eq!(p.file.stmts.len(), 1);
         assert!(p.file.stmts[0].attrs.is_empty());
@@ -782,6 +1200,342 @@ mod tests {
                 assert!(src[s.span.range()].starts_with(s.kind.keyword()));
             }
         }
+    }
+
+    // ---- blocks (docs/DESIGN.md §5.7) ----
+
+    fn block_of(f: &File, name: &str) -> (Stmt, Block) {
+        let s = f.stmts.iter().find(|s| s.name.name == name).unwrap();
+        assert_eq!(s.kind, StmtKind::Block);
+        (s.clone(), (**s.block.as_ref().unwrap()).clone())
+    }
+
+    fn names(f: &File) -> Vec<&str> {
+        f.stmts.iter().map(|s| s.name.name.as_str()).collect()
+    }
+
+    const MASK: &str = "#[pos(320, 120), preview]\nblock mask(d: sdf = shape, soft: float = 0.004) -> m: float {\n    d |> fill(soft=soft)\n}\nout o = mask";
+
+    #[test]
+    fn single_output_block() {
+        let src = MASK;
+        let f = clean(src);
+        assert_eq!(names(&f), ["mask", "o"]);
+        let (s, b) = block_of(&f, "mask");
+        let t = |sp: Span| &src[sp.range()];
+        assert_eq!(s.ty, None);
+        assert!(matches!(s.value.kind, ExprKind::Error) && s.value.span.is_empty());
+        assert_eq!(s.attrs.len(), 2);
+        assert_eq!(t(s.attrs_span().unwrap()), "#[pos(320, 120), preview]");
+        assert!(t(s.span).starts_with("block mask(") && t(s.span).ends_with("soft)\n}"));
+        assert_eq!(t(s.full_span()), &src[..src.find("\nout").unwrap()]);
+        assert_eq!(
+            t(b.header),
+            "block mask(d: sdf = shape, soft: float = 0.004) -> m: float"
+        );
+        assert_eq!(t(b.inputs_span), "(d: sdf = shape, soft: float = 0.004)");
+        assert_eq!(t(b.arrow), "->");
+        assert_eq!(t(b.outputs_span), "m: float");
+        assert!(!b.outputs_parens);
+        assert_eq!(t(b.body), "{\n    d |> fill(soft=soft)\n}");
+        let ins: Vec<(&str, &str, &str, &str)> = b
+            .inputs
+            .iter()
+            .map(|i| {
+                (
+                    t(i.span),
+                    t(i.name.span),
+                    t(i.ty.as_ref().unwrap().span),
+                    t(i.binding.as_ref().unwrap().span),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ins,
+            [
+                ("d: sdf = shape", "d", "sdf", "shape"),
+                ("soft: float = 0.004", "soft", "float", "0.004")
+            ]
+        );
+        assert_eq!(b.outputs.len(), 1);
+        assert_eq!(t(b.outputs[0].span), "m: float");
+        assert_eq!(b.output("m").unwrap().ty.as_ref().unwrap().name, "float");
+        assert!(b.lets.is_empty());
+        let TailKind::Expr(e) = &b.tail.kind else {
+            panic!("{:?}", b.tail)
+        };
+        assert_eq!(call_name(e), "fill");
+        assert_eq!(t(b.tail.span), "d |> fill(soft=soft)");
+    }
+
+    #[test]
+    fn multi_output_block_with_lets_and_named_tail() {
+        let src = "param scale: int = 6\nblock terrain(\n    freq: int = scale,\n    sea: float = 0.45,\n    sharp,\n) -> (height: float, coast,) {\n    let h = ridged(uv, freq=freq, octaves=5)\n    let c: float = h |> smoothstep(sea - sharp, sea + sharp)\n    (height: h, coast: c,)\n}\nlet warped = terrain.height.at(uv + 0.1)";
+        let f = clean(src);
+        assert_eq!(names(&f), ["scale", "terrain", "warped"]);
+        let (_, b) = block_of(&f, "terrain");
+        let t = |sp: Span| &src[sp.range()];
+        assert!(b.outputs_parens);
+        assert_eq!(t(b.outputs_span), "(height: float, coast,)");
+        let outs: Vec<(&str, Option<&str>)> = b
+            .outputs
+            .iter()
+            .map(|o| (t(o.span), o.ty.as_ref().map(|t| t.name.as_str())))
+            .collect();
+        assert_eq!(outs, [("height: float", Some("float")), ("coast", None)]);
+        // An unconnected input has neither type nor binding.
+        let sharp = &b.inputs[2];
+        assert!(sharp.ty.is_none() && sharp.binding.is_none());
+        assert_eq!(t(sharp.span), "sharp");
+        let lets: Vec<&str> = b.lets.iter().map(|l| t(l.span)).collect();
+        assert_eq!(
+            lets,
+            [
+                "let h = ridged(uv, freq=freq, octaves=5)",
+                "let c: float = h |> smoothstep(sea - sharp, sea + sharp)"
+            ]
+        );
+        assert!(
+            b.lets
+                .iter()
+                .all(|l| l.kind == StmtKind::Let && l.block.is_none())
+        );
+        let TailKind::Named(entries) = &b.tail.kind else {
+            panic!()
+        };
+        assert_eq!(t(b.tail.span), "(height: h, coast: c,)");
+        let e: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (t(e.name.span), t(e.span)))
+            .collect();
+        assert_eq!(e, [("height", "height: h"), ("coast", "coast: c")]);
+    }
+
+    #[test]
+    fn output_list_forms() {
+        // `-> m`, `-> (m)`, a one-entry named tail, no inputs.
+        let f = clean(
+            "block a() -> m { 1 }\nblock b() -> (m: float) { (m: 2) }\nblock c(x,) -> m: sdf { x }",
+        );
+        let (_, a) = block_of(&f, "a");
+        assert!(a.inputs.is_empty() && !a.outputs_parens);
+        let (_, b) = block_of(&f, "b");
+        assert!(b.outputs_parens && b.outputs.len() == 1);
+        assert!(matches!(&b.tail.kind, TailKind::Named(e) if e.len() == 1));
+        let (_, c) = block_of(&f, "c");
+        assert_eq!(c.inputs.len(), 1);
+    }
+
+    #[test]
+    fn paren_ident_colon_never_continues_an_expression() {
+        // Without the rule, each of these would read the tail as call arguments.
+        for (value, func) in [
+            ("n |> invert", "invert"),
+            ("smoothstep(n, 0, 1).sin", "sin"),
+            ("f", ""),
+        ] {
+            let src = format!(
+                "block t(n = 1) -> (height, mask) {{\n    let h = {value}\n    (height: h, mask: h)\n}}"
+            );
+            let f = clean(&src);
+            let (_, b) = block_of(&f, "t");
+            assert_eq!(&src[b.lets[0].value.span.range()], value);
+            if !func.is_empty() {
+                assert_eq!(call_name(&b.lets[0].value), func);
+            }
+            assert!(matches!(&b.tail.kind, TailKind::Named(e) if e.len() == 2));
+        }
+        // A parenthesised expression after a `let` whose value ends in a number
+        // cannot be absorbed: `(b + chip) |> round(0.01)` is the tail (§5.3).
+        let f = clean(
+            "block s(b = 1) -> s {\n    let chip = fbm(uv, freq=16, octaves=4) * 0.04\n    (b + chip) |> round(0.01)\n}",
+        );
+        let (_, b) = block_of(&f, "s");
+        assert_eq!(b.lets.len(), 1);
+        assert!(matches!(&b.tail.kind, TailKind::Expr(e) if call_name(e) == "round"));
+    }
+
+    #[test]
+    fn e0103_missing_tail() {
+        for src in [
+            "block m(d = 1) -> m { }",
+            "block m(d = 1) -> m {\n    let a = d\n}",
+        ] {
+            let p = parse(&format!("{src}\nout o = 1"));
+            assert_eq!(codes(&p), ["E0103"], "{src}");
+            let d = &p.diagnostics[0];
+            assert_eq!(d.message, "block `m` has no output expression");
+            let primary = d.primary.as_ref().unwrap();
+            assert_eq!(primary.message, "expected an expression before `}`");
+            assert_eq!(primary.span.len(), 1);
+            assert!(d.notes.is_empty(), "{src}: {:?}", d.notes);
+            // The block and the rest of the file survive.
+            assert_eq!(names(&p.file), ["m", "o"]);
+            assert!(matches!(
+                p.file.stmts[0].block.as_ref().unwrap().tail.kind,
+                TailKind::Error
+            ));
+        }
+        // Greedy lets: a tail on its own line starting with `-` or `(` is read as
+        // part of the last `let`, and the note says so.
+        for (body, absorbed) in [
+            ("let a = d\n    -d", "d\n    -d"),
+            ("let a = d |> f\n    (d)", "d |> f\n    (d)"),
+        ] {
+            let src = format!("block m(d = 1) -> m {{\n    {body}\n}}\nlet next = 1");
+            let p = parse(&src);
+            assert_eq!(codes(&p), ["E0103"], "{body}");
+            assert_eq!(
+                p.diagnostics[0].notes,
+                [
+                    "the last line was read as part of `let a = …`; bind the output to a `let` and end the body with its name"
+                ]
+            );
+            let (_, b) = block_of(&p.file, "m");
+            assert_eq!(&src[b.lets[0].value.span.range()], absorbed);
+            assert_eq!(names(&p.file), ["m", "next"]);
+        }
+    }
+
+    #[test]
+    fn e0102_attributes_inside_a_body() {
+        let src = "block m(d = 1) -> m {\n    #[pos(1, 2)]\n    let a = d\n    #[preview] a\n}\nout o = m";
+        let p = parse(src);
+        assert_eq!(codes(&p), ["E0102", "E0102"]);
+        let d = &p.diagnostics[0];
+        assert_eq!(d.message, "attribute not allowed here");
+        let primary = d.primary.as_ref().unwrap();
+        assert_eq!(&src[primary.span.range()], "#[pos(1, 2)]");
+        assert_eq!(
+            primary.message,
+            "attributes go before a top-level statement"
+        );
+        // The body is still parsed around them.
+        let (_, b) = block_of(&p.file, "m");
+        assert_eq!(b.lets.len(), 1);
+        assert!(matches!(&b.tail.kind, TailKind::Expr(e) if e.span.len() == 1));
+        assert_eq!(names(&p.file), ["m", "o"]);
+    }
+
+    #[test]
+    fn e0101_statements_inside_a_body() {
+        for kw in [
+            "param p = 1",
+            "out p = 1",
+            "set seed = 1",
+            "block p() -> q { 1 }",
+        ] {
+            let src = format!(
+                "block m(d = 1) -> m {{\n    let a = d\n    {kw}\n    let b = a\n    b\n}}\nout o = m"
+            );
+            let p = parse(&src);
+            assert_eq!(codes(&p), ["E0101"], "{kw}: {:?}", p.diagnostics);
+            assert!(
+                p.diagnostics[0]
+                    .message
+                    .starts_with("expected `let` or the block's output expression, found"),
+                "{}",
+                p.diagnostics[0].message
+            );
+            let (_, b) = block_of(&p.file, "m");
+            if !kw.starts_with("block") {
+                let lets: Vec<&str> = b.lets.iter().map(|l| l.name.name.as_str()).collect();
+                assert_eq!(lets, ["a", "b"], "{kw}");
+                assert!(matches!(b.tail.kind, TailKind::Expr(_)));
+            }
+            assert_eq!(names(&p.file).last(), Some(&"o"), "{kw}");
+        }
+    }
+
+    #[test]
+    fn malformed_headers_skip_their_body() {
+        for header in [
+            "block (d = 1) -> m",
+            "block m d = 1) -> m",
+            "block m(d e) -> m",
+            "block m(d = ) -> m",
+            "block m(d: = 1) -> m",
+            "block m(d = 1) m",
+            "block m(d = 1) -> ()",
+            "block m(d = 1) -> (a b)",
+            "block m(d = 1) -> m:",
+            "block m(d = 1) -> m n",
+        ] {
+            let src = format!("{header} {{\n    let a = d\n    a\n}}\nlet next = 1\nout o = next");
+            let p = parse(&src);
+            assert_eq!(codes(&p), ["E0101"], "{header}: {:?}", p.diagnostics);
+            // The body's `let a` is not read as a top-level statement.
+            assert_eq!(names(&p.file), ["next", "o"], "{header}");
+        }
+        let p = parse("block m(d = 1) { d }\nout o = 1");
+        assert!(p.diagnostics[0].message.contains("expected `->`"));
+    }
+
+    #[test]
+    fn errors_inside_a_body_keep_the_block() {
+        // A broken `let` recovers at the next `let`.
+        let src = "block m(d = 1) -> m {\n    let = 3\n    let a = d\n    a\n}\nout o = m";
+        let p = parse(src);
+        assert_eq!(codes(&p), ["E0101"]);
+        let (_, b) = block_of(&p.file, "m");
+        assert_eq!(b.lets.len(), 1);
+        assert!(matches!(b.tail.kind, TailKind::Expr(_)));
+        assert_eq!(names(&p.file), ["m", "o"]);
+
+        // A broken tail recovers at the `}`.
+        let p = parse("block m(d = 1) -> m {\n    d +* 2\n}\nout o = m");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert_eq!(names(&p.file), ["m", "o"]);
+        let (s, b) = block_of(&p.file, "m");
+        assert!(matches!(b.tail.kind, TailKind::Error));
+        assert_eq!(b.body.end, s.span.end);
+
+        // Junk after the tail.
+        let p = parse("block m(d = 1) -> m {\n    d\n    let x = 2\n    3\n}\nout o = m");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert!(p.diagnostics[0].message.contains("expected `}`"));
+        assert_eq!(names(&p.file), ["m", "o"]);
+    }
+
+    #[test]
+    fn unclosed_bodies_do_not_lose_the_rest_of_the_file() {
+        // Missing `}` after the tail.
+        let p = parse("block m(d = 1) -> m {\n    d\nout o = m\nlet z = 1");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert_eq!(names(&p.file), ["m", "o", "z"]);
+        // Missing `}` and tail: the next top-level statement is still found.
+        let p = parse("block m(d = 1) -> m {\n    let a = d\nout o = m\nlet z = 1");
+        assert_eq!(codes(&p), ["E0101"]);
+        assert_eq!(names(&p.file), ["m", "o", "z"]);
+        // Missing `}` before the next block, with an error inside the body.
+        let p = parse(
+            "block m(d = 1) -> m {\n    let a = = d\n    a\nblock n(e = 1) -> n { e }\nout o = n",
+        );
+        assert_eq!(codes(&p), ["E0101"]);
+        assert_eq!(names(&p.file), ["m", "n", "o"]);
+        // At the end of the file.
+        for src in [
+            "block m(d = 1) -> m {",
+            "block m(d = 1) -> m {\n    d",
+            "block m(",
+        ] {
+            let p = parse(src);
+            assert_eq!(codes(&p), ["E0101"], "{src}");
+        }
+    }
+
+    #[test]
+    fn spec_worked_examples_parse() {
+        let bricks = "param rows: int = 8\nparam cols: int = 4\nparam gap       = 0.03 in 0.0..0.1\n\nset seed = 7\n\n#[pos(40, 80), doc(\"Chipped brick distance field\")]\nblock shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {\n    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)\n    let chip = fbm(uv, freq=16, octaves=4) * 0.04\n    (b + chip) |> round(0.01)\n}\n\n#[pos(320, 80), preview]\nblock mask(d: sdf = shape, soft: float = 0.004) -> m: float {\n    d |> fill(soft=soft)\n}\n\nlet height = mask * (0.85 + 0.15 * perlin(uv, freq=24))\nout height = height";
+        let f = clean(bricks);
+        assert_eq!(
+            names(&f),
+            [
+                "rows", "cols", "gap", "seed", "shape", "mask", "height", "height"
+            ]
+        );
+        assert_eq!(block_of(&f, "shape").1.lets.len(), 2);
+        assert_eq!(block_of(&f, "shape").0.attr("doc").unwrap().args.len(), 1);
     }
 
     #[test]
