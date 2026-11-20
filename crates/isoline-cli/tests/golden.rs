@@ -3,6 +3,11 @@
 //! Every example is baked at 128² by the CPU backend and each output's PNG is
 //! compared byte-for-byte with `tests/golden/{graph}_{output}.png`.
 //! Regenerate with `ISOLINE_BLESS=1 cargo test -p isoline-cli --test golden`.
+//!
+//! A block-form example `X_blocks.isoline` must render exactly like its flat
+//! sibling `X.isoline` (blocks are inlined, docs/DESIGN.md §5.7.6), so it has
+//! no goldens of its own: it is compared with `X`'s, and blessing never
+//! rewrites them from the block form.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +28,17 @@ fn examples() -> Vec<PathBuf> {
         .collect();
     v.sort();
     v
+}
+
+/// The graph whose goldens `graph` is compared with, and whether they are
+/// shared (`bricks_blocks` → `bricks`).
+fn golden_graph(graph: &str) -> (String, bool) {
+    match graph.strip_suffix("_blocks") {
+        Some(flat) if root().join(format!("examples/{flat}.isoline")).is_file() => {
+            (flat.to_string(), true)
+        }
+        _ => (graph.to_string(), false),
+    }
 }
 
 fn program(path: &Path) -> isoline_core::Program {
@@ -48,18 +64,27 @@ fn golden_images() {
     let mut checked = 0;
     for path in examples() {
         let graph = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let (golden_graph, shared) = golden_graph(&graph);
         let p = program(&path);
         let baked = isoline_cpu::bake(&p, SIZE, SIZE);
         for o in &baked.outputs {
             let bytes = encode(&baked, o, Format::Png, None).unwrap();
-            let golden = dir.join(output_file_name(&graph, &o.name, Format::Png));
-            if bless {
+            let golden = dir.join(output_file_name(&golden_graph, &o.name, Format::Png));
+            if bless && !shared {
                 std::fs::write(&golden, &bytes).unwrap();
                 continue;
             }
             match std::fs::read(&golden) {
                 Ok(expected) if expected == bytes => checked += 1,
-                Ok(_) => failures.push(format!("{} differs", golden.display())),
+                Ok(_) => failures.push(format!(
+                    "{} differs{}",
+                    golden.display(),
+                    if shared {
+                        format!(" (rendering {graph}.isoline)")
+                    } else {
+                        String::new()
+                    }
+                )),
                 Err(_) => failures.push(format!("{} is missing", golden.display())),
             }
         }
@@ -70,6 +95,24 @@ fn golden_images() {
         failures.join("\n  ")
     );
     assert!(bless || checked > 0);
+}
+
+#[test]
+fn block_form_examples_share_their_flat_goldens() {
+    // `bricks_blocks` exists and is checked against every `bricks` golden.
+    let shared: Vec<String> = examples()
+        .iter()
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .filter(|g| golden_graph(g).1)
+        .collect();
+    assert!(shared.contains(&"bricks_blocks".to_string()), "{shared:?}");
+    for graph in shared {
+        let (flat, _) = golden_graph(&graph);
+        let a = program(&root().join(format!("examples/{graph}.isoline")));
+        let b = program(&root().join(format!("examples/{flat}.isoline")));
+        // Identical IR (outputs included) bakes to identical pixels.
+        assert_eq!(a.to_string(), b.to_string(), "{graph} and {flat} differ");
+    }
 }
 
 #[test]

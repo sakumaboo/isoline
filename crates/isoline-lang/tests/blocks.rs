@@ -724,3 +724,40 @@ fn block_outputs_are_lowered_once_per_coordinate() {
         count(&once)
     );
 }
+
+// ---- formatting (#6) ----
+
+#[test]
+fn worked_examples_are_formatted_and_fmt_keeps_their_ir() {
+    let fmt = |s: &str| isoline_lang::fmt::format(s).unwrap();
+    for src in [BRICKS_BLOCKS, TERRAIN] {
+        let canon = fmt(src);
+        assert_eq!(fmt(&canon), canon, "not idempotent:\n{canon}");
+        assert_eq!(ir(src), ir(&canon));
+        // Collapse all indentation and extra spaces: fmt restores the canonical
+        // text, and the program is unchanged.
+        let messy: String = src
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n")
+            .collect();
+        assert_eq!(fmt(&messy), canon, "\n{messy}");
+        assert_eq!(ir(&messy), ir(&canon));
+    }
+    // The bricks example is already canonical.
+    assert_eq!(fmt(BRICKS_BLOCKS), BRICKS_BLOCKS);
+}
+
+// ---- the block-form example (#7) ----
+
+#[test]
+fn bricks_blocks_example_lowers_like_bricks() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/bricks_blocks.isoline");
+    let src = std::fs::read_to_string(path).unwrap();
+    assert_eq!(ir(&src), ir(&bricks_flat()));
+    // Every top-level node carries a canvas position, except `set`.
+    let f = isoline_lang::parser::parse(&src).file;
+    for s in f.stmts.iter().filter(|s| s.kind.keyword() != "set") {
+        assert!(s.attr("pos").is_some(), "`{}` has no #[pos]", s.name.name);
+    }
+}

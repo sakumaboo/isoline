@@ -1180,14 +1180,20 @@ mod tests {
     }
 
     #[test]
-    fn examples_have_no_attributes() {
-        // The examples predate attributes: they must parse exactly as before, with
-        // every statement found (one per statement keyword) and no attributes.
+    fn flat_examples_have_no_attributes() {
+        // The flat examples predate attributes and blocks: they must parse exactly
+        // as before, with every statement found (one per statement keyword) and
+        // no attributes. Block-form examples (`*_blocks.isoline`) are laid out
+        // for the editor, so they have both.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
             let src = std::fs::read_to_string(&path).unwrap();
             let f = clean(&src);
+            if f.stmts.iter().any(|s| s.kind == StmtKind::Block) {
+                assert!(path.to_string_lossy().ends_with("_blocks.isoline"));
+                continue;
+            }
             let keywords = lex(&src)
                 .tokens
                 .iter()

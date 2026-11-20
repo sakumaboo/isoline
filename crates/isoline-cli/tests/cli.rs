@@ -245,3 +245,56 @@ fn ir_and_nodes() {
     assert_eq!(code, 2);
     assert!(err.contains("did you mean `smooth_union`?"));
 }
+
+#[test]
+fn errors_inside_block_bodies_have_exact_spans() {
+    let dir = scratch("block-spans");
+    let f = dir.join("blocks.isoline");
+    let src = "param gap = 0.03\n\nblock mask(d = 1.0) -> m {\n    let a = fbm(uv, freq=4, octave=5) * d\n    a + gap\n}\n\nout o = mask\n";
+    std::fs::write(&f, src).unwrap();
+    // Human output: `file:line:col` of each error, in the body.
+    let (code, _, err) = run(bin().arg("check").arg(&f));
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("error[E0203]") && err.contains("blocks.isoline:4:29]"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error[E0214]") && err.contains("blocks.isoline:5:9]"),
+        "{err}"
+    );
+    // `isoline ir` reports the same errors and emits nothing.
+    let (code, out, ir_err) = run(bin().arg("ir").arg(&f));
+    assert_eq!(code, 1, "{ir_err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(ir_err.contains("blocks.isoline:4:29]") && ir_err.contains("blocks.isoline:5:9]"));
+    // JSON: 1-based line/column and byte offsets of the primary labels.
+    let (code, stdout, _) = run(bin().args(["check", "--message-format", "json"]).arg(&f));
+    assert_eq!(code, 1);
+    let diags: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["type"] == "diagnostic")
+        .collect();
+    let at = |code: &str| {
+        let d = diags.iter().find(|d| d["code"] == code).unwrap();
+        let p = &d["primary"];
+        let (s, e) = (
+            p["byte_start"].as_u64().unwrap(),
+            p["byte_end"].as_u64().unwrap(),
+        );
+        (
+            p["line"].as_u64().unwrap(),
+            p["column"].as_u64().unwrap(),
+            p["end_column"].as_u64().unwrap(),
+            &src[s as usize..e as usize],
+        )
+    };
+    assert_eq!(diags.len(), 2, "{stdout}");
+    assert_eq!(at("E0203"), (4, 29, 35, "octave"));
+    assert_eq!(at("E0214"), (5, 9, 12, "gap"));
+    // E0214's secondary label points at the top-level param.
+    let e0214 = diags.iter().find(|d| d["code"] == "E0214").unwrap();
+    assert_eq!(e0214["secondary"][0]["line"], 1);
+    assert_eq!(e0214["secondary"][0]["column"], 7);
+}
