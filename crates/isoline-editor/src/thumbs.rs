@@ -189,7 +189,8 @@ pub fn is_previewed(ctx: &Context, n: &Node) -> bool {
 
 /// The index of the output node `n`'s thumbnail shows, if it has one.
 pub fn previewed_output(ctx: &Context, n: &Node) -> Option<usize> {
-    if !n.is_block() {
+    // A collapsed node is drawn as its header only (#17).
+    if !n.is_block() || n.collapsed {
         return None;
     }
     shown(ctx)?.previewed.get(&n.name).copied()
@@ -205,11 +206,12 @@ pub fn rect_under(r: Rect, z: f32) -> Rect {
     )
 }
 
-/// Draw node `n`'s thumbnail under its screen rect `r`, if it has one: the
-/// last good bake, or an empty frame until the first arrives.
+/// Draw node `n`'s thumbnail under its screen rect `r`, if it has one and is
+/// not collapsed (#17): the last good bake, or an empty frame until the
+/// first arrives.
 pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     let Some(s) = shown(ctx) else { return };
-    if !n.is_block() || !s.previewed.contains_key(&n.name) {
+    if !n.is_block() || n.collapsed || !s.previewed.contains_key(&n.name) {
         return;
     }
     let t = rect_under(r, z);

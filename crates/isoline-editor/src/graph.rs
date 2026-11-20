@@ -74,6 +74,8 @@ pub struct Node {
     pub row: usize,
     /// An error diagnostic lies inside [`Node::span`].
     pub error: bool,
+    /// The statement has `#[collapsed]`: drawn as its header only (#17).
+    pub collapsed: bool,
 }
 
 impl Node {
@@ -202,6 +204,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     layer: 0,
                     row: 0,
                     error: false,
+                    collapsed: false,
                 });
                 nodes.len() - 1
             });
@@ -231,6 +234,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             layer: 0,
             row: 0,
             error: false,
+            collapsed: s.attr("collapsed").is_some(),
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {

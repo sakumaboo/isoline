@@ -59,6 +59,8 @@ const HEADER_H: f32 = 30.0;
 const PORT_ROW: f32 = 20.0;
 /// Space under a block's last port row.
 const BODY_PAD: f32 = 6.0;
+/// Largest distance between the ports of a collapsed block.
+const COLLAPSED_STEP: f32 = 8.0;
 const MIN_NODE_W: f32 = 96.0;
 const PAD: f32 = 12.0;
 const STRIPE: f32 = 3.0;
@@ -230,7 +232,7 @@ fn widget_chars(lit: Lit) -> f32 {
 /// (canvas units); `pch` is the port font's advance at 100%. `None` unless
 /// the input is bound to a widget literal.
 pub fn widget_rect(n: &Node, r: Rect, k: usize, pch: f32) -> Option<Rect> {
-    if !n.is_block() {
+    if !n.is_block() || n.collapsed {
         return None;
     }
     let p = n.inputs.get(k)?;
@@ -254,9 +256,9 @@ pub fn widget_row(n: &Node, r: Rect, p: Pos2, pch: f32) -> Option<usize> {
     })
 }
 
-/// Number of port rows in a block (0 for compact nodes).
+/// Number of port rows in a block (0 for compact and collapsed nodes).
 pub fn port_rows(n: &Node) -> usize {
-    if n.is_block() {
+    if n.is_block() && !n.collapsed {
         n.inputs.len().max(n.outputs.len())
     } else {
         0
@@ -270,6 +272,9 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     let w = chars(&n.name) + 2.0 * PAD + STRIPE;
     if !n.is_block() {
         return vec2(w.max(MIN_NODE_W).ceil(), NODE_H);
+    }
+    if n.collapsed {
+        return vec2(w.max(MIN_NODE_W).ceil(), HEADER_H);
     }
     let in_w = n
         .inputs
@@ -288,14 +293,23 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     vec2(w.max(ports_w).max(MIN_NODE_W).ceil(), h)
 }
 
+/// The height of port `k` of `count` on a block's edge, below its top, in
+/// canvas units: one row each under the header, or, collapsed (#17),
+/// stacked tightly around the header's middle.
+fn port_dy(n: &Node, k: usize, count: usize) -> f32 {
+    if n.collapsed {
+        let step = ((HEADER_H - 10.0) / count.max(1) as f32).min(COLLAPSED_STEP);
+        HEADER_H * 0.5 + (k as f32 - (count.max(1) - 1) as f32 * 0.5) * step
+    } else {
+        HEADER_H + (k as f32 + 0.5) * PORT_ROW
+    }
+}
+
 /// Where input port `k` of `n` sits on its rectangle `r`, at zoom `z` (1 for
 /// canvas units).
 pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
     if n.is_block() {
-        pos2(
-            r.left(),
-            r.top() + (HEADER_H + (k as f32 + 0.5) * PORT_ROW) * z,
-        )
+        pos2(r.left(), r.top() + port_dy(n, k, n.inputs.len()) * z)
     } else {
         r.left_center()
     }
@@ -304,10 +318,7 @@ pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
 /// Where output port `k` of `n` sits on its rectangle `r`, at zoom `z`.
 pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
     if n.is_block() {
-        pos2(
-            r.right(),
-            r.top() + (HEADER_H + (k as f32 + 0.5) * PORT_ROW) * z,
-        )
+        pos2(r.right(), r.top() + port_dy(n, k, n.outputs.len()) * z)
     } else {
         r.right_center()
     }
@@ -563,6 +574,14 @@ struct LitDrag {
 }
 
 /// A number widget being typed into, after a double-click.
+/// The inline name editor of a node being renamed (#17).
+struct Renaming {
+    key: NodeKey,
+    buf: String,
+    /// Focus the field on the next frame.
+    fresh: bool,
+}
+
 struct LitType {
     key: NodeKey,
     input: usize,
@@ -606,6 +625,15 @@ pub enum NodeOp {
     Promote(usize),
     /// Replace a single-expression block by a plain `let` (#16).
     Inline(usize),
+    /// Rename an item and every reference to it (#17).
+    Rename { stmt: usize, to: String },
+    /// Duplicate items; each with its node's top-left corner (snapped), for
+    /// one without a `#[pos]` (#17).
+    Duplicate(Vec<(usize, (i64, i64))>),
+    /// Delete items, resetting what they were wired to (#17).
+    Delete(Vec<usize>),
+    /// Turn `#[collapsed]` on or off (#17).
+    Collapse { stmt: usize, on: bool },
 }
 
 /// What the user asked for this frame.
@@ -655,6 +683,11 @@ pub struct Canvas {
     /// The output port showing a `+`: it was hovered, and the pointer has
     /// not left the port or the `+` since.
     plus: Option<(NodeKey, usize)>,
+    /// The node whose name is being edited (#17).
+    renaming: Option<Renaming>,
+    /// Whether node keys (F2, Ctrl+D, Del) may act this frame: the app is in
+    /// NORMAL mode with no overlay open.
+    pub keys: bool,
 }
 
 impl Default for Canvas {
@@ -675,6 +708,8 @@ impl Default for Canvas {
             palette: None,
             items: palette::items(),
             plus: None,
+            renaming: None,
+            keys: false,
         }
     }
 }
@@ -702,7 +737,7 @@ impl Canvas {
     /// Whether a canvas text field (a widget being typed into) wants the
     /// keyboard, so NORMAL-mode keys must not see it.
     pub fn wants_keys(&self) -> bool {
-        self.lit_type.is_some() || self.palette.is_some()
+        self.lit_type.is_some() || self.palette.is_some() || self.renaming.is_some()
     }
 
     /// Whether the last synced text parsed (so `#[pos]` edits are safe).
@@ -1120,7 +1155,8 @@ impl Canvas {
             } else {
                 r.center().y
             };
-            if text_ok {
+            let renaming = self.renaming.as_ref().is_some_and(|rn| rn.key == key(n));
+            if text_ok && !renaming {
                 painter.text(
                     pos2(r.left() + (STRIPE + PAD) * z, header_y),
                     Align2::LEFT_CENTER,
@@ -1136,7 +1172,7 @@ impl Canvas {
                     ERROR,
                 );
             }
-            if n.is_block() {
+            if n.is_block() && !n.collapsed {
                 let y = r.top() + HEADER_H * z;
                 painter.line_segment(
                     [
@@ -1196,7 +1232,7 @@ impl Canvas {
                 } else {
                     TEXT
                 };
-                if n.is_block() && text_ok {
+                if n.is_block() && !n.collapsed && text_ok {
                     let x = r.left() + (STRIPE + PAD) * z;
                     painter.text(
                         pos2(x, at.y),
@@ -1222,7 +1258,7 @@ impl Canvas {
                 let at = out_port(n, r, k, z);
                 let lit = hover == Some(Hit::Output(i, k)) || connecting == Some((i, k));
                 port(at, p, lit, false);
-                if n.is_block() && text_ok {
+                if n.is_block() && !n.collapsed && text_ok {
                     painter.text(
                         pos2(r.right() - PAD * z, at.y),
                         Align2::RIGHT_CENTER,
@@ -1277,6 +1313,8 @@ impl Canvas {
             &mut out,
         );
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
+        self.node_keys(ui, nodes, &rects, selected, &mut out);
+        self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
         if n_picked > 0 {
@@ -1353,6 +1391,43 @@ impl Canvas {
                     out.preview = Some((s, want));
                     ui.close();
                 }
+            }
+            // Node operations (#17): on the whole selection when the node
+            // is part of it.
+            if let Some(s) = n.stmt {
+                let group = self.targets(nodes, &rects, Some(i));
+                let many = group.len() > 1;
+                let what = |verb: &str| {
+                    if many {
+                        format!("{verb} {} nodes", group.len())
+                    } else {
+                        verb.to_string()
+                    }
+                };
+                if !many && ui.button("rename           F2").clicked() {
+                    self.start_rename(n);
+                    ui.close();
+                }
+                if ui
+                    .button(format!("{:<17}Ctrl+D", what("duplicate")))
+                    .clicked()
+                {
+                    out.op = Some(NodeOp::Duplicate(group.clone()));
+                    ui.close();
+                }
+                if ui.button(format!("{:<17}Del", what("delete"))).clicked() {
+                    out.op = Some(NodeOp::Delete(group.iter().map(|g| g.0).collect()));
+                    ui.close();
+                }
+                let label = if n.collapsed { "expand" } else { "collapse" };
+                if n.is_block() && ui.button(label).clicked() {
+                    out.op = Some(NodeOp::Collapse {
+                        stmt: s,
+                        on: !n.collapsed,
+                    });
+                    ui.close();
+                }
+                ui.separator();
             }
             // Promote / inline (#16).
             let refactor = match (n.kind, n.stmt) {
@@ -1498,6 +1573,155 @@ impl Canvas {
                 });
                 self.palette = None;
             }
+        }
+    }
+
+    /// The nodes a node operation acts on, with their top-left corners
+    /// (snapped): the selection, if it contains `node` (or `node` is
+    /// `None`), else just `node`. Nodes without a statement are left out.
+    fn targets(
+        &self,
+        nodes: &[Node],
+        rects: &[Rect],
+        node: Option<usize>,
+    ) -> Vec<(usize, (i64, i64))> {
+        let at = |i: usize| {
+            let p = rects[i].min;
+            (placement::snap(p.x), placement::snap(p.y))
+        };
+        let in_sel = |i: usize| self.selection.contains(&key(&nodes[i]));
+        let picked: Vec<usize> = match node {
+            Some(i) if !in_sel(i) => vec![i],
+            _ => (0..nodes.len()).filter(|&i| in_sel(i)).collect(),
+        };
+        picked
+            .into_iter()
+            .filter_map(|i| Some((nodes[i].stmt?, at(i))))
+            .collect()
+    }
+
+    /// Open the inline name editor on node `n` (#17).
+    fn start_rename(&mut self, n: &Node) {
+        if n.stmt.is_some() {
+            self.renaming = Some(Renaming {
+                key: key(n),
+                buf: n.name.clone(),
+                fresh: true,
+            });
+            self.lit_type = None;
+            self.picker = None;
+            self.palette = None;
+        }
+    }
+
+    /// F2 renames, Ctrl+D duplicates and Del deletes the selected nodes (or
+    /// the node of the statement under the code cursor) (#17).
+    fn node_keys(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node],
+        rects: &[Rect],
+        selected: Option<usize>,
+        out: &mut Output,
+    ) {
+        if !self.keys || self.wants_keys() || out.op.is_some() {
+            return;
+        }
+        let typing = ui.ctx().memory(|m| {
+            m.focused().is_some_and(|f| {
+                f == Id::unique("isoline-code") || f == Id::unique("isoline-cmdline")
+            })
+        });
+        if typing {
+            return;
+        }
+        let mut group = self.targets(nodes, rects, None);
+        if group.is_empty()
+            && let Some(i) = nodes
+                .iter()
+                .position(|n| n.stmt.is_some() && n.stmt == selected)
+        {
+            group = self.targets(nodes, rects, Some(i));
+        }
+        if group.is_empty() {
+            return;
+        }
+        let (f2, dup, del) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::F2),
+                i.consume_key(Modifiers::COMMAND, Key::D),
+                i.consume_key(Modifiers::NONE, Key::Delete),
+            )
+        });
+        if f2 {
+            if let [(s, _)] = group.as_slice()
+                && let Some(n) = nodes.iter().find(|n| n.stmt == Some(*s))
+            {
+                self.start_rename(n);
+            } else {
+                out.refused = Some("select one node to rename".into());
+            }
+        } else if dup {
+            out.op = Some(NodeOp::Duplicate(group));
+        } else if del {
+            out.op = Some(NodeOp::Delete(group.into_iter().map(|g| g.0).collect()));
+        }
+    }
+
+    /// The inline name editor over a node's header (#17): Enter renames,
+    /// Esc or clicking elsewhere cancels.
+    fn rename_ui(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node],
+        screen: &[Rect],
+        font: &FontId,
+        out: &mut Output,
+    ) {
+        let Some(rn) = self.renaming.as_mut() else {
+            return;
+        };
+        let Some(i) = nodes.iter().position(|n| key(n) == rn.key) else {
+            self.renaming = None;
+            return;
+        };
+        let (r, z) = (screen[i], self.view.zoom);
+        let field = Rect::from_min_max(
+            pos2(r.left() + (STRIPE + PAD * 0.5) * z, r.top() + 4.0 * z),
+            pos2(
+                r.right() - 4.0 * z,
+                r.top() + (HEADER_H.min(r.height() / z) - 4.0) * z,
+            ),
+        );
+        let resp = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut rn.buf)
+                .font(font.clone())
+                .margin(vec2(4.0, 0.0)),
+        );
+        if std::mem::take(&mut rn.fresh) {
+            resp.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(rn.buf.chars().count()),
+                );
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), resp.id);
+            }
+            return;
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if esc || (!enter && !resp.has_focus()) {
+            self.renaming = None;
+        } else if enter {
+            let to = rn.buf.trim().to_string();
+            if let Some(stmt) = nodes[i].stmt
+                && to != nodes[i].name
+            {
+                out.op = Some(NodeOp::Rename { stmt, to });
+            }
+            self.renaming = None;
         }
     }
 

@@ -9,11 +9,19 @@
 //!   one output: `let name = <tail>`, with each input replaced by its binding
 //!   (parenthesised where precedence needs it). Users of `name.out` become
 //!   `name`.
+//! - **rename** (#17): the definition and every top-level reference; refused
+//!   for a taken, keyword, builtin or swizzle name, or when a scratch compile
+//!   gains errors.
+//! - **duplicate** (#17): a copy with a fresh name (`mask2`) and a `#[pos]`
+//!   two grid cells away, right after the original.
+//! - **delete** (#17): the item with its attribute lines; inputs wired to it
+//!   revert by the #11 disconnect rules, other references become literals.
+//!   (`#[collapsed]` is toggled with [`crate::placement::set_flag`].)
 //!
-//! Both must leave the compiled IR unchanged; that is checked on a scratch
-//! compile, and the edit is refused if it would not. Every function returns
-//! the whole new text, which the app records as one undo step; if the file
-//! was `fmt`-clean it is formatted afterwards.
+//! Promote and inline must leave the compiled IR unchanged; that is checked
+//! on a scratch compile, and the edit is refused if it would not. Every
+//! function returns the whole new text, which the app records as one undo
+//! step; if the file was `fmt`-clean it is formatted afterwards.
 //!
 //! References are found syntactically: top-level names are unique (E0207)
 //! and a block body is a closed scope (§5.7.3), so a top-level reference is
@@ -457,6 +465,283 @@ pub fn inline(text: &str, compiled: &Compiled, stmt: usize) -> Result<String, St
     Ok(new)
 }
 
+/// Whether `s` is an identifier.
+fn is_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// Rename the item at statement `stmt` to `new` (#17): its definition and
+/// every top-level reference to it (bare, `name.out`, in input bindings).
+/// Names inside block bodies are a closed scope, so an input or body `let`
+/// that shares the old name is left alone. An `out` has no references. The
+/// checker has the last word: the edit is refused if a scratch compile has
+/// more errors than before.
+pub fn rename(text: &str, compiled: &Compiled, stmt: usize, new: &str) -> Result<String, String> {
+    let file = &compiled.file;
+    let s = file.stmts.get(stmt).ok_or("no such statement")?;
+    let old = &s.name.name;
+    if s.kind == StmtKind::Set {
+        return Err("a `set` can't be renamed".into());
+    }
+    if new == old {
+        return Err(format!("`{old}` already has that name"));
+    }
+    let why = if !is_ident(new) {
+        Some("is not a valid name")
+    } else if crate::palette::KEYWORDS.contains(&new) {
+        Some("is a keyword")
+    } else if crate::palette::RESERVED.contains(&new) {
+        Some("is a builtin value")
+    } else if !builtins::lookup(new).is_empty() {
+        Some("is a builtin function")
+    } else if is_swizzle(new) {
+        Some("reads as a swizzle")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        return Err(format!("can't rename to `{new}`: it {why}"));
+    }
+    // `out`s have their own namespace (`out height = height`).
+    let is_out = s.kind == StmtKind::Out;
+    let clash = file.stmts.iter().enumerate().any(|(i, t)| {
+        i != stmt
+            && t.kind != StmtKind::Set
+            && t.name.name == new
+            && (t.kind == StmtKind::Out) == is_out
+    });
+    if clash {
+        return Err(format!("can't rename to `{new}`: it is already defined"));
+    }
+    let mut edits: Vec<Edit> = vec![(s.name.span.range(), new.to_string())];
+    if !is_out {
+        for r in refs(file, old) {
+            edits.push((r.name.range(), new.to_string()));
+        }
+    }
+    let out = tidy(text, apply(text, edits));
+    let before = compile(text).error_count();
+    let after = compile(&out);
+    if after.error_count() > before {
+        let first = after
+            .diagnostics
+            .iter()
+            .find(|d| d.is_error())
+            .map_or(String::new(), |d| d.message.clone());
+        return Err(format!("can't rename to `{new}`: {first}"));
+    }
+    Ok(out)
+}
+
+/// The result of [`duplicate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Duplicated {
+    pub text: String,
+    /// The copies' names, in the order given.
+    pub names: Vec<String>,
+}
+
+/// How far a copy is moved from its original: two grid cells each way.
+pub const COPY_OFFSET: i64 = 2 * crate::placement::GRID as i64;
+
+/// A fresh name for a copy of `name`: `name2`, `name3`, … (`fbm2` gives
+/// `fbm3`), free in `file` and not in `taken`.
+fn copy_name(file: &File, name: &str, taken: &HashSet<String>) -> String {
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = if trimmed.is_empty() { name } else { trimmed };
+    (2..)
+        .map(|n| format!("{base}{n}"))
+        .find(|n| crate::palette::free(file, n) && !taken.contains(n))
+        .unwrap_or_default()
+}
+
+/// Duplicate each statement of `items` (#17), given with its node's current
+/// top-left corner for statements without a `#[pos]`. Each copy gets a fresh
+/// name and a `#[pos]` offset by [`COPY_OFFSET`], and goes right after its
+/// original, attribute lines included.
+pub fn duplicate(
+    text: &str,
+    file: &File,
+    items: &[(usize, Option<(i64, i64)>)],
+) -> Result<Duplicated, String> {
+    let nl = crate::ports::newline(text);
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut taken = HashSet::new();
+    let mut placed = Vec::new();
+    let mut names = Vec::new();
+    let mut done = HashSet::new();
+    for &(i, at) in items {
+        if !done.insert(i) {
+            continue;
+        }
+        let s = file.stmts.get(i).ok_or("no such statement")?;
+        if s.kind == StmtKind::Set {
+            return Err("a `set` can't be duplicated".into());
+        }
+        let name = copy_name(file, &s.name.name, &taken);
+        taken.insert(name.clone());
+        let from = crate::ports::line_start(text, s.full_span().start as usize);
+        let to = crate::ports::line_end(text, s.span.end as usize);
+        let mut chunk = text[from..to].to_string();
+        let n = s.name.span.range();
+        chunk.replace_range(n.start - from..n.end - from, &name);
+        if !text[..to].ends_with('\n') {
+            chunk.insert_str(0, nl);
+        }
+        edits.push((to..to, chunk));
+        let pos = crate::placement::read_pos(s)
+            .map(|(x, y)| (x.round() as i64, y.round() as i64))
+            .or(at);
+        placed.push((name.clone(), s.kind, pos));
+        names.push(name);
+    }
+    let mid = apply(text, edits);
+    let parsed = isoline_lang::parser::parse(&mid).file;
+    let moves: Vec<(usize, i64, i64)> = placed
+        .iter()
+        .filter_map(|(name, kind, pos)| {
+            let (x, y) = (*pos)?;
+            let j = parsed
+                .stmts
+                .iter()
+                .position(|s| s.name.name == *name && s.kind == *kind)?;
+            Some((j, x + COPY_OFFSET, y + COPY_OFFSET))
+        })
+        .collect();
+    let out = crate::placement::set_positions(&mid, &parsed, &moves);
+    Ok(Duplicated {
+        text: tidy(text, out),
+        names,
+    })
+}
+
+/// The result of [`delete`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deleted {
+    pub text: String,
+    /// The deleted items' names.
+    pub names: Vec<String>,
+    /// What was reset, e.g. `mask.d = as_sdf(1.0)` or `height (mask → 0.0)`.
+    pub reset: Vec<String>,
+}
+
+/// Delete the statements `stmts` (#17), each with its attribute lines and a
+/// blank line after it. Every block input wired to a deleted item reverts to
+/// its default by the disconnect rules of #11 ([`crate::ports::default_for`];
+/// `recorded(block, input)` is the literal a connection replaced this
+/// session); any other reference, in a plain `let`, `out`, param or a
+/// binding expression, becomes a literal of the deleted item's type (a
+/// param's own value).
+pub fn delete(
+    text: &str,
+    compiled: &Compiled,
+    stmts: &[usize],
+    recorded: &dyn Fn(&str, &str) -> Option<String>,
+) -> Result<Deleted, String> {
+    let file = &compiled.file;
+    let mut dead: Vec<usize> = stmts.to_vec();
+    dead.sort_unstable();
+    dead.dedup();
+    if dead.is_empty() {
+        return Err("nothing to delete".into());
+    }
+    let mut removals: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut names = Vec::new();
+    for &i in &dead {
+        let s = file.stmts.get(i).ok_or("no such statement")?;
+        if s.kind == StmtKind::Set {
+            return Err("a `set` can't be deleted from the canvas".into());
+        }
+        names.push(s.name.name.clone());
+        let from = crate::ports::line_start(text, s.full_span().start as usize);
+        let mut to = crate::ports::line_end(text, s.span.end as usize);
+        // A blank line after it goes too.
+        if to < text.len() {
+            let next = crate::ports::line_end(text, to);
+            if text[to..next].trim().is_empty() {
+                to = next;
+            }
+        }
+        removals.push(from..to);
+    }
+    // Merge overlapping removals.
+    removals.sort_by_key(|r| r.start);
+    let mut edits: Vec<Edit> = Vec::new();
+    for r in removals {
+        match edits.last_mut() {
+            Some((last, _)) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => edits.push((r, String::new())),
+        }
+    }
+    let mut reset: Vec<String> = Vec::new();
+    for &d in &dead {
+        let s = &file.stmts[d];
+        if s.kind == StmtKind::Out {
+            continue;
+        }
+        let x = &s.name.name;
+        for r in refs(file, x) {
+            if dead.contains(&r.stmt) {
+                continue;
+            }
+            let lit = if s.kind == StmtKind::Param {
+                text[s.value.span.range()].trim().to_string()
+            } else {
+                let output = r.output.as_ref().map(|o| o.0.as_str());
+                crate::ports::zero(type_of(compiled, x, output))
+                    .unwrap_or("0.0")
+                    .to_string()
+            };
+            let t = &file.stmts[r.stmt];
+            let input = t.block.as_deref().and_then(|b| {
+                b.inputs.iter().enumerate().find(|(_, inp)| {
+                    inp.binding
+                        .as_ref()
+                        .is_some_and(|e| e.span.start <= r.name.start && r.name.end <= e.span.end)
+                })
+            });
+            let note = match input {
+                // A wire: the #11 disconnect default.
+                Some((k, inp)) if inp.binding.as_ref().is_some_and(|e| e.span == r.span()) => {
+                    let ty = compiled
+                        .blocks
+                        .iter()
+                        .find(|b| b.stmt == r.stmt)
+                        .and_then(|b| b.inputs.get(k)?.ty);
+                    let rec = recorded(&t.name.name, &inp.name.name);
+                    let v = crate::ports::default_for(text, file, r.stmt, k, ty, rec.as_deref())
+                        .unwrap_or(lit);
+                    edits.push((r.span().range(), v.clone()));
+                    format!("{}.{} = {v}", t.name.name, inp.name.name)
+                }
+                Some((_, inp)) => {
+                    edits.push((r.span().range(), wrap(&lit, r.ctx)));
+                    format!("{}.{} ({x} → {lit})", t.name.name, inp.name.name)
+                }
+                None => {
+                    edits.push((r.span().range(), wrap(&lit, r.ctx)));
+                    let who = match t.kind {
+                        StmtKind::Out => format!("out {}", t.name.name),
+                        _ => t.name.name.clone(),
+                    };
+                    format!("{who} ({x} → {lit})")
+                }
+            };
+            if !reset.contains(&note) {
+                reset.push(note);
+            }
+        }
+    }
+    Ok(Deleted {
+        text: tidy(text, apply(text, edits)),
+        names,
+        reset,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +895,208 @@ out o = t.a1
         assert_eq!(wrap("-1", Ctx::Operand), "(-1)");
         assert_eq!(wrap("vec2(0.0, 0.0)", Ctx::Postfix), "vec2(0.0, 0.0)");
         assert_eq!(wrap("x |> f", Ctx::Postfix), "(x |> f)");
+    }
+
+    // ---- #17: rename, duplicate, delete, collapse ----
+
+    /// The result compiles without errors and formats idempotently.
+    fn clean(after: &str) {
+        let c = compile(after);
+        assert!(!c.has_errors(), "{after}\n{:?}", c.diagnostics);
+        let f1 = isoline_lang::fmt::format(after).expect("formats");
+        let f2 = isoline_lang::fmt::format(&f1).expect("formats");
+        assert_eq!(f1, f2, "fmt is not idempotent on\n{after}");
+    }
+
+    fn renamed(src: &str, name: &str, to: &str) -> Result<String, String> {
+        let c = compile(src);
+        rename(src, &c, stmt(&c.file, name), to)
+    }
+
+    #[test]
+    fn example_is_fmt_clean() {
+        assert_eq!(isoline_lang::fmt::format(BRICKS).unwrap(), BRICKS);
+    }
+
+    #[test]
+    fn rename_updates_every_reference() {
+        let out = renamed(BRICKS, "mask", "m2").unwrap();
+        sound(BRICKS, &out);
+        assert!(out.contains("block m2(d: sdf = shape, soft: float = 0.004) -> m: float {"));
+        assert!(out.contains("let height = m2 * (0.85"), "{out}");
+        assert!(out.contains("pack(r=1.0 - 0.3 * (1.0 - m2), g=mix(0.9, 0.6, m2), b=0.0)"));
+        // Only the header comment still says `mask`.
+        assert_eq!(out.matches("mask").count(), 1, "{out}");
+        // A wire in a binding.
+        let out = renamed(BRICKS, "shape", "sh").unwrap();
+        sound(BRICKS, &out);
+        assert!(out.contains("block mask(d: sdf = sh, soft"), "{out}");
+    }
+
+    #[test]
+    fn rename_follows_selections_and_respects_shadowing() {
+        let src = "param f = 4
+block t(f: int = f) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=f)
+    (height: h, coast: h * 0.5)
+}
+let w = t.coast + t.height.at(uv * 2.0) + f
+out o = w
+";
+        let out = renamed(src, "t", "terr").unwrap();
+        sound(src, &out);
+        assert!(
+            out.contains("let w = terr.coast + terr.height.at(uv * 2.0) + f\n"),
+            "{out}"
+        );
+        // The input `f` and the body's `f` are the block's own: only the
+        // binding and the top-level use follow the param.
+        let out = renamed(src, "f", "freq4").unwrap();
+        sound(src, &out);
+        assert!(out.contains("param freq4 = 4\n"), "{out}");
+        assert!(out.contains("block t(f: int = freq4) -> "), "{out}");
+        assert!(out.contains("    let h = ridged(uv, freq=f)\n"), "{out}");
+        assert!(out.contains("+ freq4\n"), "{out}");
+        // An `out` has its own namespace; renaming it touches nothing else.
+        let out = renamed(BRICKS, "height", "hgt").unwrap();
+        assert!(out.contains("let hgt = mask"), "{out}");
+        assert!(out.contains("out height = hgt\n"), "{out}");
+        let c = compile(BRICKS);
+        let o = c
+            .file
+            .stmts
+            .iter()
+            .position(|s| s.kind == StmtKind::Out && s.name.name == "height")
+            .unwrap();
+        let out = rename(BRICKS, &c, o, "hh").unwrap();
+        assert!(out.contains("out hh     = height\n"), "{out}");
+        assert!(out.contains("let height = mask"), "{out}");
+    }
+
+    #[test]
+    fn rename_refusals() {
+        for (to, why) in [
+            ("shape", "already defined"),
+            ("fbm", "builtin function"),
+            ("uv", "builtin value"),
+            ("xy", "swizzle"),
+            ("let", "keyword"),
+            ("2a", "not a valid name"),
+            ("mask", "already has"),
+        ] {
+            let e = renamed(BRICKS, "mask", to).unwrap_err();
+            assert!(e.contains(why), "{to}: {e}");
+        }
+    }
+
+    #[test]
+    fn duplicate_names_and_offsets() {
+        let c = compile(BRICKS);
+        let m = stmt(&c.file, "mask");
+        let d = duplicate(BRICKS, &c.file, &[(m, None)]).unwrap();
+        assert_eq!(d.names, ["mask2"]);
+        clean(&d.text);
+        assert!(
+            d.text.contains(
+                "}\n\n#[pos(640, 120), preview]\nblock mask2(d: sdf = shape, soft: float = 0.004) -> m: float {\n    d |> fill(soft=soft)\n}\n\n#[pos(880, 80)]\nlet height"
+            ),
+            "{}",
+            d.text
+        );
+        // Again: mask3; a numbered name counts on (fbm2 gives fbm3).
+        let c2 = compile(&d.text);
+        let d2 = duplicate(&d.text, &c2.file, &[(stmt(&c2.file, "mask"), None)]).unwrap();
+        assert_eq!(d2.names, ["mask3"]);
+        let src = "let fbm2 = 0.5\nlet k = 1.0\nout o = fbm2\n";
+        let c = compile(src);
+        // Without a `#[pos]`, the copy is offset from where the node is drawn.
+        let d = duplicate(src, &c.file, &[(0, Some((100, 60))), (1, Some((0, 0)))]).unwrap();
+        assert_eq!(d.names, ["fbm3", "k2"]);
+        assert_eq!(
+            d.text,
+            "let fbm2 = 0.5\n#[pos(140, 100)]\nlet fbm3 = 0.5\nlet k = 1.0\n#[pos(40, 40)]\nlet k2 = 1.0\nout o = fbm2\n"
+        );
+        clean(&d.text);
+    }
+
+    fn deleted(src: &str, names: &[&str]) -> Deleted {
+        let c = compile(src);
+        let stmts: Vec<usize> = names.iter().map(|n| stmt(&c.file, n)).collect();
+        delete(src, &c, &stmts, &|_, _| None).unwrap()
+    }
+
+    #[test]
+    fn delete_resets_wired_inputs() {
+        let d = deleted(BRICKS, &["shape"]);
+        clean(&d.text);
+        assert_eq!(d.reset, ["mask.d = as_sdf(1.0)"]);
+        assert!(
+            d.text.contains("block mask(d: sdf = as_sdf(1.0), soft"),
+            "{}",
+            d.text
+        );
+        assert!(!d.text.contains("Chipped"), "attribute lines go too");
+        assert!(!d.text.contains("\n\n\n"));
+        // A param wire reverts to the param's value (#11).
+        let d = deleted(BRICKS, &["rows"]);
+        clean(&d.text);
+        assert_eq!(d.reset, ["shape.rows = 8"]);
+        assert!(!d.text.contains("#[pos(40, 0)]"));
+        // A literal recorded when the wire was made comes back.
+        let c = compile(BRICKS);
+        let d = delete(BRICKS, &c, &[stmt(&c.file, "shape")], &|b, i| {
+            (b == "mask" && i == "d").then(|| "as_sdf(0.25)".to_string())
+        })
+        .unwrap();
+        assert_eq!(d.reset, ["mask.d = as_sdf(0.25)"]);
+    }
+
+    #[test]
+    fn delete_resets_plain_references_and_handles_several() {
+        let d = deleted(BRICKS, &["mask"]);
+        clean(&d.text);
+        assert_eq!(
+            d.reset,
+            ["height (mask \u{2192} 0.0)", "out orm (mask \u{2192} 0.0)"]
+        );
+        assert!(d.text.contains("let height = 0.0 * (0.85"), "{}", d.text);
+        assert!(!d.text.contains("preview"), "{}", d.text);
+        let d = deleted(BRICKS, &["mask", "height"]);
+        clean(&d.text);
+        assert_eq!(d.names, ["mask", "height"]);
+        assert!(d.text.contains("out height = 0.0\n"), "{}", d.text);
+        assert!(
+            d.text.contains("normal_from_height(0.0, strength=3.0)"),
+            "{}",
+            d.text
+        );
+        assert!(!d.text.contains("#[pos(880, 80)]"));
+        // References in postfix position are parenthesised as needed.
+        let d = deleted("let a = uv\nlet q = a.x + a.at(uv)\nout o = q\n", &["a"]);
+        assert_eq!(
+            d.text,
+            "let q = vec2(0.0, 0.0).x + vec2(0.0, 0.0).at(uv)\nout o = q\n"
+        );
+        clean(&d.text);
+        // Deleting every `out` is allowed (no outputs is only a warning).
+        let c = compile(BRICKS);
+        let outs: Vec<usize> = (0..c.file.stmts.len())
+            .filter(|&i| c.file.stmts[i].kind == StmtKind::Out)
+            .collect();
+        let d = delete(BRICKS, &c, &outs, &|_, _| None).unwrap();
+        assert!(!compile(&d.text).has_errors());
+    }
+
+    #[test]
+    fn collapse_toggles_the_attribute() {
+        let c = compile(BRICKS);
+        let m = stmt(&c.file, "mask");
+        let on = crate::placement::set_flag(BRICKS, &c.file, m, "collapsed", true);
+        assert!(on.contains("#[pos(600, 80), preview, collapsed]\nblock mask("));
+        clean(&on);
+        let g = crate::graph::build(&on, &compile(&on));
+        assert!(g.nodes.iter().any(|n| n.name == "mask" && n.collapsed));
+        let off = crate::placement::set_flag(&on, &compile(&on).file, m, "collapsed", false);
+        assert_eq!(off, BRICKS);
     }
 }

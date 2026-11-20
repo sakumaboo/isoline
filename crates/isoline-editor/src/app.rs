@@ -955,6 +955,7 @@ impl App {
             );
             ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
         };
+        self.canvas.keys = !self.insert && matches!(self.overlay, Overlay::None);
         let mut out = self
             .canvas
             .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
@@ -1056,6 +1057,51 @@ impl App {
                 .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
             canvas::NodeOp::Inline(s) => refactor::inline(text, compiled, s)
                 .map(|t| (t, format!("inlined {}", name(s)), String::new())),
+            canvas::NodeOp::Rename { stmt, to } => {
+                refactor::rename(text, compiled, stmt, &to).map(|t| {
+                    (
+                        t,
+                        format!("renamed {} \u{2192} {to}", name(stmt)),
+                        String::new(),
+                    )
+                })
+            }
+            canvas::NodeOp::Duplicate(items) => {
+                let items: Vec<_> = items.into_iter().map(|(s, at)| (s, Some(at))).collect();
+                refactor::duplicate(text, &compiled.file, &items).map(|d| {
+                    let (label, note) = match items.as_slice() {
+                        [(s, _)] => (
+                            format!("duplicated {}", name(*s)),
+                            format!(" as {}", d.names.join(", ")),
+                        ),
+                        many => (format!("duplicated {} nodes", many.len()), String::new()),
+                    };
+                    (d.text, label, note)
+                })
+            }
+            canvas::NodeOp::Delete(stmts) => {
+                let replaced = &self.replaced;
+                let recorded = |b: &str, i: &str| -> Option<String> {
+                    replaced.get(&(b.to_string(), i.to_string())).cloned()
+                };
+                refactor::delete(text, compiled, &stmts, &recorded).map(|d| {
+                    let label = match d.names.as_slice() {
+                        [one] => format!("deleted {one}"),
+                        many => format!("deleted {} nodes", many.len()),
+                    };
+                    let note = if d.reset.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" \u{b7} reset {}", d.reset.join(", "))
+                    };
+                    (d.text, label, note)
+                })
+            }
+            canvas::NodeOp::Collapse { stmt, on } => {
+                let t = placement::set_flag(text, &compiled.file, stmt, "collapsed", on);
+                let verb = if on { "collapsed" } else { "expanded" };
+                Ok((t, format!("{verb} {}", name(stmt)), String::new()))
+            }
         };
         match result {
             Ok((new, label, note)) => {
@@ -1773,8 +1819,17 @@ const HELP: &[(&str, &str)] = &[
         "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
     ),
     (
+        "F2",
+        "canvas: rename the selected node (updates every reference)",
+    ),
+    ("Ctrl+D", "canvas: duplicate the selected nodes"),
+    (
+        "Del",
+        "canvas: delete the selected nodes (inputs wired to them reset)",
+    ),
+    (
         "right-click",
-        "canvas: go to definition / bypass / promote to block / inline block",
+        "canvas: node menu: rename, duplicate, delete, collapse, bypass, promote / inline",
     ),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
