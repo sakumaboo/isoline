@@ -144,13 +144,12 @@ impl Document {
         true
     }
 
-    /// Index of the statement containing byte `offset`, if any.
+    /// Index of the statement (with its attributes) containing byte `offset`.
     pub fn statement_at(&self, offset: usize) -> Option<usize> {
-        self.compiled
-            .file
-            .stmts
-            .iter()
-            .position(|s| (s.span.start as usize..=s.span.end as usize).contains(&offset))
+        self.compiled.file.stmts.iter().position(|s| {
+            let span = s.full_span();
+            (span.start as usize..=span.end as usize).contains(&offset)
+        })
     }
 }
 
