@@ -188,3 +188,21 @@ fn block_graph_agrees() {
         assert!(d <= 1e-3, "block graph: output `{name}` differs by {d}");
     }
 }
+
+#[test]
+fn bricks_blocks_example_agrees() {
+    let Some(g) = gpu() else { return };
+    // `examples_agree` covers it too; this names it and also checks that the
+    // block form bakes on the GPU exactly like the flat `bricks.isoline`.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let blocks = program(&read("bricks_blocks.isoline"), 96, 80);
+    let flat = program(&read("bricks.isoline"), 96, 80);
+    for (name, d) in compare(g, &blocks, 96, 80) {
+        assert!(d <= 1e-3, "bricks_blocks: output `{name}` differs by {d}");
+    }
+    assert_eq!(
+        g.bake(&blocks, 96, 80).unwrap(),
+        g.bake(&flat, 96, 80).unwrap()
+    );
+}
