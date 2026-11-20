@@ -16,13 +16,14 @@ use isoline_core::{Baked, Type};
 use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
-use crate::canvas::{self, Canvas, NodeKey, Wire};
+use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::graph;
 use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
+use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{palette, placement, ports, thumbs, widgets, wiring};
@@ -65,6 +66,30 @@ enum Overlay {
     Command(String),
     Palette { query: String, selected: usize },
     Help,
+}
+
+/// The code editor open on a node (#15); see [`nodecode`].
+struct NodeEdit {
+    kind: Kind,
+    /// The part of the file it shows.
+    region: Region,
+    /// The node it hangs from. Its name follows a rename.
+    key: NodeKey,
+    /// The text `region` was last known in.
+    seen: String,
+    /// Opened this frame: place the cursor.
+    fresh: bool,
+    /// Frames, with no pointer button down, during which the editor keeps
+    /// taking the keyboard: the click that opened it (a double-click, a
+    /// menu entry) ends in the same frame and would otherwise take the
+    /// keyboard away again as a click outside the editor.
+    settle: u8,
+    /// Put the editor's cursor at the app's cursor (on open, undo, redo).
+    sync_cursor: bool,
+    /// The selection last mirrored to the code pane (file bytes).
+    mirrored: Option<(usize, usize)>,
+    /// The node's box on screen when last drawn.
+    anchor: Rect,
 }
 
 struct LastBake {
@@ -127,6 +152,12 @@ pub struct App {
     replay: Vec<Event>,
     /// The literal widget gesture that is one undo step (#12).
     literal_run: widgets::Run,
+    /// The code editor open on a node (#15).
+    node_edit: Option<NodeEdit>,
+    /// Give the code pane this selection on the next frame, as file bytes
+    /// `(primary, secondary)`, without taking the keyboard: it mirrors the
+    /// node editor's.
+    mirror: Option<(usize, usize)>,
 }
 
 impl App {
@@ -183,6 +214,8 @@ impl App {
             replaced: std::collections::HashMap::new(),
             replay: Vec::new(),
             literal_run: widgets::Run::default(),
+            node_edit: None,
+            mirror: None,
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -213,6 +246,7 @@ impl App {
         self.graph.sync(&self.doc.text, &self.doc.compiled);
         self.canvas.sync(&self.doc.text, &self.doc.compiled);
         self.thumbs.sync(self.canvas.parse_ok(), &self.doc.compiled);
+        self.track_node_edit(true);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
         self.submit();
@@ -448,6 +482,7 @@ impl App {
                         self.graph = graph::build(&self.doc.text, &self.doc.compiled);
                         self.history.clear();
                         self.replaced.clear();
+                        self.node_edit = None;
                         self.after_compile();
                         self.message = Some((format!("opened {}", path.display()), DIM));
                     }
@@ -639,14 +674,16 @@ impl App {
                     // replayed one is applied here.
                     self.insert = false;
                     self.history.end_typing();
-                    ctx.memory_mut(|m| m.surrender_focus(Id::unique(CODE_ID)));
+                    ctx.memory_mut(|m| m.surrender_focus(self.typing_id()));
+                    self.node_edit = None;
                     ctx.input_mut(|i| i.events = rest);
                     return;
                 }
                 Replay::Type { now, later } => {
                     ctx.input_mut(|i| i.events = now);
                     self.defer(ctx, later);
-                    ctx.memory_mut(|m| m.request_focus(Id::unique(CODE_ID)));
+                    let id = self.typing_id();
+                    ctx.memory_mut(|m| m.request_focus(id));
                 }
             }
         }
@@ -710,7 +747,10 @@ impl App {
                 Key::ArrowDown => self.next_param(1),
                 Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
                 Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
-                Key::Enter => self.insert_mode(),
+                Key::Enter => match self.picked_node() {
+                    Some(i) => self.open_node_edit(i, Expand::Code),
+                    None => self.insert_mode(),
+                },
                 _ => return Normal::Keep,
             },
             // Undo / redo in order with the other NORMAL keys, so one typed
@@ -732,6 +772,25 @@ impl App {
         } else {
             Normal::Done
         }
+    }
+
+    /// The text field INSERT types into: the node editor when one is open,
+    /// else the code pane.
+    fn typing_id(&self) -> Id {
+        Id::unique(if self.node_edit.is_some() {
+            NODE_CODE_ID
+        } else {
+            CODE_ID
+        })
+    }
+
+    /// The one selected canvas node, when it has code to expand (a block or
+    /// a plain `let`).
+    fn picked_node(&self) -> Option<usize> {
+        let k = self.canvas.single_pick()?;
+        self.graph.nodes.iter().position(|n| {
+            canvas::key(n) == *k && matches!(n.kind, Some(StmtKind::Block | StmtKind::Let))
+        })
     }
 
     fn next_param(&mut self, by: usize) {
@@ -786,9 +845,9 @@ impl App {
 
     // ---- panes ------------------------------------------------------------
 
-    fn code_pane(&mut self, ui: &mut Ui) {
-        let diags: Vec<(std::ops::Range<usize>, Severity, String)> = self
-            .doc
+    /// Every diagnostic with a location, as the code pane draws them.
+    fn diag_list(&self) -> Vec<nodecode::Diag> {
+        self.doc
             .compiled
             .diagnostics
             .iter()
@@ -797,7 +856,11 @@ impl App {
                     .as_ref()
                     .map(|l| (l.span.range(), d.severity, d.message.clone()))
             })
-            .collect();
+            .collect()
+    }
+
+    fn code_pane(&mut self, ui: &mut Ui) {
+        let diags = self.diag_list();
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
             let job = code_layout(buf.as_str(), &diags);
             ui.ctx().fonts_mut(|f| f.layout_job(job))
@@ -809,9 +872,18 @@ impl App {
                 .cursor
                 .set_char_range(Some(CCursorRange::one(CCursor::new(ch))));
             state.store(ui.ctx(), id);
-            if self.insert {
+            if self.insert && self.node_edit.is_none() {
                 ui.ctx().memory_mut(|m| m.request_focus(id));
             }
+        }
+        if let Some((p, s)) = self.mirror.take() {
+            let text = &self.doc.text;
+            let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(doc::byte_to_char(text, s)),
+                CCursor::new(doc::byte_to_char(text, p)),
+            )));
+            state.store(ui.ctx(), id);
         }
         let line_count = self.doc.text.matches('\n').count() + 1;
         let (cur_line, _) = doc::line_col(&self.doc.text, self.cursor);
@@ -866,39 +938,7 @@ impl App {
                         self.pending = Some(now);
                     }
                     // Inline diagnostics at the end of each offending line.
-                    let painter = ui.painter_at(resp.rect);
-                    let mut seen_lines = Vec::new();
-                    for (range, sev, msg) in &diags {
-                        let text = &self.doc.text;
-                        if range.start > text.len() {
-                            continue;
-                        }
-                        let eol = text[range.start..]
-                            .find('\n')
-                            .map_or(text.len(), |i| range.start + i);
-                        if seen_lines.contains(&eol) {
-                            continue;
-                        }
-                        seen_lines.push(eol);
-                        let pos = out
-                            .galley
-                            .pos_from_cursor(CCursor::new(doc::byte_to_char(text, eol)));
-                        let at = out.galley_pos
-                            + pos.right_top().to_vec2()
-                            + vec2(theme::char_width(ui) * 3.0, 0.0);
-                        let color = if *sev == Severity::Error {
-                            ERROR
-                        } else {
-                            WARNING
-                        };
-                        painter.text(
-                            at,
-                            egui::Align2::LEFT_TOP,
-                            format!("◂ {msg}"),
-                            theme::mono(),
-                            color.gamma_multiply(0.8),
-                        );
-                    }
+                    paint_diags(ui, &out, &self.doc.text, &diags);
                 });
             });
     }
@@ -989,6 +1029,322 @@ impl App {
         }
         if !down {
             self.literal_run.end();
+        }
+        if let Some((i, e)) = out.expand {
+            self.open_node_edit(i, e);
+        }
+        self.node_editor(ui, rect, &out.screen);
+    }
+
+    // ---- node editor (#15) ------------------------------------------------
+
+    /// Open the code editor on node `i`: its body (a block), its value (a
+    /// plain `let`) or its signature. It takes the keyboard in INSERT.
+    fn open_node_edit(&mut self, i: usize, e: Expand) {
+        self.flush();
+        if self.graph.stale || !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error to expand nodes".into(), WARNING));
+            return;
+        }
+        let Some(n) = self.graph.nodes.get(i) else {
+            return;
+        };
+        let text = &self.doc.text;
+        let c = &self.doc.compiled;
+        let block = || c.blocks.iter().find(|b| Some(b.stmt) == n.stmt);
+        let found = match (n.kind, e) {
+            (Some(StmtKind::Block), Expand::Code) => {
+                block().map(|b| (Kind::Body, nodecode::body_region(text, b.body_span)))
+            }
+            (Some(StmtKind::Block), Expand::Signature) => block().map(|b| {
+                let r = nodecode::header_region(
+                    text,
+                    b.header_span.start as usize,
+                    b.body_span.start as usize,
+                );
+                (Kind::Signature, r)
+            }),
+            (Some(StmtKind::Let), Expand::Code) => {
+                n.stmt.and_then(|s| c.file.stmts.get(s)).map(|s| {
+                    let v = s.value.span;
+                    (Kind::Value, Region::plain(v.start as usize, v.end as usize))
+                })
+            }
+            _ => None,
+        };
+        let Some((kind, region)) = found else {
+            self.message = Some((
+                format!("`{}` has no code to edit here (blocks and lets do)", n.name),
+                DIM,
+            ));
+            return;
+        };
+        self.message = Some((
+            format!(
+                "editing {} of {} · Esc{} closes",
+                kind.label(),
+                n.name,
+                if kind.one_line() { " or Enter" } else { "" }
+            ),
+            DIM,
+        ));
+        self.node_edit = Some(NodeEdit {
+            kind,
+            region,
+            key: canvas::key(n),
+            seen: self.doc.text.clone(),
+            fresh: true,
+            settle: 2,
+            sync_cursor: true,
+            mirrored: None,
+            anchor: Rect::NOTHING,
+        });
+        self.insert = true;
+        self.history.end_typing();
+    }
+
+    /// Follow the node editor's region through a change to the text made
+    /// elsewhere (an undo, a canvas edit). With `parsed`, the text just
+    /// compiled: read the region's ends and the node's name from the spans.
+    fn track_node_edit(&mut self, parsed: bool) {
+        let Some(mut ne) = self.node_edit.take() else {
+            return;
+        };
+        let text = &self.doc.text;
+        let mut lost = false;
+        if ne.seen != *text {
+            match nodecode::shift(&ne.region, &ne.seen, text) {
+                Some(r) => ne.region = r,
+                None => lost = true,
+            }
+            ne.seen = text.clone();
+        }
+        if parsed && self.canvas.parse_ok() {
+            let c = &self.doc.compiled;
+            let at = ne.region.start;
+            let found = match ne.kind {
+                Kind::Body | Kind::Signature => c
+                    .blocks
+                    .iter()
+                    .find(|b| b.span.start as usize <= at && at <= b.span.end as usize)
+                    .map(|b| {
+                        let r = match ne.kind {
+                            Kind::Body => nodecode::body_region(text, b.body_span),
+                            _ => nodecode::header_region(
+                                text,
+                                b.header_span.start as usize,
+                                b.body_span.start as usize,
+                            ),
+                        };
+                        (r, b.name.clone(), "block")
+                    }),
+                Kind::Value => c
+                    .file
+                    .stmts
+                    .iter()
+                    .find(|s| {
+                        s.kind == StmtKind::Let
+                            && s.span.start as usize <= at
+                            && at <= s.span.end as usize
+                    })
+                    .map(|s| {
+                        let v = s.value.span;
+                        (
+                            Region::plain(v.start as usize, v.end as usize),
+                            s.name.name.clone(),
+                            "let",
+                        )
+                    }),
+            };
+            match found {
+                Some((r, name, kind)) => {
+                    // Keep the indent the editor shows the body with.
+                    ne.region.start = r.start;
+                    ne.region.end = r.end;
+                    ne.key = NodeKey { name, kind };
+                    lost = false;
+                }
+                None => lost = true,
+            }
+        }
+        if lost {
+            self.message = Some(("the node's code moved; closed its editor".into(), DIM));
+            return;
+        }
+        self.node_edit = Some(ne);
+    }
+
+    /// Close the node editor (Esc, Enter on a one-line editor, a click
+    /// outside it). INSERT stays only if the code pane took the keyboard.
+    fn close_node_edit(&mut self, ctx: &egui::Context) {
+        self.node_edit = None;
+        self.history.end_typing();
+        ctx.memory_mut(|m| m.surrender_focus(Id::unique(NODE_CODE_ID)));
+        self.insert = ctx.memory(|m| m.has_focus(Id::unique(CODE_ID)));
+    }
+
+    /// Draw the node editor under its node and apply what was typed: one
+    /// rewrite of its region per keystroke, through the shared history.
+    fn node_editor(&mut self, ui: &mut Ui, clip: Rect, screen: &[Rect]) {
+        self.track_node_edit(false);
+        let Some(mut ne) = self.node_edit.take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        if let Some(r) = self
+            .graph
+            .nodes
+            .iter()
+            .position(|n| canvas::key(n) == ne.key)
+            .and_then(|i| screen.get(i))
+        {
+            ne.anchor = *r;
+        }
+        let id = Id::unique(NODE_CODE_ID);
+        let region = ne.region.clone();
+        let shown = nodecode::display(&self.doc.text, &region);
+        let mut buf = shown.clone();
+        let diags = nodecode::diags_in(&self.doc.text, &region, &self.diag_list());
+        if ne.fresh || ne.sync_cursor {
+            let inside = (region.start..=region.end).contains(&self.cursor);
+            let at = if inside {
+                nodecode::to_display(&self.doc.text, &region, self.cursor)
+            } else if ne.kind.one_line() {
+                shown.len()
+            } else {
+                0
+            };
+            let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            let ch = CCursor::new(doc::byte_to_char(&shown, at));
+            state.cursor.set_char_range(Some(CCursorRange::one(ch)));
+            state.store(&ctx, id);
+            ne.sync_cursor = false;
+            ne.mirrored = None;
+        }
+        let settling = ne.settle > 0;
+        if settling {
+            ctx.memory_mut(|m| m.request_focus(id));
+            if !ctx.input(|i| i.pointer.any_down()) {
+                ne.settle -= 1;
+            }
+            ctx.request_repaint();
+        }
+        let focused_before = ctx.memory(|m| m.has_focus(id));
+        let enter = ne.kind.one_line()
+            && focused_before
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+
+        // Geometry: under the node, wide enough for the code and its
+        // inline diagnostics, inside the canvas.
+        let ch = theme::char_width(ui);
+        let longest = shown.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        let note = diags
+            .iter()
+            .map(|d| d.2.chars().count() + 5)
+            .max()
+            .unwrap_or(0);
+        let max_w = (clip.width() - 24.0).max(ch * 20.0);
+        let width = (((longest + note + 2) as f32) * ch)
+            .max(ch * 48.0)
+            .max(ne.anchor.width())
+            .min(max_w);
+        let rows = shown.matches('\n').count() + 1;
+        let row_h = theme::row_height(ui);
+        let height = (rows as f32 + 2.0) * (row_h + 2.0) + 16.0;
+        let mut pos = if ne.anchor.is_positive() {
+            ne.anchor.left_bottom() + vec2(0.0, 6.0)
+        } else {
+            clip.center() - vec2(width / 2.0, 0.0)
+        };
+        pos.x = pos
+            .x
+            .min(clip.right() - width - 20.0)
+            .max(clip.left() + 4.0);
+        pos.y = pos.y.min(clip.bottom() - height).max(clip.top() + 4.0);
+        let title = format!("{} · {}", ne.key.name, ne.kind.label());
+        let hint = if ne.kind.one_line() {
+            "Enter / Esc to close"
+        } else {
+            "Esc to close"
+        };
+        let n_diag = diags.len();
+        // Drawn in the canvas's layer, over the nodes: the panel takes the
+        // pointer there, so the canvas never pans or zooms under it.
+        let panel = Rect::from_min_size(pos, vec2(width + 12.0, height));
+        ui.interact(
+            panel,
+            Id::unique("isoline-node-code-panel"),
+            Sense::click_and_drag(),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(panel));
+        child.set_clip_rect(clip);
+        let out = egui::Frame::NONE
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, ACCENT))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(6.0)
+            .show(&mut child, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.colored_label(ACCENT, &title);
+                    if n_diag > 0 {
+                        ui.colored_label(ERROR, format!("· {n_diag} diagnostic(s)"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(DIM, hint);
+                    });
+                });
+                ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
+                let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, _w: f32| {
+                    let job = code_layout(b.as_str(), &diags);
+                    ui.ctx().fonts_mut(|f| f.layout_job(job))
+                };
+                let out = egui::TextEdit::multiline(&mut buf)
+                    .id(id)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows)
+                    .lock_focus(true)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                paint_diags(ui, &out, &buf, &diags);
+                out
+            })
+            .inner;
+        let focused = out.response.response.has_focus();
+        ne.fresh = false;
+        if focused {
+            self.insert = true;
+        }
+        if buf != shown {
+            let (new, r2) = nodecode::write(&self.doc.text, &region, &buf);
+            let cursor = out.cursor_range.map_or(r2.end, |c| {
+                let b = doc::char_to_byte(&buf, c.primary.index.into());
+                nodecode::to_file(&new, &r2, b)
+            });
+            let now = Instant::now();
+            let before = self.snapshot();
+            self.history.typed(before, &new, cursor, now);
+            self.doc.text = new;
+            self.pending = Some(now);
+            ne.region = r2;
+            ne.seen = self.doc.text.clone();
+        }
+        if let Some(c) = out.cursor_range {
+            let (text, r) = (&self.doc.text, &ne.region);
+            let file =
+                |cc: CCursor| nodecode::to_file(text, r, doc::char_to_byte(&buf, cc.index.into()));
+            let sel = (file(c.primary), file(c.secondary));
+            self.cursor = sel.0;
+            if ne.mirrored != Some(sel) {
+                ne.mirrored = Some(sel);
+                self.mirror = Some(sel);
+            }
+        }
+        self.node_edit = Some(ne);
+        if enter || (!settling && !focused) {
+            self.close_node_edit(&ctx);
         }
     }
 
@@ -1228,6 +1584,9 @@ impl App {
         self.jump = Some(doc::byte_to_char(&self.doc.text, self.cursor));
         self.slider_run = None;
         self.literal_run.end();
+        if let Some(ne) = &mut self.node_edit {
+            ne.sync_cursor = true;
+        }
         self.doc.changed();
         self.after_compile();
     }
@@ -1675,7 +2034,10 @@ impl App {
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("i / Enter", "edit text (INSERT)"),
+    (
+        "i / Enter",
+        "edit text (INSERT); Enter on a selected node expands it",
+    ),
     ("Esc", "back to NORMAL"),
     (":", "command line"),
     ("Ctrl+P", "command palette"),
@@ -1737,7 +2099,22 @@ const HELP: &[(&str, &str)] = &[
         "add-node list",
         "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
     ),
-    ("right-click", "canvas: go to definition / bypass an input"),
+    (
+        "dbl-click node",
+        "canvas: edit a block's body (a let's value) on the node",
+    ),
+    (
+        "Enter on node",
+        "canvas: the same, on the one selected node",
+    ),
+    (
+        "node editor",
+        "types like INSERT · one undo history · Esc or a click outside closes",
+    ),
+    (
+        "right-click",
+        "canvas: go to definition / edit signature / bypass an input",
+    ),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
     (":q  :wq", "quit"),
@@ -1768,6 +2145,47 @@ fn fmt_ms(d: Duration) -> String {
         format!("{ms:.1}ms")
     } else {
         format!("{ms:.0}ms")
+    }
+}
+
+/// Each diagnostic's message at the end of its line, in a laid-out text field
+/// showing `text` (once per line).
+fn paint_diags(
+    ui: &Ui,
+    out: &egui::text_edit::TextEditOutput,
+    text: &str,
+    diags: &[nodecode::Diag],
+) {
+    let painter = ui.painter_at(out.response.response.rect);
+    let mut seen_lines = Vec::new();
+    for (range, sev, msg) in diags {
+        if range.start > text.len() || !text.is_char_boundary(range.start) {
+            continue;
+        }
+        let eol = text[range.start..]
+            .find('\n')
+            .map_or(text.len(), |i| range.start + i);
+        if seen_lines.contains(&eol) {
+            continue;
+        }
+        seen_lines.push(eol);
+        let pos = out
+            .galley
+            .pos_from_cursor(CCursor::new(doc::byte_to_char(text, eol)));
+        let at =
+            out.galley_pos + pos.right_top().to_vec2() + vec2(theme::char_width(ui) * 3.0, 0.0);
+        let color = if *sev == Severity::Error {
+            ERROR
+        } else {
+            WARNING
+        };
+        painter.text(
+            at,
+            egui::Align2::LEFT_TOP,
+            format!("◂ {msg}"),
+            theme::mono(),
+            color.gamma_multiply(0.8),
+        );
     }
 }
 
