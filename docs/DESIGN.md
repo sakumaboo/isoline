@@ -1219,11 +1219,10 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
 - **Per-node code** (#15, #47): double-click a node, or `Enter` on the one selected
   node, to open an editor on the canvas: a block's body (between `{` and `}`), or a
   plain `let`, `param` or `out`'s whole statement (one line; `Enter` closes it). The
-  node's menu has "edit", which opens the whole statement (for a block, header and
-  body), and "edit signature", which opens a block's header. Edits replace only that
-  region, through the shared history: a burst of typing is one undo step, a parse
-  error keeps the last good graph and the editor open, and the code pane stays in
-  sync.
+  node's menu has "edit", which opens the whole statement (for a block, its header
+  and body). Edits replace only that region, through the shared history: a burst of
+  typing is one undo step, a parse error keeps the last good graph and the editor
+  open, and the code pane stays in sync.
 - **Node editor panel** (#43): the panel goes below its node when there is room,
   else above, else beside it (clear of the output ports' `+`), so it never covers
   the node or its ports. It closes on `Esc`, `Enter` in a one-line editor, a click

@@ -101,7 +101,7 @@ so it shows up in git like a hand edit.
 | `Tab` or double-click empty canvas, `+` on a port | add a node from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or `let` value) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
-| right-click a node | preview, edit signature, collapse, promote to block / inline, … |
+| right-click a node | edit, preview, collapse, promote to block / inline, … |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
 

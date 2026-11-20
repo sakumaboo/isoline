@@ -1045,8 +1045,7 @@ impl App {
 
     // ---- node editor (#15) ------------------------------------------------
 
-    /// Open the code editor on node `i`: a block's body, signature or whole
-    /// item, or a plain `let`, `param` or `out`'s whole statement (#47). It
+    /// Open the code editor on node `i`: a block's body or whole item, or a plain `let`, `param` or `out`'s whole statement (#47). It
     /// takes the keyboard in INSERT.
     fn open_node_edit(&mut self, i: usize, e: Expand) {
         self.flush();
@@ -1064,14 +1063,6 @@ impl App {
             (Some(StmtKind::Block), Expand::Code) => {
                 block().map(|b| (Kind::Body, nodecode::body_region(text, b.body_span)))
             }
-            (Some(StmtKind::Block), Expand::Signature) => block().map(|b| {
-                let r = nodecode::header_region(
-                    text,
-                    b.header_span.start as usize,
-                    b.body_span.start as usize,
-                );
-                (Kind::Signature, r)
-            }),
             (Some(StmtKind::Block), Expand::Whole) => n
                 .stmt
                 .and_then(|s| c.file.stmts.get(s))
@@ -1130,19 +1121,12 @@ impl App {
             let c = &self.doc.compiled;
             let at = ne.region.start;
             let found = match ne.kind {
-                Kind::Body | Kind::Signature => c
+                Kind::Body => c
                     .blocks
                     .iter()
                     .find(|b| b.span.start as usize <= at && at <= b.span.end as usize)
                     .map(|b| {
-                        let r = match ne.kind {
-                            Kind::Body => nodecode::body_region(text, b.body_span),
-                            _ => nodecode::header_region(
-                                text,
-                                b.header_span.start as usize,
-                                b.body_span.start as usize,
-                            ),
-                        };
+                        let r = nodecode::body_region(text, b.body_span);
                         (r, b.name.clone(), "block")
                     }),
                 Kind::Statement | Kind::Item => c
@@ -2214,7 +2198,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), edit signature, preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), preview, rename, duplicate, delete, collapse, promote / inline, bypass",
             ),
         ],
     ),

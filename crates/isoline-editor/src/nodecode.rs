@@ -2,11 +2,11 @@
 //!
 //! Expanding a block node opens an editor holding only the block's body: the
 //! lets and the tail between `{` and `}`. A plain `let`, `param` or `out`
-//! node opens a one-line editor on its whole statement (#47); "edit" on a
-//! block opens the whole item, header and body; "edit signature" opens the
-//! header, from `block` to just before `{`. Every keystroke rewrites only that region of
-//! the file, through the shared history, so the full-file code pane, the
-//! canvas and the preview follow as they do for typing in the code pane.
+//! node opens a one-line editor on its whole statement (#47); "edit" in the
+//! node's menu opens the whole item, a block's header and body included.
+//! Every keystroke rewrites only that region of the file, through the shared
+//! history, so the full-file code pane, the canvas and the preview follow as
+//! they do for typing in the code pane.
 //!
 //! The pure parts live here. A [`Region`] is the part of the file an editor
 //! shows: a byte range plus the indentation the editor hides. A body is
@@ -28,8 +28,6 @@ pub const NODE_CODE_ID: &str = "isoline-node-code";
 pub enum Kind {
     /// A block's body, between `{` and `}`.
     Body,
-    /// A block's header, from `block` to just before `{`.
-    Signature,
     /// A whole plain `let`, `param` or `out` statement, from its keyword
     /// (attributes are not shown).
     Statement,
@@ -40,13 +38,12 @@ pub enum Kind {
 impl Kind {
     /// One-line editors close on Enter; the others type a newline.
     pub fn one_line(self) -> bool {
-        matches!(self, Kind::Signature | Kind::Statement)
+        self == Kind::Statement
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Body => "body",
-            Kind::Signature => "signature",
             Kind::Statement => "statement",
             Kind::Item => "block",
         }
@@ -110,13 +107,6 @@ pub fn body_region(text: &str, body: Span) -> Region {
         end,
         indent: common_indent(&text[start..end]),
     }
-}
-
-/// The region of a block's signature: from `header_start` (`block`) to the
-/// last non-blank character before `body_start` (`{`).
-pub fn header_region(text: &str, header_start: usize, body_start: usize) -> Region {
-    let s = &text[header_start..body_start];
-    Region::plain(header_start, header_start + s.trim_end().len())
 }
 
 /// The longest run of spaces and tabs that starts every non-blank line.
@@ -514,17 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn signature_runs_from_block_to_the_brace() {
-        let start = SRC.find("block").unwrap();
-        let r = header_region(SRC, start, SRC.find('{').unwrap());
-        assert_eq!(
-            &SRC[r.start..r.end],
-            "block shape(rows: int = rows) -> s: sdf"
-        );
-        assert_eq!(display(SRC, &r), &SRC[r.start..r.end]);
-    }
-
-    #[test]
     fn typing_in_the_node_editor_is_one_undo_step() {
         use crate::history::{History, Snapshot};
         use std::time::{Duration, Instant};
@@ -643,7 +622,7 @@ mod tests {
 
     #[test]
     fn whole_statement_editors() {
-        assert!(Kind::Statement.one_line() && Kind::Signature.one_line());
+        assert!(Kind::Statement.one_line());
         assert!(!Kind::Body.one_line() && !Kind::Item.one_line());
         // A statement region is shown as it is and written back in place.
         let at = SRC.find("out o").unwrap();

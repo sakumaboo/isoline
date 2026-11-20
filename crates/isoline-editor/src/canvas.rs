@@ -668,10 +668,8 @@ pub enum Expand {
     /// Double-click or Enter: a block's body, or a plain `let`, `param` or
     /// `out`'s whole statement.
     Code,
-    /// "edit": the whole statement, a block's included (#47).
+    /// "edit": the whole statement; for a block, its header and body (#47).
     Whole,
-    /// A block's header ("edit signature").
-    Signature,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -1433,10 +1431,6 @@ impl Canvas {
                             ui.close();
                         }
                     }
-                }
-                if ui.button("edit signature").clicked() {
-                    out.expand = Some((i, Expand::Signature));
-                    ui.close();
                 }
                 let label = match shown {
                     Some(_) => "hide preview",
