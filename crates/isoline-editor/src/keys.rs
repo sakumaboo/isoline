@@ -140,6 +140,32 @@ pub enum HistoryKey {
     Redo,
 }
 
+/// Splits a NORMAL-mode frame just after the first plain Tab press, which
+/// may open the add-node palette (#13). The Tab and what came before it are
+/// handled this frame; the rest is replayed next frame, when the palette's
+/// text field has the keyboard, so keys typed after Tab are neither run as
+/// NORMAL commands nor lost. Without a Tab, nothing is deferred.
+pub fn split_at_tab(mut events: Vec<Event>) -> (Vec<Event>, Vec<Event>) {
+    let tab = events.iter().position(|e| {
+        matches!(
+            e,
+            Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        )
+    });
+    match tab {
+        Some(t) => {
+            let later = events.split_off(t + 1);
+            (events, later)
+        }
+        None => (events, Vec::new()),
+    }
+}
+
 /// Whether `e` presses undo (Ctrl+Z) or redo (Ctrl+Shift+Z, Ctrl+Y), as
 /// `consume_key(Modifiers::COMMAND, …)` would match them.
 pub fn history_key(e: &Event) -> Option<HistoryKey> {
@@ -188,6 +214,19 @@ mod tests {
 
     fn text(t: &str) -> Event {
         Event::Text(t.into())
+    }
+
+    #[test]
+    fn keys_after_a_tab_wait_for_the_palette() {
+        let (now, later) =
+            split_at_tab(vec![text("j"), key(Key::Tab), text("fbm"), key(Key::Enter)]);
+        assert_eq!(now, vec![text("j"), key(Key::Tab)]);
+        assert_eq!(later, vec![text("fbm"), key(Key::Enter)]);
+        // Shift+Tab is not the palette key; no Tab, nothing deferred.
+        let shift_tab = key_with(Key::Tab, Modifiers::SHIFT);
+        let (now, later) = split_at_tab(vec![shift_tab.clone(), text("x")]);
+        assert_eq!(now, vec![shift_tab, text("x")]);
+        assert!(later.is_empty());
     }
 
     fn ctrl(k: Key) -> Event {

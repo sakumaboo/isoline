@@ -9,6 +9,7 @@ mod graph;
 mod highlight;
 mod history;
 mod keys;
+mod palette;
 mod placement;
 mod ports;
 mod preview;

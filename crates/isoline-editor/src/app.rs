@@ -25,7 +25,7 @@ use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{placement, ports, thumbs, widgets, wiring};
+use crate::{palette, placement, ports, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -671,11 +671,16 @@ impl App {
     /// code pane (#27).
     fn normal_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+        // Tab may open the add-node palette (#13): what follows it waits a
+        // frame, for the palette's text field.
+        let (events, after_tab) = keys::split_at_tab(events);
         let split = keys::split_normal(events, |e| self.normal_event(e));
         let mut queue = split.keep;
         queue.extend(split.insert);
         ctx.input_mut(|i| i.events = queue);
-        self.defer(ctx, split.later);
+        let mut later = split.later;
+        later.extend(after_tab);
+        self.defer(ctx, later);
     }
 
     /// Replays `events` next frame.
@@ -975,12 +980,54 @@ impl App {
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
         }
+        if let Some(a) = out.add {
+            self.add_node(a);
+        }
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
             self.set_literal(c, down);
         }
         if !down {
             self.literal_run.end();
+        }
+    }
+
+    /// Insert a node chosen in the add-node palette (#13): one undoable edit,
+    /// labelled "added fbm2". The cursor moves to the new statement.
+    fn add_node(&mut self, a: canvas::AddNode) {
+        self.flush();
+        if self.graph.stale {
+            self.message = Some(("fix the parse error to add nodes".into(), WARNING));
+            return;
+        }
+        let nodes = &self.graph.nodes;
+        let from = a.from.and_then(|(i, k)| {
+            Some(palette::From {
+                src: ports::source(nodes, i, k),
+                ty: nodes.get(i)?.outputs.get(k)?.ty,
+            })
+        });
+        let file = &self.doc.compiled.file;
+        match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
+            Ok(r) => {
+                let label = format!("added {}", r.name);
+                let note = from
+                    .map(|f| format!(" ← {}", f.src.text()))
+                    .unwrap_or_default();
+                self.replace_text_labeled(r.text, Some(label.clone()));
+                if let Some(i) = self
+                    .doc
+                    .compiled
+                    .file
+                    .stmts
+                    .iter()
+                    .position(|s| s.name.name == r.name && s.kind != StmtKind::Out)
+                {
+                    self.select_stmt(i);
+                }
+                self.message = Some((format!("{label}{note} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
         }
     }
 
@@ -1678,6 +1725,18 @@ const HELP: &[(&str, &str)] = &[
         "canvas: type a literal input (Enter sets, Esc cancels)",
     ),
     ("click a swatch", "canvas: pick a literal colour input"),
+    (
+        "+ on a port",
+        "canvas: add a node wired from that output (hover the port)",
+    ),
+    (
+        "Tab / dbl-click",
+        "canvas: add a node at the cursor (on empty canvas)",
+    ),
+    (
+        "add-node list",
+        "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
+    ),
     ("right-click", "canvas: go to definition / bypass an input"),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
