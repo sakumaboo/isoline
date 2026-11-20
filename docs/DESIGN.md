@@ -118,13 +118,26 @@ IR, so they are automatically identical in structure on both backends.
 
 - UTF-8 source. Whitespace and newlines are insignificant; statements start with a
   keyword, so no separators are needed and pipelines may continue on the next line.
-- Comments: `// to end of line`. (`#` is reserved for colour literals.)
+- Comments: `// to end of line`.
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`.
 - Numbers: `12`, `0.5`, `.5`, `1e-3`. A literal without `.`/exponent is an `int`.
 - Colour literals: `#rgb`, `#rrggbb`, `#rrggbbaa`, written in sRGB and converted to
   linear at compile time.
-- Keywords: `param let out set in`.
-- Operators: `+ - * / %  |>  .  ,  :  =  ..  ( ) [ ]`.
+- Attributes: `#[` (the two characters with nothing between them) opens an attribute
+  list (§5.7.1). Any other `#` starts a colour literal.
+- Strings: `"…"`, with the escapes `\"` and `\\` only and no newlines. Strings
+  are only valid as attribute arguments (`#[doc("…")]`); anywhere else the parser
+  reports `expected an expression, found string`.
+- Keywords: `param let out set in block`.
+- Operators: `+ - * / %  |>  .  ,  :  =  ..  ->  ( ) [ ] { }  #[`.
+
+The M6 additions do not change the meaning of any existing program **[default]**:
+the lexer reads `#` followed by alphanumerics as a colour, so `#[` used to be an
+invalid colour (E0003); `>`, `{`, `}` and `"` were not valid characters at all, so
+`->`, braces and strings could not appear before; and no builtin, argument name, enum
+value or example uses the identifier `block`. `]` is the existing `RBracket` token.
+`#` followed by a space and `[` stays an invalid colour literal, with the note
+"attributes are written `#[`".
 
 ### 5.2 Statements
 
@@ -133,11 +146,35 @@ param NAME [: TYPE] = EXPR [in LO..HI]    // tweakable constant, overridable fro
 let   NAME [: TYPE] = EXPR                // named sub-expression (a field over uv)
 out   NAME [: TYPE] = EXPR                // an output texture
 set   NAME = EXPR                         // graph setting: tile, seed
+block NAME(IN [: TYPE] = EXPR, …) -> OUT [: TYPE] { BODY }         // one node (§5.7)
+block NAME(IN [: TYPE] = EXPR, …) -> (OUT [: TYPE], …) { BODY }    // several outputs
+#[ATTR, …]                                // editor metadata before any statement
 ```
+
+A **block** **[decided]** is one node on the editor's canvas: an encapsulated piece
+of code with declared inputs and outputs. The header binds each input, either to a
+wire (`d: sdf = shape`, a reference to another node's output) or to a literal
+(`soft: float = 0.004`, shown on the node as a widget). The body sees only its
+inputs, builtins and the implicit values; its last expression is the output, as in
+Rust. Blocks are *instances*, not reusable functions: each `block` is evaluated once
+per coordinate, exactly like a `let`. A reusable `fn` may come later (§11.2).
+
+```text
+#[pos(320, 120), preview]
+block mask(d: sdf = shape, soft: float = 0.004) -> m: float {
+    d |> fill(soft=soft)
+}
+```
+
+**Attributes** **[decided]** (`#[pos(320, 120), preview]`) are editor metadata that
+the compiler ignores semantically. They may precede any top-level statement
+(`param`, `let`, `out`, `set`, `block`). Plain `let`/`param`/`out`/`set` are
+unchanged: every existing file keeps exactly its current meaning. §5.7 specifies
+blocks and attributes in full.
 
 Order of statements matters only for name resolution: a name must be defined before
 use (this keeps files readable top-to-bottom and prevents cycles by construction).
-Redefinition is an error.
+Redefinition is an error. Blocks follow the same rule (§5.7.5).
 
 Settings:
 
@@ -168,6 +205,59 @@ Sugar, all resolved in the parser so the checker sees only calls:
 - **Swizzle**: `.x .xy .rgb .yx …` (1–4 components from `xyzw` or `rgba`, no parens).
 - **Stops**: `[t0: v0, t1: v1, …]` is a gradient literal (positions and values may be
   any expressions; it is a compile-time list, not a runtime array).
+
+Statements, attributes and blocks (M6):
+
+```text
+file     := item*
+item     := attrs stmt
+attrs    := ( "#[" attr ("," attr)* [","] "]" )*
+attr     := IDENT [ "(" [ aarg ("," aarg)* [","] ] ")" ]
+aarg     := expr | STRING
+stmt     := param | let | out | set | block
+param    := "param" IDENT [ ":" IDENT ] "=" expr [ "in" expr ".." expr ]
+let      := "let" IDENT [ ":" IDENT ] "=" expr
+out      := "out" IDENT [ ":" IDENT ] "=" expr
+set      := "set" IDENT "=" expr
+block    := "block" IDENT "(" [ input ("," input)* [","] ] ")" "->" outputs body
+input    := IDENT [ ":" IDENT ] [ "=" expr ]
+outputs  := output | "(" output ("," output)* [","] ")"
+output   := IDENT [ ":" IDENT ]
+body     := "{" let* tail "}"
+tail     := named | expr
+named    := "(" IDENT ":" expr ("," IDENT ":" expr)* [","] ")"
+```
+
+Parsing rules that the EBNF alone does not pin down:
+
+- **`( IDENT :` never continues an expression.** No existing form puts `IDENT :`
+  directly after `(` (named call arguments use `=`, gradient stops use `[`), so when a
+  body `let`'s value is followed by `(` `IDENT` `:`, the `let` ends there and a named
+  tail begins. Without this rule `let h = n |> invert` followed by
+  `(height: h, mask: m)` would read as the call `invert(n, height: …)`. The same three
+  tokens select `named` over `expr` when parsing `tail`.
+- **A body `let` is otherwise read greedily**, like every top-level statement: its
+  value runs until a token that cannot continue an expression. A tail that starts
+  with `-` or with a parenthesised expression can therefore be absorbed into the
+  `let` before it (`let a = x` then `-y` reads as `let a = x - y`). This is never
+  silent: the body is then left with no tail, which is error E0103, and its note
+  points at the continued line (§5.7.7). The fix that always works is to bind the
+  output to a `let` (`let r = -y`) and end the body with `r`. A `(` can only be
+  absorbed after a value that ends in a name (a call needs `IDENT (`), so
+  `(b + chip) |> round(0.01)` after `let chip = … * 0.04` is fine.
+- `input`'s binding is optional in the grammar so that the editor can disconnect a
+  wire and still have a file that parses; the checker reports the unconnected input
+  (E0220).
+- `outputs` with one entry may be written with or without parentheses; `-> m: float`
+  and `-> (m: float)` mean the same thing. A single-output block's tail may be a
+  plain expression or a one-entry `named` tail.
+- `#[...]` is only valid before a top-level statement. Inside a body, or with no
+  statement after it, it is error E0102. A body contains only `let`s and the tail:
+  `param`, `out`, `set` and nested `block`s are E0101 ("expected `let` or the
+  block's output expression").
+- **Recovery.** At top level the parser recovers at statement keywords, `block` and
+  `#[`. Inside a body it recovers at `let` or at the `}` that closes the body
+  (counting nested `{`/`}` is unnecessary because bodies cannot nest).
 
 ### 5.4 The implicit domain: `uv` and `.at()`
 
@@ -220,6 +310,336 @@ formatting can never change a value; a statement with a comment *inside* it is k
 verbatim; trailing comments align within a block (gofmt style); runs of blank lines
 collapse to one. Tests check idempotence and that every example compiles to the
 identical IR before and after formatting.
+
+Blocks and attributes (M6) **[default]**. Below, a *run* is what the paragraph above
+calls a block of consecutive statements, to avoid confusion with `block` items.
+
+- **Attributes**: each `#[...]` group on its own line directly above its statement,
+  in source order, canonically `#[pos(320, 120), preview]`: no space after `#[` or
+  before `]`, `, ` between attributes and between arguments, arguments copied from
+  the source (like all literals). Groups are not merged and attributes are never
+  sorted. An attribute line does *not* end a run: the statement below it stays in the
+  `=`-alignment run of the statements around it.
+- **Header** on one line when it fits in 90 columns:
+  `block mask(d: sdf = shape, soft: float = 0.004) -> m: float {`. Inputs print as
+  `name: type = binding` (`name = binding`, `name: type` when parts are absent).
+  Past 90 columns, one input per line, indented 4 spaces, with a trailing comma, and
+  `) -> outputs {` on its own line. If that line is still longer than 90 columns, the
+  output list breaks the same way. Inputs are never aligned on `=` (a moved wire
+  should change one line, not the whole header).
+- **Outputs** keep the form they were written in (`-> m` or `-> (m)`; a plain or a
+  one-entry named tail); fmt does not convert between them.
+- **Body** indented 4 spaces. Body `let`s follow the top-level rules: `=` aligned
+  within a run, trailing comments aligned, `|>` chains broken past 90 columns
+  (measured including the indent, continuation lines indented 4 more). The tail is on
+  its own line. A named tail is printed on one line when it fits,
+  `(height: h, mask: m)`, otherwise one `name: expr` per line with a trailing comma.
+  `}` is alone on the last line, at column 0.
+- **Spacing**: a `block` item (with its attribute line) is separated from the items
+  around it by exactly one blank line; fmt inserts one if missing. Blank lines
+  inside a body collapse to one, and none are kept after `{` or before `}`.
+- **Comments**: own-line and trailing comments inside a body are kept, as at top
+  level. A comment inside the header, or inside a single body `let` or the tail,
+  keeps that piece verbatim (the header, the `let`, or the tail), not the whole block.
+- Tests: idempotence, and every block-form example compiles to identical IR before
+  and after formatting (#6).
+
+```text
+#[pos(40, 60), doc("Ridged heightfield with a coast mask")]
+block terrain(
+    freq: int = scale,
+    sea: float = 0.45,
+    sharp: float = 0.02,
+) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=freq, octaves=5)
+    (height: h, coast: h |> smoothstep(sea - sharp, sea + sharp))
+}
+```
+
+### 5.7 Blocks
+
+This section is the M6 specification (milestone "M6 · Blocks": parser #3, checker
+#4, lowering #5, formatter #6, examples #7).
+
+#### 5.7.1 Attributes
+
+`#[a, b(…), …]` attaches editor metadata to the top-level statement that follows it
+**[decided]**. Several groups may be stacked; all of them attach to the next statement, in source
+order. An argument is an ordinary expression or a string (`aarg` in §5.3); colour
+literals work as arguments (`#[color(#ffb000)]`). In the AST each `Stmt` carries
+`attrs: Vec<Attr>`, with `Attr { name, args: Vec<AttrArg>, span }` and
+`AttrArg = Expr | Str`.
+The compiler ignores attributes semantically: removing every attribute from a file
+never changes its IR, and an attribute problem is never an error that stops a bake
+**[default]** (syntax errors inside `#[...]` are still parse errors, since the parser
+cannot tell where the item starts otherwise). `#[pos]` lives in the source, so moving
+a node on the canvas is a one-line diff **[decided]**.
+
+| Attribute | Arguments | Meaning (for the editor) |
+|---|---|---|
+| `pos(x, y)` | two number literals, possibly negated (`int` or `float`) | Node position on the canvas, in canvas units (logical pixels at 100% zoom). The editor writes integers. |
+| `preview` | none | Show a preview thumbnail on the node (#14). |
+| `collapsed` | none | Draw the node collapsed to its header. |
+| `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
+| `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |
+
+Every attribute may appear on every statement kind; the editor ignores those that
+mean nothing for it (for example `preview` on a `set`) **[default]**. Unknown
+attributes are a warning (W0005), not an error **[decided]**, and their arguments
+are not checked beyond the `aarg` grammar, so future attributes parse today.
+Attribute arguments are never name-resolved or type-checked; a known attribute's
+arguments are matched against the table syntactically (a number literal, `-` and a
+number literal, a colour literal, a string).
+A known attribute with the wrong arguments is a warning (W0006) and is ignored, and
+a known attribute given twice on one item is a warning (W0007) where the last one
+wins **[default]**.
+
+#### 5.7.2 Inputs and outputs
+
+- **Names.** The block's name is a top-level name in the same namespace as params
+  and lets (so E0207 applies to redefinitions). Input names and body `let` names are
+  local to the block: they may repeat top-level names (`rows: int = rows` is the
+  normal way to pass a param in), but not builtin or implicit names (E0207, as for
+  `let`) and not each other (E0219 for two inputs or two outputs with the same name;
+  E0207 for a body `let` that repeats an input or an earlier body `let`). An input and
+  an output may share a name (`block blur(h = h) -> h { … }`), because outputs are not
+  names inside the body.
+- **Output names** must not be swizzles (anything `ast::is_swizzle` accepts: `x`,
+  `rgb`, `xy`, …), builtin function names or implicit names (E0218), because
+  `a.NAME` would then read as a swizzle or a method call (§5.7.4).
+- **Bindings.** An input's binding is an ordinary expression, checked like the value
+  of a `let` in the *enclosing* (top-level) scope at the block's position. The
+  syntactic kind of a binding decides how the editor shows the port **[default]**: a
+  *wire* is a top-level name or `name.output` (`= shape`, `= terrain.height`); a
+  *widget* is a literal (a number, a negated number, a colour, `true`/`false`); any
+  other expression (`= gap * 2`) is shown as inline code and is edited in the text.
+  The compiler treats all three alike.
+- **Unconnected inputs.** An input without a binding is error E0220. The body is
+  still checked, using the input's annotated type, or the error type when there is
+  none (so one missing wire gives one error).
+- **Input types** **[default]** are optional and inferred from the binding, exactly
+  like `let x = …`. An annotation is checked with the same `assignable` rules as
+  `let x: T = …` and the input then has type `T` (E0301 "expected because of this
+  annotation" on mismatch). Constness flows through: an input bound to a param or
+  literal is a compile-time constant inside the body, so `bricks(uv, rows=rows)` and
+  other `const int` arguments work through a port. An `int` input must, as always,
+  constant-fold.
+- **Output types** **[default]** are optional and inferred from the tail; an
+  annotation is checked like an input's. `stops` and enum values cannot flow out of a
+  block (E0306, as for a `let`).
+- **The tail** **[default]** is the body's last expression **[decided]**. A block with
+  one output may use a plain expression or a one-entry named tail. A block with
+  several outputs must end in a named tail `(height: h, mask: m)` that names every
+  declared output exactly once, in any order; anything else is E0217. The
+  parentheses and `IDENT :` cannot be confused with gradient stops, which use `[ ]`,
+  or with call arguments, which use `=` (§5.3).
+
+#### 5.7.3 Closed scope
+
+A body sees only **[decided]**: its inputs; its own `let`s, define-before-use within
+the body; builtins; and the implicit values `uv`, `texel`, `pi`, `tau`, `true`,
+`false`. Top-level params, lets and other blocks are *not* visible, even if defined
+earlier: using one is E0214, whose note suggests adding an input. Params reach a
+block only through a port. `uv` inside a body is the same coordinate as outside it;
+a block has no coordinate space of its own. Graph settings (`set tile`, `set seed`)
+apply inside bodies as everywhere else (tiling rules and `seed=` mixing are global).
+
+Input bindings are outside the closed scope: they are written in the header but
+belong to the enclosing scope, so `block f(a = 1, b = a)` binds `b` to the
+*top-level* `a`, not to input `a`.
+
+#### 5.7.4 Referencing outputs
+
+Outside a block, its outputs are referenced through its name **[default]**:
+
+- `NAME.out` (no parentheses), where `NAME` is written as a plain identifier naming a
+  block and `out` is one of its outputs, is that output.
+- A **bare** `NAME` is the block's only output if it has one (`mask` ≡ `mask.m`).
+  For a block with several outputs a bare reference is E0216, which lists them.
+- Otherwise `.b` keeps its existing meaning applied to the bare reference: a swizzle
+  (`mask.x` swizzles `mask`'s single output) or a UFCS method (`mask.at(q)` ≡
+  `at(mask.m, q)`, `mask.invert` ≡ `invert(mask.m)`). If `b` is neither an output, a
+  swizzle nor a builtin, it is E0215 (unknown output), which lists the outputs.
+- Parenthesised receivers are bare references: `(terrain).height` is
+  `height(terrain)`, which is E0216.
+- Calling a block, `mask(uv)`, is E0202 (unknown function) with the note "`mask` is
+  a block; reference its output as `mask` or `mask.m`".
+
+The parser already produces `Call { style: Method { parens: false } }` for `a.b`
+when `b` is not a swizzle; the checker recognises the form above when `args[0]` is
+`ExprKind::Name` bound to a block. Because output names may not be swizzles or
+builtins (E0218), these rules never compete: selection is decided by the name alone.
+
+Block outputs may be used anywhere a top-level `let` may: in later `let`s and `out`s
+and in later blocks' input bindings.
+
+#### 5.7.5 Ordering
+
+Define-before-use stays for M6 **[default]**. A block's input bindings may reference
+only names defined by earlier top-level statements (a reference to a later name, or
+to the block itself, is E0201 "used before it is defined"), so the dependency graph
+stays acyclic by construction. Inside a body, `let`s follow define-before-use too,
+and the tail sees all of them.
+
+Future work: when the canvas wires a later node into an earlier one, the editor
+reorders the text so the file stays define-before-use (#11). Order-independent
+top-level wiring with cycle detection may replace this rule later; it would not
+change the meaning of any file that is valid today.
+
+#### 5.7.6 Fields, `at()` and lowering
+
+A block output is a field over `uv`, exactly like a `let` **[default]**.
+`mask.at(q)` re-evaluates the block with `uv := q`, *including its inputs*: input
+bindings are fields too and are re-evaluated at `q` (a binding to a param or a
+literal is constant, so it is unaffected). This is precisely what `at` does to a
+`let` that refers to other `let`s, so blocks add no new evaluation rule, and
+field-taking builtins (`normal_from_height`, `wrap`, …) sample block outputs the
+same way.
+
+**Lowering inlines blocks** **[default]**. The checker turns every input, body `let`
+and output into an ordinary typed let (`TKind::Let`): an input's value is its
+binding (checked in the enclosing scope), a body `let` is itself, and an output's
+value is its tail component; references inside the body resolve to those lets.
+`lower.rs` is then unchanged: lets are lowered lazily and memoised per
+`(let, coordinate)`, so each block output is computed once per coordinate however
+often it is used, and `at()` lowers it again at the new coordinate. Consequently a
+block graph and the equivalent flat graph (each block replaced by its `let`s, with
+inputs substituted by their bindings) must lower to **identical IR**: `isoline ir`
+prints the same text for both. The lowering tests (#5) assert this for the worked
+examples below.
+
+#### 5.7.7 Diagnostics
+
+New codes follow the existing scheme: E00xx lexer, E01xx parser, E02xx names and
+scoping, E03xx types, W000x warnings. `NAME`, `B`, `X` stand for the identifiers in
+the source.
+
+| Code | When | Message | Labels and notes |
+|---|---|---|---|
+| E0004 | unterminated string | `unterminated string literal` | label: "the string starts here"; note: "a string must end with `\"` on the same line" |
+| E0005 | invalid escape in a string | ``invalid escape `\X` in string`` | label on the escape: "not a valid escape"; note: "the only escapes are `\"` and `\\`" |
+| E0102 | `#[...]` inside a body, or with no statement after it | `attribute not allowed here` | label: "attributes go before a top-level statement" |
+| E0103 | body has no tail | `block `B` has no output expression` | label at `}`: "expected an expression before `}`"; if the last `let` continued onto a line starting with `-` or `(`: note "the last line was read as part of `let X = …`; bind the output to a `let` and end the body with its name" |
+| E0214 | top-level name used in a body | `` `X` is not visible inside block `B` `` | label: "defined outside this block"; secondary at the definition: "defined here"; notes: "a block body sees only its inputs, builtins and `uv`, `texel`, `pi`, `tau`", "add an input: `block B(…, X = X)`" |
+| E0215 | `B.X`, `X` not an output | `` block `B` has no output `X` `` | label: "did you mean `Y`?" when close, else "not an output"; note: "outputs of `B`: `height`, `coast`" |
+| E0216 | bare reference to a multi-output block | `` block `B` has several outputs `` | label: "pick one: `B.height` or `B.coast`"; note: "only a block with one output can be used by its name alone" |
+| E0217 | tail does not match the outputs | one of: `` output `X` of block `B` is not given `` · `` block `B` has no output `X` `` · `` output `X` is given twice `` · `` block `B` declares N outputs; end the body with `(X: …, Y: …)` `` | label on the tail or the offending entry; secondary on the `->` list: "outputs declared here" |
+| E0218 | output named like a swizzle, builtin or implicit value | `` `X` cannot be an output name `` | label: "choose another name"; note: "`B.X` would read as a swizzle" / "… as a call to the builtin `X`" / "`X` is a builtin value" |
+| E0219 | two inputs or two outputs share a name | `` `X` is declared twice in block `B` `` | label: "declared again here"; secondary: "first declared here" |
+| E0220 | input without a binding | `` input `X` of block `B` is not connected `` | label: "no value"; note: "wire it with `X = NAME` or give it a value"; if it also has no type: note "an unconnected input needs a type: `X: float`" |
+| W0005 | unknown attribute | `` unknown attribute `X` `` | label: "did you mean `pos`?" when close, else "ignored"; note: "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`" |
+| W0006 | known attribute, wrong arguments | `` attribute `X` expects A `` (e.g. "`pos` expects two numbers") | label on the arguments: "ignored" |
+| W0007 | attribute repeated on one item | `` attribute `X` is given twice `` | label: "this one is used"; secondary: "this one is ignored" |
+
+Existing codes extended to blocks: E0101 (a statement other than `let` in a body),
+E0201 (input binding uses a later name), E0202 (a block called like a function),
+E0207 (a block, input or body `let` redefines a name), E0301 (input or output
+annotation mismatch), E0306 (`stops` flowing through a block).
+
+```text
+error[E0214]: `gap` is not visible inside block `mask`
+   ╭─[bricks.isoline:9:20]
+   │
+ 3 │ param gap = 0.03 in 0.0..0.1
+   │       ─┬─
+   │        ╰── defined here
+   ·
+ 9 │     d |> fill(soft=gap)
+   │                    ─┬─
+   │                     ╰── defined outside this block
+   │
+   = a block body sees only its inputs, builtins and `uv`, `texel`, `pi`, `tau`
+   = add an input: `block mask(…, gap = gap)`
+───╯
+```
+
+#### 5.7.8 Worked examples
+
+**Bricks, partly in block form.** `examples/bricks.isoline` with the shape and mask
+as nodes, while simple one-liners stay plain `let`s. Params reach the shape block
+through ports (`rows = rows`, …); `mask` is wired to `shape` and has a literal
+widget for `soft`.
+
+```text
+// bricks, block form
+param rows: int = 8
+param cols: int = 4
+param gap       = 0.03 in 0.0..0.1
+
+set seed = 7
+
+#[pos(40, 80), doc("Chipped brick distance field")]
+block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
+    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+    let chip = fbm(uv, freq=16, octaves=4) * 0.04
+    (b + chip) |> round(0.01)
+}
+
+#[pos(320, 80), preview]
+block mask(d: sdf = shape, soft: float = 0.004) -> m: float {
+    d |> fill(soft=soft)
+}
+
+let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
+
+out height = height
+out normal = normal_from_height(height, strength=3.0)
+out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
+out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+```
+
+The equivalent flat form is the current example: inline each block, substituting
+inputs by their bindings (`rows` → the param `rows`, `d` → `shape`, `soft` →
+`0.004`). Both lower to identical IR (§5.7.6).
+
+```text
+let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+let chip   = fbm(uv, freq=16, octaves=4) * 0.04
+let shape  = (b + chip) |> round(0.01)
+let mask   = shape |> fill(soft=0.004)
+let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
+```
+
+**Several outputs and `at()`.** A terrain node with two outputs, one of them
+domain-warped downstream:
+
+```text
+param scale: int = 6 in 1..32
+
+#[pos(40, 60), doc("Ridged heightfield with a coast mask")]
+block terrain(freq: int = scale, sea: float = 0.45) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=freq, octaves=5)
+    (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
+}
+
+let warp   = curl(uv, freq=3) * 0.02
+let warped = terrain.height.at(uv + warp)      // re-evaluates terrain at uv + warp
+
+out height = warped
+out coast  = terrain.coast
+out normal = normal_from_height(warped, strength=2.0)
+```
+
+`terrain.at(uv + warp)` or `out h = terrain` would be E0216; `terrain.heigth` is
+E0215 ("did you mean `height`?"). Flat equivalent:
+
+```text
+let terrain_h     = ridged(uv, freq=scale, octaves=5)
+let terrain_coast = terrain_h |> smoothstep(0.45 - 0.02, 0.45 + 0.02)
+let warp          = curl(uv, freq=3) * 0.02
+let warped        = terrain_h.at(uv + warp)
+```
+
+**`at()` through a wire.** `mask.at(q)` re-evaluates `mask` *and* the `shape` it is
+wired to at `q`, exactly as `fill(shape, soft=0.004).at(q)` would in the flat form;
+only `soft`, a literal, stays constant:
+
+```text
+let shifted = mask.at(uv + vec2(0.5 / cols, 0.0))   // half a brick to the right
+```
+
+`cols` is fine here because this `let` is at top level; inside a body the same
+line would be E0214 for `cols` unless `cols` were an input of that block.
 
 ## 6. Type system
 
@@ -691,6 +1111,10 @@ a windowing crate, so the headless path never links winit.
 | **M3** ✓ GPU bake | WGSL codegen, headless wgpu, banded bakes, cross-check tests, `--backend`, `isoline nodes`, manifest, watch. |
 | **M4** ✓ Editor | TUI-styled egui editor: text pane, live preview, params, graph view, status line, command palette. |
 | **M5** ✓ Polish (MVP release 0.1) | `fmt`, incremental builds, JSON messages, graph-pane wiring edits, docs site generated from the catalogue. |
+| **M6** Blocks | `block` items and `#[...]` attributes (§5.7): spec, parser, checker (closed scope, bindings, outputs), lowering by inlining, `fmt`, a block-form example with golden tests. |
+| **M7** Node canvas | The graph pane becomes a node canvas: pan/zoom, nodes and typed ports built from blocks, free placement persisted as `#[pos]`, wiring by editing input bindings, inline widgets for literal inputs, a node palette, `#[preview]` thumbnails. |
+| **M8** Per-node code | Edit a block's code on its node, promote a selection to a block / inline a block, node operations (rename, duplicate, delete, collapse), one undo history across canvas, node editors and code pane. |
+| **M9** Docs & examples | §14 rewritten for the node canvas; README, editor help and examples for blocks. |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 
@@ -742,7 +1166,20 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     Alternative: pin an older egui to keep a lower MSRV for the CLI crates only.
 20. **`:bake` refuses unsaved buffers** ("`:w` first") because it runs the exact CLI
     path, which reads the file. Alternative: save automatically before baking.
-21. **Graph wiring semantics**: connect replaces the target's *source input* (first
-    operand chain) and bypass splices a node's input into its users (see §14.3).
-    Alternative: per-argument ports on nodes (drop onto a specific argument), which
-    needs a richer node layout; deferred until users ask for it.
+21. **Graph wiring semantics** — *resolved by blocks (M6, §5.7).* Per-port wiring
+    arrives through block inputs: each input of a `block` is a port, and connecting a
+    wire rewrites that input's binding in the header (#11). The M5 rules (connect
+    replaces the target's *source input*, bypass splices a node's input into its
+    users, §14.3) remain for plain `let`s.
+22. **Attribute problems are warnings** (W0005–W0007), so editor metadata can never
+    stop a bake. Alternative: make malformed arguments of known attributes (W0006) an
+    error.
+23. **Unconnected block inputs** parse and are a checker error (E0220), so a wire can
+    be removed on the canvas without producing a parse error. Alternative: require a
+    binding in the grammar.
+24. **Body `let`s are read greedily**: a tail starting with `-`, or with `(expr)`
+    after a `let` whose value ends in a name, is absorbed into that `let`, which shows up as
+    E0103 with a note (§5.3). Alternatives: make newlines end a body `let`, or
+    require `;` after body `let`s (Rust-style).
+25. **Define-before-use for blocks** (§5.7.5); order-independent wiring with cycle
+    detection is future work.
