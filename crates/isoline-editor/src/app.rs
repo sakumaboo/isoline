@@ -24,7 +24,7 @@ use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{placement, wiring};
+use crate::{placement, thumbs, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -116,6 +116,8 @@ pub struct App {
     history: History,
     /// The param slider whose press-drag-release gesture is one undo step.
     slider_run: Option<usize>,
+    /// Node thumbnails on `#[preview]` blocks (#14).
+    thumbs: thumbs::Thumbs,
 }
 
 impl App {
@@ -168,9 +170,11 @@ impl App {
             code_open: false,
             history: History::default(),
             slider_run: None,
+            thumbs: thumbs::Thumbs::default(),
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
+        app.thumbs.sync(app.canvas.parse_ok(), &app.doc.compiled);
         app.submit();
         app
     }
@@ -196,6 +200,7 @@ impl App {
         self.remember_good();
         self.graph.sync(&self.doc.text, &self.doc.compiled);
         self.canvas.sync(&self.doc.text, &self.doc.compiled);
+        self.thumbs.sync(self.canvas.parse_ok(), &self.doc.compiled);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
         self.submit();
@@ -212,6 +217,7 @@ impl App {
                 program: Arc::new(p.clone()),
                 size: self.doc.size,
                 backend: self.backend,
+                thumbs: self.doc.thumbs.clone().map(Arc::new),
             });
         }
     }
@@ -222,6 +228,13 @@ impl App {
     }
 
     fn receive(&mut self) {
+        // Thumbnail bake errors are rare (the main bake reports them); keep
+        // the last good thumbnails.
+        if let Some(t) = self.preview.poll_thumbs()
+            && let Ok(baked) = t.baked
+        {
+            self.thumbs.receive(baked, t.elapsed);
+        }
         if let Some(Done {
             generation,
             baked,
@@ -862,6 +875,26 @@ impl App {
         if !out.place.is_empty() {
             self.place(out.place);
         }
+        if let Some((stmt, on)) = out.preview {
+            self.toggle_preview(stmt, on);
+        }
+    }
+
+    /// Add or remove `#[preview]` on a block: one undoable edit.
+    fn toggle_preview(&mut self, stmt: usize, on: bool) {
+        self.flush();
+        if !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error to change previews".into(), WARNING));
+            return;
+        }
+        let file = &self.doc.compiled.file;
+        let Some(name) = file.stmts.get(stmt).map(|s| s.name.name.clone()) else {
+            return;
+        };
+        let new = placement::set_flag(&self.doc.text, file, stmt, thumbs::ATTR, on);
+        let label = format!("{} preview on {name}", if on { "showed" } else { "hid" });
+        self.replace_text_labeled(new, Some(label.clone()));
+        self.message = Some((format!("{label} · u to undo"), OK));
     }
 
     /// Write moved nodes' positions as `#[pos]` attributes: one undoable edit.
@@ -1261,7 +1294,15 @@ impl App {
             sep(ui);
             match &self.last {
                 Some(l) => {
-                    ui.colored_label(TEXT, format!("{} {}", l.backend.name(), fmt_ms(l.elapsed)))
+                    let thumbs = self
+                        .thumbs
+                        .elapsed
+                        .map(|t| format!(" · thumbs {}", fmt_ms(t)))
+                        .unwrap_or_default();
+                    ui.colored_label(
+                        TEXT,
+                        format!("{} {}{thumbs}", l.backend.name(), fmt_ms(l.elapsed)),
+                    )
                 }
                 None => ui.colored_label(DIM, self.backend.name()),
             };
@@ -1517,6 +1558,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(DEBOUNCE.saturating_sub(t.elapsed()));
         }
         self.update_texture(&ctx);
+        self.thumbs.upload(&ctx);
         if self.bake_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

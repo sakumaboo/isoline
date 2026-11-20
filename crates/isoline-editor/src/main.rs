@@ -11,6 +11,7 @@ mod history;
 mod placement;
 mod preview;
 mod theme;
+mod thumbs;
 mod wiring;
 
 use std::path::PathBuf;

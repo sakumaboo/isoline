@@ -87,21 +87,7 @@ pub fn lower(
     height: u32,
     cli_seed: i64,
 ) -> (Program, Vec<Diagnostic>) {
-    let mut b = Builder::new();
-    let u = b.coord_u();
-    let v = b.coord_v();
-    let mut lw = Lowerer {
-        b,
-        coord: (u, v),
-        memo: HashMap::new(),
-        lets: &checked.lets,
-        tile: checked.tile,
-        graph_seed: checked.seed,
-        cli_seed,
-        texel: (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32),
-        diags: Vec::new(),
-        seen: HashSet::new(),
-    };
+    let mut lw = Lowerer::new(checked, width, height, cli_seed);
     let mut outputs = Vec::new();
     for o in &checked.outputs {
         let val = lw.expr(&o.value);
@@ -116,7 +102,59 @@ pub fn lower(
     (b.finish(outputs), diags)
 }
 
+/// Lower the values of some lets (by index into [`Checked::lets`]) as the
+/// outputs of a separate program, each named by its pair's string; used for
+/// the editor's node thumbnails (#14). The main program from [`lower`] is
+/// untouched: this is a second, independent lowering of the same tree.
+pub fn lower_lets(
+    checked: &Checked,
+    lets: &[(String, usize)],
+    width: u32,
+    height: u32,
+    cli_seed: i64,
+) -> Program {
+    let mut lw = Lowerer::new(checked, width, height, cli_seed);
+    let mut outputs = Vec::new();
+    for (name, i) in lets {
+        let Some(e) = checked.lets.get(*i) else {
+            continue;
+        };
+        let ty = if e.ty == Type::Int { Type::Float } else { e.ty };
+        let val = lw.expr(&TExpr {
+            kind: TKind::Let(*i),
+            ty: e.ty,
+            span: e.span,
+            konst: None,
+        });
+        let val = lw.convert(val, ty.components());
+        outputs.push(Output {
+            name: name.clone(),
+            ty,
+            regs: val.regs().to_vec(),
+        });
+    }
+    lw.b.finish(outputs)
+}
+
 impl<'a> Lowerer<'a> {
+    fn new(checked: &'a Checked, width: u32, height: u32, cli_seed: i64) -> Lowerer<'a> {
+        let mut b = Builder::new();
+        let u = b.coord_u();
+        let v = b.coord_v();
+        Lowerer {
+            b,
+            coord: (u, v),
+            memo: HashMap::new(),
+            lets: &checked.lets,
+            tile: checked.tile,
+            graph_seed: checked.seed,
+            cli_seed,
+            texel: (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32),
+            diags: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
     pub fn c(&mut self, x: f32) -> Reg {
         self.b.constant(x)
     }

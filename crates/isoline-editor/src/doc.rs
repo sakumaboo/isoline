@@ -30,6 +30,8 @@ pub struct Document {
     pub size: u32,
     /// Bumped on every change; used to discard stale preview results.
     pub generation: u64,
+    /// The node thumbnail program (#14), from the same compile.
+    pub thumbs: Option<isoline_core::Program>,
 }
 
 impl Document {
@@ -57,8 +59,9 @@ impl Document {
     }
 
     fn with_text(path: Option<PathBuf>, text: String, saved: String, size: u32) -> Document {
-        let compiled = compile_at(&text, size);
+        let (compiled, thumbs) = crate::thumbs::compile(&text, size);
         Document {
+            thumbs,
             path,
             text,
             saved,
@@ -82,7 +85,7 @@ impl Document {
 
     /// Recompile after the text (or size) changed.
     pub fn changed(&mut self) {
-        self.compiled = compile_at(&self.text, self.size);
+        (self.compiled, self.thumbs) = crate::thumbs::compile(&self.text, self.size);
         self.generation += 1;
     }
 
@@ -153,6 +156,9 @@ impl Document {
     }
 }
 
+/// Compile `text` for a `size`² preview, without the thumbnail program (the
+/// document itself uses [`crate::thumbs::compile`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_at(text: &str, size: u32) -> Compiled {
     compile(
         text,

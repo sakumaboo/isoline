@@ -82,6 +82,89 @@ pub fn set_positions(text: &str, file: &File, moves: &[(usize, i64, i64)]) -> St
     out
 }
 
+/// `text` with the argument-less attribute `name` (e.g. `preview`) turned on
+/// or off on statement `stmt` of `file` (parsed from `text`), as one string.
+///
+/// Turning it on does nothing if the statement already has it; otherwise it
+/// is added to the end of the first `#[...]` group, or on a new `#[name]` line
+/// above the statement (as [`set_positions`] does for `pos`). Turning it off
+/// removes every occurrence (with arguments, if it has any), dropping a group
+/// (and its line, when it is alone on it) that is left empty.
+pub fn set_flag(text: &str, file: &File, stmt: usize, name: &str, on: bool) -> String {
+    let Some(s) = file.stmts.get(stmt) else {
+        return text.to_string();
+    };
+    let has = s.attrs.iter().any(|a| a.name.name == name);
+    let mut out = text.to_string();
+    if on {
+        if has {
+            return out;
+        }
+        if let Some(g) = s.attr_groups.first() {
+            // Just before the `]`.
+            let close = g.end as usize - 1;
+            let inner = text[g.start as usize + 2..close].trim_end();
+            let sep = if inner.is_empty() || inner.ends_with(',') {
+                ""
+            } else {
+                ", "
+            };
+            let at = g.start as usize + 2 + inner.len();
+            out.replace_range(at..at, &format!("{sep}{name}"));
+        } else {
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let start = s.span.start as usize;
+            let line = text[..start].rfind('\n').map_or(0, |n| n + 1);
+            let indent: String = text[line..start]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            out.replace_range(start..start, &format!("#[{name}]{newline}{indent}"));
+        }
+        return out;
+    }
+    // Back to front so earlier offsets stay valid; `limit` keeps a removal
+    // from overlapping the one after it (two groups on one line).
+    let mut limit = text.len();
+    for g in s.attr_groups.iter().rev() {
+        let (gs, ge) = (g.start as usize, g.end as usize);
+        let inside: Vec<_> = s
+            .attrs
+            .iter()
+            .filter(|a| a.span.start as usize >= gs && a.span.end as usize <= ge)
+            .collect();
+        if !inside.iter().any(|a| a.name.name == name) {
+            continue;
+        }
+        let kept: Vec<&str> = inside
+            .iter()
+            .filter(|a| a.name.name != name)
+            .map(|a| &text[a.span.range()])
+            .collect();
+        if !kept.is_empty() {
+            out.replace_range(gs..ge, &format!("#[{}]", kept.join(", ")));
+            limit = gs;
+            continue;
+        }
+        let line = text[..gs].rfind('\n').map_or(0, |n| n + 1);
+        let eol = text[ge..].find('\n').map_or(text.len(), |n| ge + n + 1);
+        let before = text[line..gs].trim().is_empty();
+        let after = text[ge..eol].trim().is_empty();
+        let range = if before && after {
+            line..eol
+        } else if after {
+            // Trailing on its line: take the spaces before it instead.
+            gs - (text[line..gs].len() - text[line..gs].trim_end().len())..ge
+        } else {
+            gs..ge + (text[ge..eol].len() - text[ge..eol].trim_start().len())
+        };
+        let range = range.start..range.end.min(limit);
+        limit = range.start;
+        out.replace_range(range, "");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +315,125 @@ mod tests {
         assert_eq!(snap(-9.0), 0);
         assert_eq!(snap(-11.0), -20);
         assert_eq!(snap(-171.0), -180);
+    }
+
+    /// Toggle `preview` on statement `i` of `src`; check the result parses,
+    /// has (or lacks) it, keeps every other attribute and statement, compiles
+    /// to the same IR, is fmt-stable, and toggles back.
+    fn flagged(src: &str, i: usize, on: bool) -> String {
+        let before = parse(src);
+        assert!(before.diagnostics.is_empty(), "{:?}", before.diagnostics);
+        let out = set_flag(src, &before.file, i, "preview", on);
+        let after = parse(&out);
+        assert!(
+            after.diagnostics.is_empty(),
+            "{out}\n{:?}",
+            after.diagnostics
+        );
+        assert_eq!(after.file.stmts.len(), before.file.stmts.len());
+        let names = |s: &Stmt| -> Vec<String> {
+            s.attrs
+                .iter()
+                .map(|a| a.name.name.clone())
+                .filter(|n| n != "preview")
+                .collect()
+        };
+        let has = |s: &Stmt| s.attrs.iter().any(|a| a.name.name == "preview");
+        for (j, (a, b)) in before.file.stmts.iter().zip(&after.file.stmts).enumerate() {
+            assert_eq!(a.name.name, b.name.name);
+            assert_eq!(names(a), names(b), "{out}");
+            if j == i {
+                assert_eq!(has(b), on, "{out}");
+            } else {
+                assert_eq!(has(a), has(b), "{out}");
+            }
+        }
+        let opts = isoline_lang::Options::default();
+        let (c0, c1) = (
+            isoline_lang::compile(src, &opts),
+            isoline_lang::compile(&out, &opts),
+        );
+        assert!(!c1.has_errors(), "{out}");
+        assert_eq!(c0.program, c1.program, "{out}");
+        let f1 = isoline_lang::fmt::format(&out).expect("formats");
+        assert_eq!(f1, out, "not fmt-stable");
+        let back = set_flag(&out, &after.file, i, "preview", !on);
+        assert_eq!(has(&parse(&back).file.stmts[i]), !on, "{back}");
+        out
+    }
+
+    const B: &str = "block mask(d = uv.x) -> m: float {\n    d * 2\n}\n\nout o = mask\n";
+
+    #[test]
+    fn adds_preview_to_a_bare_block_on_its_own_line() {
+        let out = flagged(B, 0, true);
+        assert_eq!(out, format!("#[preview]\n{B}"));
+        // Already there: unchanged.
+        assert_eq!(set_flag(&out, &parse(&out).file, 0, "preview", true), out);
+        // CRLF.
+        let crlf = B.replace('\n', "\r\n");
+        let p = parse(&crlf);
+        let out = set_flag(&crlf, &p.file, 0, "preview", true);
+        assert_eq!(out, format!("#[preview]\r\n{crlf}"));
+    }
+
+    #[test]
+    fn adds_preview_to_the_end_of_the_first_group() {
+        let src = format!("#[pos(600, 80)]\n{B}");
+        assert_eq!(
+            flagged(&src, 0, true),
+            format!("#[pos(600, 80), preview]\n{B}")
+        );
+        let src = format!("#[pos(0, 0), doc(\"d\")]\n#[collapsed]\n{B}");
+        assert_eq!(
+            flagged(&src, 0, true),
+            format!("#[pos(0, 0), doc(\"d\"), preview]\n#[collapsed]\n{B}")
+        );
+    }
+
+    #[test]
+    fn removes_preview_from_a_group_or_drops_the_group() {
+        let src = format!("#[pos(600, 80), preview]\n{B}");
+        assert_eq!(flagged(&src, 0, false), format!("#[pos(600, 80)]\n{B}"));
+        let src = format!("#[preview, pos(600, 80)]\n{B}");
+        assert_eq!(flagged(&src, 0, false), format!("#[pos(600, 80)]\n{B}"));
+        // The only attribute: its line goes.
+        let src = format!("#[preview]\n{B}");
+        assert_eq!(flagged(&src, 0, false), B);
+        // Stacked groups: only the one holding `preview` changes.
+        let src = format!("#[pos(0, 0)]\n#[preview]\n#[doc(\"d\")]\n{B}");
+        assert_eq!(
+            flagged(&src, 0, false),
+            format!("#[pos(0, 0)]\n#[doc(\"d\")]\n{B}")
+        );
+        let src = format!("#[pos(0, 0)]\n#[collapsed, preview]\n{B}");
+        assert_eq!(
+            flagged(&src, 0, false),
+            format!("#[pos(0, 0)]\n#[collapsed]\n{B}")
+        );
+        // Given twice (W0007), in two groups: both go.
+        let src = format!("#[preview, pos(0, 0)]\n#[preview]\n{B}");
+        assert_eq!(flagged(&src, 0, false), format!("#[pos(0, 0)]\n{B}"));
+        // CRLF line removal.
+        let crlf = B.replace('\n', "\r\n");
+        let src = format!("#[preview]\r\n{crlf}");
+        let p = parse(&src);
+        assert_eq!(set_flag(&src, &p.file, 0, "preview", false), crlf);
+        // Not there: unchanged.
+        assert_eq!(set_flag(B, &parse(B).file, 0, "preview", false), B);
+    }
+
+    #[test]
+    fn toggles_the_example_blocks() {
+        let src = include_str!("../../../examples/bricks_blocks.isoline");
+        let p = parse(src);
+        let at = |name: &str| p.file.stmts.iter().position(|s| s.name.name == name);
+        let off = flagged(src, at("mask").unwrap(), false);
+        assert!(off.contains("#[pos(600, 80)]\nblock mask"), "{off}");
+        let on = flagged(src, at("shape").unwrap(), true);
+        assert!(
+            on.contains("#[pos(320, 80), doc(\"Chipped brick distance field\"), preview]"),
+            "{on}"
+        );
     }
 }
