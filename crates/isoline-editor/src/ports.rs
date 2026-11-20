@@ -5,9 +5,9 @@
 //!   (`soft: float = 0.004` → `soft: float = noise`), or ` = src` is inserted
 //!   when the input has no binding. `src` is written `a.b` for an output of a
 //!   block with several outputs, and as a bare name otherwise. If `src` is
-//!   defined after the block, its statement (with its attribute lines) moves
-//!   to just above the block, so the file stays define-before-use (§5.7.5);
-//!   when that move would itself break define-before-use, or the wire would
+//!   defined after the block, its statement (with its attribute lines, and
+//!   recursively everything it needs) moves to just above the block, so the
+//!   file stays define-before-use (§5.7.5; [`hoist`]); when the wire would
 //!   close a cycle, the connection is refused.
 //! - **disconnect** `block.input`: the binding reverts to a literal
 //!   ([`default_for`]).
@@ -230,30 +230,83 @@ pub fn connect(
     if let Some(i) = from
         && i > to
     {
-        // Move statement `i` above the block, if everything it reads is
-        // defined before the block.
-        let s = &file.stmts[i];
-        if let Some(&late) = deps(file, &defs, i).iter().find(|&&d| d >= to) {
-            return Err(format!(
-                "can't move `{}` above `{}`: it uses `{}`, which is defined after `{}`",
-                s.name.name, target.name.name, file.stmts[late].name.name, target.name.name
-            ));
-        }
-        let from_at = line_start(text, s.full_span().start as usize);
-        let to_at = line_end(text, s.span.end as usize);
-        let mut chunk = text[from_at..to_at].to_string();
-        if !chunk.ends_with('\n') {
-            chunk.push_str(newline(text));
-        }
-        let at = line_start(text, target.full_span().start as usize);
-        edits.push((from_at..to_at, String::new()));
-        edits.push((at..at, chunk));
-        moved = Some(s.name.name.clone());
+        let h = hoist(text, file, i, to)?;
+        edits.extend(h.edits);
+        moved = Some(h.moved.join(", "));
     }
     Ok(Rewrite {
         text: finish(text, edits),
         moved,
         replaced,
+    })
+}
+
+/// The edits that move a definition up, and what moved ([`hoist`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hoist {
+    pub edits: Vec<crate::wiring::Edit>,
+    /// The names of the moved statements, in file order.
+    pub moved: Vec<String>,
+}
+
+/// Move statement `src` to just above statement `before`, so that `before`
+/// may read it (define-before-use, §5.7.5): `src` goes with its attribute
+/// lines, and so does, recursively, every statement it reads that is
+/// defined after `before`. The moved statements keep their order. Nothing
+/// moves when `src` is already above `before`.
+///
+/// Refused when `src` reads `before`, directly or not: the wire would close
+/// a cycle.
+pub fn hoist(text: &str, file: &File, src: usize, before: usize) -> Result<Hoist, String> {
+    let (Some(s), Some(target)) = (file.stmts.get(src), file.stmts.get(before)) else {
+        return Err("no such statement".into());
+    };
+    if src < before {
+        return Ok(Hoist {
+            edits: Vec::new(),
+            moved: Vec::new(),
+        });
+    }
+    let defs = defs(file);
+    if depends_on(file, &defs, src, before) {
+        return Err(format!(
+            "can't move `{}` above `{}`: it would create a cycle",
+            s.name.name, target.name.name
+        ));
+    }
+    // `src` and everything it needs that is defined after `before`.
+    let mut set = vec![src];
+    let mut stack = vec![src];
+    while let Some(j) = stack.pop() {
+        for d in deps(file, &defs, j) {
+            if d > before && !set.contains(&d) {
+                set.push(d);
+                stack.push(d);
+            }
+        }
+    }
+    set.sort_unstable();
+    let nl = newline(text);
+    let mut edits = Vec::new();
+    let mut block = String::new();
+    for &j in &set {
+        let st = &file.stmts[j];
+        let from = line_start(text, st.full_span().start as usize);
+        let to = line_end(text, st.span.end as usize);
+        block.push_str(&text[from..to]);
+        if !block.ends_with('\n') {
+            block.push_str(nl);
+        }
+        edits.push((from..to, String::new()));
+    }
+    let at = line_start(text, target.full_span().start as usize);
+    edits.push((at..at, block));
+    Ok(Hoist {
+        edits,
+        moved: set
+            .iter()
+            .map(|&j| file.stmts[j].name.name.clone())
+            .collect(),
     })
 }
 
@@ -387,6 +440,40 @@ pub fn try_connect(
         _ => format!("can't connect {}: {why}", src.text()),
     })?;
     Ok(r)
+}
+
+/// Move a wire from one block input to another: the input `old` (statement,
+/// input) is fed by `src`; connect `src` into input `input` of block `to`
+/// ([`try_connect`]) and revert `old` by the #11 rules ([`default_for`],
+/// [`disconnect`]), as one rewrite. `old_ty` and `recorded` are what
+/// [`default_for`] takes for the old input.
+#[allow(clippy::too_many_arguments)]
+pub fn rewire(
+    text: &str,
+    compiled: &Compiled,
+    src: &Source,
+    old: (usize, usize),
+    to: usize,
+    input: usize,
+    types: (Option<Type>, Option<Type>),
+    (old_ty, recorded): (Option<Type>, Option<&str>),
+) -> Result<Rewrite, String> {
+    if old == (to, input) {
+        return Err("the wire is already there".into());
+    }
+    let file = &compiled.file;
+    let block = &file.stmts.get(old.0).ok_or("no such statement")?.name.name;
+    let default = default_for(text, file, old.0, old.1, old_ty, recorded);
+    let r = try_connect(text, compiled, src, to, input, types)?;
+    // Connecting may have moved statements; the old block keeps its name.
+    let parsed = isoline_lang::parser::parse(&r.text).file;
+    let at = parsed
+        .stmts
+        .iter()
+        .position(|s| s.kind == StmtKind::Block && &s.name.name == block)
+        .ok_or("no such block")?;
+    let text = disconnect(&r.text, &parsed, at, old.1, default.as_deref())?;
+    Ok(Rewrite { text, ..r })
 }
 
 #[cfg(test)]
@@ -595,18 +682,144 @@ out o = shade
     }
 
     #[test]
-    fn a_move_that_breaks_order_is_refused() {
+    fn a_later_source_moves_up_with_what_it_needs() {
         // `late` reads `height`, which reads `mask`: a cycle.
-        let t = example_with("\nlet late = height * 0.01\n");
+        let t = example_with(
+            "
+let late = height * 0.01
+",
+        );
         let e = wire(&t, src("late"), "mask", "soft").unwrap_err();
         assert!(e.contains("cycle"), "{e}");
-        // `late` reads `extra`, defined after `mask` but not depending on it:
-        // moving only `late` would put it before `extra`.
-        let t = example_with("\nlet extra = perlin(uv, freq=3)\nlet late = extra * 0.01\n");
-        let e = wire(&t, src("late"), "mask", "soft").unwrap_err();
+        // `late` reads `extra`, also defined after `mask`: both move, in
+        // order, and `gap` (defined before `mask`) stays where it is.
+        let t = example_with(
+            "
+let extra = perlin(uv, freq=3) * gap
+
+#[pos(40, 40)]
+let late = extra * 0.01
+",
+        );
+        let r = wire(&t, src("late"), "mask", "soft").unwrap();
+        assert_eq!(r.moved.as_deref(), Some("extra, late"));
+        clean(&r.text);
+        let c = compiled(&r.text);
+        let (e, l, m) = (
+            stmt(&c.file, "extra"),
+            stmt(&c.file, "late"),
+            stmt(&c.file, "mask"),
+        );
+        assert_eq!((e + 1, l + 1), (l, m), "{}", r.text);
+        assert!(
+            r.text.contains(
+                "#[pos(40, 40)]
+let late  = extra * 0.01
+"
+            ),
+            "{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn hoist_moves_a_definition_and_its_needs_up() {
+        let t = "let a = perlin(uv, freq=2)
+
+out o = a
+
+let c = 0.5
+
+// helper
+#[pos(20, 40)]
+let b = c * 2.0
+";
+        let file = isoline_lang::parser::parse(t).file;
+        let (o, b) = (1, 3);
+        let h = hoist(t, &file, b, o).unwrap();
+        assert_eq!(h.moved, ["c", "b"]);
+        let out = crate::wiring::apply(t, h.edits);
         assert_eq!(
-            e,
-            "can't move `late` above `mask`: it uses `extra`, which is defined after `mask`"
+            out,
+            "let a = perlin(uv, freq=2)
+
+let c = 0.5
+#[pos(20, 40)]
+let b = c * 2.0
+out o = a
+
+
+// helper
+"
+        );
+        // Then `o` may read `b`; fmt tidies the blank lines.
+        let wired = out.replace("out o = a", "out o = b");
+        let f = isoline_lang::fmt::format(&wired).unwrap();
+        assert!(!compiled(&f).has_errors(), "{f}");
+        assert_eq!(isoline_lang::fmt::format(&f).unwrap(), f);
+        // Already above: nothing moves. A cycle is refused.
+        assert_eq!(hoist(t, &file, stmt(&file, "a"), o).unwrap().moved.len(), 0);
+        let t = "let a = 1.0
+let m = a * 2.0
+let n = m + 1.0
+";
+        let file = isoline_lang::parser::parse(t).file;
+        let e = hoist(t, &file, 2, 0).unwrap_err();
+        assert!(e.contains("cycle"), "{e}");
+    }
+
+    #[test]
+    fn rewire_moves_a_wire_to_another_input() {
+        let t = example();
+        let c = compiled(&t);
+        let (shape, mask) = (stmt(&c.file, "shape"), stmt(&c.file, "mask"));
+        // The wire `shape → mask.d` moves to `mask.soft`: `d` reverts to
+        // an empty shape and `soft` takes `shape` (sdf → float).
+        let r = rewire(
+            &t,
+            &c,
+            &src("shape"),
+            (mask, 0),
+            mask,
+            1,
+            (None, None),
+            (Some(Type::Sdf), None),
+        )
+        .unwrap();
+        assert!(
+            r.text
+                .contains("block mask(d: sdf = as_sdf(1.0), soft: float = shape)"),
+            "{}",
+            r.text
+        );
+        assert_eq!(r.replaced.as_deref(), Some("0.004"));
+        clean(&r.text);
+        // Onto an input it can't feed: refused, nothing changes.
+        assert!(
+            rewire(
+                &t,
+                &c,
+                &src("rows"),
+                (shape, 0),
+                mask,
+                0,
+                (Some(Type::Int), Some(Type::Sdf)),
+                (Some(Type::Int), None),
+            )
+            .is_err()
+        );
+        assert!(
+            rewire(
+                &t,
+                &c,
+                &src("rows"),
+                (shape, 0),
+                shape,
+                0,
+                (None, None),
+                (None, None)
+            )
+            .is_err()
         );
     }
 

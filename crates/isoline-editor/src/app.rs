@@ -1571,9 +1571,12 @@ impl App {
             Wire::Connect { from, out, to } => match nodes[to].stmt {
                 Some(s) => {
                     let src = ports::source(nodes, from, out).text();
-                    wiring::connect(file, &name(from), &src, s).map(|e| {
+                    wiring::connect(text, file, &name(from), &src, s).map(|(e, moved)| {
                         let label = format!("connected {src} → {}", name(to));
-                        (wiring::apply(text, e), label, String::new())
+                        let note = moved
+                            .map(|m| format!(" · moved {m} above {}", name(to)))
+                            .unwrap_or_default();
+                        (ports::finish(text, e), label, note)
                     })
                 }
                 None => Err(format!("`{}` has no inputs", name(to))),
@@ -1617,6 +1620,59 @@ impl App {
                         .map(|t| (t, format!("disconnected {}", port_name(node, input)), note))
                 }
                 None => Err("no such block".into()),
+            },
+            Wire::Move {
+                node,
+                input,
+                to,
+                to_input,
+            } => match (nodes[node].stmt, nodes[to].stmt) {
+                (Some(s), Some(t)) => {
+                    let edge = self
+                        .graph
+                        .edges
+                        .iter()
+                        .find(|e| e.to == node && e.input == input);
+                    match edge {
+                        Some(e) => {
+                            let src = ports::source(nodes, e.from, e.out);
+                            let types = (
+                                nodes[e.from].outputs.get(e.out).and_then(|p| p.ty),
+                                nodes[to].inputs.get(to_input).and_then(|p| p.ty),
+                            );
+                            let key = (name(node), nodes[node].inputs[input].name.clone());
+                            let old_ty = nodes[node].inputs[input].ty;
+                            let recorded = self.replaced.get(&key).map(String::as_str);
+                            let target = port_name(to, to_input);
+                            ports::rewire(
+                                text,
+                                &self.doc.compiled,
+                                &src,
+                                (s, input),
+                                t,
+                                to_input,
+                                types,
+                                (old_ty, recorded),
+                            )
+                            .map(|r| {
+                                let key = (name(to), nodes[to].inputs[to_input].name.clone());
+                                record = r.replaced.map(|lit| (key, lit));
+                                let note = r
+                                    .moved
+                                    .map(|m| format!(" · moved {m} above {}", name(to)))
+                                    .unwrap_or_default();
+                                let label = format!(
+                                    "moved {} → {target} (was {})",
+                                    src.text(),
+                                    port_name(node, input)
+                                );
+                                (r.text, label, note)
+                            })
+                        }
+                        None => Err(format!("{} is not connected", port_name(node, input))),
+                    }
+                }
+                _ => Err("no such block".into()),
             },
             Wire::Bypass { node, inside } => match nodes[inside].stmt {
                 Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
@@ -2131,7 +2187,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "canvas",
         &[
-            ("drag empty / middle-drag", "pan"),
+            ("right-drag / middle-drag", "pan"),
             ("wheel / pinch", "zoom around the cursor"),
             (
                 "f",
@@ -2142,7 +2198,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "select a node and jump to its statement; on empty canvas, clear",
             ),
             ("Shift+click", "add / remove a node from the selection"),
-            ("Shift+drag empty", "box-select nodes"),
+            (
+                "drag empty",
+                "box-select nodes (Shift+drag adds, Ctrl+drag removes)",
+            ),
             (
                 "drag node",
                 "move it (or the selection); writes #[pos], snapped to 20",
@@ -2193,9 +2252,18 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "connect an output as a let / out's source input",
             ),
             (
-                "drag input to empty",
-                "pull a wire off a block input (reverts it to a literal)",
+                "drag input to port",
+                "wire from an input: drop it on an output (type feedback as from an output)",
             ),
+            (
+                "drag wired input to empty",
+                "unplug a block input (reverts it to its default)",
+            ),
+            (
+                "drag wired input to input",
+                "move the wire to another block input",
+            ),
+            ("Esc", "while dragging a wire: cancel it"),
             (
                 "drag a value",
                 "scrub a literal input (Shift: finer); one undo step",
@@ -2462,6 +2530,7 @@ impl eframe::App for App {
         let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status));
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
+        theme::hand_cursor(&ctx);
     }
 }
 
