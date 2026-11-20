@@ -244,6 +244,85 @@ pub fn to_display(text: &str, r: &Region, file: usize) -> usize {
     d.saturating_sub(1)
 }
 
+/// Where the editor panel of size `size` goes for a node whose box on
+/// screen is `node`, inside `clip` (#43). It never covers the node, so its
+/// ports stay reachable: below it when there is room, else above, else to
+/// its right (clear of the output ports' `+`), else to its left. When
+/// nothing fits, it goes on the side with the most room, clamped inside
+/// `clip`.
+pub fn panel_pos(node: egui::Rect, size: egui::Vec2, clip: egui::Rect) -> egui::Pos2 {
+    use egui::pos2;
+    const GAP: f32 = 6.0;
+    /// Room for the output ports and the `+` beside them.
+    const SIDE_GAP: f32 = 34.0;
+    const MARGIN: f32 = 4.0;
+    let inner = clip.shrink(MARGIN);
+    let fits = |p: egui::Pos2| inner.contains_rect(egui::Rect::from_min_size(p, size));
+    // Slide along the node's edge to stay inside the clip.
+    let along_x = |x: f32| x.min(inner.right() - size.x).max(inner.left());
+    let along_y = |y: f32| y.min(inner.bottom() - size.y).max(inner.top());
+    let below = pos2(along_x(node.left()), node.bottom() + GAP);
+    let above = pos2(along_x(node.left()), node.top() - GAP - size.y);
+    let right = pos2(node.right() + SIDE_GAP, along_y(node.top()));
+    let left = pos2(node.left() - SIDE_GAP - size.x, along_y(node.top()));
+    if let Some(p) = [below, above, right, left].into_iter().find(|&p| fits(p)) {
+        return p;
+    }
+    // Nothing fits: the side with the most room, clamped.
+    let room = [
+        (inner.bottom() - node.bottom(), below),
+        (node.top() - inner.top(), above),
+        (inner.right() - node.right(), right),
+        (node.left() - inner.left(), left),
+    ];
+    let best = room
+        .iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(below, |r| r.1);
+    let max = (inner.max - size).max(inner.min);
+    best.clamp(inner.min, max)
+}
+
+/// What closes an open node editor this frame (#43). Losing keyboard focus
+/// alone does not: the OS window losing focus (alt-tab) drops egui's focus,
+/// and the editor must survive that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    /// Esc was pressed while the editor had the keyboard.
+    pub esc: bool,
+    /// Enter was pressed in a one-line editor.
+    pub enter: bool,
+    /// A pointer button went down outside the panel.
+    pub pressed_outside: bool,
+    /// Another text field took the keyboard (the code pane, a palette).
+    pub other_focused: bool,
+    /// The editor is still settling after the click that opened it.
+    pub settling: bool,
+}
+
+/// What the editor does after this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Stay,
+    Close,
+}
+
+impl Frame {
+    pub fn after(self) -> After {
+        if self.esc || self.enter {
+            return After::Close;
+        }
+        if self.settling {
+            return After::Stay;
+        }
+        if self.pressed_outside || self.other_focused {
+            After::Close
+        } else {
+            After::Stay
+        }
+    }
+}
+
 /// A diagnostic as the code pane draws it: byte range, severity, message.
 pub type Diag = (Range<usize>, Severity, String);
 
@@ -496,6 +575,70 @@ mod tests {
         // Across the start: unknown.
         let new = format!("{}{}", &SRC[..r.start - 3], &SRC[r.start + 3..]);
         assert_eq!(shift(&r, SRC, &new), None);
+    }
+
+    #[test]
+    fn the_panel_never_covers_the_node() {
+        use egui::{Rect, pos2, vec2};
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let size = vec2(400.0, 200.0);
+        let at = |node: Rect| Rect::from_min_size(panel_pos(node, size, clip), size);
+        let node = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(160.0, 120.0));
+        // Room below: under the node, left edges aligned.
+        let n = node(100.0, 50.0);
+        let p = at(n);
+        assert_eq!(p.left(), n.left());
+        assert!(p.top() > n.bottom());
+        // A node near the bottom: above it.
+        let n = node(100.0, 420.0);
+        let p = at(n);
+        assert!(p.bottom() < n.top(), "{p:?}");
+        // A tall node on a short canvas: beside it, clear of the ports.
+        let n = Rect::from_min_size(pos2(100.0, 150.0), vec2(160.0, 300.0));
+        let p = at(n);
+        assert!(p.left() > n.right() + 20.0, "{p:?}");
+        // The same node at the right edge: on its left.
+        let n = Rect::from_min_size(pos2(800.0, 150.0), vec2(160.0, 300.0));
+        let p = at(n);
+        assert!(p.right() < n.left(), "{p:?}");
+        // Every placement stays inside the canvas and off the node.
+        for x in (0..1000).step_by(70) {
+            for y in (0..600).step_by(70) {
+                let n = node(x as f32, y as f32);
+                let p = at(n);
+                assert!(clip.contains_rect(p), "{n:?} {p:?}");
+                assert!(!p.intersects(n), "{n:?} {p:?}");
+            }
+        }
+        // Nothing fits (a tiny canvas): still inside it.
+        let small = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 150.0));
+        let p = panel_pos(node(10.0, 10.0), size, small);
+        assert!(p.x >= 0.0 && p.y >= 0.0);
+    }
+
+    #[test]
+    fn only_esc_or_a_click_elsewhere_closes_the_editor() {
+        let stay = Frame::default();
+        // Alt-tab: focus is gone but nothing asked to close.
+        assert_eq!(stay.after(), After::Stay);
+        let f = |g: fn(&mut Frame)| {
+            let mut x = Frame::default();
+            g(&mut x);
+            x.after()
+        };
+        assert_eq!(f(|x| x.esc = true), After::Close);
+        assert_eq!(f(|x| x.enter = true), After::Close);
+        assert_eq!(f(|x| x.pressed_outside = true), After::Close);
+        assert_eq!(f(|x| x.other_focused = true), After::Close);
+        // The click that opened it is not a click elsewhere.
+        let mut x = Frame {
+            pressed_outside: true,
+            settling: true,
+            ..Frame::default()
+        };
+        assert_eq!(x.after(), After::Stay);
+        x.esc = true;
+        assert_eq!(x.after(), After::Close);
     }
 
     #[test]

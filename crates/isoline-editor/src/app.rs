@@ -922,6 +922,7 @@ impl App {
                     if resp.has_focus() {
                         self.insert = true;
                     } else if self.insert
+                        && self.node_edit.is_none()
                         && (resp.lost_focus() || !ui.ctx().memory(|m| m.focused().is_some()))
                     {
                         self.insert = false;
@@ -1233,12 +1234,13 @@ impl App {
             ctx.request_repaint();
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
+        let esc = focused_before && ctx.input(|i| i.key_pressed(Key::Escape));
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
 
-        // Geometry: under the node, wide enough for the code and its
-        // inline diagnostics, inside the canvas.
+        // Geometry: wide enough for the code and its inline diagnostics,
+        // inside the canvas, never over the node and its ports (#43).
         let ch = theme::char_width(ui);
         let longest = shown.lines().map(|l| l.chars().count()).max().unwrap_or(0);
         let note = diags
@@ -1254,16 +1256,13 @@ impl App {
         let rows = shown.matches('\n').count() + 1;
         let row_h = theme::row_height(ui);
         let height = (rows as f32 + 2.0) * (row_h + 2.0) + 16.0;
-        let mut pos = if ne.anchor.is_positive() {
-            ne.anchor.left_bottom() + vec2(0.0, 6.0)
+        let size = vec2(width + 12.0, height);
+        let pos = if ne.anchor.is_positive() {
+            nodecode::panel_pos(ne.anchor, size, clip)
         } else {
-            clip.center() - vec2(width / 2.0, 0.0)
+            let c = clip.center() - vec2(size.x / 2.0, 0.0);
+            c.clamp(clip.min, (clip.max - size).max(clip.min))
         };
-        pos.x = pos
-            .x
-            .min(clip.right() - width - 20.0)
-            .max(clip.left() + 4.0);
-        pos.y = pos.y.min(clip.bottom() - height).max(clip.top() + 4.0);
         let title = format!("{} · {}", ne.key.name, ne.kind.label());
         let hint = if ne.kind.one_line() {
             "Enter / Esc to close"
@@ -1273,7 +1272,7 @@ impl App {
         let n_diag = diags.len();
         // Drawn in the canvas's layer, over the nodes: the panel takes the
         // pointer there, so the canvas never pans or zooms under it.
-        let panel = Rect::from_min_size(pos, vec2(width + 12.0, height));
+        let panel = Rect::from_min_size(pos, size);
         ui.interact(
             panel,
             Id::unique("isoline-node-code-panel"),
@@ -1345,9 +1344,28 @@ impl App {
                 self.mirror = Some(sel);
             }
         }
+        // Close only on Esc, Enter (one-line), a click outside the panel or
+        // another text field taking the keyboard; losing the window's focus
+        // keeps it open (#43).
+        let pressed_outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !panel.contains(p))
+        });
+        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id));
+        let frame = nodecode::Frame {
+            esc,
+            enter,
+            pressed_outside,
+            other_focused,
+            settling,
+        };
         self.node_edit = Some(ne);
-        if enter || (!settling && !focused) {
+        if frame.after() == nodecode::After::Close {
             self.close_node_edit(&ctx);
+        } else if !focused && !settling && ctx.input(|i| i.focused) {
+            // Nothing else has the keyboard: egui dropped it when the OS
+            // window lost focus (alt-tab). Take it back now the window is
+            // focused again.
+            ctx.memory_mut(|m| m.request_focus(id));
         }
     }
 
@@ -2183,7 +2201,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Enter / Esc",
-                "in a node editor: Enter closes a one-line one; Esc or a click outside closes",
+                "in a node editor: Enter closes a one-line one; Esc or a click outside closes (alt-tab keeps it)",
             ),
             ("F2", "rename the selected node (updates every reference)"),
             ("Ctrl+D", "duplicate the selected nodes"),
