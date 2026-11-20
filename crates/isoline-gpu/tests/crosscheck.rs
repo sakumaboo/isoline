@@ -144,3 +144,47 @@ fn gpu_is_deterministic_on_one_device() {
     let b = g.bake(&p, 64, 64).unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn block_graph_agrees() {
+    let Some(g) = gpu() else { return };
+    // Blocks with ports, several outputs, `at()` through a wire and a field
+    // builtin sampling a block output (docs/DESIGN.md §5.7.8).
+    let src = "
+        param rows: int = 8
+        param cols: int = 4
+        param gap       = 0.03 in 0.0..0.1
+        param scale: int = 6
+
+        set seed = 7
+
+        #[pos(40, 80)]
+        block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
+            let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+            let chip = fbm(uv, freq=16, octaves=4) * 0.04
+            (b + chip) |> round(0.01)
+        }
+
+        block mask(d: sdf = shape, soft: float = 0.004) -> m: float {
+            d |> fill(soft=soft)
+        }
+
+        block terrain(freq: int = scale, sea: float = 0.45) -> (height: float, coast: float) {
+            let h = ridged(uv, freq=freq, octaves=5)
+            (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
+        }
+
+        let warp    = curl(uv, freq=3) * 0.02
+        let shifted = mask.at(uv + vec2(0.5 / cols, 0.0))
+
+        out mask    = mask
+        out shifted = shifted
+        out height  = terrain.height.at(uv + warp)
+        out coast   = terrain.coast
+        out normal  = normal_from_height(mask * terrain.height, strength=3.0)
+    ";
+    let p = program(src, 96, 80);
+    for (name, d) in compare(g, &p, 96, 80) {
+        assert!(d <= 1e-3, "block graph: output `{name}` differs by {d}");
+    }
+}

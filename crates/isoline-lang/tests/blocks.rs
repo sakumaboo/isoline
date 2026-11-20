@@ -640,3 +640,87 @@ fn errors_stay_local_to_the_block() {
         );
     }
 }
+
+// ---- lowering (#5): blocks are inlined, so block and flat forms give identical IR ----
+
+fn ir(src: &str) -> String {
+    clean(src).program.unwrap().to_string()
+}
+
+/// The flat form of [`BRICKS_BLOCKS`]: `examples/bricks.isoline`.
+fn bricks_flat() -> String {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bricks.isoline");
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn bricks_block_form_lowers_to_identical_ir() {
+    assert_eq!(ir(BRICKS_BLOCKS), ir(&bricks_flat()));
+    // Also at another size and with overrides (params reach the body through ports).
+    let o = Options {
+        width: 37,
+        height: 21,
+        params: vec![("rows".into(), 5.0), ("gap".into(), 0.05)],
+        seed: 3,
+    };
+    let a = compile(BRICKS_BLOCKS, &o).program.unwrap().to_string();
+    let b = compile(&bricks_flat(), &o).program.unwrap().to_string();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn terrain_block_form_lowers_to_identical_ir() {
+    let flat = "param scale: int = 6 in 1..32
+
+let terrain_h     = ridged(uv, freq=scale, octaves=5)
+let terrain_coast = terrain_h |> smoothstep(0.45 - 0.02, 0.45 + 0.02)
+let warp          = curl(uv, freq=3) * 0.02
+let warped        = terrain_h.at(uv + warp)
+
+out height = warped
+out coast  = terrain_coast
+out normal = normal_from_height(warped, strength=2.0)
+";
+    assert_eq!(ir(TERRAIN), ir(flat));
+}
+
+#[test]
+fn at_on_a_block_output_matches_the_flat_form() {
+    // `mask.at(q)` re-evaluates `mask` and the `shape` it is wired to at `q`;
+    // only the literal `soft` stays constant (§5.7.8).
+    let shifted = "let shifted = mask.at(uv + vec2(0.5 / cols, 0.0))\nout shifted = shifted\n";
+    let blocks = format!("{BRICKS_BLOCKS}{shifted}");
+    let flat = format!("{}{shifted}", bricks_flat());
+    assert_eq!(ir(&blocks), ir(&flat));
+    // The same through the explicit output and through a field builtin.
+    let explicit = format!(
+        "{BRICKS_BLOCKS}let shifted = mask.m.at(uv + vec2(0.5 / cols, 0.0))\nout shifted = shifted\n"
+    );
+    assert_eq!(ir(&explicit), ir(&flat));
+    let inline = format!(
+        "{}let shifted = fill(shape, soft=0.004).at(uv + vec2(0.5 / cols, 0.0))\nout shifted = shifted\n",
+        bricks_flat()
+    );
+    assert_eq!(ir(&blocks), ir(&inline));
+    // `at` really moves the coordinate: the program differs from an unshifted one.
+    let unshifted = format!("{BRICKS_BLOCKS}let shifted = mask\nout shifted = shifted\n");
+    assert_ne!(ir(&blocks), ir(&unshifted));
+}
+
+#[test]
+fn block_outputs_are_lowered_once_per_coordinate() {
+    // Using an output many times adds nothing over using it once.
+    let pre = "block n(f: int = 4) -> v {\n    fbm(uv, freq=f, octaves=6)\n}\n";
+    let once = format!("{pre}out o = n * 2");
+    let many = format!("{pre}let a = n + n.v\nout o = a - n + n * 2 - n.v");
+    let count = |s: &str| clean(s).program.unwrap().to_string().lines().count();
+    // `a - n + n * 2 - n.v` = `n * 2` algebraically, but the IR does not
+    // simplify algebra; it must only not re-emit the fbm.
+    assert!(
+        count(&many) < count(&once) + 10,
+        "{} vs {}",
+        count(&many),
+        count(&once)
+    );
+}

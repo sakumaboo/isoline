@@ -3,6 +3,13 @@
 //! Vectors are scalarised into up to four registers ([`V`]). Lets are lowered
 //! lazily and memoised per `(let, coordinate)` pair; `at()` and other field
 //! builtins re-lower sub-expressions with a different coordinate binding.
+//!
+//! Blocks need nothing here (docs/DESIGN.md §5.7.6): the checker turns every
+//! block input, body `let` and output into an ordinary let, so a block is
+//! inlined, each output is computed once per coordinate however often it is
+//! used, and `at()` re-evaluates a block (inputs included) at the new
+//! coordinate. A block graph and its flat equivalent lower to identical IR
+//! (`tests/blocks.rs`).
 
 use std::collections::{HashMap, HashSet};
 
