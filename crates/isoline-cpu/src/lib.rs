@@ -139,9 +139,9 @@ pub fn eval_points(program: &Program, points: &[(f32, f32)]) -> Vec<Vec<f32>> {
             v[l] = pv;
         }
         regs.run(program, &u, &v);
-        for l in 0..chunk.len() {
-            out.push(channels.iter().map(|&r| regs.r[r as usize][l]).collect());
-        }
+        out.extend(
+            (0..chunk.len()).map(|l| channels.iter().map(|&r| regs.r[r as usize][l]).collect()),
+        );
     }
     out
 }
