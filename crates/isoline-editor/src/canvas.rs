@@ -11,6 +11,13 @@
 //! ([`theme::type_color`]). Plain nodes are compact, with at most one input
 //! and one output port.
 //!
+//! Wiring (#11): dragging from an output port shows, for every block input
+//! port, whether the wire may be dropped there (compatible ports are ringed,
+//! incompatible ones dimmed); the app decides by checking the edit
+//! ([`crate::ports`]). Dropping on a block input rewrites its binding;
+//! dropping on a plain node uses the M5 rules ([`crate::wiring`]). Dragging a
+//! wire off a block input and dropping it on empty canvas disconnects it.
+//!
 //! A statement's position comes from its `#[pos(x, y)]` attribute when it has
 //! one ([`pins`]); moving nodes asks the app to write those attributes
 //! ([`Output::place`]). Other nodes are auto-laid-out and keep that position
@@ -61,8 +68,17 @@ const BINDING_CHARS: usize = 12;
 /// A wiring edit requested from the canvas (graph indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wire {
-    /// Make node `from` the source input of node `to`.
-    Connect { from: usize, to: usize },
+    /// Make output `out` of node `from` the source input of plain node `to`.
+    Connect { from: usize, out: usize, to: usize },
+    /// Bind input `input` of block `to` to output `out` of node `from`.
+    Port {
+        from: usize,
+        out: usize,
+        to: usize,
+        input: usize,
+    },
+    /// Remove the wire into input `input` of block `node`.
+    Disconnect { node: usize, input: usize },
     /// Replace references to `node` inside `inside` by `node`'s input.
     Bypass { node: usize, inside: usize },
 }
@@ -326,24 +342,43 @@ pub fn hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
     rects.iter().rposition(|r| r.contains(p)).map(Hit::Body)
 }
 
-/// Whether dropping a wire from node `from` onto node `to` can be written
-/// with today's connect edit, which rewrites a plain statement's source
-/// input. Wiring a block's ports edits its header and comes later (#11).
+/// Whether a wire from node `from` may be dropped on the body of node `to`.
+/// Plain nodes take it as their source input (the M5 rule); a block takes
+/// wires only on its input ports, which are checked one by one
+/// ([`crate::ports`]).
 pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
-    let (f, t) = (&nodes[from], &nodes[to]);
+    let t = &nodes[to];
     if t.is_block() {
         return Err(format!(
-            "wiring into block `{}` is not supported yet: edit its header",
+            "drop the wire on one of `{}`'s input ports",
             t.name
         ));
     }
-    if f.is_block() {
-        return Err(format!(
-            "wiring from block `{}` is not supported yet: reference it in the code",
-            f.name
-        ));
+    if t.stmt.is_none() {
+        return Err(format!("`{}` has no inputs", t.name));
+    }
+    if from == to {
+        return Err(format!("can't connect `{}` to itself", t.name));
     }
     Ok(())
+}
+
+/// Whether each block input port may take a wire from a source, by
+/// `(node, input)`: `Ok`, or why not.
+pub type Targets = HashMap<(usize, usize), Result<(), String>>;
+
+/// Ask `check(node, input)` about every block input port in `nodes`.
+pub fn targets(
+    nodes: &[Node],
+    check: &mut dyn FnMut(usize, usize) -> Result<(), String>,
+) -> Targets {
+    let mut t = Targets::new();
+    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.is_block()) {
+        for k in 0..n.inputs.len() {
+            t.insert((i, k), check(i, k));
+        }
+    }
+    t
 }
 
 /// The rectangle around every node (and the subtitles under them).
@@ -352,6 +387,17 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
     let first = *it.next()?;
     let b = it.fold(first, |a, r| a.union(*r));
     Some(b.with_max_y(b.max.y + 18.0))
+}
+
+/// What fitting the view frames: every node rectangle, plus the thumbnail
+/// under each node that `previewed` says shows one (canvas units).
+pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bool) -> Vec<Rect> {
+    let thumbs = nodes
+        .iter()
+        .zip(rects)
+        .filter(|&(n, r)| r.is_positive() && previewed(n))
+        .map(|(_, &r)| crate::thumbs::rect_under(r, 1.0));
+    rects.iter().copied().chain(thumbs).collect()
 }
 
 /// Grid pitch (canvas units) and dot opacity at `zoom`: the pitch doubles
@@ -412,8 +458,15 @@ enum Drag {
         keys: Vec<NodeKey>,
         delta: Vec2,
     },
-    /// A wire from output port `.1` of node `.0`.
-    Connect(usize, usize),
+    /// A wire from output port `.1` of node `.0`, and where it may go.
+    Connect(usize, usize, Targets),
+    /// The wire into input `input` of block `node`, pulled off its port;
+    /// `from` is its source port.
+    Detach {
+        node: usize,
+        input: usize,
+        from: (usize, usize),
+    },
     /// Box select, corners in canvas units.
     Select {
         from: Pos2,
@@ -496,6 +549,9 @@ impl Canvas {
 
     /// Draw `graph` in `rect` and handle mouse input. `subtitles[i]` is shown
     /// under node `i`; `selected` is the statement under the code cursor.
+    /// `check(from, out, to, input)` says whether output `out` of node `from`
+    /// may be wired into input `input` of block `to`; it is asked once per
+    /// port when a wire drag starts.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -503,6 +559,7 @@ impl Canvas {
         graph: &Graph,
         subtitles: &[String],
         selected: Option<usize>,
+        check: &mut dyn FnMut(usize, usize, usize, usize) -> Result<(), String>,
     ) -> Output {
         let nodes = graph.nodes.as_slice();
         let mut out = Output::default();
@@ -511,7 +568,9 @@ impl Canvas {
         let base = layout(nodes, &self.pins, &mut self.positions, ch);
         let mut rects = base.clone();
         if self.fit && rect.is_positive() {
-            if let Some(b) = bounds(&rects) {
+            let ctx = ui.ctx().clone();
+            let framed = fit_rects(nodes, &rects, |n| crate::thumbs::is_previewed(&ctx, n));
+            if let Some(b) = bounds(&framed) {
                 self.view = View::fit(b, rect, FIT_MARGIN);
             }
             self.fit = false;
@@ -565,8 +624,26 @@ impl Canvas {
             self.drag = if resp.dragged_by(PointerButton::Middle) {
                 Some(Drag::Pan)
             } else if resp.dragged_by(PointerButton::Primary) {
+                // The source of the wire into block input `k` of node `i`.
+                let wire_in = |i: usize, k: usize| {
+                    let n = &nodes[i];
+                    let wired =
+                        n.is_block() && n.inputs.get(k).is_some_and(|p| p.binding == Binding::Wire);
+                    graph
+                        .edges
+                        .iter()
+                        .find(|e| wired && e.to == i && e.input == k)
+                        .map(|e| (e.from, e.out))
+                };
                 Some(match under {
-                    Some(Hit::Output(i, k)) => Drag::Connect(i, k),
+                    Some(Hit::Output(i, k)) => {
+                        Drag::Connect(i, k, targets(nodes, &mut |t, input| check(i, k, t, input)))
+                    }
+                    Some(Hit::Input(i, k)) if wire_in(i, k).is_some() => Drag::Detach {
+                        node: i,
+                        input: k,
+                        from: wire_in(i, k).unwrap_or_default(),
+                    },
                     Some(Hit::Body(i) | Hit::Input(i, _)) => {
                         out.select = nodes[i].stmt;
                         let k = key(&nodes[i]);
@@ -615,17 +692,43 @@ impl Canvas {
         }
         if resp.drag_stopped() {
             match self.drag.take() {
-                Some(Drag::Connect(from, _)) => {
-                    if let Some(to) = pointer
-                        .and_then(|p| hit_at(&self.view, p, &rects))
-                        .map(Hit::node)
-                        && to != from
-                        && from < nodes.len()
-                    {
-                        match can_connect(nodes, from, to) {
-                            Ok(()) => out.wire = Some(Wire::Connect { from, to }),
-                            Err(e) => out.refused = Some(e),
+                Some(Drag::Connect(from, k, targets)) if from < nodes.len() => {
+                    match pointer.and_then(|p| hit_at(&self.view, p, &rects)) {
+                        Some(Hit::Input(to, input)) if nodes[to].is_block() => {
+                            match targets.get(&(to, input)) {
+                                Some(Ok(())) => {
+                                    out.wire = Some(Wire::Port {
+                                        from,
+                                        out: k,
+                                        to,
+                                        input,
+                                    })
+                                }
+                                Some(Err(e)) => out.refused = Some(e.clone()),
+                                None => {}
+                            }
                         }
+                        Some(h) if h.node() != from => match can_connect(nodes, from, h.node()) {
+                            Ok(()) => {
+                                out.wire = Some(Wire::Connect {
+                                    from,
+                                    out: k,
+                                    to: h.node(),
+                                })
+                            }
+                            Err(e) => out.refused = Some(e),
+                        },
+                        _ => {}
+                    }
+                }
+                Some(Drag::Detach { node, input, .. }) => {
+                    // Dropped on empty canvas: disconnect. Anywhere else the
+                    // wire snaps back.
+                    if let Some(p) = pointer
+                        && rect.contains(p)
+                        && hit_at(&self.view, p, &rects).is_none()
+                    {
+                        out.wire = Some(Wire::Disconnect { node, input });
                     }
                 }
                 Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
@@ -670,23 +773,34 @@ impl Canvas {
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
         }
-        let connecting = match self.drag {
-            Some(Drag::Connect(i, k)) if i < nodes.len() => Some((i, k)),
+        let (connecting, targets) = match &self.drag {
+            Some(Drag::Connect(i, k, t)) if *i < nodes.len() => (Some((*i, *k)), Some(t)),
+            _ => (None, None),
+        };
+        let detaching = match self.drag {
+            Some(Drag::Detach { node, input, from }) if node < nodes.len() => {
+                Some((node, input, from))
+            }
             _ => None,
         };
-        // The node a wire would be dropped on, and whether it may be.
-        let drop = connecting.and_then(|(f, _)| {
-            let t = hover?.node();
-            (t != f).then(|| (t, can_connect(nodes, f, t).is_ok()))
+        // The node a wire would be dropped on, and whether it may be: on a
+        // block input port, what the check said; on a node body, the M5 rule.
+        let drop = connecting.and_then(|(f, _)| match hover? {
+            Hit::Input(t, k) if nodes[t].is_block() => Some((
+                t,
+                targets
+                    .and_then(|m| m.get(&(t, k)))
+                    .is_some_and(|r| r.is_ok()),
+            )),
+            h => (h.node() != f).then(|| (h.node(), can_connect(nodes, f, h.node()).is_ok())),
         });
         let icon = match (&self.drag, hover) {
             (Some(Drag::Pan | Drag::Move { .. }), _) => Some(CursorIcon::Grabbing),
             (Some(Drag::Connect(..)), _) if drop.is_some_and(|(_, ok)| !ok) => {
                 Some(CursorIcon::NotAllowed)
             }
-            (Some(Drag::Connect(..) | Drag::Select { .. }), _) | (None, Some(Hit::Output(..))) => {
-                Some(CursorIcon::Crosshair)
-            }
+            (Some(Drag::Connect(..) | Drag::Detach { .. } | Drag::Select { .. }), _)
+            | (None, Some(Hit::Output(..))) => Some(CursorIcon::Crosshair),
             (None, Some(_)) => Some(CursorIcon::Grab),
             (None, None) => None,
         };
@@ -712,7 +826,8 @@ impl Canvas {
         for hot_pass in [false, true] {
             for e in &graph.edges {
                 let hot = is_sel(e.to) || is_sel(e.from);
-                if hot != hot_pass {
+                let pulled = detaching.is_some_and(|(n, k, _)| e.to == n && e.input == k);
+                if hot != hot_pass || pulled {
                     continue;
                 }
                 let (f, t) = (&nodes[e.from], &nodes[e.to]);
@@ -743,12 +858,31 @@ impl Canvas {
                 Stroke::new(2.0, color),
             ));
         }
+        if let (Some((_, _, (f, k))), Some(p)) = (detaching, pointer) {
+            // Over empty canvas the wire will be removed: draw it dimmed.
+            let off = hover.is_none();
+            painter.add(wire_shape(
+                out_port(&nodes[f], screen[f], k, z),
+                p,
+                z,
+                if off {
+                    Stroke::new(1.5, DIM)
+                } else {
+                    Stroke::new(2.0, ACCENT)
+                },
+            ));
+        }
         let name_font = FontId::new(theme::FONT_SIZE * z, FontFamily::Monospace);
         let sub_font = FontId::new((theme::FONT_SIZE - 2.0) * z, FontFamily::Monospace);
         let port_font = FontId::new((theme::FONT_SIZE - 1.0) * z, FontFamily::Monospace);
         let port_ch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
         let radius = (RADIUS * z).round().clamp(1.0, 255.0) as u8;
         let text_ok = z * theme::FONT_SIZE >= 4.0;
+        // Thumbnails go under every node, so one never hides another node's
+        // border, error marks or port highlights.
+        for (i, n) in nodes.iter().enumerate() {
+            crate::thumbs::draw(ui.ctx(), &painter, n, screen[i], z);
+        }
         for (i, n) in nodes.iter().enumerate() {
             let r = screen[i];
             if !r.expand(40.0 * z).intersects(rect) {
@@ -763,7 +897,10 @@ impl Canvas {
                 || connecting.is_some_and(|(f, _)| f == i);
             // The kind colour shows as a stripe along the left edge: paint the
             // whole box in it, then cover all but the stripe with the fill.
-            painter.rect_filled(r, CornerRadius::same(radius), kind_color(n));
+            // A node with errors has an ERROR stripe as well as the dot in
+            // its header.
+            let stripe = if n.error { ERROR } else { kind_color(n) };
+            painter.rect_filled(r, CornerRadius::same(radius), stripe);
             painter.rect_filled(
                 r.with_min_x(r.left() + (STRIPE * z).max(2.0)),
                 CornerRadius {
@@ -786,6 +923,16 @@ impl Canvas {
                 Stroke::new(1.0, NODE_BORDER)
             };
             painter.rect_stroke(r, CornerRadius::same(radius), border, StrokeKind::Inside);
+            // Under an amber selection or hover border, an inner ERROR border
+            // keeps the node's errors visible.
+            if n.error && border.color == ACCENT {
+                painter.rect_stroke(
+                    r.shrink(border.width),
+                    CornerRadius::same(radius.saturating_sub(border.width as u8)),
+                    Stroke::new(1.5, ERROR),
+                    StrokeKind::Inside,
+                );
+            }
             let header_y = if n.is_block() {
                 r.top() + HEADER_H * 0.5 * z
             } else {
@@ -829,7 +976,6 @@ impl Canvas {
                     DIM,
                 );
             }
-            crate::thumbs::draw(ui.ctx(), &painter, n, r, z);
             let port_r = (PORT_R * z).max(2.0);
             let port = |at: Pos2, p: &Port, lit: bool, hollow: bool| {
                 let c = theme::type_color(p.ty);
@@ -843,8 +989,31 @@ impl Canvas {
             };
             for (k, p) in n.inputs.iter().enumerate() {
                 let at = in_port(n, r, k, z);
-                let lit = hover == Some(Hit::Input(i, k)) || dropping == Some(true);
-                port(at, p, lit, p.binding != Binding::Wire);
+                // While a wire is dragged, block inputs show whether they
+                // take it: ringed when compatible, dimmed when not.
+                let fit = targets.and_then(|t| t.get(&(i, k))).map(|r| r.is_ok());
+                let over = hover == Some(Hit::Input(i, k));
+                let lit = match fit {
+                    Some(ok) => over && ok,
+                    None => over || (dropping == Some(true) && !n.is_block()),
+                };
+                let hollow = p.binding != Binding::Wire;
+                match fit {
+                    Some(false) => {
+                        let c = theme::type_color(p.ty).gamma_multiply(0.25);
+                        painter.circle(at, port_r * 0.8, NODE_FILL, Stroke::new(1.0, c));
+                    }
+                    Some(true) if !lit => {
+                        painter.circle_stroke(at, port_r + 3.0 * z, Stroke::new(1.5, ACCENT));
+                        port(at, p, false, hollow);
+                    }
+                    _ => port(at, p, lit, hollow),
+                }
+                let label = if fit == Some(false) {
+                    DIM.gamma_multiply(0.6)
+                } else {
+                    TEXT
+                };
                 if n.is_block() && text_ok {
                     let x = r.left() + (STRIPE + PAD) * z;
                     painter.text(
@@ -852,7 +1021,7 @@ impl Canvas {
                         Align2::LEFT_CENTER,
                         &p.name,
                         port_font.clone(),
-                        TEXT,
+                        label,
                     );
                     if let Some(b) = binding_label(p) {
                         painter.text(
@@ -890,9 +1059,17 @@ impl Canvas {
                 StrokeKind::Inside,
             );
         }
-        // The type of the port under the pointer.
+        // The type of the port under the pointer, or why a dragged wire
+        // can't go there.
+        let refusal = match hover {
+            Some(Hit::Input(t, k)) => match targets.and_then(|m| m.get(&(t, k))) {
+                Some(Err(e)) => Some(e.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
         if let (Some(h), Some(p)) = (hover, pointer)
-            && let Some(tip) = port_tip(graph, h)
+            && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
             let galley = painter.layout_no_wrap(tip, theme::mono(), TEXT);
             let at = p + vec2(14.0, 14.0);
@@ -1208,6 +1385,23 @@ mod tests {
     }
 
     #[test]
+    fn fit_bounds_include_thumbnails() {
+        let nodes = nodes_of(BLOCKS);
+        let rects = layout(&nodes, &HashMap::new(), &mut HashMap::new(), 8.0);
+        let m = nodes.iter().position(|n| n.name == "mix2").unwrap();
+        // Put the previewed block lowest, so its thumbnail sticks out.
+        let mut rects = rects;
+        let low = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
+        rects[m] = rects[m].translate(vec2(0.0, low + 100.0 - rects[m].top()));
+        let thumb = crate::thumbs::rect_under(rects[m], 1.0);
+        let plain = bounds(&fit_rects(&nodes, &rects, |_| false)).unwrap();
+        assert!(!plain.contains_rect(thumb));
+        let framed = bounds(&fit_rects(&nodes, &rects, |n| n.name == "mix2")).unwrap();
+        assert!(framed.contains_rect(thumb));
+        assert!(rects.iter().all(|r| framed.contains_rect(*r)));
+    }
+
+    #[test]
     fn stored_positions_survive_and_new_nodes_avoid_them() {
         let nodes = sample();
         let mut pos = HashMap::new();
@@ -1365,7 +1559,7 @@ out o = mix2
     }
 
     #[test]
-    fn drops_onto_or_from_blocks_are_refused() {
+    fn block_bodies_refuse_drops_and_blocks_feed_plain_nodes() {
         let nodes = nodes_of(BLOCKS);
         let idx = |n: &str, k: StmtKind| {
             nodes
@@ -1382,13 +1576,18 @@ out o = mix2
         assert!(
             can_connect(&nodes, sea, m)
                 .unwrap_err()
-                .contains("into block")
+                .contains("input ports")
         );
-        assert!(
-            can_connect(&nodes, t, x)
-                .unwrap_err()
-                .contains("from block")
-        );
+        assert!(can_connect(&nodes, t, x).is_ok());
+        assert!(can_connect(&nodes, x, x).is_err());
+        // Targets cover every block input, and only those.
+        let all = targets(&nodes, &mut |i, k| {
+            if k == 0 { Ok(()) } else { Err(format!("{i}")) }
+        });
+        assert_eq!(all.len(), 2 + 3);
+        assert!(all.keys().all(|&(i, _)| i == t || i == m));
+        assert_eq!(all[&(m, 0)], Ok(()));
+        assert_eq!(all[&(m, 2)], Err(format!("{m}")));
         assert!(can_connect(&nodes, sea, o).is_ok());
         assert!(can_connect(&nodes, x, o).is_ok());
     }

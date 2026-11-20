@@ -250,3 +250,37 @@ fn attributes_are_ignored_by_the_compiler() {
         compile(&plain, &opts).program.unwrap().to_string()
     );
 }
+
+#[test]
+fn let_types_are_reported_by_statement() {
+    use isoline_core::Type;
+    let src = "\
+param k = 2
+let a = fbm(uv, freq=k)
+let p = uv * 2
+let c: color = #ff0000
+block b(x = a) -> y { x * 2 }
+let s = circle(uv - 0.5, 0.3)
+let bad = nope + 1
+let m = b
+out o = m
+";
+    let c = compile(src, &Options::default());
+    assert_eq!(
+        c.let_types,
+        [
+            (1, Type::Float),
+            (2, Type::Vec2),
+            (3, Type::Color),
+            (5, Type::Sdf),
+            (7, Type::Float),
+        ],
+        "a `let` with an error is left out"
+    );
+    // A parse error drops the checker, so nothing is typed.
+    assert!(
+        compile("let a = (1", &Options::default())
+            .let_types
+            .is_empty()
+    );
+}

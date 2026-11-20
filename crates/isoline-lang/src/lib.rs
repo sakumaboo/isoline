@@ -58,6 +58,10 @@ pub struct Compiled {
     /// Every `block` item, in source order, for the editor; available even when
     /// checking found errors (empty only after a parse error).
     pub blocks: Vec<BlockInfo>,
+    /// The type of each top-level `let`, as `(statement index, type)` in
+    /// source order, so the editor can type a plain `let` node. A `let` whose
+    /// value has an error is left out.
+    pub let_types: Vec<(usize, Type)>,
     pub tile: bool,
     pub seed: i64,
 }
@@ -105,6 +109,7 @@ pub fn compile_with_extra_outputs(
         params: Vec::new(),
         outputs: Vec::new(),
         blocks: Vec::new(),
+        let_types: Vec::new(),
         tile: true,
         seed: 0,
     };
@@ -117,6 +122,7 @@ pub fn compile_with_extra_outputs(
     diagnostics.extend(check_diags);
     out.params = checked.params.clone();
     out.blocks = checked.blocks.clone();
+    out.let_types = checked.let_types.clone();
     out.outputs = checked
         .outputs
         .iter()
