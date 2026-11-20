@@ -22,6 +22,7 @@ use crate::doc::{self, Document};
 use crate::graph;
 use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
+use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{placement, ports, thumbs, wiring};
@@ -121,6 +122,9 @@ pub struct App {
     /// Literals replaced by a wire this session, by `(block, input)`, so
     /// disconnecting the wire puts them back (`soft: float = 0.004`).
     replaced: std::collections::HashMap<(String, String), String>,
+    /// Input typed in the same frame as a mode change, replayed next frame
+    /// so it is handled in order (#27, see [`keys`]).
+    replay: Vec<Event>,
 }
 
 impl App {
@@ -175,6 +179,7 @@ impl App {
             slider_run: None,
             thumbs: thumbs::Thumbs::default(),
             replaced: std::collections::HashMap::new(),
+            replay: Vec::new(),
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -580,6 +585,15 @@ impl App {
     // ---- input ------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Input left over from the last frame's mode change goes first.
+        let replayed = !self.replay.is_empty();
+        if replayed {
+            let mut replay = std::mem::take(&mut self.replay);
+            ctx.input_mut(|i| {
+                replay.append(&mut i.events);
+                i.events = replay;
+            });
+        }
         // Global shortcuts.
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.write(None);
@@ -602,56 +616,114 @@ impl App {
         if !matches!(self.overlay, Overlay::None) {
             return;
         }
-        // Undo / redo in both modes. Consumed here, before the code pane's
-        // TextEdit runs, so its private undoer never touches the buffer.
+        if self.insert {
+            self.insert_keys(ctx, replayed);
+        }
+        if !self.insert {
+            self.normal_keys(ctx);
+        }
+    }
+
+    /// INSERT mode: undo / redo, then the code pane types the rest.
+    fn insert_keys(&mut self, ctx: &egui::Context, replayed: bool) {
+        // Replayed input is handled one segment per frame, so text typed
+        // before an Escape or an undo lands before it acts (#27).
+        if replayed {
+            let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+            match keys::split_insert(events) {
+                Replay::Leave(rest) => {
+                    // egui handles Escape before the frame starts, so a
+                    // replayed one is applied here.
+                    self.insert = false;
+                    self.history.end_typing();
+                    ctx.memory_mut(|m| m.surrender_focus(Id::unique(CODE_ID)));
+                    ctx.input_mut(|i| i.events = rest);
+                    return;
+                }
+                Replay::Type { now, later } => {
+                    ctx.input_mut(|i| i.events = now);
+                    self.defer(ctx, later);
+                    ctx.memory_mut(|m| m.request_focus(Id::unique(CODE_ID)));
+                }
+            }
+        }
+        // Undo / redo, consumed here before the code pane's TextEdit runs,
+        // so its private undoer never touches the buffer.
         // Most specific first: `consume_key` ignores an extra Shift.
         let redo = ctx.input_mut(|i| {
             i.count_and_consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
                 + i.count_and_consume_key(Modifiers::COMMAND, Key::Y)
         });
         let undo = ctx.input_mut(|i| i.count_and_consume_key(Modifiers::COMMAND, Key::Z));
-        let vim_redo = if self.insert {
-            0
-        } else {
-            ctx.input_mut(|i| i.count_and_consume_key(Modifiers::COMMAND, Key::R))
-        };
         for _ in 0..undo {
             self.undo();
         }
-        for _ in 0..redo + vim_redo {
+        for _ in 0..redo {
             self.redo();
         }
-        if self.insert {
-            return;
-        }
-        // NORMAL mode: keys drive params, outputs and the preview.
+    }
+
+    /// NORMAL mode: keys drive params, outputs and the preview. Handled in
+    /// order; a key that enters INSERT hands the rest of the frame to the
+    /// code pane (#27).
+    fn normal_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
-        let mut keep = Vec::new();
-        for e in events {
-            match &e {
-                Event::Text(t) => {
-                    for c in t.chars() {
-                        self.normal_char(c);
-                    }
-                }
-                Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
-                    Key::Space => self.force_rebake(),
-                    Key::ArrowUp => self.param = self.param.saturating_sub(1),
-                    Key::ArrowDown => self.next_param(1),
-                    Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
-                    Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
-                    Key::Enter => self.insert_mode(),
-                    _ => keep.push(e),
-                },
-                _ => keep.push(e),
-            }
+        let split = keys::split_normal(events, |e| self.normal_event(e));
+        let mut queue = split.keep;
+        queue.extend(split.insert);
+        ctx.input_mut(|i| i.events = queue);
+        self.defer(ctx, split.later);
+    }
+
+    /// Replays `events` next frame.
+    fn defer(&mut self, ctx: &egui::Context, events: Vec<Event>) {
+        if !events.is_empty() {
+            self.replay = events;
+            ctx.request_repaint();
         }
-        ctx.input_mut(|i| i.events = keep);
+    }
+
+    /// One NORMAL-mode event; see [`keys::split_normal`].
+    fn normal_event(&mut self, e: &Event) -> Normal {
+        match e {
+            Event::Text(t) => {
+                for c in t.chars() {
+                    self.normal_char(c);
+                }
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
+                Key::Space => self.force_rebake(),
+                Key::ArrowUp => self.param = self.param.saturating_sub(1),
+                Key::ArrowDown => self.next_param(1),
+                Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
+                Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
+                Key::Enter => self.insert_mode(),
+                _ => return Normal::Keep,
+            },
+            // Undo / redo in order with the other NORMAL keys, so one typed
+            // after `i` in the same frame is replayed after the text.
+            Event::Key {
+                key: Key::R,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.matches_logically(Modifiers::COMMAND) => self.redo(),
+            e => match keys::history_key(e) {
+                Some(HistoryKey::Undo) => self.undo(),
+                Some(HistoryKey::Redo) => self.redo(),
+                None => return Normal::Keep,
+            },
+        }
+        if self.insert {
+            Normal::Insert
+        } else {
+            Normal::Done
+        }
     }
 
     fn next_param(&mut self, by: usize) {

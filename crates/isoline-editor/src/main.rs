@@ -8,6 +8,7 @@ mod doc;
 mod graph;
 mod highlight;
 mod history;
+mod keys;
 mod placement;
 mod ports;
 mod preview;
