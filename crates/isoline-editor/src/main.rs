@@ -2,6 +2,7 @@
 //! Launch directly or via `isoline edit [FILE]`.
 
 mod app;
+mod canvas;
 mod commands;
 mod doc;
 mod graph;
