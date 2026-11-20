@@ -389,6 +389,17 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
     Some(b.with_max_y(b.max.y + 18.0))
 }
 
+/// What fitting the view frames: every node rectangle, plus the thumbnail
+/// under each node that `previewed` says shows one (canvas units).
+pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bool) -> Vec<Rect> {
+    let thumbs = nodes
+        .iter()
+        .zip(rects)
+        .filter(|&(n, r)| r.is_positive() && previewed(n))
+        .map(|(_, &r)| crate::thumbs::rect_under(r, 1.0));
+    rects.iter().copied().chain(thumbs).collect()
+}
+
 /// Grid pitch (canvas units) and dot opacity at `zoom`: the pitch doubles
 /// whenever the dots would be closer than 12 px, and the dots fade out as the
 /// view zooms out.
@@ -557,7 +568,9 @@ impl Canvas {
         let base = layout(nodes, &self.pins, &mut self.positions, ch);
         let mut rects = base.clone();
         if self.fit && rect.is_positive() {
-            if let Some(b) = bounds(&rects) {
+            let ctx = ui.ctx().clone();
+            let framed = fit_rects(nodes, &rects, |n| crate::thumbs::is_previewed(&ctx, n));
+            if let Some(b) = bounds(&framed) {
                 self.view = View::fit(b, rect, FIT_MARGIN);
             }
             self.fit = false;
@@ -1369,6 +1382,23 @@ mod tests {
         let b = bounds(&rects).unwrap();
         assert!(rects.iter().all(|r| b.contains_rect(*r)));
         assert_eq!(hit(&nodes, &rects, b.max + vec2(50.0, 50.0), slop), None);
+    }
+
+    #[test]
+    fn fit_bounds_include_thumbnails() {
+        let nodes = nodes_of(BLOCKS);
+        let rects = layout(&nodes, &HashMap::new(), &mut HashMap::new(), 8.0);
+        let m = nodes.iter().position(|n| n.name == "mix2").unwrap();
+        // Put the previewed block lowest, so its thumbnail sticks out.
+        let mut rects = rects;
+        let low = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
+        rects[m] = rects[m].translate(vec2(0.0, low + 100.0 - rects[m].top()));
+        let thumb = crate::thumbs::rect_under(rects[m], 1.0);
+        let plain = bounds(&fit_rects(&nodes, &rects, |_| false)).unwrap();
+        assert!(!plain.contains_rect(thumb));
+        let framed = bounds(&fit_rects(&nodes, &rects, |n| n.name == "mix2")).unwrap();
+        assert!(framed.contains_rect(thumb));
+        assert!(rects.iter().all(|r| framed.contains_rect(*r)));
     }
 
     #[test]
