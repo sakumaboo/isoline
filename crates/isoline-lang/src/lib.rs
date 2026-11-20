@@ -20,7 +20,7 @@ pub mod parser;
 
 use isoline_core::{Program, Type};
 
-pub use check::ParamInfo;
+pub use check::{BlockInfo, BlockInputInfo, BlockOutputInfo, ParamInfo, Wire};
 pub use diag::{Diagnostic, Severity, Span, render};
 
 /// Compile options: everything that is not in the source.
@@ -55,6 +55,9 @@ pub struct Compiled {
     pub params: Vec<ParamInfo>,
     /// Declared outputs `(name, type)`, available even when lowering failed.
     pub outputs: Vec<(String, Type)>,
+    /// Every `block` item, in source order, for the editor; available even when
+    /// checking found errors (empty only after a parse error).
+    pub blocks: Vec<BlockInfo>,
     pub tile: bool,
     pub seed: i64,
 }
@@ -86,6 +89,7 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
         diagnostics: Vec::new(),
         params: Vec::new(),
         outputs: Vec::new(),
+        blocks: Vec::new(),
         tile: true,
         seed: 0,
     };
@@ -97,6 +101,7 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
     let (checked, check_diags) = check::check(&out.file, &opts.params);
     diagnostics.extend(check_diags);
     out.params = checked.params.clone();
+    out.blocks = checked.blocks.clone();
     out.outputs = checked
         .outputs
         .iter()

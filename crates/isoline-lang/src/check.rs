@@ -101,14 +101,88 @@ pub struct CheckedOutput {
     pub span: Span,
 }
 
+/// A `block` item, for the editor (docs/DESIGN.md §5.7). Spans index the
+/// source, so the editor can rewrite a header, a binding or the body by span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockInfo {
+    pub name: String,
+    pub name_span: Span,
+    /// Index of the block's statement in [`File::stmts`].
+    pub stmt: usize,
+    /// The item from `block` to `}` (attributes not included).
+    pub span: Span,
+    /// From `block` to the end of the output list.
+    pub header_span: Span,
+    /// From `{` to `}`.
+    pub body_span: Span,
+    /// Each `#[...]` group above the block, `#[` to `]`.
+    pub attr_groups: Vec<Span>,
+    /// Each attribute: its name and its span (name to `)`).
+    pub attrs: Vec<(String, Span)>,
+    pub inputs: Vec<BlockInputInfo>,
+    pub outputs: Vec<BlockOutputInfo>,
+}
+
+/// One input (port) of a block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockInputInfo {
+    pub name: String,
+    pub name_span: Span,
+    /// `name: type = binding`, the whole input.
+    pub span: Span,
+    /// The annotated type, else the binding's type; `None` if neither is known.
+    pub ty: Option<Type>,
+    /// The binding expression (`None` for an unconnected input).
+    pub binding_span: Option<Span>,
+    /// Set when the binding is a wire: a bare name (`= shape`) or a block output
+    /// (`= terrain.height`).
+    pub wire: Option<Wire>,
+}
+
+/// The source of a wired input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wire {
+    /// The referenced top-level name (a param, a let or a block).
+    pub node: String,
+    /// The output, for `block.output`.
+    pub output: Option<String>,
+}
+
+/// One output of a block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockOutputInfo {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    /// The annotated type, else the tail's type; `None` if neither is known.
+    pub ty: Option<Type>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Checked {
     pub lets: Vec<TExpr>,
     pub let_names: Vec<String>,
     pub outputs: Vec<CheckedOutput>,
     pub params: Vec<ParamInfo>,
+    pub blocks: Vec<BlockInfo>,
     pub tile: bool,
     pub seed: i64,
+}
+
+/// A block as seen by later statements: its outputs by name.
+#[derive(Clone, Debug)]
+struct BlockScope {
+    name: String,
+    outputs: Vec<(String, Binding)>,
+}
+
+/// Set while checking a block body (the closed scope, §5.7.3).
+struct BodyCtx {
+    block: String,
+    /// The top-level scope, restored after the body.
+    outer: HashMap<String, Def>,
+    /// Every body `let`, for "used before it is defined".
+    lets: HashMap<String, Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +198,8 @@ enum Binding {
         ty: Type,
         konst: Option<f64>,
     },
+    /// A `block`: index into `Checker::blocks`.
+    Block(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -143,8 +219,10 @@ struct Checker<'a> {
     tile: bool,
     out: Checked,
     overrides: &'a [(String, f64)],
-    /// Every param/let definition in the file: name → (statement index, span).
+    /// Every param/let/block definition in the file: name → (statement index, span).
     all_defs: HashMap<String, (usize, Span)>,
+    blocks: Vec<BlockScope>,
+    body: Option<BodyCtx>,
 }
 
 /// Check a parsed file. `overrides` replace param values (e.g. from `--param`).
@@ -160,9 +238,14 @@ pub fn check(file: &File, overrides: &[(String, f64)]) -> (Checked, Vec<Diagnost
         },
         overrides,
         all_defs: HashMap::new(),
+        blocks: Vec::new(),
+        body: None,
     };
+    for s in &file.stmts {
+        c.attributes(s);
+    }
     for (i, s) in file.stmts.iter().enumerate() {
-        if matches!(s.kind, StmtKind::Param | StmtKind::Let) {
+        if matches!(s.kind, StmtKind::Param | StmtKind::Let | StmtKind::Block) {
             c.all_defs
                 .entry(s.name.name.clone())
                 .or_insert((i, s.name.span));
@@ -197,6 +280,7 @@ pub fn check(file: &File, overrides: &[(String, f64)]) -> (Checked, Vec<Diagnost
         c.current = i;
         match s.kind {
             StmtKind::Let => c.let_stmt(s, i),
+            StmtKind::Block => c.block_stmt(s, i),
             StmtKind::Out => {
                 if let Some(prev) = out_names.get(&s.name.name) {
                     c.diags.push(
@@ -348,6 +432,11 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.resolve_type(t) else {
             return e;
         };
+        self.coerce(e, ty, t)
+    }
+
+    /// Check `e` against the annotation `t`, already resolved to `ty`.
+    fn coerce(&mut self, e: TExpr, ty: Type, t: &Ident) -> TExpr {
         if e.is_error() {
             return TExpr { ty, ..e };
         }
@@ -543,6 +632,387 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Add a checked value to the let table.
+    fn push_let(&mut self, e: TExpr, name: String) -> Binding {
+        let idx = self.out.lets.len();
+        let binding = Binding::Let {
+            idx,
+            ty: e.ty,
+            konst: e.konst,
+        };
+        self.out.lets.push(e);
+        self.out.let_names.push(name);
+        binding
+    }
+
+    /// A `block` item (docs/DESIGN.md §5.7). Every input, body `let` and output
+    /// becomes an ordinary let, so lowering inlines the block.
+    fn block_stmt(&mut self, s: &Stmt, i: usize) {
+        let b = s
+            .block
+            .as_deref()
+            .expect("a block statement carries its block");
+        let bname = s.name.name.clone();
+
+        // Inputs: bindings are checked in the enclosing scope.
+        let mut inputs: Vec<(Ident, Binding)> = Vec::new();
+        let mut input_info = Vec::new();
+        let mut seen: HashMap<&str, Span> = HashMap::new();
+        for inp in &b.inputs {
+            let wire = self.wire(inp.binding.as_ref());
+            let ann = inp.ty.as_ref().and_then(|t| self.resolve_type(t));
+            let value = match &inp.binding {
+                Some(x) => {
+                    let e = self.expr(x);
+                    Some(match (&inp.ty, ann) {
+                        (Some(t), Some(ty)) => self.coerce(e, ty, t),
+                        _ => e,
+                    })
+                }
+                None => {
+                    let n = &inp.name.name;
+                    let mut d = Diagnostic::error(
+                        "E0220",
+                        format!("input `{n}` of block `{bname}` is not connected"),
+                    )
+                    .at(inp.name.span, "no value")
+                    .note(format!("wire it with `{n} = NAME` or give it a value"));
+                    if inp.ty.is_none() {
+                        d = d.note(format!("an unconnected input needs a type: `{n}: float`"));
+                    }
+                    self.err(d);
+                    None
+                }
+            };
+            let ty = match &value {
+                Some(e) if !e.is_error() => Some(e.ty),
+                _ => ann,
+            };
+            input_info.push(BlockInputInfo {
+                name: inp.name.name.clone(),
+                name_span: inp.name.span,
+                span: inp.span,
+                ty,
+                binding_span: inp.binding.as_ref().map(|e| e.span),
+                wire,
+            });
+            if let Some(&first) = seen.get(inp.name.name.as_str()) {
+                self.declared_twice(&inp.name, first, &bname);
+                continue;
+            }
+            seen.insert(&inp.name.name, inp.name.span);
+            let lname = format!("{bname}({})", inp.name.name);
+            let binding = match (value, ty) {
+                (Some(e), _) if !e.is_error() => self.push_let(e, lname),
+                // Unconnected or broken: the body is still checked with the
+                // annotated type (or the error type), without cascading.
+                (_, Some(ty)) => self.push_let(
+                    TExpr {
+                        ty,
+                        kind: TKind::Error,
+                        span: inp.span,
+                        konst: None,
+                    },
+                    lname,
+                ),
+                _ => Binding::Poisoned,
+            };
+            inputs.push((inp.name.clone(), binding));
+        }
+
+        // Output names and types.
+        let mut out_types = Vec::new();
+        seen.clear();
+        for o in &b.outputs {
+            let n = o.name.name.as_str();
+            let why = if is_swizzle(n) {
+                Some(format!("`{bname}.{n}` would read as a swizzle"))
+            } else if IMPLICIT.contains(&n) {
+                Some(format!("`{n}` is a builtin value"))
+            } else if !builtins::lookup(n).is_empty() {
+                Some(format!(
+                    "`{bname}.{n}` would read as a call to the builtin `{n}`"
+                ))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.err(
+                    Diagnostic::error("E0218", format!("`{n}` cannot be an output name"))
+                        .at(o.name.span, "choose another name")
+                        .note(why),
+                );
+            }
+            if let Some(&first) = seen.get(n) {
+                self.declared_twice(&o.name, first, &bname);
+            } else {
+                seen.insert(n, o.name.span);
+            }
+            out_types.push(o.ty.as_ref().and_then(|t| self.resolve_type(t)));
+        }
+
+        // The body, in a closed scope.
+        let outer = std::mem::take(&mut self.scope);
+        let mut lets = HashMap::new();
+        for l in &b.lets {
+            lets.entry(l.name.name.clone()).or_insert(l.name.span);
+        }
+        self.body = Some(BodyCtx {
+            block: bname.clone(),
+            outer,
+            lets,
+        });
+        for (name, binding) in inputs {
+            self.define(&name, binding);
+        }
+        for l in &b.lets {
+            self.let_stmt(l, i);
+            if let Some(body) = &mut self.body {
+                body.lets.remove(&l.name.name);
+            }
+        }
+
+        // The tail gives each output its value.
+        let n_out = b.outputs.len();
+        let mut values: Vec<Option<TExpr>> = vec![None; n_out];
+        let declared = "outputs declared here";
+        match &b.tail.kind {
+            TailKind::Expr(e) => {
+                let t = self.expr(e);
+                if n_out == 1 {
+                    values[0] = Some(t);
+                } else {
+                    let shape: Vec<String> = b
+                        .outputs
+                        .iter()
+                        .map(|o| format!("{}: …", o.name.name))
+                        .collect();
+                    self.err(
+                        Diagnostic::error(
+                            "E0217",
+                            format!(
+                                "block `{bname}` declares {n_out} outputs; end the body with `({})`",
+                                shape.join(", ")
+                            ),
+                        )
+                        .at(b.tail.span, "this gives one value")
+                        .with(b.outputs_span, declared),
+                    );
+                }
+            }
+            TailKind::Named(entries) => {
+                let mut given: Vec<Option<Span>> = vec![None; n_out];
+                for en in entries {
+                    let t = self.expr(&en.value);
+                    let n = &en.name.name;
+                    match b.outputs.iter().position(|o| o.name.name == *n) {
+                        None => self.err(
+                            Diagnostic::error(
+                                "E0217",
+                                format!("block `{bname}` has no output `{n}`"),
+                            )
+                            .at(en.name.span, "not an output")
+                            .with(b.outputs_span, declared),
+                        ),
+                        Some(k) if given[k].is_some() => self.err(
+                            Diagnostic::error("E0217", format!("output `{n}` is given twice"))
+                                .at(en.name.span, "given again here")
+                                .with(given[k].unwrap(), "first given here")
+                                .with(b.outputs_span, declared),
+                        ),
+                        Some(k) => {
+                            given[k] = Some(en.name.span);
+                            values[k] = Some(t);
+                        }
+                    }
+                }
+                for (k, o) in b.outputs.iter().enumerate() {
+                    // A repeated output (E0219) is given through its first entry.
+                    let first = b.outputs.iter().position(|x| x.name.name == o.name.name);
+                    if given[k].is_none() && first == Some(k) {
+                        self.err(
+                            Diagnostic::error(
+                                "E0217",
+                                format!("output `{}` of block `{bname}` is not given", o.name.name),
+                            )
+                            .at(b.tail.span, format!("`{}: …` is missing", o.name.name))
+                            .with(b.outputs_span, declared),
+                        );
+                    }
+                }
+            }
+            // A parse error; checking never runs then.
+            TailKind::Error => {}
+        }
+
+        let mut outputs = Vec::new();
+        let mut output_info = Vec::new();
+        for ((o, value), ann) in b.outputs.iter().zip(values).zip(out_types) {
+            let value = match (value, &o.ty, ann) {
+                (Some(e), Some(t), Some(ty)) => Some(self.coerce(e, ty, t)),
+                (v, ..) => v,
+            };
+            let (binding, ty) = match value {
+                Some(e) if !e.is_error() => {
+                    let ty = e.ty;
+                    (
+                        self.push_let(e, format!("{bname}.{}", o.name.name)),
+                        Some(ty),
+                    )
+                }
+                _ => (Binding::Poisoned, ann),
+            };
+            outputs.push((o.name.name.clone(), binding));
+            output_info.push(BlockOutputInfo {
+                name: o.name.name.clone(),
+                name_span: o.name.span,
+                span: o.span,
+                ty,
+            });
+        }
+
+        let ctx = self.body.take().expect("inside a body");
+        self.scope = ctx.outer;
+        let bi = self.blocks.len();
+        self.blocks.push(BlockScope {
+            name: bname.clone(),
+            outputs,
+        });
+        self.define(&s.name, Binding::Block(bi));
+        self.out.blocks.push(BlockInfo {
+            name: bname,
+            name_span: s.name.span,
+            stmt: i,
+            span: s.span,
+            header_span: b.header,
+            body_span: b.body,
+            attr_groups: s.attr_groups.clone(),
+            attrs: s
+                .attrs
+                .iter()
+                .map(|a| (a.name.name.clone(), a.span))
+                .collect(),
+            inputs: input_info,
+            outputs: output_info,
+        });
+    }
+
+    /// E0219: two inputs or two outputs of one block share a name.
+    fn declared_twice(&mut self, name: &Ident, first: Span, block: &str) {
+        self.err(
+            Diagnostic::error(
+                "E0219",
+                format!("`{}` is declared twice in block `{block}`", name.name),
+            )
+            .at(name.span, "declared again here")
+            .with(first, "first declared here"),
+        );
+    }
+
+    /// Is an input's binding a wire (§5.7.2): a top-level name or `block.output`?
+    fn wire(&self, binding: Option<&Expr>) -> Option<Wire> {
+        match &binding?.kind {
+            ExprKind::Name(id) if !IMPLICIT.contains(&id.name.as_str()) => Some(Wire {
+                node: id.name.clone(),
+                output: None,
+            }),
+            ExprKind::Call {
+                func,
+                args,
+                style: CallStyle::Method { parens: false },
+            } if args.len() == 1 => {
+                let ExprKind::Name(recv) = &args[0].value.kind else {
+                    return None;
+                };
+                let bi = self.block_named(&recv.name)?;
+                self.blocks[bi]
+                    .outputs
+                    .iter()
+                    .any(|(o, _)| *o == func.name)
+                    .then(|| Wire {
+                        node: recv.name.clone(),
+                        output: Some(func.name.clone()),
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    /// W0005–W0007: attributes are editor metadata, so problems are warnings
+    /// (docs/DESIGN.md §5.7.1).
+    fn attributes(&mut self, s: &Stmt) {
+        const KNOWN: [&str; 5] = ["pos", "preview", "collapsed", "color", "doc"];
+        let number = |e: &Expr| match &e.kind {
+            ExprKind::Number { .. } => true,
+            ExprKind::Neg(x) => matches!(x.kind, ExprKind::Number { .. }),
+            _ => false,
+        };
+        let mut valid: Vec<&Attr> = Vec::new();
+        for a in &s.attrs {
+            let n = a.name.name.as_str();
+            if !KNOWN.contains(&n) {
+                let label = match suggest(n, KNOWN) {
+                    Some(k) => format!("did you mean `{k}`?"),
+                    None => "ignored".to_string(),
+                };
+                self.diags.push(
+                    Diagnostic::warning("W0005", format!("unknown attribute `{n}`"))
+                        .at(a.name.span, label)
+                        .note("known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`"),
+                );
+                continue;
+            }
+            let args = &a.args;
+            let (ok, expects) = match n {
+                "pos" => (
+                    args.len() == 2
+                        && args
+                            .iter()
+                            .all(|x| matches!(x, AttrArg::Expr(e) if number(e))),
+                    "two numbers",
+                ),
+                "color" => (
+                    matches!(
+                        args.as_slice(),
+                        [AttrArg::Expr(Expr {
+                            kind: ExprKind::Color(_),
+                            ..
+                        })]
+                    ),
+                    "a colour literal",
+                ),
+                "doc" => (matches!(args.as_slice(), [AttrArg::Str(..)]), "a string"),
+                _ => (args.is_empty(), "no arguments"),
+            };
+            if ok {
+                valid.push(a);
+                continue;
+            }
+            let span = match (args.first(), args.last()) {
+                (Some(f), Some(l)) => f.span().to(l.span()),
+                _ => a.span,
+            };
+            self.diags.push(
+                Diagnostic::warning("W0006", format!("attribute `{n}` expects {expects}"))
+                    .at(span, "ignored"),
+            );
+        }
+        for name in KNOWN {
+            let given: Vec<&&Attr> = valid.iter().filter(|a| a.name.name == name).collect();
+            if let [earlier @ .., last] = given.as_slice()
+                && !earlier.is_empty()
+            {
+                let mut d =
+                    Diagnostic::warning("W0007", format!("attribute `{name}` is given twice"))
+                        .at(last.span, "this one is used");
+                for e in earlier {
+                    d = d.with(e.span, "this one is ignored");
+                }
+                self.diags.push(d);
+            }
+        }
+    }
+
     fn name(&mut self, id: &Ident) -> TExpr {
         let span = id.span;
         match id.name.as_str() {
@@ -582,17 +1052,43 @@ impl<'a> Checker<'a> {
                 return TExpr::error(span);
             }
             return match def.binding {
-                Binding::Poisoned => TExpr::error(span),
-                Binding::Param { value, ty } => TExpr::number(value, ty, span),
-                Binding::Let { idx, ty, konst } => TExpr {
-                    ty,
-                    kind: TKind::Let(idx),
-                    span,
-                    konst,
-                },
+                Binding::Block(bi) => self.bare_block(bi, span),
+                b => self.use_binding(b, span),
             };
         }
-        if let Some(&(stmt, def_span)) = self.all_defs.get(&id.name)
+        if let Some(body) = &self.body {
+            if let Some(&def_span) = body.lets.get(&id.name) {
+                self.err(
+                    Diagnostic::error(
+                        "E0201",
+                        format!("`{}` is used before it is defined", id.name),
+                    )
+                    .at(span, "used here")
+                    .with(def_span, "defined later here")
+                    .note("names must be defined before they are used"),
+                );
+                return TExpr::error(span);
+            }
+            let outer = body
+                .outer
+                .get(&id.name)
+                .map(|d| d.span)
+                .or_else(|| self.all_defs.get(&id.name).map(|d| d.1));
+            if let Some(def_span) = outer {
+                let b = body.block.clone();
+                self.err(
+                    Diagnostic::error(
+                        "E0214",
+                        format!("`{}` is not visible inside block `{b}`", id.name),
+                    )
+                    .at(span, "defined outside this block")
+                    .with(def_span, "defined here")
+                    .note("a block body sees only its inputs, builtins and `uv`, `texel`, `pi`, `tau`")
+                    .note(format!("add an input: `block {b}(…, {0} = {0})`", id.name)),
+                );
+                return TExpr::error(span);
+            }
+        } else if let Some(&(stmt, def_span)) = self.all_defs.get(&id.name)
             && stmt >= self.current
         {
             self.err(
@@ -627,6 +1123,75 @@ impl<'a> Checker<'a> {
         }
         self.err(d);
         TExpr::error(span)
+    }
+
+    /// A use of a resolved (non-block) name.
+    fn use_binding(&mut self, b: Binding, span: Span) -> TExpr {
+        match b {
+            Binding::Poisoned => TExpr::error(span),
+            Binding::Param { value, ty } => TExpr::number(value, ty, span),
+            Binding::Let { idx, ty, konst } => TExpr {
+                ty,
+                kind: TKind::Let(idx),
+                span,
+                konst,
+            },
+            Binding::Block(bi) => self.bare_block(bi, span),
+        }
+    }
+
+    /// A block referenced by its name alone: its only output, or E0216.
+    fn bare_block(&mut self, bi: usize, span: Span) -> TExpr {
+        let b = &self.blocks[bi];
+        if let [(_, out)] = b.outputs.as_slice() {
+            let out = out.clone();
+            return self.use_binding(out, span);
+        }
+        let picks: Vec<String> = b
+            .outputs
+            .iter()
+            .map(|(o, _)| format!("`{}.{o}`", b.name))
+            .collect();
+        let d = Diagnostic::error("E0216", format!("block `{}` has several outputs", b.name))
+            .at(span, format!("pick one: {}", or_list(&picks)))
+            .note("only a block with one output can be used by its name alone");
+        self.err(d);
+        TExpr::error(span)
+    }
+
+    /// `B.X` where `B` names a block: its output `X`. `None` if `X` is not an
+    /// output but a builtin, so `.X` keeps its meaning as a method call.
+    fn block_member(&mut self, bi: usize, func: &Ident, span: Span) -> Option<TExpr> {
+        let b = &self.blocks[bi];
+        if let Some((_, out)) = b.outputs.iter().find(|(o, _)| *o == func.name) {
+            let out = out.clone();
+            return Some(self.use_binding(out, span));
+        }
+        if !builtins::lookup(&func.name).is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = b.outputs.iter().map(|(o, _)| o.as_str()).collect();
+        let label = match suggest(&func.name, names.iter().copied()) {
+            Some(s) => format!("did you mean `{s}`?"),
+            None => "not an output".to_string(),
+        };
+        let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        let d = Diagnostic::error(
+            "E0215",
+            format!("block `{}` has no output `{}`", b.name, func.name),
+        )
+        .at(func.span, label)
+        .note(format!("outputs of `{}`: {}", b.name, list.join(", ")));
+        self.err(d);
+        Some(TExpr::error(span))
+    }
+
+    /// The block bound to `name` in the current scope, if any.
+    fn block_named(&self, name: &str) -> Option<usize> {
+        match self.scope.get(name)?.binding {
+            Binding::Block(bi) => Some(bi),
+            _ => None,
+        }
     }
 
     pub fn expr(&mut self, e: &Expr) -> TExpr {
@@ -715,6 +1280,19 @@ impl<'a> Checker<'a> {
                 );
                 TExpr::error(span)
             }
+            ExprKind::Call {
+                func,
+                args,
+                style: CallStyle::Method { parens: false },
+            } if args.len() == 1
+                && let ExprKind::Name(recv) = &args[0].value.kind
+                && let Some(bi) = self.block_named(&recv.name) =>
+            {
+                match self.block_member(bi, func, span) {
+                    Some(t) => t,
+                    None => self.call(func, args, span),
+                }
+            }
             ExprKind::Call { func, args, .. } => self.call(func, args, span),
             ExprKind::Error => TExpr::error(span),
         }
@@ -792,10 +1370,28 @@ impl<'a> Checker<'a> {
                 .at(func.span, "not a builtin");
             if let Some(s) = suggest(&func.name, builtins::names()) {
                 d.primary.as_mut().unwrap().message = format!("did you mean `{s}`?");
-            } else {
+            } else if self.block_named(&func.name).is_none() {
                 d = d.note("run `isoline nodes` to list builtins");
             }
-            if self.scope.contains_key(&func.name) {
+            if let Some(bi) = self.block_named(&func.name) {
+                let b = &self.blocks[bi];
+                d = d.note(match b.outputs.as_slice() {
+                    [(o, _)] => format!(
+                        "`{0}` is a block; reference its output as `{0}` or `{0}.{o}`",
+                        b.name
+                    ),
+                    outs => format!(
+                        "`{}` is a block; reference one of its outputs: {}",
+                        b.name,
+                        or_list(
+                            &outs
+                                .iter()
+                                .map(|(o, _)| format!("`{}.{o}`", b.name))
+                                .collect::<Vec<_>>()
+                        )
+                    ),
+                });
+            } else if self.scope.contains_key(&func.name) {
                 d = d.note(format!("`{}` is a value, not a function", func.name));
             }
             self.err(d);
@@ -1182,6 +1778,15 @@ impl<'a> Checker<'a> {
                 Some(TArg::Expr(t))
             }
         }
+    }
+}
+
+/// "`a`", "`a` or `b`", "`a`, `b` or `c`".
+fn or_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
 }
 

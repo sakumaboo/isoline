@@ -480,7 +480,9 @@ mod tests {
         let tagged = "#[pos(0, 0)]\nparam f = 4 in 1..8\n#[pos(-40, 8), preview]\n#[color(#ffb000), doc(\"noise\")]\nlet n = perlin(uv, freq=f)\n#[collapsed]\nout height = n\n#[x(1 + 2 * uv.x)] set seed = 2\n";
         let a = crate::compile(plain, &opts);
         let b = crate::compile(tagged, &opts);
-        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        // Only the unknown attribute `x` is reported, as a warning.
+        let codes: Vec<&str> = b.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["W0005"], "{:?}", b.diagnostics);
         assert_eq!(
             a.program.unwrap().to_string(),
             b.program.unwrap().to_string()
