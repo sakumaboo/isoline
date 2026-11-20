@@ -15,8 +15,14 @@
 //! port, whether the wire may be dropped there (compatible ports are ringed,
 //! incompatible ones dimmed); the app decides by checking the edit
 //! ([`crate::ports`]). Dropping on a block input rewrites its binding;
-//! dropping on a plain node uses the M5 rules ([`crate::wiring`]). Dragging a
-//! wire off a block input and dropping it on empty canvas disconnects it.
+//! dropping on a plain node uses the M5 rules ([`crate::wiring`]).
+//!
+//! Wiring from inputs (#46): dragging from an empty input (or a plain node's
+//! input) pulls a new wire out of it; outputs are then ringed or dimmed the
+//! same way, and dropping on one connects it. Dragging from a wired block
+//! input picks up the wire's end: dropped on empty canvas it disconnects
+//! (the input reverts by the #11 rules), dropped on another input it moves
+//! there. Esc cancels any wire drag.
 //!
 //! Literal inputs (#12): a block input bound to a number or `#rrggbb` literal
 //! is drawn as an editable widget in its row ([`crate::widgets`]): a
@@ -34,8 +40,9 @@ use std::collections::{HashMap, HashSet};
 
 use egui::epaint::CubicBezierShape;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Mesh, Modifiers,
-    Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, LayerId, Mesh,
+    Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2,
 };
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
@@ -98,6 +105,14 @@ pub enum Wire {
     },
     /// Remove the wire into input `input` of block `node`.
     Disconnect { node: usize, input: usize },
+    /// Move the wire into input `input` of block `node` to input `to_input`
+    /// of block `to`.
+    Move {
+        node: usize,
+        input: usize,
+        to: usize,
+        to_input: usize,
+    },
     /// Replace references to `node` inside `inside` by `node`'s input.
     Bypass { node: usize, inside: usize },
 }
@@ -452,6 +467,31 @@ pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String>
     Ok(())
 }
 
+/// The output a wire pulled from an input would be dropped on at `h`: an
+/// output port, or the body of a node with exactly one output.
+pub fn output_of(nodes: &[Node], h: Hit) -> Option<(usize, usize)> {
+    match h {
+        Hit::Output(i, k) => Some((i, k)),
+        Hit::Body(i) if nodes[i].outputs.len() == 1 => Some((i, 0)),
+        _ => None,
+    }
+}
+
+/// Ask `check(node, output)` about every output port in `nodes`, for a wire
+/// pulled from an input.
+pub fn sources(
+    nodes: &[Node],
+    check: &mut dyn FnMut(usize, usize) -> Result<(), String>,
+) -> Targets {
+    let mut t = Targets::new();
+    for (i, n) in nodes.iter().enumerate() {
+        for k in 0..n.outputs.len() {
+            t.insert((i, k), check(i, k));
+        }
+    }
+    t
+}
+
 /// Whether each block input port may take a wire from a source, by
 /// `(node, input)`: `Ok`, or why not.
 pub type Targets = HashMap<(usize, usize), Result<(), String>>;
@@ -550,17 +590,69 @@ enum Drag {
     /// A wire from output port `.1` of node `.0`, and where it may go.
     Connect(usize, usize, Targets),
     /// The wire into input `input` of block `node`, pulled off its port;
-    /// `from` is its source port.
+    /// `from` is its source port, and `targets` the inputs it may move to.
     Detach {
         node: usize,
         input: usize,
         from: (usize, usize),
+        targets: Targets,
+    },
+    /// A new wire pulled out of input `input` of node `node`, to be dropped
+    /// on an output; `outputs` says which outputs may feed it, by
+    /// `(node, output)`.
+    ConnectIn {
+        node: usize,
+        input: usize,
+        outputs: Targets,
     },
     /// Box select, corners in canvas units.
     Select {
         from: Pos2,
         to: Pos2,
+        mode: SelectMode,
     },
+}
+
+/// What a box selection does with the nodes it touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectMode {
+    /// A plain drag: they become the selection.
+    Replace,
+    /// Shift+drag: they are added to it.
+    Add,
+    /// Ctrl+drag: they are removed from it.
+    Remove,
+}
+
+impl SelectMode {
+    /// The mode for the modifiers held when the drag started.
+    pub fn of(shift: bool, ctrl: bool) -> SelectMode {
+        if shift {
+            SelectMode::Add
+        } else if ctrl {
+            SelectMode::Remove
+        } else {
+            SelectMode::Replace
+        }
+    }
+}
+
+/// `selection` after a box selection in `mode` touching `touched`.
+pub fn box_select<K: Clone + Eq + std::hash::Hash>(
+    selection: &mut HashSet<K>,
+    touched: impl IntoIterator<Item = K>,
+    mode: SelectMode,
+) {
+    if mode == SelectMode::Replace {
+        selection.clear();
+    }
+    for k in touched {
+        if mode == SelectMode::Remove {
+            selection.remove(&k);
+        } else {
+            selection.insert(k);
+        }
+    }
 }
 
 /// A sideways drag on a number widget.
@@ -681,8 +773,9 @@ pub struct Canvas {
     pins: HashMap<NodeKey, Pos2>,
     parse_ok: bool,
     selection: HashSet<NodeKey>,
-    /// Whether Shift was held at the last primary press.
+    /// Whether Shift and Ctrl were held at the last primary press.
     press_shift: bool,
+    press_ctrl: bool,
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
@@ -716,6 +809,7 @@ impl Default for Canvas {
             parse_ok: true,
             selection: HashSet::new(),
             press_shift: false,
+            press_ctrl: false,
             drag: None,
             menu: None,
             menu_at: Pos2::ZERO,
@@ -832,30 +926,35 @@ impl Canvas {
             }
         }
 
-        // Drags: middle button or empty space pans, Shift on empty space draws
-        // a selection box, a body moves its node (or the whole selection when
-        // it is selected), an output port starts a connection.
-        // Shift as it was when the primary button went down: a quick click can
-        // press and release Shift before the frame that sees the click runs.
-        let press_shift = ui.input(|i| {
+        // Drags: the right or middle button pans, empty space draws a
+        // selection box (Shift adds, Ctrl removes), a body moves its node (or
+        // the whole selection when it is selected), an output port starts a
+        // connection. A right click without a drag opens the context menu.
+        // Modifiers as they were when the primary button went down: a quick
+        // click can press and release Shift before the frame that sees the
+        // click runs.
+        let press_mods = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerButton {
                     button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
                     ..
-                } => Some(modifiers.shift),
+                } => Some(*modifiers),
                 _ => None,
             })
         });
-        if let Some(s) = press_shift {
-            self.press_shift = s;
+        if let Some(m) = press_mods {
+            self.press_shift = m.shift;
+            self.press_ctrl = m.command;
         }
         let shift = self.press_shift || ui.input(|i| i.modifiers.shift);
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(pointer);
             let under = press.and_then(|p| hit_at(&self.view, p, &rects));
-            self.drag = if resp.dragged_by(PointerButton::Middle) {
+            self.drag = if resp.dragged_by(PointerButton::Middle)
+                || resp.dragged_by(PointerButton::Secondary)
+            {
                 Some(Drag::Pan)
             } else if resp.dragged_by(PointerButton::Primary) {
                 // The source of the wire into block input `k` of node `i`.
@@ -873,12 +972,32 @@ impl Canvas {
                     Some(Hit::Output(i, k)) => {
                         Drag::Connect(i, k, targets(nodes, &mut |t, input| check(i, k, t, input)))
                     }
-                    Some(Hit::Input(i, k)) if wire_in(i, k).is_some() => Drag::Detach {
-                        node: i,
-                        input: k,
-                        from: wire_in(i, k).unwrap_or_default(),
+                    Some(Hit::Input(i, k)) => match wire_in(i, k) {
+                        Some((f, o)) => Drag::Detach {
+                            node: i,
+                            input: k,
+                            from: (f, o),
+                            targets: targets(nodes, &mut |t, input| {
+                                if (t, input) == (i, k) {
+                                    Err("the wire is already here".into())
+                                } else {
+                                    check(f, o, t, input)
+                                }
+                            }),
+                        },
+                        None => Drag::ConnectIn {
+                            node: i,
+                            input: k,
+                            outputs: sources(nodes, &mut |f, o| {
+                                if nodes[i].is_block() {
+                                    check(f, o, i, k)
+                                } else {
+                                    can_connect(nodes, f, i)
+                                }
+                            }),
+                        },
                     },
-                    Some(Hit::Body(i) | Hit::Input(i, _)) => {
+                    Some(Hit::Body(i)) => {
                         out.select = nodes[i].stmt;
                         let k = key(&nodes[i]);
                         if !self.selection.contains(&k) {
@@ -896,11 +1015,17 @@ impl Canvas {
                             delta: Vec2::ZERO,
                         }
                     }
-                    None if shift => {
+                    None => {
                         let at = self.view.to_canvas(origin, press.unwrap_or(origin));
-                        Drag::Select { from: at, to: at }
+                        Drag::Select {
+                            from: at,
+                            to: at,
+                            mode: SelectMode::of(
+                                shift,
+                                self.press_ctrl || ui.input(|i| i.modifiers.command),
+                            ),
+                        }
                     }
-                    None => Drag::Pan,
                 })
             } else {
                 None
@@ -923,6 +1048,15 @@ impl Canvas {
                     rects[i] = base[i].translate(*delta);
                 }
             }
+        }
+        // Esc drops a wire being dragged: nothing changes. egui ends the drag
+        // in the same frame, so this must come before the drop is handled.
+        if matches!(
+            self.drag,
+            Some(Drag::Connect(..) | Drag::Detach { .. } | Drag::ConnectIn { .. })
+        ) && ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.drag = None;
         }
         if resp.drag_stopped() {
             match self.drag.take() {
@@ -955,32 +1089,80 @@ impl Canvas {
                         _ => {}
                     }
                 }
-                Some(Drag::Detach { node, input, .. }) => {
-                    // Dropped on empty canvas: disconnect. Anywhere else the
-                    // wire snaps back.
-                    if let Some(p) = pointer
-                        && rect.contains(p)
-                        && hit_at(&self.view, p, &rects).is_none()
-                    {
-                        out.wire = Some(Wire::Disconnect { node, input });
+                Some(Drag::Detach {
+                    node,
+                    input,
+                    targets,
+                    ..
+                }) if node < nodes.len() => {
+                    // Dropped on empty canvas: disconnect; on another block
+                    // input: move there. Anywhere else the wire snaps back.
+                    if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+                        match drop_at(&self.view, p, &rects) {
+                            None => out.wire = Some(Wire::Disconnect { node, input }),
+                            Some(Hit::Input(to, to_input)) if (to, to_input) != (node, input) => {
+                                match targets.get(&(to, to_input)) {
+                                    Some(Ok(())) => {
+                                        out.wire = Some(Wire::Move {
+                                            node,
+                                            input,
+                                            to,
+                                            to_input,
+                                        })
+                                    }
+                                    Some(Err(e)) => out.refused = Some(e.clone()),
+                                    None => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Drag::ConnectIn {
+                    node,
+                    input,
+                    outputs,
+                }) if node < nodes.len() => {
+                    let over = pointer.and_then(|p| hit_at(&self.view, p, &rects));
+                    if let Some((from, k)) = over.and_then(|h| output_of(nodes, h)) {
+                        match outputs.get(&(from, k)) {
+                            Some(Ok(())) if nodes[node].is_block() => {
+                                out.wire = Some(Wire::Port {
+                                    from,
+                                    out: k,
+                                    to: node,
+                                    input,
+                                })
+                            }
+                            Some(Ok(())) => {
+                                out.wire = Some(Wire::Connect {
+                                    from,
+                                    out: k,
+                                    to: node,
+                                })
+                            }
+                            Some(Err(e)) => out.refused = Some(e.clone()),
+                            None => {}
+                        }
                     }
                 }
                 Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
                     out.place = self.release_move(nodes, &base, &keys, delta);
                 }
-                Some(Drag::Select { from, to }) => {
+                Some(Drag::Select { from, to, mode }) => {
                     let r = Rect::from_two_pos(from, to);
-                    for (i, n) in nodes.iter().enumerate() {
-                        if rects[i].intersects(r) {
-                            self.selection.insert(key(n));
-                        }
-                    }
+                    let touched = nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| rects[i].intersects(r))
+                        .map(|(_, n)| key(n));
+                    box_select(&mut self.selection, touched, mode);
                 }
                 _ => {}
             }
         }
 
-        let connecting_now = matches!(self.drag, Some(Drag::Connect(..)));
+        let connecting_now = matches!(self.drag, Some(Drag::Connect(..) | Drag::Detach { .. }));
         let hover = if resp.hovered() || self.drag.is_some() {
             pointer.filter(|p| rect.contains(*p)).and_then(|p| {
                 if connecting_now {
@@ -1022,32 +1204,65 @@ impl Canvas {
         }
         let (connecting, targets) = match &self.drag {
             Some(Drag::Connect(i, k, t)) if *i < nodes.len() => (Some((*i, *k)), Some(t)),
+            Some(Drag::Detach { node, targets, .. }) if *node < nodes.len() => {
+                (None, Some(targets))
+            }
             _ => (None, None),
         };
         let detaching = match self.drag {
-            Some(Drag::Detach { node, input, from }) if node < nodes.len() => {
-                Some((node, input, from))
-            }
+            Some(Drag::Detach {
+                node, input, from, ..
+            }) if node < nodes.len() => Some((node, input, from)),
             _ => None,
         };
+        let (pulling, outputs) = match &self.drag {
+            Some(Drag::ConnectIn {
+                node,
+                input,
+                outputs,
+            }) if *node < nodes.len() => (Some((*node, *input)), Some(outputs)),
+            _ => (None, None),
+        };
+        let fits = |m: Option<&Targets>, at: (usize, usize)| {
+            m.and_then(|m| m.get(&at)).is_some_and(|r| r.is_ok())
+        };
         // The node a wire would be dropped on, and whether it may be: on a
-        // block input port, what the check said; on a node body, the M5 rule.
-        let drop = connecting.and_then(|(f, _)| match hover? {
-            Hit::Input(t, k) if nodes[t].is_block() => Some((
-                t,
-                targets
-                    .and_then(|m| m.get(&(t, k)))
-                    .is_some_and(|r| r.is_ok()),
-            )),
-            h => (h.node() != f).then(|| (h.node(), can_connect(nodes, f, h.node()).is_ok())),
-        });
+        // block input port, what the check said; on a node body, the M5 rule;
+        // for a wire pulled from an input, on an output, what the check said.
+        let drop = match (connecting, detaching, pulling) {
+            (Some((f, _)), _, _) => match hover {
+                Some(Hit::Input(t, k)) if nodes[t].is_block() => Some((t, fits(targets, (t, k)))),
+                Some(h) => {
+                    (h.node() != f).then(|| (h.node(), can_connect(nodes, f, h.node()).is_ok()))
+                }
+                None => None,
+            },
+            (_, Some((n, k, _)), _) => match hover {
+                Some(Hit::Input(t, j)) if (t, j) != (n, k) => Some((t, fits(targets, (t, j)))),
+                _ => None,
+            },
+            (_, _, Some(_)) => hover
+                .and_then(|h| output_of(nodes, h))
+                .map(|(f, o)| (f, fits(outputs, (f, o)))),
+            _ => None,
+        };
         let icon = match (&self.drag, hover) {
             (Some(Drag::Pan | Drag::Move { .. }), _) => Some(CursorIcon::Grabbing),
-            (Some(Drag::Connect(..)), _) if drop.is_some_and(|(_, ok)| !ok) => {
+            (Some(Drag::Connect(..) | Drag::Detach { .. } | Drag::ConnectIn { .. }), _)
+                if drop.is_some_and(|(_, ok)| !ok) =>
+            {
                 Some(CursorIcon::NotAllowed)
             }
-            (Some(Drag::Connect(..) | Drag::Detach { .. } | Drag::Select { .. }), _)
-            | (None, Some(Hit::Output(..))) => Some(CursorIcon::Crosshair),
+            (
+                Some(
+                    Drag::Connect(..)
+                    | Drag::Detach { .. }
+                    | Drag::ConnectIn { .. }
+                    | Drag::Select { .. },
+                ),
+                _,
+            )
+            | (None, Some(Hit::Output(..) | Hit::Input(..))) => Some(CursorIcon::Crosshair),
             (None, Some(_)) => Some(CursorIcon::Grab),
             (None, None) => None,
         };
@@ -1107,16 +1322,31 @@ impl Canvas {
         }
         if let (Some((_, _, (f, k))), Some(p)) = (detaching, pointer) {
             // Over empty canvas the wire will be removed: draw it dimmed.
-            let off = hover.is_none();
+            let stroke = if hover.is_none() {
+                Stroke::new(1.5, DIM)
+            } else if drop.is_some_and(|(_, ok)| !ok) {
+                Stroke::new(2.0, ERROR)
+            } else {
+                Stroke::new(2.0, ACCENT)
+            };
             painter.add(wire_shape(
                 out_port(&nodes[f], screen[f], k, z),
                 p,
                 z,
-                if off {
-                    Stroke::new(1.5, DIM)
-                } else {
-                    Stroke::new(2.0, ACCENT)
-                },
+                stroke,
+            ));
+        }
+        if let (Some((n, k)), Some(p)) = (pulling, pointer) {
+            let color = if drop.is_some_and(|(_, ok)| !ok) {
+                ERROR
+            } else {
+                ACCENT
+            };
+            painter.add(wire_shape(
+                p,
+                in_port(&nodes[n], screen[n], k, z),
+                z,
+                Stroke::new(2.0, color),
             ));
         }
         let name_font = FontId::new(theme::FONT_SIZE * z, FontFamily::Monospace);
@@ -1144,7 +1374,8 @@ impl Canvas {
                 || picked[i]
                 || hovered
                 || dropping == Some(true)
-                || connecting.is_some_and(|(f, _)| f == i);
+                || connecting.is_some_and(|(f, _)| f == i)
+                || pulling.is_some_and(|(n, _)| n == i);
             // The kind colour shows as a stripe along the left edge: paint the
             // whole box in it, then cover all but the stripe with the fill.
             // A node with errors has an ERROR stripe as well as the dot in
@@ -1244,6 +1475,8 @@ impl Canvas {
                 // take it: ringed when compatible, dimmed when not.
                 let fit = targets.and_then(|t| t.get(&(i, k))).map(|r| r.is_ok());
                 let over = hover == Some(Hit::Input(i, k));
+                // The input a wire is being pulled off is not a target.
+                let fit = fit.filter(|_| detaching.is_none_or(|(n, j, _)| (n, j) != (i, k)));
                 let lit = match fit {
                     Some(ok) => over && ok,
                     None => over || (dropping == Some(true) && !n.is_block()),
@@ -1289,8 +1522,21 @@ impl Canvas {
             }
             for (k, p) in n.outputs.iter().enumerate() {
                 let at = out_port(n, r, k, z);
-                let lit = hover == Some(Hit::Output(i, k)) || connecting == Some((i, k));
-                port(at, p, lit, false);
+                let over = hover == Some(Hit::Output(i, k));
+                let lit = over || connecting == Some((i, k));
+                // While a wire is pulled from an input, outputs show whether
+                // they may feed it, as inputs do for a wire from an output.
+                match outputs.and_then(|t| t.get(&(i, k))).map(|r| r.is_ok()) {
+                    Some(false) => {
+                        let c = theme::type_color(p.ty).gamma_multiply(0.25);
+                        painter.circle(at, port_r * 0.8, NODE_FILL, Stroke::new(1.0, c));
+                    }
+                    Some(true) if !over => {
+                        painter.circle_stroke(at, port_r + 3.0 * z, Stroke::new(1.5, ACCENT));
+                        port(at, p, false, false);
+                    }
+                    _ => port(at, p, lit, false),
+                }
                 if n.is_block() && !n.collapsed && text_ok {
                     painter.text(
                         pos2(r.right() - PAD * z, at.y),
@@ -1302,7 +1548,7 @@ impl Canvas {
                 }
             }
         }
-        if let Some(Drag::Select { from, to }) = self.drag {
+        if let Some(Drag::Select { from, to, .. }) = self.drag {
             let r = Rect::from_two_pos(view.to_screen(origin, from), view.to_screen(origin, to));
             painter.rect(
                 r,
@@ -1316,14 +1562,26 @@ impl Canvas {
         // can't go there.
         let refusal = match hover {
             Some(Hit::Input(t, k)) => match targets.and_then(|m| m.get(&(t, k))) {
+                Some(Err(e)) if detaching.is_none_or(|(n, j, _)| (n, j) != (t, k)) => {
+                    Some(e.clone())
+                }
+                _ => None,
+            },
+            Some(h) => match output_of(nodes, h).and_then(|o| outputs?.get(&o)) {
                 Some(Err(e)) => Some(e.clone()),
                 _ => None,
             },
-            _ => None,
+            None => None,
         };
         if let (Some(h), Some(p)) = (hover, pointer)
             && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
+            // On a tooltip layer, above the node content and the literal
+            // widgets drawn after this.
+            let painter = painter.clone().with_layer_id(LayerId::new(
+                egui::Order::Tooltip,
+                Id::unique("isoline-port-tip"),
+            ));
             let galley = painter.layout_no_wrap(tip, theme::mono(), TEXT);
             let at = p + vec2(14.0, 14.0);
             let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
@@ -2463,6 +2721,56 @@ out o = mix2
         assert_eq!(all[&(m, 2)], Err(format!("{m}")));
         assert!(can_connect(&nodes, sea, o).is_ok());
         assert!(can_connect(&nodes, x, o).is_ok());
+    }
+
+    #[test]
+    fn wires_pulled_from_inputs_land_on_outputs() {
+        let nodes = nodes_of(BLOCKS);
+        let idx = |n: &str, k: StmtKind| {
+            nodes
+                .iter()
+                .position(|x| x.name == n && x.kind == Some(k))
+                .unwrap()
+        };
+        let (sea, t, o) = (
+            idx("sea", StmtKind::Param),
+            idx("terrain", StmtKind::Block),
+            idx("o", StmtKind::Out),
+        );
+        // Sources cover every output port, of every kind of node.
+        let all = sources(&nodes, &mut |i, _| {
+            if i == t { Err("no".into()) } else { Ok(()) }
+        });
+        let ports: usize = nodes.iter().map(|n| n.outputs.len()).sum();
+        assert_eq!(all.len(), ports);
+        assert_eq!(all[&(t, 1)], Err("no".into()));
+        assert_eq!(all[&(sea, 0)], Ok(()));
+        assert!(!all.contains_key(&(o, 0)), "an out has no output");
+        // A port is that output; a body is its only output, if it has one.
+        assert_eq!(output_of(&nodes, Hit::Output(t, 1)), Some((t, 1)));
+        assert_eq!(output_of(&nodes, Hit::Body(sea)), Some((sea, 0)));
+        assert_eq!(output_of(&nodes, Hit::Body(t)), None, "two outputs");
+        assert_eq!(output_of(&nodes, Hit::Body(o)), None);
+        assert_eq!(output_of(&nodes, Hit::Input(t, 0)), None);
+    }
+
+    #[test]
+    fn box_select_replaces_adds_or_removes() {
+        assert_eq!(SelectMode::of(false, false), SelectMode::Replace);
+        assert_eq!(SelectMode::of(true, false), SelectMode::Add);
+        assert_eq!(SelectMode::of(false, true), SelectMode::Remove);
+        assert_eq!(SelectMode::of(true, true), SelectMode::Add);
+        let start: HashSet<u8> = [1, 2].into();
+        let run = |mode| {
+            let mut s = start.clone();
+            box_select(&mut s, [2, 3], mode);
+            let mut v: Vec<u8> = s.into_iter().collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(run(SelectMode::Replace), [2, 3]);
+        assert_eq!(run(SelectMode::Add), [1, 2, 3]);
+        assert_eq!(run(SelectMode::Remove), [1]);
     }
 
     #[test]

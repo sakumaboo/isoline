@@ -75,6 +75,10 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.button_padding = vec2(4.0, 0.0);
         s.spacing.interact_size.y = 16.0;
         s.spacing.slider_rail_height = 2.0;
+        // Labels are status text or click targets (output tabs, the status
+        // bar, diagnostics), never text to select: a clickable label then
+        // senses clicks only and gets the hand cursor ([`hand_cursor`]).
+        s.interaction.selectable_labels = false;
         let v = &mut s.visuals;
         v.dark_mode = true;
         v.panel_fill = BG;
@@ -185,10 +189,44 @@ pub fn row_height(ui: &Ui) -> f32 {
     ui.ctx().fonts_mut(|f| f.row_height(&mono()))
 }
 
+/// Whether a widget sensing `sense` is clickable, so it gets the hand
+/// cursor: it takes clicks but not drags (buttons, menu entries, toggles,
+/// clickable labels; not text fields, sliders or the canvas).
+pub fn is_clickable(sense: egui::Sense, enabled: bool) -> bool {
+    enabled && sense.senses_click() && !sense.senses_drag()
+}
+
+/// Show the hand cursor over whatever clickable widget the pointer is on
+/// (#46), unless something already chose a cursor this frame. Called once,
+/// after the whole frame is laid out.
+pub fn hand_cursor(ctx: &egui::Context) {
+    if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
+        return;
+    }
+    let hovered = ctx.interaction_snapshot(|s| s.hovered.clone());
+    let clickable = hovered.into_iter().any(|id| {
+        ctx.read_response(id)
+            .is_some_and(|r| r.contains_pointer() && is_clickable(r.sense, r.enabled()))
+    });
+    if clickable {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use isoline_core::Type;
+
+    #[test]
+    fn only_click_only_widgets_get_the_hand() {
+        use egui::Sense;
+        assert!(is_clickable(Sense::click(), true));
+        assert!(!is_clickable(Sense::click(), false), "disabled");
+        assert!(!is_clickable(Sense::click_and_drag(), true), "canvas, text");
+        assert!(!is_clickable(Sense::drag(), true), "slider");
+        assert!(!is_clickable(Sense::hover(), true));
+    }
 
     #[test]
     fn every_type_has_its_own_muted_port_colour() {

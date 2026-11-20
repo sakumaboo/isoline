@@ -1138,16 +1138,25 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
 
 #### Canvas (built)
 
-- **Pan and zoom** (#8). Drag empty canvas, or drag with the middle button, to pan.
-  The wheel or a pinch zooms around the cursor, clamped to 0.25–2×. `f`, or "fit
-  view" in the right-click menu on empty canvas, fits every node in view without
-  zooming past 100%; the view also fits when a file is opened. The view and session
-  positions reset on `:e`.
+- **Pan and zoom** (#8, #46). Drag with the right or middle button to pan; a right
+  click without a drag still opens the context menu. The wheel or a pinch zooms
+  around the cursor, clamped to 0.25–2×. `f`, or "fit view" in the right-click menu
+  on empty canvas, fits every node in view without zooming past 100%; the view also
+  fits when a file is opened. The view and session positions reset on `:e`.
 - **Selection.** Clicking a node selects it alone and moves the code cursor to its
   statement; putting the code cursor in a statement (or on its attribute lines)
-  highlights its node. Shift-click toggles a node in the selection. Shift+drag on
-  empty canvas draws a selection box that **adds** every node it touches to the
-  selection **[decided]**. A click on empty canvas clears the selection.
+  highlights its node. Shift-click toggles a node in the selection. Dragging on
+  empty canvas draws a selection box (#46) **[decided]**: a plain drag makes the
+  nodes it touches the selection, Shift+drag **adds** them, and Ctrl+drag removes
+  them (Shift wins when both are held). A click on empty canvas clears the
+  selection.
+- **Cursors and tooltips** (#46). Ports show a crosshair, node bodies a grab hand
+  (grabbing while moving or panning), and a dragged wire over a port it can't take
+  shows "not allowed". Every clickable widget (buttons, menu entries, toggles,
+  output tabs, clickable labels) shows the pointing hand; labels are not
+  text-selectable, so a clickable label takes clicks only. A port's tooltip (its
+  type and what feeds it, or why a dragged wire can't go there) is drawn on a
+  tooltip layer, above node text and the inline widgets.
 - **Placement** (#10). Dragging a node moves it; if it is selected, the whole
   selection moves. On release each moved node snaps to the **20-unit grid**
   **[decided]** and its position is written as `#[pos(x, y)]` (integers, canvas
@@ -1163,9 +1172,11 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
   `out`s in the last column) and keep that place for the session. The `uv` node has
   no statement, so its position is session-only.
 - **Connect** (M5 semantics). Drag from a node's output port and drop it on another
-  node: the target's *source input* (found by following first operands: a call's
-  first argument, so the start of a `|>` chain, or a binary operator's left side) is
-  replaced by the dragged name. **Bypass**: right-click a node → "bypass X" replaces
+  node, or drag from a plain node's input port and drop it on an output: the
+  target's *source input* (found by following first operands: a call's first
+  argument, so the start of a `|>` chain, or a binary operator's left side) is
+  replaced by the dragged name. When the source is defined after the target it is
+  hoisted above it, as for block inputs below. **Bypass**: right-click a node → "bypass X" replaces
   every reference to `X` in it with X's own source input (or a param's literal). The
   menu also has "go to definition". Anything that no longer type-checks is reported
   as usual.
@@ -1188,14 +1199,28 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
 - **Graph model from blocks** (#9): node kinds (block, compact plain `let`, `param`
   source, `out` sink, `uv`), typed ports from block headers, edges from input
   bindings, error marks.
-- **Per-port wiring** (#11): drag an output port onto a block input port to rewrite
-  that input's binding in the block header; drag a wire off an input and drop it on
-  empty canvas to revert it to a literal. While a wire is dragged, compatible inputs
-  are ringed and incompatible ones dimmed; the rule is the checker's, applied to a
-  scratch copy of the edit. When the source is defined after the target, its
-  statement moves up so the file stays define-before-use (§5.7.5); a move that
-  cannot keep that order, or a cycle, is refused. Plain `let` and `out` nodes keep
-  the M5 connect/bypass rules (open question 31).
+- **Per-port wiring** (#11, #46): drag an output port onto a block input port to
+  rewrite that input's binding in the block header. While a wire is dragged,
+  compatible inputs are ringed and incompatible ones dimmed, with the reason as a
+  tooltip; the rule is the checker's, applied to a scratch copy of the edit. Plain
+  `let` and `out` nodes keep the M5 connect/bypass rules (open question 31).
+  - **From an input.** Hovering an input port shows the same crosshair as an output.
+    Dragging from an input that has no wire pulls a new wire out of it; outputs are
+    then ringed or dimmed the same way, and dropping on one (or on the body of a
+    node with a single output) connects it.
+  - **Unplugging.** Dragging from a wired block input picks up the wire's end.
+    Dropped on empty canvas, the wire is removed and the input reverts to a literal
+    by the #11 rules (a literal the connection replaced this session, else a wired
+    param's value, else the zero value of the input's type). Dropped on another
+    block input that can take it, the wire moves there, in one edit. Anywhere else
+    it snaps back.
+  - **Esc** cancels any wire drag; nothing is written.
+  - **Order (hoisting).** When the source is defined after the input's statement,
+    its definition moves to just above that statement, so the file stays
+    define-before-use (§5.7.5): it goes with its attribute lines, and so does,
+    recursively, everything it reads that is also defined after the target, in
+    their original order. The status line names what moved. The wire is refused
+    only when it would close a cycle.
 - **Inline widgets** (#12): block inputs bound to a number literal are drag-values
   (Shift for finer steps; double-click to type a value), and `#rrggbb` literals are
   swatches with a colour picker. Each change rewrites the literal's span; a whole
@@ -1364,10 +1389,12 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 26. **Canvas grid** — *decided (#10)*: moved nodes snap to a **20-unit grid**, the
     same pitch as the dot grid at 100%, and `#[pos]` is written as integers (§14.3).
     Alternative: a finer grid, or a modifier key that places a node without snapping.
-27. **Box-select modifier** — *decided (#10)*: **Shift+drag on empty canvas** draws
-    the selection box and **adds** to the current selection; a plain drag on empty
-    canvas pans. Alternative (as in n8n): a plain drag box-selects and panning moves
-    to the middle button or Space+drag.
+27. **Box-select modifier** — *decided (#46, replacing #10)*: as in n8n, a **plain
+    left-drag on empty canvas** draws the selection box and makes the nodes it
+    touches the selection; **Shift+drag adds** to it and **Ctrl+drag removes** from
+    it. **Right-drag or middle-drag pans**; a right click without a drag still opens
+    the context menu (§14.3). Earlier (#10), Shift+drag added and a plain drag
+    panned. Alternative: Space+drag to pan.
 28. **Code pane placement** — *decided (#8)*: the code pane is **collapsible, docked
     at the bottom of the left column** under the canvas, closed by default; `e` /
     `Ctrl+E` toggle it and `i` / `Enter` open it (§14.2).

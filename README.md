@@ -92,11 +92,13 @@ so it shows up in git like a hand edit.
 
 | Action | |
 |---|---|
-| drag empty canvas · wheel · `f` | pan · zoom around the cursor · fit everything |
-| click · Shift+click · Shift+drag | select · toggle in selection · box-select |
+| right-drag or middle-drag · wheel · `f` | pan · zoom around the cursor · fit everything |
+| click · Shift+click | select · toggle in selection |
+| drag empty canvas · Shift+drag · Ctrl+drag | box-select · add to selection · remove from selection |
 | drag a node | move it; writes `#[pos(x, y)]`, snapped to a 20-unit grid |
 | drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
-| drag a wire off an input | revert the input to a literal |
+| drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
+| drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
 | drag / double-click a value, click a swatch | edit a literal input in place |
 | `Tab` or double-click empty canvas, `+` on a port | add a node from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or `let` value) on the node |
