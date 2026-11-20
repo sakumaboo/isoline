@@ -2131,7 +2131,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "canvas",
         &[
-            ("drag empty / middle-drag", "pan"),
+            ("right-drag / middle-drag", "pan"),
             ("wheel / pinch", "zoom around the cursor"),
             (
                 "f",
@@ -2142,7 +2142,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "select a node and jump to its statement; on empty canvas, clear",
             ),
             ("Shift+click", "add / remove a node from the selection"),
-            ("Shift+drag empty", "box-select nodes"),
+            (
+                "drag empty",
+                "box-select nodes (Shift+drag adds, Ctrl+drag removes)",
+            ),
             (
                 "drag node",
                 "move it (or the selection); writes #[pos], snapped to 20",
@@ -2462,6 +2465,7 @@ impl eframe::App for App {
         let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status));
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
+        theme::hand_cursor(&ctx);
     }
 }
 

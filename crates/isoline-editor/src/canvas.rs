@@ -34,8 +34,9 @@ use std::collections::{HashMap, HashSet};
 
 use egui::epaint::CubicBezierShape;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Mesh, Modifiers,
-    Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, LayerId, Mesh,
+    Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2,
 };
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
@@ -560,7 +561,50 @@ enum Drag {
     Select {
         from: Pos2,
         to: Pos2,
+        mode: SelectMode,
     },
+}
+
+/// What a box selection does with the nodes it touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectMode {
+    /// A plain drag: they become the selection.
+    Replace,
+    /// Shift+drag: they are added to it.
+    Add,
+    /// Ctrl+drag: they are removed from it.
+    Remove,
+}
+
+impl SelectMode {
+    /// The mode for the modifiers held when the drag started.
+    pub fn of(shift: bool, ctrl: bool) -> SelectMode {
+        if shift {
+            SelectMode::Add
+        } else if ctrl {
+            SelectMode::Remove
+        } else {
+            SelectMode::Replace
+        }
+    }
+}
+
+/// `selection` after a box selection in `mode` touching `touched`.
+pub fn box_select<K: Clone + Eq + std::hash::Hash>(
+    selection: &mut HashSet<K>,
+    touched: impl IntoIterator<Item = K>,
+    mode: SelectMode,
+) {
+    if mode == SelectMode::Replace {
+        selection.clear();
+    }
+    for k in touched {
+        if mode == SelectMode::Remove {
+            selection.remove(&k);
+        } else {
+            selection.insert(k);
+        }
+    }
 }
 
 /// A sideways drag on a number widget.
@@ -680,8 +724,9 @@ pub struct Canvas {
     pins: HashMap<NodeKey, Pos2>,
     parse_ok: bool,
     selection: HashSet<NodeKey>,
-    /// Whether Shift was held at the last primary press.
+    /// Whether Shift and Ctrl were held at the last primary press.
     press_shift: bool,
+    press_ctrl: bool,
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
@@ -712,6 +757,7 @@ impl Default for Canvas {
             parse_ok: true,
             selection: HashSet::new(),
             press_shift: false,
+            press_ctrl: false,
             drag: None,
             menu: None,
             fit: true,
@@ -827,30 +873,35 @@ impl Canvas {
             }
         }
 
-        // Drags: middle button or empty space pans, Shift on empty space draws
-        // a selection box, a body moves its node (or the whole selection when
-        // it is selected), an output port starts a connection.
-        // Shift as it was when the primary button went down: a quick click can
-        // press and release Shift before the frame that sees the click runs.
-        let press_shift = ui.input(|i| {
+        // Drags: the right or middle button pans, empty space draws a
+        // selection box (Shift adds, Ctrl removes), a body moves its node (or
+        // the whole selection when it is selected), an output port starts a
+        // connection. A right click without a drag opens the context menu.
+        // Modifiers as they were when the primary button went down: a quick
+        // click can press and release Shift before the frame that sees the
+        // click runs.
+        let press_mods = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerButton {
                     button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
                     ..
-                } => Some(modifiers.shift),
+                } => Some(*modifiers),
                 _ => None,
             })
         });
-        if let Some(s) = press_shift {
-            self.press_shift = s;
+        if let Some(m) = press_mods {
+            self.press_shift = m.shift;
+            self.press_ctrl = m.command;
         }
         let shift = self.press_shift || ui.input(|i| i.modifiers.shift);
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(pointer);
             let under = press.and_then(|p| hit_at(&self.view, p, &rects));
-            self.drag = if resp.dragged_by(PointerButton::Middle) {
+            self.drag = if resp.dragged_by(PointerButton::Middle)
+                || resp.dragged_by(PointerButton::Secondary)
+            {
                 Some(Drag::Pan)
             } else if resp.dragged_by(PointerButton::Primary) {
                 // The source of the wire into block input `k` of node `i`.
@@ -891,11 +942,17 @@ impl Canvas {
                             delta: Vec2::ZERO,
                         }
                     }
-                    None if shift => {
+                    None => {
                         let at = self.view.to_canvas(origin, press.unwrap_or(origin));
-                        Drag::Select { from: at, to: at }
+                        Drag::Select {
+                            from: at,
+                            to: at,
+                            mode: SelectMode::of(
+                                shift,
+                                self.press_ctrl || ui.input(|i| i.modifiers.command),
+                            ),
+                        }
                     }
-                    None => Drag::Pan,
                 })
             } else {
                 None
@@ -963,13 +1020,14 @@ impl Canvas {
                 Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
                     out.place = self.release_move(nodes, &base, &keys, delta);
                 }
-                Some(Drag::Select { from, to }) => {
+                Some(Drag::Select { from, to, mode }) => {
                     let r = Rect::from_two_pos(from, to);
-                    for (i, n) in nodes.iter().enumerate() {
-                        if rects[i].intersects(r) {
-                            self.selection.insert(key(n));
-                        }
-                    }
+                    let touched = nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| rects[i].intersects(r))
+                        .map(|(_, n)| key(n));
+                    box_select(&mut self.selection, touched, mode);
                 }
                 _ => {}
             }
@@ -1294,7 +1352,7 @@ impl Canvas {
                 }
             }
         }
-        if let Some(Drag::Select { from, to }) = self.drag {
+        if let Some(Drag::Select { from, to, .. }) = self.drag {
             let r = Rect::from_two_pos(view.to_screen(origin, from), view.to_screen(origin, to));
             painter.rect(
                 r,
@@ -1316,6 +1374,12 @@ impl Canvas {
         if let (Some(h), Some(p)) = (hover, pointer)
             && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
+            // On a tooltip layer, above the node content and the literal
+            // widgets drawn after this.
+            let painter = painter.clone().with_layer_id(LayerId::new(
+                egui::Order::Tooltip,
+                Id::unique("isoline-port-tip"),
+            ));
             let galley = painter.layout_no_wrap(tip, theme::mono(), TEXT);
             let at = p + vec2(14.0, 14.0);
             let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
@@ -2437,6 +2501,25 @@ out o = mix2
         assert_eq!(all[&(m, 2)], Err(format!("{m}")));
         assert!(can_connect(&nodes, sea, o).is_ok());
         assert!(can_connect(&nodes, x, o).is_ok());
+    }
+
+    #[test]
+    fn box_select_replaces_adds_or_removes() {
+        assert_eq!(SelectMode::of(false, false), SelectMode::Replace);
+        assert_eq!(SelectMode::of(true, false), SelectMode::Add);
+        assert_eq!(SelectMode::of(false, true), SelectMode::Remove);
+        assert_eq!(SelectMode::of(true, true), SelectMode::Add);
+        let start: HashSet<u8> = [1, 2].into();
+        let run = |mode| {
+            let mut s = start.clone();
+            box_select(&mut s, [2, 3], mode);
+            let mut v: Vec<u8> = s.into_iter().collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(run(SelectMode::Replace), [2, 3]);
+        assert_eq!(run(SelectMode::Add), [1, 2, 3]);
+        assert_eq!(run(SelectMode::Remove), [1]);
     }
 
     #[test]
