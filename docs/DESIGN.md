@@ -992,75 +992,222 @@ errors.
 
 ## 14. Editor
 
+`isoline-editor` is a node canvas over the text: the canvas, the params pane and the
+code pane are three views of one `.isoline` buffer. This section describes the editor
+on `main`. Work that is not built yet is marked **planned** with its issue number
+(M7–M9 in §17).
+
 ### 14.1 Look and feel **[decided]**
 
-Terminal/TUI aesthetic built in egui: monospace everywhere, dark palette with one
-accent (amber `#ffb000` **[default]**), box-drawing panel borders with the title
-inset in the top border, square corners, no shadows or gradients, dense rows,
-keyboard-first, status line at the bottom, `:`-style command line / command palette.
+The editor has two styles that share one palette and one monospace font (13 px):
 
-Palette: background `#0c0c0c`, panel `#121212`, border `#3a3a3a`, text `#c8c8c8`,
-dim `#6c6c6c`, accent `#ffb000`, error `#ff5f5f`, warning `#d7af5f`, ok `#87af87`.
+- **Panes** (code, preview, params, diagnostics), the status line and the overlays
+  keep the terminal/TUI look: box-drawing borders with the title inset in the top
+  border, square corners, no shadows or gradients, dense rows, keyboard-first, a
+  `:` command line and a Ctrl+P command palette. A focused pane draws its border and
+  title in the accent colour. Slider rails read `━━━●───`, filled in the accent.
+- **The node canvas** uses the "modern console" theme, inspired by n8n. It is the
+  only place with rounded corners.
+
+Colours are the constants in `crates/isoline-editor/src/theme.rs`:
+
+| Constant | Value | Used for |
+|---|---|---|
+| `BG` | `#0c0c0c` | window and pane background |
+| `PANEL` | `#121212` | widget fill, overlays |
+| `BORDER` | `#3a3a3a` | pane borders |
+| `TEXT` | `#c8c8c8` | text; the stripe of `let` and `block` nodes |
+| `DIM` | `#6c6c6c` | secondary text, node subtitles; the stripe of the `uv` node |
+| `ACCENT` | `#ffb000` | selection, focus, text cursor, highlighted wires and ports |
+| `ERROR` | `#ff5f5f` | errors |
+| `WARNING` | `#d7af5f` | warnings; the stripe of `param` nodes |
+| `OK` | `#87af87` | success messages; the stripe of `out` nodes |
+| `CANVAS_BG` | `#080808` | canvas field |
+| `CANVAS_DOT` | `#2c2c2c` | canvas dot grid |
+| `NODE_FILL` | `#1a1a1a` | node body |
+| `NODE_BORDER` | `#363636` | node border |
+| `PORT` | `#5a5a5a` | ports |
+| `WIRE` | `#4a4a4a` | wires |
+
+The canvas as built (#8, #10):
+
+- **Field.** A near-black field (`CANVAS_BG`) with a dot grid (`CANVAS_DOT`). The
+  dot pitch is 20 canvas units at 100% zoom, the same as the placement grid (§14.3).
+  The pitch doubles whenever dots would be closer than 12 px on screen, and the dots
+  fade as the view zooms out.
+- **Nodes.** Dark-grey boxes (`NODE_FILL`) with 7-unit corners and a thin 1 px
+  border (`NODE_BORDER`). A box is 32 units tall and at least 96 wide, wider for long
+  names. The name is drawn inside the box, in `ACCENT` when the node's statement is
+  under the code cursor. A monospace subtitle in `DIM` sits under the box: the
+  operation (`fbm`, `*`), `let` when there is none, `param int`, `out vec3`, or
+  `input` for `uv`. Subtitles are hidden below 50% zoom.
+- **Kind stripe.** A 3-unit stripe on the left edge shows the node kind: `param`
+  `WARNING`, `out` `OK`, `uv` `DIM`, `let` and `block` `TEXT`.
+- **Selection.** The border turns `ACCENT` (1 px) when a node is hovered, is a drop
+  target, or is under the code cursor, and `ACCENT` at 2 px when it is in the canvas
+  selection. The top-left corner reads `graph · N nodes · Z% · K selected`.
+- **Ports.** Small round ports (`PORT`, radius 4.5 units), lit in `ACCENT` when
+  hovered or in use. Each node has at most one input port, on the left (nodes that
+  reference other nodes), and one output port, on the right (every node but `out`).
+- **Wires.** Cubic beziers with horizontal tangents, from an output port to an input
+  port, 1.5 px in `WIRE`. Wires that touch the node under the code cursor are drawn
+  on top, 2 px in `ACCENT`, as is the wire that follows the pointer while connecting.
+
+Planned:
+
+- typed ports, one per block input and output, coloured by type, and error marks on
+  nodes with diagnostics (#9);
+- compact nodes for plain `let`s (#9; open question 29);
+- dashed wires for secondary links, named in #8 but not built (open question 30);
+- small square `+` buttons on output ports (#13);
+- inline widgets for literal inputs (#12) and `#[preview]` thumbnails (#14);
+- `#[collapsed]` nodes (#17). The `color` and `doc` attributes (§5.7.1) are parsed
+  but not drawn yet; no issue tracks them.
 
 ### 14.2 Layout
 
+The canvas comes first: it fills the left 62% of the window, without a border. The
+code pane is collapsible and docks at the bottom of the left column, taking 42% of
+its height when open **[decided]**. It starts closed; `e` (NORMAL) or `Ctrl+E` (any
+mode) toggles it, and hiding it leaves INSERT. `i`, `Enter` or a click on a
+diagnostic opens it and enters INSERT. The preview, params and diagnostics panes are
+stacked on the right, above a full-width status line.
+
 ```text
-┌─ bricks.isoline ───────────────────────┐┌─ preview: albedo ── 512² ─ tile 2×2 ┐
-│  1 param rows: int = 8                 ││                                      │
-│  2 param cols: int = 4                 ││   ░░▒▒▓▓██▓▓▒▒░░  ░░▒▒▓▓██▓▓▒▒░░    │
-│  3 param gap = 0.03 in 0.0..0.1        ││   ▒▒▓▓██▓▓▒▒░░▒▒  ▒▒▓▓██▓▓▒▒░░▒▒    │
-│  4                                     ││   ▓▓██▓▓▒▒░░▒▒▓▓  ▓▓██▓▓▒▒░░▒▒▓▓    │
-│  5 let b = bricks(uv, rows=rows, …)    ││                                      │
-│  6 let chip = fbm(uv, freq=16) * 0.04  ││   [1]height [2]normal [3]albedo [4]orm│
-│ ▌7 let shape = (b + chip) |> round(…)  │└──────────────────────────────────────┘
-│  …                                     │┌─ params ─────────────────────────────┐
-└────────────────────────────────────────┘│ rows   8      ━━━━━━━●───────── int  │
-┌─ graph ────────────────────────────────┐│ cols   4      ━━━●───────────── int  │
-│  [uv]──┬─►[bricks b]──►[shape]──►[mask]││▸gap    0.030  ━━━━━━━━━●─────── f32  │
-│        └─►[fbm chip]───┘          │    │└──────────────────────────────────────┘
-│                        [height]◄──┘    │┌─ diagnostics ────────────────────────┐
-│                          ├─►(out normal)││ ok · 4 outputs · 212 ops            │
-│                          └─►(out albedo)││                                      │
-└────────────────────────────────────────┘└──────────────────────────────────────┘
- NORMAL │ bricks.isoline [+] │ ✓ 0 err 0 warn │ gpu 3.1ms │ 512² │ ln 7, col 12 │ :help
+ graph · 12 nodes · 100%                          ┌─ preview: albedo ── 512² · tile 2×2 ─┐
+ ·    ·    ·    ·    ·    ·    ·    ·    ·    ·   │                                      │
+  ╭───────╮     ╭────────╮      ╭────────╮        │   ░░▒▒▓▓██▓▓▒▒░░  ░░▒▒▓▓██▓▓▒▒░░     │
+  ▌uv     ●──┬─●▌b       ●───┬─●▌shape   ●──      │   ▒▒▓▓██▓▓▒▒░░▒▒  ▒▒▓▓██▓▓▒▒░░▒▒     │
+  ╰───────╯  │  ╰────────╯   │  ╰────────╯        │   ▓▓██▓▓▒▒░░▒▒▓▓  ▓▓██▓▓▒▒░░▒▒▓▓     │
+    input    │    bricks     │    round           │                                      │
+             │  ╭────────╮   │                    │ [1]height [2]normal [3]albedo        │
+             └─●▌chip    ●───┘                    └──────────────────────────────────────┘
+                ╰────────╯                        ┌─ params ─────────────────────────────┐
+                    *                             │ rows   8     ━━━━━━━●──────── int    │
+ ·    ·    ·    ·    ·    ·    ·    ·    ·    ·   │ cols   4     ━━━●──────────── int    │
+┌─ bricks.isoline ──────────────────── 24 lines ─┐│▸gap    0.030 ━━━━━━━━━●────── f32    │
+│  5 let b = bricks(uv, rows=rows, …)            │└──────────────────────────────────────┘
+│  6 let chip = fbm(uv, freq=16) * 0.04          │┌─ diagnostics ────────────────────────┐
+│ ▌7 let shape = (b + chip) |> round(…)          ││ ok · 4 outputs · 212 ops             │
+│  …                                             │└──────────────────────────────────────┘
+└────────────────────────────────────────────────┘
+ NORMAL │ bricks.isoline [+] │ ✓ 0 err 0 warn │ cpu 3.1ms │ 512² │ ln 7, col 12 │ :help
 ```
 
 ### 14.3 Interaction model
 
-- **Text is the source of truth.** The code pane is a full editor with syntax colours
-  and inline diagnostics. Every edit re-parses (debounced ~120 ms) and re-bakes the
-  preview on a worker thread; the last good preview stays up while there are errors.
-- **Bidirectional editing.** The graph pane is derived from the AST. Edits in the
-  graph/params panes are applied as *text edits* to precise spans (e.g. dragging a
-  param slider rewrites the default literal in `param gap = 0.03`), so they show up
-  in git exactly like hand edits. MVP: params and selection are bidirectional; wiring
-  edits from the graph pane (connect/disconnect → text rewrite) are M5.
-- **Modes (vim-ish).** `INSERT` while the text pane has focus; `Esc` → `NORMAL`.
-  In NORMAL: `i` edit text, `:` command line, `Ctrl+P` command palette,
+#### Text is the source of truth
+
+- The code pane is a full editor with syntax colours and inline diagnostics. Every
+  edit re-parses (debounced 120 ms) and re-bakes the preview on a worker thread. While
+  the file has errors, the preview, output tabs and params keep their last good state
+  (read-only), and the canvas keeps the last good `#[pos]` positions.
+- The canvas is derived from the AST: one node per `param`, `let`, `out` and `block`,
+  plus `uv` when it is referenced, with an edge for every name reference in a value.
+  Blocks are not read yet: a block node has no ports for its inputs and no wires
+  from its bindings (#9).
+- **Every canvas or params action is one text edit and one undo step.** The edit is
+  computed against the spans of the last parse, applied to the buffer as a whole,
+  and recorded in the shared history with a label (`moved mask`, `connected chip →
+  mask`, `set rows`). So canvas edits show up in git exactly like hand edits: moving
+  a node is a one-line diff (§5.7.1). Node moves are refused while the file has a
+  parse error, so they are never written against stale spans. The planned features
+  below follow the same rule.
+
+#### Modes and keys (built)
+
+- **Modes (vim-ish).** `INSERT` while the code pane has focus; `Esc` → `NORMAL`.
+  In NORMAL: `i` or `Enter` edit text, `:` command line, `Ctrl+P` command palette,
   `1`–`9` select output, `t` cycle tile view (1×1/2×2/3×3), `c` cycle channel
   (rgb/r/g/b/a), `j`/`k` select param, `h`/`l` decrement/increment
-  (`H`/`L` ×10), `gg`/`G` first/last param, `Space` force re-bake, `?` help.
-- **Commands:** `:w`, `:e FILE`, `:q`, `:bake [size]` (full-res bake to disk via the
-  same code path as the CLI), `:size N`, `:backend cpu|gpu`, `:fmt`, `:help`.
+  (`H`/`L` ×10; arrow keys mirror these), `gg`/`G` first/last param, `Space` force
+  re-bake, `f` fit the canvas, `e` show/hide the code pane, `?` help. In any mode:
+  `Ctrl+S` save, `F5` bake, `Ctrl+E` show/hide the code pane.
+- **Commands:** `:w`, `:e FILE`, `:q`, `:wq`, `:q!`, `:e!`, `:bake [size]` (full-res
+  bake to disk via the same code path as the CLI), `:size N`, `:backend cpu|gpu`,
+  `:tile N`, `:fmt`, `:help`.
 
-As built (M4): `isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer).
-The CLI is also a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process
-with a capturing terminal, so editor bakes and `isoline build` cannot diverge. Also:
-`Enter` enters INSERT, arrow keys mirror `j`/`k`/`h`/`l` in NORMAL, `Ctrl+S` saves,
-`F5` bakes, `:wq`/`:q!`/`:e!`, `:tile N`. Params without a declared range get a
-slider range fixed when first seen. While the file has a parse error the preview,
-output tabs and params keep their last good state (read-only). The graph pane
-selects (click a node → cursor jumps to its statement; cursor → node highlighted).
-`:fmt` and save both run `isoline fmt` (save skips it while the buffer has parse
-errors).
+`isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer). The CLI is also
+a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process with a
+capturing terminal, so editor bakes and `isoline build` cannot diverge. Params
+without a declared range get a slider range fixed when first seen. `:fmt` and save
+both run `isoline fmt` (save skips it while the buffer has parse errors).
 
-Wiring edits (M5) are text rewrites too. **Connect**: drag a node onto another; the
-target's *source input* (found by following first operands: a call's first argument,
-so the start of a `|>` chain, or a binary operator's left side) is replaced by the
-dragged name. **Bypass**: right-click a node → "bypass X" replaces every reference to
-`X` in it with X's own source input (or a param's literal). Anything that no longer
-type-checks is reported as usual. `u` / `Ctrl+Z` in NORMAL undo param, wiring and
-fmt edits; typing has its own undo in INSERT.
+#### Canvas (built)
+
+- **Pan and zoom** (#8). Drag empty canvas, or drag with the middle button, to pan.
+  The wheel or a pinch zooms around the cursor, clamped to 0.25–2×. `f`, or "fit
+  view" in the right-click menu on empty canvas, fits every node in view without
+  zooming past 100%; the view also fits when a file is opened. The view and session
+  positions reset on `:e`.
+- **Selection.** Clicking a node selects it alone and moves the code cursor to its
+  statement; putting the code cursor in a statement (or on its attribute lines)
+  highlights its node. Shift-click toggles a node in the selection. Shift+drag on
+  empty canvas draws a selection box that **adds** every node it touches to the
+  selection **[decided]**. A click on empty canvas clears the selection.
+- **Placement** (#10). Dragging a node moves it; if it is selected, the whole
+  selection moves. On release each moved node snaps to the **20-unit grid**
+  **[decided]** and its position is written as `#[pos(x, y)]` (integers, canvas
+  units), all in one edit:
+  - an existing `pos` is replaced in place;
+  - otherwise `pos(x, y), ` is added to the front of the statement's first attribute
+    group;
+  - otherwise a `#[pos(x, y)]` line is inserted above the statement, with the same
+    indentation.
+
+  Nothing is written for a click or for a node whose snapped position is unchanged.
+  Nodes without a `#[pos]` get a layered auto-layout (columns by dependency depth,
+  `out`s in the last column) and keep that place for the session. The `uv` node has
+  no statement, so its position is session-only.
+- **Connect** (M5 semantics). Drag from a node's output port and drop it on another
+  node: the target's *source input* (found by following first operands: a call's
+  first argument, so the start of a `|>` chain, or a binary operator's left side) is
+  replaced by the dragged name. **Bypass**: right-click a node → "bypass X" replaces
+  every reference to `X` in it with X's own source input (or a param's literal). The
+  menu also has "go to definition". Anything that no longer type-checks is reported
+  as usual.
+- **Undo and redo** (#18). One history (`history.rs`) covers every edit to the
+  buffer: param nudges (`h`/`l`), slider drags (one step per press-drag-release),
+  node moves, wiring, `:fmt` and typing. Each step is a snapshot of the whole text
+  and the cursor, with a label; the history keeps 200 steps and is cleared by `:e`.
+  - Undo: `Ctrl+Z` (both modes), `u` (NORMAL). Redo: `Ctrl+Shift+Z` and `Ctrl+Y`
+    (both modes), `Ctrl+R` (NORMAL). These keys are handled before the code pane,
+    so egui's own text undo never touches the buffer.
+  - Typing is coalesced into one step. A new step starts when the pause since the
+    last keystroke is 1 s or more, the cursor moved since the last keystroke, typing
+    switches between inserting and deleting, any other edit, undo or redo happens in
+    between, or the editor leaves INSERT.
+  - Undo and redo restore the cursor of that step, and the status line shows
+    `undone · <label>` or `redone · <label>`.
+
+#### Planned
+
+- **Graph model from blocks** (#9): node kinds (block, compact plain `let`, `param`
+  source, `out` sink, `uv`), typed ports from block headers, edges from input
+  bindings, error marks.
+- **Per-port wiring** (#11): drag an output port onto an input port to rewrite that
+  input's binding in the block header; drag a wire off an input to revert it to a
+  literal; live type feedback while dragging; reorder statements when the source is
+  defined after the target (§5.7.5). This replaces the M5 connect/bypass rules
+  (open question 31).
+- **Inline widgets** (#12): inputs bound to literals become drag-values, sliders,
+  colour swatches and dropdowns on the node; each change rewrites the literal's span.
+- **Adding nodes** (#13): `+` on an output port, or double-click / Tab on empty
+  canvas, opens a fuzzy-search palette of builtins plus "empty block"; the inserted
+  item gets a fresh name, goes after its dependencies and is placed at the cursor.
+- **Thumbnails** (#14): blocks with `#[preview]` show a small live thumbnail, baked
+  as extra low-resolution outputs of the same program; toggled from the node's menu.
+- **Per-node code** (#15): expanding a node (double-click / Enter) opens an editor
+  for that block's body only; edits replace only the body span, and the code pane
+  stays in sync.
+- **Promote to block / inline block** (#16): wrap a plain `let` in a block whose
+  inputs are its free names, or inline a single-expression block; both preserve the
+  compiled IR.
+- **Node operations** (#17): rename (updating every reference), duplicate (fresh name,
+  offset `#[pos]`), delete (resetting inputs wired to it, with a warning), toggle
+  `#[collapsed]`; from the context menu and `F2`, `Ctrl+D`, `Del`.
+- **Help and examples** (#20): the `?` help, README, `isoline init` starter and the
+  editor's starter graph in block form.
 
 ## 15. Workspace layout
 
@@ -1111,10 +1258,10 @@ a windowing crate, so the headless path never links winit.
 | **M3** ✓ GPU bake | WGSL codegen, headless wgpu, banded bakes, cross-check tests, `--backend`, `isoline nodes`, manifest, watch. |
 | **M4** ✓ Editor | TUI-styled egui editor: text pane, live preview, params, graph view, status line, command palette. |
 | **M5** ✓ Polish (MVP release 0.1) | `fmt`, incremental builds, JSON messages, graph-pane wiring edits, docs site generated from the catalogue. |
-| **M6** Blocks | `block` items and `#[...]` attributes (§5.7): spec, parser, checker (closed scope, bindings, outputs), lowering by inlining, `fmt`, a block-form example with golden tests. |
-| **M7** Node canvas | The graph pane becomes a node canvas: pan/zoom, nodes and typed ports built from blocks, free placement persisted as `#[pos]`, wiring by editing input bindings, inline widgets for literal inputs, a node palette, `#[preview]` thumbnails. |
-| **M8** Per-node code | Edit a block's code on its node, promote a selection to a block / inline a block, node operations (rename, duplicate, delete, collapse), one undo history across canvas, node editors and code pane. |
-| **M9** Docs & examples | §14 rewritten for the node canvas; README, editor help and examples for blocks. |
+| **M6** Blocks | `block` items and `#[...]` attributes (§5.7): spec, parser, checker (closed scope, bindings, outputs), lowering by inlining, `fmt`, a block-form example with golden tests. Done: spec #2, parser #3, checker #4, lowering #5. Open: `fmt` #6, example and golden tests #7. |
+| **M7** Node canvas | The graph pane becomes a node canvas: pan/zoom, nodes and typed ports built from blocks, free placement persisted as `#[pos]`, wiring by editing input bindings, inline widgets for literal inputs, a node palette, `#[preview]` thumbnails. Done: canvas, pan/zoom and theme #8, `#[pos]` placement #10. Open: graph model and typed ports #9, wiring #11, widgets #12, palette #13, thumbnails #14. |
+| **M8** Per-node code | Edit a block's code on its node, promote a selection to a block / inline a block, node operations (rename, duplicate, delete, collapse), one undo history across canvas, node editors and code pane. Done: unified undo/redo #18. Open: per-node code #15, promote/inline #16, node operations #17. |
+| **M9** Docs & examples | §14 rewritten for the node canvas (#19); README, editor help and examples for blocks (#20). |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 
@@ -1183,3 +1330,28 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     require `;` after body `let`s (Rust-style).
 25. **Define-before-use for blocks** (§5.7.5); order-independent wiring with cycle
     detection is future work.
+26. **Canvas grid** — *decided (#10)*: moved nodes snap to a **20-unit grid**, the
+    same pitch as the dot grid at 100%, and `#[pos]` is written as integers (§14.3).
+    Alternative: a finer grid, or a modifier key that places a node without snapping.
+27. **Box-select modifier** — *decided (#10)*: **Shift+drag on empty canvas** draws
+    the selection box and **adds** to the current selection; a plain drag on empty
+    canvas pans. Alternative (as in n8n): a plain drag box-selects and panning moves
+    to the middle button or Space+drag.
+28. **Code pane placement** — *decided (#8)*: the code pane is **collapsible, docked
+    at the bottom of the left column** under the canvas, closed by default; `e` /
+    `Ctrl+E` toggle it and `i` / `Enter` open it (§14.2).
+29. **Compact nodes for plain `let`s**: today every `let` is drawn as a full node
+    box, like a block. #9 (in progress) proposes a compact expression node for plain
+    `let`s; how compact (a pill with the expression, or the operator only) is open.
+30. **Secondary wires**: #8 asks for dashed wires for "secondary links", but none
+    are drawn yet and which links count as secondary (for example params, or
+    references through `.at()` and field-taking builtins) is undecided.
+31. **M5 wiring rules after #11**: question 21 keeps the M5 connect/bypass rules for
+    plain `let`s, while #11 says per-port wiring *replaces* them and that dropping on
+    a plain `let`/`out` "rewrites the referenced name". Which wins, and what
+    "the referenced name" means for a `let` with several references, is open.
+32. **Undo history** — *decided (#18)*: **one history** for the canvas, params and
+    code pane, of whole-text snapshots with the cursor, capped at **200 steps**;
+    typing is coalesced, with a **1 s** pause ending a step (§14.3). The history is
+    not saved and `:e` clears it. Alternative: span-based diffs instead of snapshots
+    if large files make snapshots too costly.
