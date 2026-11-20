@@ -13,6 +13,7 @@ mod palette;
 mod placement;
 mod ports;
 mod preview;
+mod refactor;
 mod theme;
 mod thumbs;
 mod widgets;

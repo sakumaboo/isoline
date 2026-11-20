@@ -599,6 +599,15 @@ pub struct AddNode {
     pub from: Option<(usize, usize)>,
 }
 
+/// A node operation from the context menu or a key, by statement index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeOp {
+    /// Wrap a plain `let` in a block (#16).
+    Promote(usize),
+    /// Replace a single-expression block by a plain `let` (#16).
+    Inline(usize),
+}
+
 /// What the user asked for this frame.
 #[derive(Default)]
 pub struct Output {
@@ -617,6 +626,8 @@ pub struct Output {
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
     /// Insert a node from the add-node palette (#13).
     pub add: Option<AddNode>,
+    /// A node operation (#16, #17).
+    pub op: Option<NodeOp>,
 }
 
 /// Canvas state kept for the session: the view and every node's position.
@@ -1342,6 +1353,18 @@ impl Canvas {
                     out.preview = Some((s, want));
                     ui.close();
                 }
+            }
+            // Promote / inline (#16).
+            let refactor = match (n.kind, n.stmt) {
+                (Some(StmtKind::Let), Some(s)) => Some(("promote to block", NodeOp::Promote(s))),
+                (Some(StmtKind::Block), Some(s)) => Some(("inline block", NodeOp::Inline(s))),
+                _ => None,
+            };
+            if let Some((label, op)) = refactor
+                && ui.button(label).clicked()
+            {
+                out.op = Some(op);
+                ui.close();
             }
             // Bypass rewrites a plain statement's value; blocks come with #11.
             if n.stmt.is_some() && !n.is_block() {

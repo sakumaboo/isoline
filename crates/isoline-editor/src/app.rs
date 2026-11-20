@@ -25,7 +25,7 @@ use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{palette, placement, ports, thumbs, widgets, wiring};
+use crate::{palette, placement, ports, refactor, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -983,6 +983,9 @@ impl App {
         if let Some(a) = out.add {
             self.add_node(a);
         }
+        if let Some(op) = out.op {
+            self.node_op(op);
+        }
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
             self.set_literal(c, down);
@@ -1025,6 +1028,38 @@ impl App {
                 {
                     self.select_stmt(i);
                 }
+                self.message = Some((format!("{label}{note} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// A node operation from the canvas (#16, #17): one undoable edit with a
+    /// label such as "promoted height to a block".
+    fn node_op(&mut self, op: canvas::NodeOp) {
+        self.flush();
+        if self.graph.stale || !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error first".into(), WARNING));
+            return;
+        }
+        let text = &self.doc.text;
+        let compiled = &self.doc.compiled;
+        let name = |s: usize| {
+            compiled
+                .file
+                .stmts
+                .get(s)
+                .map_or_else(String::new, |s| s.name.name.clone())
+        };
+        let result: Result<(String, String, String), String> = match op {
+            canvas::NodeOp::Promote(s) => refactor::promote(text, compiled, s)
+                .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
+            canvas::NodeOp::Inline(s) => refactor::inline(text, compiled, s)
+                .map(|t| (t, format!("inlined {}", name(s)), String::new())),
+        };
+        match result {
+            Ok((new, label, note)) => {
+                self.replace_text_labeled(new, Some(label.clone()));
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
             Err(e) => self.message = Some((e, WARNING)),
@@ -1737,7 +1772,10 @@ const HELP: &[(&str, &str)] = &[
         "add-node list",
         "type to filter · ↑↓ · Enter inserts (one undo step) · Esc",
     ),
-    ("right-click", "canvas: go to definition / bypass an input"),
+    (
+        "right-click",
+        "canvas: go to definition / bypass / promote to block / inline block",
+    ),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
     (":q  :wq", "quit"),
