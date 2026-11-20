@@ -14,6 +14,7 @@ mod ports;
 mod preview;
 mod theme;
 mod thumbs;
+mod widgets;
 mod wiring;
 
 use std::path::PathBuf;

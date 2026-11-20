@@ -25,7 +25,7 @@ use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{placement, ports, thumbs, wiring};
+use crate::{placement, ports, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -125,6 +125,8 @@ pub struct App {
     /// Input typed in the same frame as a mode change, replayed next frame
     /// so it is handled in order (#27, see [`keys`]).
     replay: Vec<Event>,
+    /// The literal widget gesture that is one undo step (#12).
+    literal_run: widgets::Run,
 }
 
 impl App {
@@ -180,6 +182,7 @@ impl App {
             thumbs: thumbs::Thumbs::default(),
             replaced: std::collections::HashMap::new(),
             replay: Vec::new(),
+            literal_run: widgets::Run::default(),
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -613,7 +616,7 @@ impl App {
         if !self.insert {
             self.history.end_typing();
         }
-        if !matches!(self.overlay, Overlay::None) {
+        if !matches!(self.overlay, Overlay::None) || self.canvas.wants_keys() {
             return;
         }
         if self.insert {
@@ -972,6 +975,44 @@ impl App {
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
         }
+        let down = ui.ctx().input(|i| i.pointer.any_down());
+        if let Some(c) = out.literal {
+            self.set_literal(c, down);
+        }
+        if !down {
+            self.literal_run.end();
+        }
+    }
+
+    /// Rewrite a literal from its inline widget (#12). One press-drag-release
+    /// is one undo step, labelled like "set mask.soft".
+    fn set_literal(&mut self, c: canvas::LitChange, down: bool) {
+        self.flush();
+        if self.graph.stale {
+            return;
+        }
+        let Some(n) = self.graph.nodes.get(c.node) else {
+            return;
+        };
+        let (Some(stmt), Some(p)) = (n.stmt, n.inputs.get(c.input)) else {
+            return;
+        };
+        let label = format!("set {}.{}", n.name, p.name);
+        let file = &self.doc.compiled.file;
+        match widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text) {
+            Ok(new) if new != self.doc.text => {
+                let before = self.snapshot();
+                self.literal_run
+                    .edit(&mut self.history, before, label.clone(), down);
+                self.doc.text = new;
+                self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
+                self.doc.changed();
+                self.after_compile();
+                self.message = Some((format!("{label} = {} · u to undo", c.text), OK));
+            }
+            Ok(_) => {}
+            Err(e) => self.message = Some((e, WARNING)),
+        }
     }
 
     /// Add, remove or retarget `#[preview]` on a block: one undoable edit.
@@ -1139,6 +1180,7 @@ impl App {
         self.cursor = history::clamp_cursor(&self.doc.text, state.cursor);
         self.jump = Some(doc::byte_to_char(&self.doc.text, self.cursor));
         self.slider_run = None;
+        self.literal_run.end();
         self.doc.changed();
         self.after_compile();
     }
@@ -1627,6 +1669,15 @@ const HELP: &[(&str, &str)] = &[
         "drag input→empty",
         "canvas: pull a wire off a block input (reverts it to a literal)",
     ),
+    (
+        "drag a value",
+        "canvas: scrub a literal input (Shift: finer); one undo step",
+    ),
+    (
+        "dbl-click value",
+        "canvas: type a literal input (Enter sets, Esc cancels)",
+    ),
+    ("click a swatch", "canvas: pick a literal colour input"),
     ("right-click", "canvas: go to definition / bypass an input"),
     (":w [FILE]", "save"),
     (":e FILE", "open"),
