@@ -100,10 +100,10 @@ so it shows up in git like a hand edit.
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
 | drag / double-click a value, click a swatch | edit a literal input in place |
-| `Tab` or double-click empty canvas, `+` on a port | add a node from a searchable list |
-| double-click a node, or `Enter` | edit its block body (or `let` value) on the node |
+| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
+| double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
-| right-click a node | preview, edit signature, collapse, promote to block / inline, … |
+| right-click a node | edit, preview, collapse, promote to block / inline, … |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |

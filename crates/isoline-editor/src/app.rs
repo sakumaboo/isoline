@@ -906,13 +906,14 @@ impl App {
         })
     }
 
-    /// The one selected canvas node, when it has code to expand (a block or
-    /// a plain `let`).
+    /// The one selected canvas node, when it has code to edit (any node
+    /// but `uv`).
     fn picked_node(&self) -> Option<usize> {
         let k = self.canvas.single_pick()?;
-        self.graph.nodes.iter().position(|n| {
-            canvas::key(n) == *k && matches!(n.kind, Some(StmtKind::Block | StmtKind::Let))
-        })
+        self.graph
+            .nodes
+            .iter()
+            .position(|n| canvas::key(n) == *k && n.stmt.is_some())
     }
 
     fn next_param(&mut self, by: usize) {
@@ -1043,6 +1044,7 @@ impl App {
                     if resp.has_focus() {
                         self.insert = true;
                     } else if self.insert
+                        && self.node_edit.is_none()
                         && (resp.lost_focus() || !ui.ctx().memory(|m| m.focused().is_some()))
                     {
                         self.insert = false;
@@ -1165,8 +1167,8 @@ impl App {
 
     // ---- node editor (#15) ------------------------------------------------
 
-    /// Open the code editor on node `i`: its body (a block), its value (a
-    /// plain `let`) or its signature. It takes the keyboard in INSERT.
+    /// Open the code editor on node `i`: a block's body or whole item, or a plain `let`, `param` or `out`'s whole statement (#47). It
+    /// takes the keyboard in INSERT.
     fn open_node_edit(&mut self, i: usize, e: Expand) {
         self.flush();
         if self.graph.stale || !self.canvas.parse_ok() {
@@ -1183,27 +1185,18 @@ impl App {
             (Some(StmtKind::Block), Expand::Code) => {
                 block().map(|b| (Kind::Body, nodecode::body_region(text, b.body_span)))
             }
-            (Some(StmtKind::Block), Expand::Signature) => block().map(|b| {
-                let r = nodecode::header_region(
-                    text,
-                    b.header_span.start as usize,
-                    b.body_span.start as usize,
-                );
-                (Kind::Signature, r)
-            }),
-            (Some(StmtKind::Let), Expand::Code) => {
-                n.stmt.and_then(|s| c.file.stmts.get(s)).map(|s| {
-                    let v = s.value.span;
-                    (Kind::Value, Region::plain(v.start as usize, v.end as usize))
-                })
-            }
+            (Some(StmtKind::Block), Expand::Whole) => n
+                .stmt
+                .and_then(|s| c.file.stmts.get(s))
+                .map(|s| (Kind::Item, stmt_region(s))),
+            (Some(StmtKind::Let | StmtKind::Param | StmtKind::Out), _) => n
+                .stmt
+                .and_then(|s| c.file.stmts.get(s))
+                .map(|s| (Kind::Statement, stmt_region(s))),
             _ => None,
         };
         let Some((kind, region)) = found else {
-            self.message = Some((
-                format!("`{}` has no code to edit here (blocks and lets do)", n.name),
-                DIM,
-            ));
+            self.message = Some((format!("`{}` has no code to edit here", n.name), DIM));
             return;
         };
         self.message = Some((
@@ -1250,38 +1243,28 @@ impl App {
             let c = &self.doc.compiled;
             let at = ne.region.start;
             let found = match ne.kind {
-                Kind::Body | Kind::Signature => c
+                Kind::Body => c
                     .blocks
                     .iter()
                     .find(|b| b.span.start as usize <= at && at <= b.span.end as usize)
                     .map(|b| {
-                        let r = match ne.kind {
-                            Kind::Body => nodecode::body_region(text, b.body_span),
-                            _ => nodecode::header_region(
-                                text,
-                                b.header_span.start as usize,
-                                b.body_span.start as usize,
-                            ),
-                        };
+                        let r = nodecode::body_region(text, b.body_span);
                         (r, b.name.clone(), "block")
                     }),
-                Kind::Value => c
+                Kind::Statement | Kind::Item => c
                     .file
                     .stmts
                     .iter()
                     .find(|s| {
-                        s.kind == StmtKind::Let
-                            && s.span.start as usize <= at
-                            && at <= s.span.end as usize
+                        let fits = match ne.kind {
+                            Kind::Item => s.kind == StmtKind::Block,
+                            _ => {
+                                matches!(s.kind, StmtKind::Let | StmtKind::Param | StmtKind::Out)
+                            }
+                        };
+                        fits && s.span.start as usize <= at && at <= s.span.end as usize
                     })
-                    .map(|s| {
-                        let v = s.value.span;
-                        (
-                            Region::plain(v.start as usize, v.end as usize),
-                            s.name.name.clone(),
-                            "let",
-                        )
-                    }),
+                    .map(|s| (stmt_region(s), s.name.name.clone(), s.kind.keyword())),
             };
             match found {
                 Some((r, name, kind)) => {
@@ -1357,12 +1340,16 @@ impl App {
             ctx.request_repaint();
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
+        // egui drops a text field's focus on Esc before the frame starts, so
+        // an Esc with nothing focused is the editor's too.
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape))
+            && (focused_before || ctx.memory(|m| m.focused().is_none()));
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
 
-        // Geometry: under the node, wide enough for the code and its
-        // inline diagnostics, inside the canvas.
+        // Geometry: wide enough for the code and its inline diagnostics,
+        // inside the canvas, never over the node and its ports (#43).
         let ch = theme::char_width(ui);
         let longest = shown.lines().map(|l| l.chars().count()).max().unwrap_or(0);
         let note = diags
@@ -1378,16 +1365,13 @@ impl App {
         let rows = shown.matches('\n').count() + 1;
         let row_h = theme::row_height(ui);
         let height = (rows as f32 + 2.0) * (row_h + 2.0) + 16.0;
-        let mut pos = if ne.anchor.is_positive() {
-            ne.anchor.left_bottom() + vec2(0.0, 6.0)
+        let size = vec2(width + 12.0, height);
+        let pos = if ne.anchor.is_positive() {
+            nodecode::panel_pos(ne.anchor, size, clip)
         } else {
-            clip.center() - vec2(width / 2.0, 0.0)
+            let c = clip.center() - vec2(size.x / 2.0, 0.0);
+            c.clamp(clip.min, (clip.max - size).max(clip.min))
         };
-        pos.x = pos
-            .x
-            .min(clip.right() - width - 20.0)
-            .max(clip.left() + 4.0);
-        pos.y = pos.y.min(clip.bottom() - height).max(clip.top() + 4.0);
         let title = format!("{} · {}", ne.key.name, ne.kind.label());
         let hint = if ne.kind.one_line() {
             "Enter / Esc to close"
@@ -1397,7 +1381,7 @@ impl App {
         let n_diag = diags.len();
         // Drawn in the canvas's layer, over the nodes: the panel takes the
         // pointer there, so the canvas never pans or zooms under it.
-        let panel = Rect::from_min_size(pos, vec2(width + 12.0, height));
+        let panel = Rect::from_min_size(pos, size);
         ui.interact(
             panel,
             Id::unique("isoline-node-code-panel"),
@@ -1469,9 +1453,28 @@ impl App {
                 self.mirror = Some(sel);
             }
         }
+        // Close only on Esc, Enter (one-line), a click outside the panel or
+        // another text field taking the keyboard; losing the window's focus
+        // keeps it open (#43).
+        let pressed_outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !panel.contains(p))
+        });
+        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id));
+        let frame = nodecode::Frame {
+            esc,
+            enter,
+            pressed_outside,
+            other_focused,
+            settling,
+        };
         self.node_edit = Some(ne);
-        if enter || (!settling && !focused) {
+        if frame.after() == nodecode::After::Close {
             self.close_node_edit(&ctx);
+        } else if !focused && !settling && ctx.input(|i| i.focused) {
+            // Nothing else has the keyboard: egui dropped it when the OS
+            // window lost focus (alt-tab). Take it back now the window is
+            // focused again.
+            ctx.memory_mut(|m| m.request_focus(id));
         }
     }
 
@@ -1491,6 +1494,7 @@ impl App {
             })
         });
         let file = &self.doc.compiled.file;
+        let param = matches!(a.entry, palette::Entry::Param { .. });
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
             Ok(r) => {
                 let label = format!("added {}", r.name);
@@ -1507,6 +1511,16 @@ impl App {
                     .position(|s| s.name.name == r.name && s.kind != StmtKind::Out)
                 {
                     self.select_stmt(i);
+                }
+                // A new param is named on the spot (#47).
+                if param
+                    && let Some(n) = self
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|n| n.name == r.name && n.kind == Some(StmtKind::Param))
+                {
+                    self.canvas.start_rename(n);
                 }
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
@@ -2420,10 +2434,17 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "drag node",
                 "move it (or the selection); writes #[pos], snapped to 20",
             ),
-            ("Tab / dbl-click empty", "add a node at the cursor"),
+            (
+                "Tab / dbl-click empty",
+                "add a node, a param or an out at the cursor",
+            ),
+            (
+                "right-click empty",
+                "menu: fit view, add param int / param float / out",
+            ),
             (
                 "click + on a port",
-                "add a node wired from that output (hover the port)",
+                "add a node or an out wired from that output (hover the port)",
             ),
             (
                 "↑ / ↓ / Enter / Esc",
@@ -2436,11 +2457,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "dbl-click node / Enter",
-                "edit a block's body (a let's value) on the node",
+                "edit a block's body, or a let / param / out's whole statement",
             ),
             (
                 "Enter / Esc",
-                "in a node editor: Enter closes a one-line one; Esc or a click outside closes",
+                "in a node editor: Enter closes a one-line one; Esc or a click outside closes (alt-tab keeps it)",
             ),
             ("F2", "rename the selected node (updates every reference)"),
             ("Ctrl+D", "duplicate the selected nodes"),
@@ -2450,7 +2471,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit signature, preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), preview, rename, duplicate, delete, collapse, promote / inline, bypass",
             ),
         ],
     ),
@@ -2596,6 +2617,11 @@ fn fmt_ms(d: Duration) -> String {
 
 /// Each diagnostic's message at the end of its line, in a laid-out text field
 /// showing `text` (once per line).
+/// The region of a whole statement, from its keyword (attributes left out).
+fn stmt_region(s: &isoline_lang::ast::Stmt) -> Region {
+    Region::plain(s.span.start as usize, s.span.end as usize)
+}
+
 fn paint_diags(
     ui: &Ui,
     out: &egui::text_edit::TextEditOutput,

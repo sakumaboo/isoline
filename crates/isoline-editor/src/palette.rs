@@ -9,7 +9,11 @@
 //!
 //! - a builtin becomes `let fbm2 = fbm(uv, freq=4, …)`: required inputs
 //!   positionally, optional ones by name with their defaults;
-//! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`.
+//! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`;
+//! - "param int" / "param float" become `param count: int = 4 in 1..16` /
+//!   `param amount: float = 0.5 in 0.0..1.0`, after the last param (#47);
+//! - "out" becomes `out output = uv.x`, or `out output = SOURCE` when opened
+//!   from an output port, at the end of the file (#47).
 //!
 //! Started from an output port, the new node's first input that takes the
 //! port is wired from it: each input is tried in turn and the first one the
@@ -31,6 +35,20 @@ use crate::theme::{ACCENT, BORDER, DIM, PANEL, TEXT};
 pub enum Entry {
     Builtin(&'static Builtin),
     EmptyBlock,
+    /// `param NAME: int` (`int: true`) or `param NAME: float` (#47).
+    Param {
+        int: bool,
+    },
+    /// `out NAME = …` (#47).
+    Out,
+}
+
+impl Entry {
+    /// Whether the entry can take a wire from an output port: a param
+    /// cannot, so it is hidden from a palette opened from a port.
+    pub fn takes_wire(self) -> bool {
+        !matches!(self, Entry::Param { .. })
+    }
 }
 
 /// One line of the palette.
@@ -45,11 +63,28 @@ pub struct Item {
 
 /// The heading of "empty block".
 pub const BLOCK_GROUP: &str = "block";
+/// The heading of the param and out entries.
+pub const IO_GROUP: &str = "param / out";
 /// The name "empty block" derives node names from.
 const BLOCK_BASE: &str = "node";
+/// The names new params and outs derive from.
+const INT_BASE: &str = "count";
+const FLOAT_BASE: &str = "amount";
+const OUT_BASE: &str = "output";
+/// The value of an `out` not opened from a port: a float field, so the
+/// output shows a visible ramp.
+const OUT_PLACEHOLDER: &str = "uv.x";
 
-/// Every entry, in palette order: "empty block", then the builtins by
-/// category (in the catalogue's category order), one per name.
+/// The param and out entries, as the empty-canvas menu lists them.
+pub const IO_ENTRIES: [(&str, Entry); 3] = [
+    ("param int", Entry::Param { int: true }),
+    ("param float", Entry::Param { int: false }),
+    ("out", Entry::Out),
+];
+
+/// Every entry, in palette order: "empty block", the param and out
+/// entries, then the builtins by category (in the catalogue's category
+/// order), one per name.
 pub fn items() -> Vec<Item> {
     let mut v = vec![Item {
         name: "empty block",
@@ -57,6 +92,19 @@ pub fn items() -> Vec<Item> {
         doc: "A new block with one input and one output, to fill in.",
         entry: Entry::EmptyBlock,
     }];
+    let docs = [
+        "A new integer param with a slider from 1 to 16.",
+        "A new float param with a slider from 0 to 1.",
+        "A new output: wired from the port it was opened from, else uv.x.",
+    ];
+    for ((name, entry), doc) in IO_ENTRIES.into_iter().zip(docs) {
+        v.push(Item {
+            name,
+            group: IO_GROUP,
+            doc,
+            entry,
+        });
+    }
     // Overloads may sit in different categories: list each name once, under
     // its first.
     let mut seen: Vec<&str> = Vec::new();
@@ -138,6 +186,15 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
         .collect();
     hits.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), i));
     hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The matches the popup lists: [`search`], without the entries that take
+/// no wire when it was opened from a port.
+pub fn visible(items: &[Item], query: &str, from_port: bool) -> Vec<usize> {
+    search(items, query)
+        .into_iter()
+        .filter(|&i| !from_port || items[i].entry.takes_wire())
+        .collect()
 }
 
 pub(crate) const KEYWORDS: [&str; 6] = ["param", "let", "out", "set", "block", "in"];
@@ -277,8 +334,9 @@ fn place(text: &str, file: &File, body: &str, at: (i64, i64), after: Option<usiz
     }
 }
 
-/// The error messages inside the statement named `name` in `text`.
-fn errors_of(text: &str, name: &str) -> Vec<String> {
+/// The error messages inside the statement named `name` (of kind `kind`)
+/// in `text`.
+fn errors_of(text: &str, name: &str, kind: StmtKind) -> Vec<String> {
     let parsed = isoline_lang::parser::parse(text);
     if let Some(d) = parsed.diagnostics.iter().find(|d| d.is_error()) {
         return vec![d.message.clone()];
@@ -288,7 +346,7 @@ fn errors_of(text: &str, name: &str) -> Vec<String> {
         .file
         .stmts
         .iter()
-        .find(|s| s.name.name == name && matches!(s.kind, StmtKind::Let | StmtKind::Block))
+        .find(|s| s.name.name == name && s.kind == kind)
     else {
         return vec![format!("`{name}` was not inserted")];
     };
@@ -311,10 +369,26 @@ pub fn insert(
     let base = match entry {
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => BLOCK_BASE,
+        Entry::Param { int: true } => INT_BASE,
+        Entry::Param { int: false } => FLOAT_BASE,
+        Entry::Out => OUT_BASE,
     };
     let name = unique_name(file, base);
-    let after = from.and_then(|f| defining(file, &f.src.name));
+    // A param takes no wire.
+    let from = from.filter(|_| entry.takes_wire());
+    let after = match entry {
+        // Params stay together, after the last one; outs go at the end.
+        Entry::Param { .. } => file.stmts.iter().rposition(|s| s.kind == StmtKind::Param),
+        Entry::Out => None,
+        _ => from.and_then(|f| defining(file, &f.src.name)),
+    };
     let src = from.map(|f| f.src.text());
+    let kind = match entry {
+        Entry::Builtin(_) => StmtKind::Let,
+        Entry::EmptyBlock => StmtKind::Block,
+        Entry::Param { .. } => StmtKind::Param,
+        Entry::Out => StmtKind::Out,
+    };
     // The candidate statements, in order of preference.
     let bodies: Vec<String> = match entry {
         Entry::Builtin(b) => match &src {
@@ -332,11 +406,17 @@ pub fn insert(
             };
             vec![body]
         }
+        Entry::Param { int: true } => vec![format!("param {name}: int = 4 in 1..16")],
+        Entry::Param { int: false } => vec![format!("param {name}: float = 0.5 in 0.0..1.0")],
+        Entry::Out => vec![format!(
+            "out {name} = {}",
+            src.as_deref().unwrap_or(OUT_PLACEHOLDER)
+        )],
     };
     let mut first_error = None;
     for body in &bodies {
         let new = place(text, file, body, at, after);
-        match errors_of(&new, &name).into_iter().next() {
+        match errors_of(&new, &name, kind).into_iter().next() {
             None => return Ok(Inserted { text: new, name }),
             Some(e) => {
                 first_error.get_or_insert(e);
@@ -346,6 +426,8 @@ pub fn insert(
     let what = match entry {
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => "an empty block",
+        Entry::Param { .. } => "a param",
+        Entry::Out => "an out",
     };
     Err(match src {
         Some(s) => format!("can't connect {s} to {what}: no input takes it"),
@@ -461,7 +543,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     if !state.held.is_empty() {
         ctx.request_repaint();
     }
-    let matches = search(items, &state.query);
+    let matches = visible(items, &state.query, state.from.is_some());
     // Keys first, before the text field sees them.
     let (down, up, enter, esc) = ui.ctx().input_mut(|i| {
         (
@@ -524,7 +606,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         }
                     });
                     ui.colored_label(BORDER, "─".repeat(46));
-                    let matches = search(items, &state.query);
+                    let matches = visible(items, &state.query, state.from.is_some());
                     if matches.is_empty() {
                         ui.colored_label(DIM, "no match");
                     }
@@ -668,6 +750,7 @@ mod tests {
         distinct.dedup();
         assert_eq!(groups.len(), distinct.len(), "{groups:?}");
         assert_eq!(groups[0], BLOCK_GROUP);
+        assert_eq!(groups[1], IO_GROUP);
         assert!(groups.contains(&"noise") && groups.contains(&"math"));
         assert!(groups.len() > 5, "{groups:?}");
         // One entry per builtin name.
@@ -677,7 +760,7 @@ mod tests {
         let mut distinct = names.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        assert_eq!(items.len(), distinct.len() + 1);
+        assert_eq!(items.len(), distinct.len() + 1 + IO_ENTRIES.len());
     }
 
     #[test]
@@ -845,5 +928,122 @@ mod tests {
         };
         let e = insert(&t, &file, builtin("fbm"), (0, 0), Some(&c)).unwrap_err();
         assert!(e.contains("can't connect nope to fbm"), "{e}");
+    }
+
+    #[test]
+    fn params_go_after_the_last_param_with_a_range() {
+        let t = example();
+        let file = compiled(&t).file;
+        let r = insert(&t, &file, Entry::Param { int: false }, (0, 120), None).unwrap();
+        assert_eq!(r.name, "amount");
+        assert!(
+            r.text
+                .contains("\n\n#[pos(0, 120)]\nparam amount: float = 0.5 in 0.0..1.0\n"),
+            "{}",
+            r.text
+        );
+        clean(&r.text);
+        // It lands right after the last param, before any other statement.
+        let c = compiled(&r.text);
+        let at = stmt(&r.text, "amount");
+        assert_eq!(c.file.stmts[at - 1].kind, StmtKind::Param);
+        assert!(
+            c.file.stmts[at + 1..]
+                .iter()
+                .all(|s| s.kind != StmtKind::Param)
+        );
+        // And shows up as a param with its range.
+        let p = c
+            .params
+            .iter()
+            .find(|p| p.name == "amount")
+            .expect("a param");
+        assert_eq!(p.name, "amount");
+        // An int param; a second one gets a fresh name.
+        let r = insert(&t, &file, Entry::Param { int: true }, (0, 0), None).unwrap();
+        assert!(
+            r.text.contains("param count: int = 4 in 1..16"),
+            "{}",
+            r.text
+        );
+        clean(&r.text);
+        let file2 = compiled(&r.text).file;
+        let r2 = insert(&r.text, &file2, Entry::Param { int: true }, (0, 0), None).unwrap();
+        assert_eq!(r2.name, "count2");
+        clean(&r2.text);
+        // With no param in the file: at the end.
+        let t = "out o = uv.x\n";
+        let file = compiled(t).file;
+        let r = insert(t, &file, Entry::Param { int: false }, (0, 0), None).unwrap();
+        assert_eq!(
+            r.text,
+            "out o = uv.x\n\n#[pos(0, 0)]\nparam amount: float = 0.5 in 0.0..1.0\n"
+        );
+        clean(&r.text);
+        // Opened from a port, a param ignores the wire.
+        let r = insert(t, &file, Entry::Param { int: true }, (0, 0), Some(&uv())).unwrap();
+        assert!(r.text.contains("param count: int = 4 in 1..16"));
+    }
+
+    #[test]
+    fn outs_take_the_port_they_were_opened_from() {
+        let t = example();
+        let file = compiled(&t).file;
+        // Unwired: a placeholder float field, at the end.
+        let r = insert(&t, &file, Entry::Out, (900, 40), None).unwrap();
+        assert_eq!(r.name, "output");
+        assert!(r.text.starts_with(&t));
+        assert!(
+            r.text.ends_with("\n#[pos(900, 40)]\nout output = uv.x\n"),
+            "{}",
+            r.text
+        );
+        clean(&r.text);
+        assert!(compiled(&r.text).outputs.iter().any(|o| o.0 == "output"));
+        // Wired from a port: `out NAME = source`, and the graph has the edge.
+        let mask = From {
+            src: Source {
+                name: "mask".into(),
+                output: None,
+            },
+            ty: Some(Type::Float),
+        };
+        let r = insert(&t, &file, Entry::Out, (900, 40), Some(&mask)).unwrap();
+        assert!(r.text.ends_with("out output = mask\n"), "{}", r.text);
+        clean(&r.text);
+        let c = compiled(&r.text);
+        let g = crate::graph::build(&r.text, &c);
+        let o = g
+            .nodes
+            .iter()
+            .position(|n| n.name == "output" && n.kind == Some(StmtKind::Out))
+            .unwrap();
+        let m = g.nodes.iter().position(|n| n.name == "mask").unwrap();
+        assert!(g.edges.iter().any(|e| e.from == m && e.to == o));
+        // A second out gets a fresh name.
+        let file = c.file;
+        let r2 = insert(&r.text, &file, Entry::Out, (900, 200), Some(&uv())).unwrap();
+        assert_eq!(r2.name, "output2");
+    }
+
+    #[test]
+    fn a_palette_opened_from_a_port_hides_params() {
+        let items = items();
+        let all = visible(&items, "param", false);
+        assert!(
+            all.iter()
+                .any(|&i| matches!(items[i].entry, Entry::Param { .. }))
+        );
+        let wired = visible(&items, "param", true);
+        assert!(wired.iter().all(|&i| items[i].entry.takes_wire()));
+        assert!(
+            visible(&items, "out", true)
+                .iter()
+                .any(|&i| items[i].name == "out")
+        );
+        // Entries for the empty-canvas menu, by name.
+        let names: Vec<&str> = IO_ENTRIES.iter().map(|e| e.0).collect();
+        assert_eq!(names, ["param int", "param float", "out"]);
+        assert_eq!(items[search(&items, "param fl")[0]].name, "param float");
     }
 }
