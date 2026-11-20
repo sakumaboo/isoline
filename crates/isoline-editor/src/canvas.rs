@@ -1,11 +1,15 @@
 //! The node canvas: a pannable, zoomable field of node boxes joined by bezier
 //! wires, styled as a "modern console" after n8n.
 //!
-//! The pure parts (the [`View`] transform, [`layout`], [`hit`], [`bounds`])
-//! are separate from the egui drawing and input handling in [`Canvas::show`]
-//! so later work (typed ports, per-port wiring, widgets, persisted positions)
-//! can replace one piece at a time. Positions live in canvas units, where one
-//! unit is one screen pixel at 100% zoom.
+//! The pure parts (the [`View`] transform, [`layout`], [`hit`], [`bounds`],
+//! port geometry) are separate from the egui drawing and input handling in
+//! [`Canvas::show`]. Positions live in canvas units, where one unit is one
+//! screen pixel at 100% zoom.
+//!
+//! Block nodes have a header with their name and one row per port below it:
+//! inputs on the left, outputs on the right, each coloured by its type
+//! ([`theme::type_color`]). Plain nodes are compact, with at most one input
+//! and one output port.
 //!
 //! A statement's position comes from its `#[pos(x, y)]` attribute when it has
 //! one ([`pins`]); moving nodes asks the app to write those attributes
@@ -22,15 +26,23 @@ use egui::{
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
 
-use crate::graph::Node;
+use crate::graph::{Binding, Graph, Node, Port};
 use crate::placement::{self, GRID};
 use crate::theme::{
-    self, ACCENT, CANVAS_BG, CANVAS_DOT, DIM, NODE_BORDER, NODE_FILL, OK, PORT, TEXT, WARNING, WIRE,
+    self, ACCENT, CANVAS_BG, CANVAS_DOT, DIM, ERROR, NODE_BORDER, NODE_FILL, OK, PANEL, TEXT,
+    WARNING,
 };
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.0;
+/// Height of a compact (non-block) node.
 const NODE_H: f32 = 32.0;
+/// Height of a block's header row, above its port rows.
+const HEADER_H: f32 = 30.0;
+/// Height of one port row in a block.
+const PORT_ROW: f32 = 20.0;
+/// Space under a block's last port row.
+const BODY_PAD: f32 = 6.0;
 const MIN_NODE_W: f32 = 96.0;
 const PAD: f32 = 12.0;
 const STRIPE: f32 = 3.0;
@@ -38,10 +50,13 @@ const RADIUS: f32 = 7.0;
 pub const PORT_R: f32 = 4.5;
 /// Horizontal space between auto-layout columns.
 const COL_GAP: f32 = 72.0;
-/// Vertical pitch of auto-layout rows (box, subtitle and a gap).
+/// Vertical pitch of auto-layout rows of compact nodes (box, subtitle and a
+/// gap); taller nodes push the rest of their column down.
 const ROW_PITCH: f32 = 72.0;
 /// Margin around the nodes when fitting them in view (screen pixels).
 const FIT_MARGIN: f32 = 48.0;
+/// Longest binding text shown on a block input before it is cut with `…`.
+const BINDING_CHARS: usize = 12;
 
 /// A wiring edit requested from the canvas (graph indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,14 +158,80 @@ pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
     })
 }
 
-/// Box size in canvas units; `ch` is the monospace advance at 100%.
+/// `text` cut to `max` characters, ending in `…` when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// The binding text shown after a block input's name, e.g. ` = 0.004`.
+pub fn binding_label(p: &Port) -> Option<String> {
+    match &p.binding {
+        Binding::Expr(t) => Some(format!(" = {}", cut(t, BINDING_CHARS))),
+        _ => None,
+    }
+}
+
+/// Number of port rows in a block (0 for compact nodes).
+pub fn port_rows(n: &Node) -> usize {
+    if n.is_block() {
+        n.inputs.len().max(n.outputs.len())
+    } else {
+        0
+    }
+}
+
+/// Box size in canvas units; `ch` is the monospace advance at 100%. Blocks
+/// grow with their port count and labels.
 pub fn node_size(n: &Node, ch: f32) -> Vec2 {
-    let w = n.name.chars().count() as f32 * ch + 2.0 * PAD + STRIPE;
-    vec2(w.max(MIN_NODE_W).ceil(), NODE_H)
+    let chars = |s: &str| s.chars().count() as f32 * ch;
+    let w = chars(&n.name) + 2.0 * PAD + STRIPE;
+    if !n.is_block() {
+        return vec2(w.max(MIN_NODE_W).ceil(), NODE_H);
+    }
+    let in_w = n
+        .inputs
+        .iter()
+        .map(|p| chars(&p.name) + binding_label(p).map_or(0.0, |b| chars(&b)))
+        .fold(0.0, f32::max);
+    let out_w = n.outputs.iter().map(|p| chars(&p.name)).fold(0.0, f32::max);
+    let ports_w = STRIPE + 2.0 * PAD + in_w + out_w + 3.0 * ch;
+    let h = HEADER_H + port_rows(n) as f32 * PORT_ROW + BODY_PAD;
+    vec2(w.max(ports_w).max(MIN_NODE_W).ceil(), h)
+}
+
+/// Where input port `k` of `n` sits on its rectangle `r`, at zoom `z` (1 for
+/// canvas units).
+pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
+    if n.is_block() {
+        pos2(
+            r.left(),
+            r.top() + (HEADER_H + (k as f32 + 0.5) * PORT_ROW) * z,
+        )
+    } else {
+        r.left_center()
+    }
+}
+
+/// Where output port `k` of `n` sits on its rectangle `r`, at zoom `z`.
+pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
+    if n.is_block() {
+        pos2(
+            r.right(),
+            r.top() + (HEADER_H + (k as f32 + 0.5) * PORT_ROW) * z,
+        )
+    } else {
+        r.right_center()
+    }
 }
 
 /// Top-left corners from the layered auto-layout: one column per layer, as
-/// wide as its widest node.
+/// wide as its widest node; nodes stack down their column.
 pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
     let layers = nodes.iter().map(|n| n.layer + 1).max().unwrap_or(0);
     let mut width = vec![0.0f32; layers];
@@ -161,9 +242,14 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
     for l in 1..layers {
         x[l] = x[l - 1] + width[l - 1] + COL_GAP;
     }
+    let mut y = vec![0.0f32; layers];
     nodes
         .iter()
-        .map(|n| pos2(x[n.layer], n.row as f32 * ROW_PITCH))
+        .map(|n| {
+            let at = pos2(x[n.layer], y[n.layer]);
+            y[n.layer] += node_size(n, ch).y - NODE_H + ROW_PITCH;
+            at
+        })
         .collect()
 }
 
@@ -204,33 +290,19 @@ pub fn layout(
         .collect()
 }
 
-pub fn out_port(r: Rect) -> Pos2 {
-    r.right_center()
-}
-
-pub fn in_port(r: Rect) -> Pos2 {
-    r.left_center()
-}
-
-pub fn has_output(n: &Node) -> bool {
-    n.kind != Some(StmtKind::Out)
-}
-
-pub fn has_input(n: &Node) -> bool {
-    !n.deps.is_empty()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    Output(usize),
-    Input(usize),
+    /// Output port `.1` of node `.0`.
+    Output(usize, usize),
+    /// Input port `.1` of node `.0`.
+    Input(usize, usize),
     Body(usize),
 }
 
 impl Hit {
     pub fn node(self) -> usize {
         match self {
-            Hit::Output(i) | Hit::Input(i) | Hit::Body(i) => i,
+            Hit::Output(i, _) | Hit::Input(i, _) | Hit::Body(i) => i,
         }
     }
 }
@@ -240,14 +312,38 @@ impl Hit {
 pub fn hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
     let ports = nodes.iter().zip(rects).enumerate().rev();
     for (i, (n, &r)) in ports {
-        if has_output(n) && out_port(r).distance(p) <= slop {
-            return Some(Hit::Output(i));
+        for k in 0..n.outputs.len() {
+            if out_port(n, r, k, 1.0).distance(p) <= slop {
+                return Some(Hit::Output(i, k));
+            }
         }
-        if has_input(n) && in_port(r).distance(p) <= slop {
-            return Some(Hit::Input(i));
+        for k in 0..n.inputs.len() {
+            if in_port(n, r, k, 1.0).distance(p) <= slop {
+                return Some(Hit::Input(i, k));
+            }
         }
     }
     rects.iter().rposition(|r| r.contains(p)).map(Hit::Body)
+}
+
+/// Whether dropping a wire from node `from` onto node `to` can be written
+/// with today's connect edit, which rewrites a plain statement's source
+/// input. Wiring a block's ports edits its header and comes later (#11).
+pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
+    let (f, t) = (&nodes[from], &nodes[to]);
+    if t.is_block() {
+        return Err(format!(
+            "wiring into block `{}` is not supported yet: edit its header",
+            t.name
+        ));
+    }
+    if f.is_block() {
+        return Err(format!(
+            "wiring from block `{}` is not supported yet: reference it in the code",
+            f.name
+        ));
+    }
+    Ok(())
 }
 
 /// The rectangle around every node (and the subtitles under them).
@@ -269,6 +365,46 @@ pub fn grid_step(zoom: f32) -> (f32, f32) {
     (step, zoom.clamp(0.3, 1.0))
 }
 
+/// The hover text for a port: its name and type, and what feeds an input.
+pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
+    let ty = |p: &Port| p.ty.map_or("?", |t| t.name());
+    match h {
+        Hit::Output(i, k) => {
+            let n = &g.nodes[i];
+            let p = n.outputs.get(k)?;
+            Some(if n.is_block() {
+                format!("{}.{}: {}", n.name, p.name, ty(p))
+            } else {
+                format!("{}: {}", n.name, ty(p))
+            })
+        }
+        Hit::Input(i, k) => {
+            let n = &g.nodes[i];
+            let p = n.inputs.get(k)?;
+            let from: Vec<String> = g
+                .edges
+                .iter()
+                .filter(|e| e.to == i && e.input == k)
+                .map(|e| {
+                    let s = &g.nodes[e.from];
+                    match s.outputs.get(e.out) {
+                        Some(o) if s.is_block() => format!("{}.{}", s.name, o.name),
+                        _ => s.name.clone(),
+                    }
+                })
+                .collect();
+            let name = if n.is_block() { p.name.as_str() } else { "in" };
+            Some(match &p.binding {
+                Binding::Expr(t) => format!("{name}: {} = {t}", ty(p)),
+                Binding::None if n.is_block() => format!("{name}: {} · not connected", ty(p)),
+                _ if p.ty.is_none() => format!("{name} ← {}", from.join(", ")),
+                _ => format!("{name}: {} ← {}", ty(p), from.join(", ")),
+            })
+        }
+        Hit::Body(_) => None,
+    }
+}
+
 enum Drag {
     Pan,
     /// Move these nodes by `delta` (canvas units) so far.
@@ -276,7 +412,8 @@ enum Drag {
         keys: Vec<NodeKey>,
         delta: Vec2,
     },
-    Connect(usize),
+    /// A wire from output port `.1` of node `.0`.
+    Connect(usize, usize),
     /// Box select, corners in canvas units.
     Select {
         from: Pos2,
@@ -290,6 +427,8 @@ pub struct Output {
     /// Select this statement (jump the code cursor to it).
     pub select: Option<usize>,
     pub wire: Option<Wire>,
+    /// A wire dropped where it cannot be connected, and why.
+    pub refused: Option<String>,
     /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
     /// in one edit.
     pub place: Vec<(NodeKey, i64, i64)>,
@@ -342,11 +481,7 @@ impl Canvas {
     /// Read node positions from a fresh compile of `text`. While the text has
     /// a parse error the last good positions are kept.
     pub fn sync(&mut self, text: &str, compiled: &Compiled) {
-        self.parse_ok = !compiled.has_errors()
-            || !isoline_lang::parser::parse(text)
-                .diagnostics
-                .iter()
-                .any(|d| d.is_error());
+        self.parse_ok = crate::graph::parses(text, compiled);
         if self.parse_ok {
             self.pins = pins(&compiled.file);
         }
@@ -357,16 +492,17 @@ impl Canvas {
         self.parse_ok
     }
 
-    /// Draw `nodes` in `rect` and handle mouse input. `subtitles[i]` is shown
+    /// Draw `graph` in `rect` and handle mouse input. `subtitles[i]` is shown
     /// under node `i`; `selected` is the statement under the code cursor.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        nodes: &[Node],
+        graph: &Graph,
         subtitles: &[String],
         selected: Option<usize>,
     ) -> Output {
+        let nodes = graph.nodes.as_slice();
         let mut out = Output::default();
         let ch = theme::char_width(ui);
         let origin = rect.min;
@@ -428,8 +564,8 @@ impl Canvas {
                 Some(Drag::Pan)
             } else if resp.dragged_by(PointerButton::Primary) {
                 Some(match under {
-                    Some(Hit::Output(i)) => Drag::Connect(i),
-                    Some(Hit::Body(i) | Hit::Input(i)) => {
+                    Some(Hit::Output(i, k)) => Drag::Connect(i, k),
+                    Some(Hit::Body(i) | Hit::Input(i, _)) => {
                         out.select = nodes[i].stmt;
                         let k = key(&nodes[i]);
                         if !self.selection.contains(&k) {
@@ -477,13 +613,17 @@ impl Canvas {
         }
         if resp.drag_stopped() {
             match self.drag.take() {
-                Some(Drag::Connect(from)) => {
-                    if let Some(Hit::Body(to) | Hit::Input(to) | Hit::Output(to)) =
-                        pointer.and_then(|p| hit_at(&self.view, p, &rects))
+                Some(Drag::Connect(from, _)) => {
+                    if let Some(to) = pointer
+                        .and_then(|p| hit_at(&self.view, p, &rects))
+                        .map(Hit::node)
                         && to != from
                         && from < nodes.len()
                     {
-                        out.wire = Some(Wire::Connect { from, to });
+                        match can_connect(nodes, from, to) {
+                            Ok(()) => out.wire = Some(Wire::Connect { from, to }),
+                            Err(e) => out.refused = Some(e),
+                        }
                     }
                 }
                 Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
@@ -528,9 +668,21 @@ impl Canvas {
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
         }
+        let connecting = match self.drag {
+            Some(Drag::Connect(i, k)) if i < nodes.len() => Some((i, k)),
+            _ => None,
+        };
+        // The node a wire would be dropped on, and whether it may be.
+        let drop = connecting.and_then(|(f, _)| {
+            let t = hover?.node();
+            (t != f).then(|| (t, can_connect(nodes, f, t).is_ok()))
+        });
         let icon = match (&self.drag, hover) {
             (Some(Drag::Pan | Drag::Move { .. }), _) => Some(CursorIcon::Grabbing),
-            (Some(Drag::Connect(_) | Drag::Select { .. }), _) | (None, Some(Hit::Output(_))) => {
+            (Some(Drag::Connect(..)), _) if drop.is_some_and(|(_, ok)| !ok) => {
+                Some(CursorIcon::NotAllowed)
+            }
+            (Some(Drag::Connect(..) | Drag::Select { .. }), _) | (None, Some(Hit::Output(..))) => {
                 Some(CursorIcon::Crosshair)
             }
             (None, Some(_)) => Some(CursorIcon::Grab),
@@ -556,49 +708,57 @@ impl Canvas {
             .map(|n| self.selection.contains(&key(n)))
             .collect();
         for hot_pass in [false, true] {
-            for (j, n) in nodes.iter().enumerate() {
-                for &d in &n.deps {
-                    let hot = is_sel(j) || is_sel(d);
-                    if hot != hot_pass {
-                        continue;
-                    }
-                    let stroke = if hot {
-                        Stroke::new(2.0, ACCENT)
-                    } else {
-                        Stroke::new(1.5, WIRE)
-                    };
-                    painter.add(wire_shape(
-                        out_port(screen[d]),
-                        in_port(screen[j]),
-                        z,
-                        stroke,
-                    ));
+            for e in &graph.edges {
+                let hot = is_sel(e.to) || is_sel(e.from);
+                if hot != hot_pass {
+                    continue;
                 }
+                let (f, t) = (&nodes[e.from], &nodes[e.to]);
+                let stroke = if hot {
+                    Stroke::new(2.0, ACCENT)
+                } else {
+                    let ty = f.outputs.get(e.out).and_then(|p| p.ty);
+                    Stroke::new(1.5, theme::type_color(ty).gamma_multiply(0.55))
+                };
+                painter.add(wire_shape(
+                    out_port(f, screen[e.from], e.out, z),
+                    in_port(t, screen[e.to], e.input, z),
+                    z,
+                    stroke,
+                ));
             }
         }
-        let connecting = match self.drag {
-            Some(Drag::Connect(i)) if i < nodes.len() => Some(i),
-            _ => None,
-        };
-        if let (Some(i), Some(p)) = (connecting, pointer) {
+        if let (Some((i, k)), Some(p)) = (connecting, pointer) {
+            let color = if drop.is_some_and(|(_, ok)| !ok) {
+                ERROR
+            } else {
+                ACCENT
+            };
             painter.add(wire_shape(
-                out_port(screen[i]),
+                out_port(&nodes[i], screen[i], k, z),
                 p,
                 z,
-                Stroke::new(2.0, ACCENT),
+                Stroke::new(2.0, color),
             ));
         }
         let name_font = FontId::new(theme::FONT_SIZE * z, FontFamily::Monospace);
         let sub_font = FontId::new((theme::FONT_SIZE - 2.0) * z, FontFamily::Monospace);
+        let port_font = FontId::new((theme::FONT_SIZE - 1.0) * z, FontFamily::Monospace);
+        let port_ch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
         let radius = (RADIUS * z).round().clamp(1.0, 255.0) as u8;
+        let text_ok = z * theme::FONT_SIZE >= 4.0;
         for (i, n) in nodes.iter().enumerate() {
             let r = screen[i];
             if !r.expand(40.0 * z).intersects(rect) {
                 continue;
             }
             let hovered = hover.is_some_and(|h| h.node() == i);
-            let drop = connecting.is_some_and(|f| f != i) && hovered;
-            let accent = is_sel(i) || picked[i] || hovered || drop || connecting == Some(i);
+            let dropping = drop.filter(|&(t, _)| t == i).map(|(_, ok)| ok);
+            let accent = is_sel(i)
+                || picked[i]
+                || hovered
+                || dropping == Some(true)
+                || connecting.is_some_and(|(f, _)| f == i);
             // The kind colour shows as a stripe along the left edge: paint the
             // whole box in it, then cover all but the stripe with the fill.
             painter.rect_filled(r, CornerRadius::same(radius), kind_color(n));
@@ -612,27 +772,52 @@ impl Canvas {
                 },
                 NODE_FILL,
             );
-            painter.rect_stroke(
-                r,
-                CornerRadius::same(radius),
-                match (picked[i], accent) {
-                    (true, _) => Stroke::new(2.0, ACCENT),
-                    (false, true) => Stroke::new(1.0, ACCENT),
-                    (false, false) => Stroke::new(1.0, NODE_BORDER),
-                },
-                StrokeKind::Inside,
-            );
-            if z * theme::FONT_SIZE >= 4.0 {
+            let border = if dropping == Some(false) {
+                Stroke::new(1.5, ERROR)
+            } else if picked[i] {
+                Stroke::new(2.0, ACCENT)
+            } else if accent {
+                Stroke::new(1.0, ACCENT)
+            } else if n.error {
+                Stroke::new(1.5, ERROR.gamma_multiply(0.8))
+            } else {
+                Stroke::new(1.0, NODE_BORDER)
+            };
+            painter.rect_stroke(r, CornerRadius::same(radius), border, StrokeKind::Inside);
+            let header_y = if n.is_block() {
+                r.top() + HEADER_H * 0.5 * z
+            } else {
+                r.center().y
+            };
+            if text_ok {
                 painter.text(
-                    pos2(r.left() + (STRIPE + PAD) * z, r.center().y),
+                    pos2(r.left() + (STRIPE + PAD) * z, header_y),
                     Align2::LEFT_CENTER,
                     &n.name,
                     name_font.clone(),
                     if is_sel(i) { ACCENT } else { TEXT },
                 );
             }
+            if n.error {
+                painter.circle_filled(
+                    pos2(r.right() - 9.0 * z, header_y),
+                    (3.0 * z).max(1.5),
+                    ERROR,
+                );
+            }
+            if n.is_block() {
+                let y = r.top() + HEADER_H * z;
+                painter.line_segment(
+                    [
+                        pos2(r.left() + (STRIPE * z).max(2.0), y),
+                        pos2(r.right(), y),
+                    ],
+                    Stroke::new(1.0, NODE_BORDER),
+                );
+            }
             if z >= 0.5
                 && let Some(s) = subtitles.get(i)
+                && !s.is_empty()
             {
                 painter.text(
                     r.center_bottom() + vec2(0.0, 4.0 * z),
@@ -643,22 +828,53 @@ impl Canvas {
                 );
             }
             let port_r = (PORT_R * z).max(2.0);
-            let port = |at: Pos2, lit: bool| {
-                painter.circle(
-                    at,
-                    port_r,
-                    if lit { ACCENT } else { PORT },
-                    Stroke::new(1.0, CANVAS_BG),
-                );
+            let port = |at: Pos2, p: &Port, lit: bool, hollow: bool| {
+                let c = theme::type_color(p.ty);
+                if lit {
+                    painter.circle(at, port_r, ACCENT, Stroke::new(1.0, CANVAS_BG));
+                } else if hollow {
+                    painter.circle(at, port_r - 0.5, NODE_FILL, Stroke::new(1.5, c));
+                } else {
+                    painter.circle(at, port_r, c, Stroke::new(1.0, CANVAS_BG));
+                }
             };
-            if has_input(n) {
-                port(in_port(r), hover == Some(Hit::Input(i)) || drop);
+            for (k, p) in n.inputs.iter().enumerate() {
+                let at = in_port(n, r, k, z);
+                let lit = hover == Some(Hit::Input(i, k)) || dropping == Some(true);
+                port(at, p, lit, p.binding != Binding::Wire);
+                if n.is_block() && text_ok {
+                    let x = r.left() + (STRIPE + PAD) * z;
+                    painter.text(
+                        pos2(x, at.y),
+                        Align2::LEFT_CENTER,
+                        &p.name,
+                        port_font.clone(),
+                        TEXT,
+                    );
+                    if let Some(b) = binding_label(p) {
+                        painter.text(
+                            pos2(x + p.name.chars().count() as f32 * port_ch, at.y),
+                            Align2::LEFT_CENTER,
+                            b,
+                            port_font.clone(),
+                            DIM,
+                        );
+                    }
+                }
             }
-            if has_output(n) {
-                port(
-                    out_port(r),
-                    hover == Some(Hit::Output(i)) || connecting == Some(i),
-                );
+            for (k, p) in n.outputs.iter().enumerate() {
+                let at = out_port(n, r, k, z);
+                let lit = hover == Some(Hit::Output(i, k)) || connecting == Some((i, k));
+                port(at, p, lit, false);
+                if n.is_block() && text_ok {
+                    painter.text(
+                        pos2(r.right() - PAD * z, at.y),
+                        Align2::RIGHT_CENTER,
+                        &p.name,
+                        port_font.clone(),
+                        TEXT,
+                    );
+                }
             }
         }
         if let Some(Drag::Select { from, to }) = self.drag {
@@ -671,17 +887,40 @@ impl Canvas {
                 StrokeKind::Inside,
             );
         }
+        // The type of the port under the pointer.
+        if let (Some(h), Some(p)) = (hover, pointer)
+            && let Some(tip) = port_tip(graph, h)
+        {
+            let galley = painter.layout_no_wrap(tip, theme::mono(), TEXT);
+            let at = p + vec2(14.0, 14.0);
+            let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
+            painter.rect(
+                r,
+                CornerRadius::ZERO,
+                PANEL,
+                Stroke::new(1.0, theme::BORDER),
+                StrokeKind::Inside,
+            );
+            painter.galley(at, galley, TEXT);
+        }
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
         if n_picked > 0 {
             info += &format!(" · {n_picked} selected");
+        }
+        let n_err = nodes.iter().filter(|n| n.error).count();
+        if n_err > 0 {
+            info += &format!(" · {n_err} with errors");
+        }
+        if graph.stale {
+            info += " · parse error: showing the last good graph";
         }
         painter.text(
             rect.min + vec2(12.0, 8.0),
             Align2::LEFT_TOP,
             info,
             theme::mono(),
-            DIM,
+            if graph.stale { WARNING } else { DIM },
         );
         if nodes.is_empty() {
             painter.text(
@@ -711,10 +950,13 @@ impl Canvas {
                 out.select = Some(s);
                 ui.close();
             }
-            if n.stmt.is_some() {
+            // Bypass rewrites a plain statement's value; blocks come with #11.
+            if n.stmt.is_some() && !n.is_block() {
                 for &d in &n.deps {
                     let dep = &nodes[d];
-                    if dep.kind.is_some() && ui.button(format!("bypass {}", dep.name)).clicked() {
+                    if matches!(dep.kind, Some(StmtKind::Let | StmtKind::Param))
+                        && ui.button(format!("bypass {}", dep.name)).clicked()
+                    {
                         out.wire = Some(Wire::Bypass { node: d, inside: i });
                         ui.close();
                     }
@@ -781,6 +1023,7 @@ pub fn kind_color(n: &Node) -> Color32 {
     match n.kind {
         Some(StmtKind::Param) => WARNING,
         Some(StmtKind::Out) => OK,
+        Some(StmtKind::Block) => theme::BLOCK,
         None => DIM,
         _ => TEXT,
     }
@@ -884,11 +1127,12 @@ mod tests {
         assert_eq!(View::fit(huge, viewport, 20.0).zoom, MIN_ZOOM);
     }
 
+    fn nodes_of(src: &str) -> Vec<Node> {
+        graph::build(src, &crate::doc::compile_at(src, 16)).nodes
+    }
+
     fn sample() -> Vec<Node> {
-        let p = isoline_lang::parser::parse(
-            "param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout b = b\nout y = a",
-        );
-        graph::build(&p.file)
+        nodes_of("param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout b = b\nout y = a")
     }
 
     #[test]
@@ -917,20 +1161,30 @@ mod tests {
             Some(Hit::Body(a))
         );
         assert_eq!(
-            hit(&nodes, &rects, out_port(rects[a]) + vec2(2.0, 1.0), slop),
-            Some(Hit::Output(a))
+            hit(
+                &nodes,
+                &rects,
+                rects[a].right_center() + vec2(2.0, 1.0),
+                slop
+            ),
+            Some(Hit::Output(a, 0))
         );
         assert_eq!(
-            hit(&nodes, &rects, in_port(rects[a]), slop),
-            Some(Hit::Input(a))
+            hit(&nodes, &rects, rects[a].left_center(), slop),
+            Some(Hit::Input(a, 0))
         );
         // `out` nodes have no output port and params no input port.
         assert_eq!(
-            hit(&nodes, &rects, out_port(rects[out_b]), slop),
+            hit(&nodes, &rects, rects[out_b].right_center(), slop),
             Some(Hit::Body(out_b))
         );
         assert_eq!(
-            hit(&nodes, &rects, in_port(rects[k]) - vec2(2.0, 0.0), slop),
+            hit(
+                &nodes,
+                &rects,
+                rects[k].left_center() - vec2(2.0, 0.0),
+                slop
+            ),
             None
         );
         let b = bounds(&rects).unwrap();
@@ -961,7 +1215,7 @@ mod tests {
         let src =
             "#[pos(400, -40)]\nparam k = 2\n#[preview, pos(1)]\nlet a = fbm(uv, freq=k)\nout a = a";
         let p = isoline_lang::parser::parse(src);
-        let nodes = graph::build(&p.file);
+        let nodes = nodes_of(src);
         let pins = pins(&p.file);
         let find = |name: &str, kind| {
             nodes
@@ -985,8 +1239,9 @@ mod tests {
 
     #[test]
     fn a_move_snaps_and_skips_unmoved_nodes() {
-        let p = isoline_lang::parser::parse("#[pos(40, 60)]\nlet a = uv * 2\nlet b = 1\nout a = a");
-        let nodes = graph::build(&p.file);
+        let src = "#[pos(40, 60)]\nlet a = uv * 2\nlet b = 1\nout a = a";
+        let p = isoline_lang::parser::parse(src);
+        let nodes = nodes_of(src);
         let mut c = Canvas {
             pins: pins(&p.file),
             ..Canvas::default()
@@ -1037,5 +1292,110 @@ mod tests {
         let (step, alpha) = grid_step(MIN_ZOOM);
         assert!(step * MIN_ZOOM >= 12.0);
         assert!(alpha < 0.5);
+    }
+
+    const BLOCKS: &str = "\
+param sea = 0.45
+block terrain(freq: int = 6, sea: float = sea) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=freq, octaves=5)
+    (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
+}
+block mix2(a: float = terrain.coast, b: float = terrain.height, t: float = 0.5) -> m: float {
+    mix(a, b, t)
+}
+let x = sea * 2
+out o = mix2
+";
+
+    #[test]
+    fn block_ports_grow_the_node_and_hit_by_index() {
+        let nodes = nodes_of(BLOCKS);
+        let idx = |n: &str| nodes.iter().position(|x| x.name == n).unwrap();
+        let (t, m, x) = (idx("terrain"), idx("mix2"), idx("x"));
+        let ch = 8.0;
+        // Height grows with the port rows; the literal binding widens it.
+        assert_eq!(port_rows(&nodes[t]), 2);
+        assert_eq!(port_rows(&nodes[m]), 3);
+        assert!(node_size(&nodes[m], ch).y > node_size(&nodes[t], ch).y);
+        assert!(node_size(&nodes[t], ch).y > NODE_H);
+        assert_eq!(node_size(&nodes[x], ch).y, NODE_H);
+        assert_eq!(
+            binding_label(&nodes[m].inputs[2]).as_deref(),
+            Some(" = 0.5")
+        );
+        assert_eq!(binding_label(&nodes[m].inputs[0]), None);
+        let mut pos = HashMap::new();
+        let rects = layout(&nodes, &HashMap::new(), &mut pos, ch);
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(!a.intersects(*b), "auto-layout overlaps: {a:?} {b:?}");
+            }
+        }
+        let slop = PORT_R + 2.0;
+        for k in 0..2 {
+            let p = out_port(&nodes[t], rects[t], k, 1.0);
+            assert!(rects[t].contains(p - vec2(1.0, 0.0)));
+            assert_eq!(hit(&nodes, &rects, p, slop), Some(Hit::Output(t, k)));
+        }
+        for k in 0..3 {
+            let p = in_port(&nodes[m], rects[m], k, 1.0);
+            assert_eq!(hit(&nodes, &rects, p, slop), Some(Hit::Input(m, k)));
+        }
+        // Port positions scale with the zoom.
+        let z = 2.0;
+        let r2 = Rect::from_min_size(rects[m].min, rects[m].size() * z);
+        let p1 = in_port(&nodes[m], rects[m], 2, 1.0) - rects[m].min;
+        let p2 = in_port(&nodes[m], r2, 2, z) - r2.min;
+        assert!((p2 - p1 * z).length() < 1e-3, "{p1:?} {p2:?}");
+    }
+
+    #[test]
+    fn drops_onto_or_from_blocks_are_refused() {
+        let nodes = nodes_of(BLOCKS);
+        let idx = |n: &str, k: StmtKind| {
+            nodes
+                .iter()
+                .position(|x| x.name == n && x.kind == Some(k))
+                .unwrap()
+        };
+        let (sea, t, m) = (
+            idx("sea", StmtKind::Param),
+            idx("terrain", StmtKind::Block),
+            idx("mix2", StmtKind::Block),
+        );
+        let (x, o) = (idx("x", StmtKind::Let), idx("o", StmtKind::Out));
+        assert!(
+            can_connect(&nodes, sea, m)
+                .unwrap_err()
+                .contains("into block")
+        );
+        assert!(
+            can_connect(&nodes, t, x)
+                .unwrap_err()
+                .contains("from block")
+        );
+        assert!(can_connect(&nodes, sea, o).is_ok());
+        assert!(can_connect(&nodes, x, o).is_ok());
+    }
+
+    #[test]
+    fn port_tips_show_types_and_sources() {
+        let g = graph::build(BLOCKS, &crate::doc::compile_at(BLOCKS, 16));
+        let idx = |n: &str| g.nodes.iter().position(|x| x.name == n).unwrap();
+        let (t, m, o) = (idx("terrain"), idx("mix2"), idx("o"));
+        assert_eq!(
+            port_tip(&g, Hit::Output(t, 1)).unwrap(),
+            "terrain.coast: float"
+        );
+        assert_eq!(
+            port_tip(&g, Hit::Input(m, 0)).unwrap(),
+            "a: float ← terrain.coast"
+        );
+        assert_eq!(port_tip(&g, Hit::Input(m, 2)).unwrap(), "t: float = 0.5");
+        assert_eq!(
+            port_tip(&g, Hit::Input(o, 0)).unwrap(),
+            "in: float ← mix2.m"
+        );
+        assert_eq!(port_tip(&g, Hit::Body(o)), None);
     }
 }
