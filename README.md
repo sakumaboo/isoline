@@ -104,6 +104,8 @@ so it shows up in git like a hand edit.
 | right-click a node | preview, edit signature, collapse, promote to block / inline, … |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
+| `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
+| drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 
 Press `?` inside the editor for every key and mouse action.
 

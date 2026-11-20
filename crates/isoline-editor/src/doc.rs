@@ -48,8 +48,10 @@ pub struct Document {
 }
 
 impl Document {
+    /// A new graph from the starter text. It is not dirty: closing it
+    /// unchanged loses nothing (#48).
     pub fn untitled(size: u32) -> Document {
-        Document::with_text(None, STARTER.to_string(), String::new(), size)
+        Document::with_text(None, STARTER.to_string(), STARTER.to_string(), size)
     }
 
     /// Open `path`; a missing file becomes a new, empty buffer with that path (like vim).
@@ -289,6 +291,7 @@ mod tests {
     #[test]
     fn starter_compiles() {
         let d = Document::untitled(128);
+        assert!(!d.dirty(), "an unchanged new graph has nothing to save");
         assert!(
             d.compiled.diagnostics.is_empty(),
             "{:?}",

@@ -1,6 +1,7 @@
-//! The editor window: a node canvas filling the left of the window, a
-//! collapsible code pane under it, preview, params and diagnostics as
-//! box-drawn panes on the right, and a status line (docs/DESIGN.md §14.2).
+//! The editor window: a File menu bar, a node canvas filling the left of
+//! the window, a collapsible code pane under it, preview, params and
+//! diagnostics as box-drawn panes on the right, and a status line
+//! (docs/DESIGN.md §14.2). The pane borders can be dragged (#48).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{
-    Color32, ColorImage, CornerRadius, Event, Id, Key, Modifiers, Rect, Sense, Stroke,
+    Color32, ColorImage, CornerRadius, CursorIcon, Event, Id, Key, Modifiers, Rect, Sense, Stroke,
     TextureHandle, TextureOptions, Ui, ViewportCommand, pos2, vec2,
 };
 use isoline_core::{Baked, Type};
@@ -19,10 +20,12 @@ use isoline_lang::ast::StmtKind;
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
+use crate::files::{self, Choice, Op};
 use crate::graph;
 use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
+use crate::layout::{self, Border, Layout};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
@@ -158,6 +161,14 @@ pub struct App {
     /// `(primary, secondary)`, without taking the keyboard: it mirrors the
     /// node editor's.
     mirror: Option<(usize, usize)>,
+    /// The pane sizes, saved across runs (#48).
+    layout: Layout,
+    /// A File op run at the end of the frame (menu or shortcut).
+    file_op: Option<Op>,
+    /// The op waiting on "save changes?" (#48).
+    confirm: Option<Op>,
+    /// Enter or Esc pressed while `confirm` is up.
+    confirm_key: Option<Choice>,
 }
 
 impl App {
@@ -216,6 +227,14 @@ impl App {
             literal_run: widgets::Run::default(),
             node_edit: None,
             mirror: None,
+            layout: cc
+                .storage
+                .and_then(|s| s.get_string(layout::STORAGE_KEY))
+                .map(|s| Layout::decode(&s))
+                .unwrap_or_default(),
+            file_op: None,
+            confirm: None,
+            confirm_key: None,
         };
         app.remember_good();
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
@@ -468,26 +487,7 @@ impl App {
                     self.message = Some(("unsaved changes (use :e! to discard)".into(), ERROR));
                     return;
                 }
-                match Document::open(&path, self.doc.size) {
-                    Ok(d) => {
-                        self.doc = d;
-                        self.ranges.clear();
-                        self.output = 0;
-                        self.param = 0;
-                        self.last = None;
-                        self.texture = None;
-                        self.submitted = u64::MAX;
-                        self.canvas.reset();
-                        // Nothing to keep from another file, even on a parse error.
-                        self.graph = graph::build(&self.doc.text, &self.doc.compiled);
-                        self.history.clear();
-                        self.replaced.clear();
-                        self.node_edit = None;
-                        self.after_compile();
-                        self.message = Some((format!("opened {}", path.display()), DIM));
-                    }
-                    Err(e) => self.message = Some((format!("{}: {e}", path.display()), ERROR)),
-                }
+                self.open_path(&path);
             }
             Command::Quit { force } => {
                 if self.doc.dirty() && !force {
@@ -557,6 +557,110 @@ impl App {
             self.after_compile();
         }
         Ok(changed)
+    }
+
+    /// Replace the buffer with `doc` (a new or opened file).
+    fn load(&mut self, doc: Document) {
+        self.doc = doc;
+        self.ranges.clear();
+        self.output = 0;
+        self.param = 0;
+        self.last = None;
+        self.texture = None;
+        self.submitted = u64::MAX;
+        self.canvas.reset();
+        // Nothing to keep from another file, even on a parse error.
+        self.graph = graph::build(&self.doc.text, &self.doc.compiled);
+        self.history.clear();
+        self.replaced.clear();
+        self.node_edit = None;
+        self.cursor = 0;
+        self.jump = Some(0);
+        self.after_compile();
+    }
+
+    fn open_path(&mut self, path: &std::path::Path) {
+        match Document::open(path, self.doc.size) {
+            Ok(d) => {
+                self.load(d);
+                self.message = Some((format!("opened {}", path.display()), DIM));
+            }
+            Err(e) => self.message = Some((format!("{}: {e}", path.display()), ERROR)),
+        }
+    }
+
+    // ---- File menu (#48) --------------------------------------------------
+
+    /// Run a File op; New, Open and Exit on a dirty buffer ask first.
+    fn file(&mut self, ctx: &egui::Context, op: Op) {
+        if op.asks_first() && self.doc.dirty() {
+            self.confirm = Some(op);
+            self.confirm_key = None;
+            return;
+        }
+        self.file_now(ctx, op);
+    }
+
+    /// Run a File op without asking.
+    fn file_now(&mut self, ctx: &egui::Context, op: Op) {
+        match op {
+            Op::New => {
+                self.load(Document::untitled(self.doc.size));
+                self.message = Some(("new graph".into(), DIM));
+            }
+            Op::Open => {
+                if let Some(p) = files::pick_open(self.doc.path.as_deref()) {
+                    self.open_path(&p);
+                }
+            }
+            Op::Save => {
+                self.save_file();
+            }
+            Op::SaveAs => {
+                self.save_as();
+            }
+            Op::Exit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Save to the file, or ask for a name if there is none. Whether the
+    /// buffer is saved now.
+    fn save_file(&mut self) -> bool {
+        if self.doc.path.is_none() {
+            return self.save_as();
+        }
+        self.write(None);
+        !self.doc.dirty()
+    }
+
+    /// Save under a name from the native dialog. Whether the buffer is
+    /// saved now (not when the dialog is cancelled).
+    fn save_as(&mut self) -> bool {
+        match files::pick_save(self.doc.path.as_deref(), &self.doc.name()) {
+            Some(p) => {
+                self.write(Some(p));
+                !self.doc.dirty()
+            }
+            None => false,
+        }
+    }
+
+    /// The answer to "save changes?" for `op`.
+    fn choose(&mut self, ctx: &egui::Context, op: Op, choice: Choice) {
+        self.confirm = None;
+        self.confirm_key = None;
+        match choice {
+            Choice::Save => {
+                if self.save_file() {
+                    self.file_now(ctx, op);
+                }
+            }
+            Choice::Discard => self.file_now(ctx, op),
+            Choice::Cancel => self.message = Some(("cancelled".into(), DIM)),
+        }
     }
 
     /// Save (formatting first, as the design asks, when the buffer parses).
@@ -632,9 +736,27 @@ impl App {
                 i.events = replay;
             });
         }
-        // Global shortcuts.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.write(None);
+        // "Save changes?" takes the keyboard while it is up.
+        if self.confirm.is_some() {
+            let (enter, esc) = ctx.input_mut(|i| {
+                let keys = (
+                    i.consume_key(Modifiers::NONE, Key::Enter),
+                    i.consume_key(Modifiers::NONE, Key::Escape),
+                );
+                i.events
+                    .retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
+                keys
+            });
+            if esc {
+                self.confirm_key = Some(Choice::Cancel);
+            } else if enter {
+                self.confirm_key = Some(Choice::Save);
+            }
+            return;
+        }
+        // Global shortcuts: the File menu's (#48), then the editor's.
+        if let Some(op) = ctx.input_mut(Op::consume) {
+            self.file_op = Some(op);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
             self.overlay = Overlay::Palette {
@@ -2011,6 +2133,98 @@ impl App {
         });
     }
 
+    /// The File menu bar along the top (#48).
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                ui.set_min_width(220.0);
+                for op in Op::ALL {
+                    if op == Op::Exit {
+                        ui.separator();
+                    }
+                    let b = egui::Button::new(op.label()).shortcut_text(op.shortcut());
+                    if ui.add(b).clicked() {
+                        self.file_op = Some(op);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Drag handles on the pane borders; a double-click resets one (#48).
+    fn pane_borders(&mut self, ui: &mut Ui, r: &layout::Rects) {
+        for b in Border::ALL {
+            let (Some(grab), Some(line)) = (r.handle(b), r.line(b)) else {
+                continue;
+            };
+            let resp = ui.interact(
+                grab,
+                Id::unique(("isoline-pane-border", b)),
+                Sense::click_and_drag(),
+            );
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if b.vertical() {
+                    CursorIcon::ResizeHorizontal
+                } else {
+                    CursorIcon::ResizeVertical
+                });
+                ui.painter()
+                    .rect_filled(line.expand(1.0), CornerRadius::ZERO, ACCENT);
+            }
+            if resp.double_clicked() {
+                self.layout.reset(b);
+            } else if resp.dragged()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                self.layout.drag(b, p, r);
+            }
+        }
+    }
+
+    /// "Save changes?" before New, Open or Exit on a dirty buffer (#48).
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(op) = self.confirm else {
+            return;
+        };
+        let what = match op {
+            Op::New => "starting a new graph",
+            Op::Open => "opening another file",
+            _ => "exiting",
+        };
+        let mut choice = self.confirm_key.take();
+        let r = egui::Modal::new(Id::unique("isoline-confirm"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .inner_margin(12.0),
+            )
+            .show(ctx, |ui| {
+                ui.colored_label(ACCENT, "unsaved changes");
+                ui.colored_label(BORDER, "─".repeat(44));
+                ui.colored_label(TEXT, format!("save {} before {what}?", self.doc.name()));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for c in Choice::ALL {
+                        if ui.button(c.label()).clicked() {
+                            choice = Some(c);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.colored_label(DIM, "Enter save · Esc cancel");
+            });
+        if r.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        if let Some(c) = choice {
+            self.choose(ctx, op, c);
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
         match &mut self.overlay {
             Overlay::Palette { query, selected } => {
@@ -2216,6 +2430,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Esc", "back to NORMAL"),
             ("e / Ctrl+E", "show / hide the code pane"),
+            (
+                "drag a pane border",
+                "resize the panes (remembered across runs); dbl-click resets",
+            ),
             ("click a diagnostic", "jump to it"),
         ],
     ),
@@ -2249,7 +2467,27 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "file",
         &[
-            ("Ctrl+S / :w [FILE]", "save"),
+            (
+                "click File (top bar)",
+                "menu: New, Open…, Save, Save As…, Exit",
+            ),
+            (
+                "Ctrl+N",
+                "new graph (asks to save, discard or cancel unsaved changes)",
+            ),
+            (
+                "Ctrl+O",
+                "open a file (native dialog; asks first, as above)",
+            ),
+            (
+                "Ctrl+S / :w [FILE]",
+                "save (an untitled graph asks for a name)",
+            ),
+            ("Ctrl+Shift+S", "save as (native dialog)"),
+            (
+                "Ctrl+Q",
+                "exit (asks first, as above; so does closing the window)",
+            ),
             (
                 "F5 / :bake [N]",
                 "bake every output to disk (same path as `isoline build`)",
@@ -2380,7 +2618,8 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.doc.dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.message = Some(("unsaved changes: :w to save, :q! to discard".into(), ERROR));
+            self.confirm = Some(Op::Exit);
+            self.confirm_key = None;
         }
         self.receive();
         if let Some(t) = self.pending
@@ -2395,11 +2634,10 @@ impl eframe::App for App {
         if self.bake_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
-            "isoline — {}{}",
-            self.doc.name(),
-            if self.doc.dirty() { " [+]" } else { "" }
-        )));
+        let title = files::title(&self.doc.name(), self.doc.dirty());
+        if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
         self.handle_keys(&ctx);
         if !self.insert && matches!(self.overlay, Overlay::None) {
             // Make sure NORMAL-mode keys never reach the text field.
@@ -2408,30 +2646,33 @@ impl eframe::App for App {
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::ZERO, BG);
-        let status_h = theme::row_height(ui) + 6.0;
-        let body = full.with_max_y(full.bottom() - status_h);
-        let status = full.with_min_y(body.bottom());
-        let split_x = body.left() + (body.width() * 0.62).round();
-        let left = body.with_max_x(split_x);
-        let right = body.with_min_x(split_x);
-        let code_h = if self.code_open {
-            (left.height() * 0.42).round()
-        } else {
-            0.0
-        };
-        let graph_r = left.with_max_y(left.bottom() - code_h);
-        let code = left.with_min_y(graph_r.bottom());
-        let preview_h = right.width().min(right.height() * 0.62) + theme::row_height(ui) * 2.0;
-        let preview_r = right.with_max_y(right.top() + preview_h);
-        let params_h = ((self.doc.compiled.params.len().max(1) as f32 + 1.5)
-            * (theme::row_height(ui) + 4.0)
-            + 16.0)
-            .min((right.height() - preview_h) * 0.6);
-        let params_r = Rect::from_min_max(
-            pos2(right.left(), preview_r.bottom()),
-            pos2(right.right(), preview_r.bottom() + params_h),
+        let row = theme::row_height(ui);
+        let status_h = row + 6.0;
+        let bar_h = row + 8.0;
+        let bar = full.with_max_y(full.top() + bar_h);
+        let body = Rect::from_min_max(
+            pos2(full.left(), bar.bottom()),
+            pos2(full.right(), full.bottom() - status_h),
         );
-        let diag_r = right.with_min_y(params_r.bottom());
+        let status = full.with_min_y(body.bottom());
+        // The preview and params panes follow their content until resized.
+        let right = self.layout.rects(body, self.code_open, 0.0, 0.0).right();
+        let h = right.height();
+        let auto_preview = right.width().min(h * 0.62) + row * 2.0;
+        let preview_h = self.layout.preview.map_or(auto_preview, |f| f * h);
+        let auto_params = ((self.doc.compiled.params.len().max(1) as f32 + 1.5) * (row + 4.0)
+            + 16.0)
+            .min((h - preview_h) * 0.6);
+        let rects = self
+            .layout
+            .rects(body, self.code_open, auto_preview, auto_params);
+        let layout::Rects {
+            graph: graph_r,
+            code,
+            preview: preview_r,
+            params: params_r,
+            diag: diag_r,
+        } = rects;
 
         let name = self.doc.name();
         let lines = format!("{} lines", self.doc.text.matches('\n').count() + 1);
@@ -2459,9 +2700,29 @@ impl eframe::App for App {
         theme::pane(ui, diag_r, "diagnostics", "", false, |ui| {
             self.diagnostics_pane(ui)
         });
+        self.pane_borders(ui, &rects);
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+        self.menu_bar(&mut bar_ui);
         let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status));
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
+        self.confirm_dialog(&ctx);
+        // Last, so a native dialog blocks after this frame is laid out.
+        if let Some(op) = self.file_op.take()
+            && self.confirm.is_none()
+        {
+            self.file(&ctx, op);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(layout::STORAGE_KEY, self.layout.encode());
+    }
+
+    /// Only the pane sizes (and eframe's window size) persist, not egui's
+    /// memory: text cursors and scroll offsets belong to the last file.
+    fn persist_egui_memory(&self) -> bool {
+        false
     }
 }
 
@@ -2480,6 +2741,7 @@ mod help_tests {
 
     const SOURCES: &[&str] = &[
         include_str!("app.rs"),
+        include_str!("files.rs"),
         include_str!("canvas.rs"),
         include_str!("keys.rs"),
         include_str!("palette.rs"),
