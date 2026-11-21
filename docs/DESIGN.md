@@ -1100,16 +1100,32 @@ The canvas as built (#8–#17):
   `let`, `param`, `out` and `uv` nodes are compact, with at most one input port and
   one output port (open question 29). Nodes with diagnostics carry an error mark.
 - **Wires.** Cubic beziers with horizontal tangents, from an output port to an input
-  port, 1.5 px in `WIRE`. Wires that touch the node under the code cursor are drawn
-  on top, 2 px in `ACCENT`, as is the wire that follows the pointer while connecting.
+  port, 1.5 px in the source type's colour, dimmed. Wires that touch the node under
+  the code cursor are drawn on top, 2 px in `ACCENT`, as is the wire that follows the
+  pointer while connecting.
+- **Secondary wires** (#42, open question 30) **[decided]**. A wire that does not
+  carry an image-varying field is *secondary*: one from a **param** (a constant) or
+  from an **implicit value** (the `uv` node, and `texel` when it is drawn). Secondary
+  wires are drawn **dashed** (6 on, 4 off at 100%) and dimmer: the same colour at a
+  lower alpha, 1.2 px. Every other wire is solid, `.at()` lookups and plain `let` /
+  `out` references included. Hover, highlight, selection and unplugging work the
+  same on dashed wires; a highlighted one is drawn at full strength, still dashed.
+  The classifier is `graph::secondary`.
 
 - **On the nodes.** A round `+` on a hovered output port opens the add-node palette
   (#13). Block inputs bound to a literal show an inline widget (#12). Blocks marked
   `#[preview]` (or `#[preview(name)]`) show a live thumbnail under the node (#14).
   `#[collapsed]` blocks fold their port rows into the header (#17).
 
-Not built yet: dashed wires for secondary links (open question 30, #42), and drawing
-the `color` and `doc` attributes (§5.7.1), which are parsed but not drawn (#40).
+- **`#[color]` and `#[doc]`** (#40, §5.7.1). A node with `#[color(#hex)]` takes the
+  colour as its stripe (muted 15% towards `NODE_FILL`) and tints its header (a
+  compact node's whole box) with 18% of it; an error stripe still wins. Its
+  `#[doc("…")]` text ends the node's help tooltip (below). The node menu has
+  "set colour…" (the compact colour picker of #50, under the node; a drag is one
+  undo step), "clear colour" and "edit doc" (a one-line editor under the node:
+  `Enter` sets, a blank text removes the attribute, `Esc` cancels). Each writes the
+  attribute through `placement::set_attr`, in place when it exists, else in the
+  first `#[...]` group or on a new line above, and is one undo step.
 
 ### 14.2 Layout
 
@@ -1264,6 +1280,25 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
   text-selectable, so a clickable label takes clicks only. A port's tooltip (its
   type and what feeds it, or why a dragged wire can't go there) is drawn on a
   tooltip layer, above node text and the inline widgets.
+- **Help tooltips** (#40). Hovering something shows what it is. The text comes from
+  one pure function per item kind in `help.rs`, shared by the canvas, the code
+  pane, the node editor and the palette:
+  - a **builtin** (a node whose operation is one, a call in code, a palette entry):
+    its signature with parameter names, types and defaults (one line per
+    overload, one parameter per line when long), its doc string and category;
+  - a **block**: its header signature, inputs with types and bindings (a wire by
+    its source) and outputs, then its `#[doc]`;
+  - a **param**: `param rows: int = 8 in 1..32`; a **`let` / `out`**: its type and
+    expression, then the builtin it calls; each followed by its `#[doc]`;
+  - **`uv`, `texel`, `pi`, `tau`**: what they mean.
+
+  In the code pane and the node editor, an identifier shows the tooltip of what it
+  names (a block's input inside its body or header shows that port; a body `let`,
+  a named argument, a swizzle or anything in an attribute shows nothing), and a
+  diagnostic's underline shows its message. Node tooltips wait for egui's hover
+  delay with the pointer at rest on the node's body, sit on the tooltip layer, and
+  never show while dragging, while a button is down or while a menu is open; a
+  port's tooltip shows at once, as before.
 - **Placement** (#10). Dragging a node moves it; if it is selected, the whole
   selection moves. On release each moved node snaps to the **20-unit grid**
   **[decided]** and its position is written as `#[pos(x, y)]` (integers, canvas
@@ -1322,6 +1357,20 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
     block input that can take it, the wire moves there, in one edit. Anywhere else
     it snaps back.
   - **Esc** cancels any wire drag; nothing is written.
+  - **Deleting wires** (#56). Clicking a wire selects it (within 5 px of its
+    curve, when no node or port is under the pointer): it is drawn in `ACCENT`,
+    and `Del` or `Backspace` removes it. Right-clicking a wire selects it and opens
+    a menu with "disconnect" and "go to source"; right-clicking a connected input
+    adds "disconnect" to the node's menu (one entry per wire, "disconnect `X`",
+    for a plain input fed by several names). A block input reverts by the #11 rules
+    above. A plain `let` / `out` (or `param`) input is **unplugged**: every
+    reference to that source in the statement becomes a literal, by the rule for
+    deleting a node (#17): a param's own value, else the zero of the source's type
+    (`uv` becomes `vec2(0.0, 0.0)`). Dragging a plain input's wire picks up its
+    first wire (the source input's); dropped on empty canvas it is unplugged, on
+    an output that output replaces it (the M5 connect), anywhere else it snaps
+    back. Each removal is one undo step with a status message
+    (`disconnected mask.d`, `disconnected chip → shape · = 0.0`).
   - **Order (hoisting).** When the source is defined after the input's statement,
     its definition moves to just above that statement, so the file stays
     define-before-use (§5.7.5): it goes with its attribute lines, and so does,
@@ -1543,9 +1592,13 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 29. **Compact nodes for plain `let`s**: today every `let` is drawn as a full node
     box, like a block. #9 (in progress) proposes a compact expression node for plain
     `let`s; how compact (a pill with the expression, or the operator only) is open.
-30. **Secondary wires**: #8 asks for dashed wires for "secondary links", but none
-    are drawn yet and which links count as secondary (for example params, or
-    references through `.at()` and field-taking builtins) is undecided.
+30. **Secondary wires** — *decided (#42)*: a wire is secondary when it does not carry
+    an image-varying field, that is, when its source is a **param** or an
+    **implicit value** (`uv`, `texel`, and `pi` / `tau` if they are ever drawn as
+    nodes). Secondary wires are **dashed and dimmer**; every other wire, including
+    `.at()` lookups, field-taking builtins and plain `let` / `out` references, stays
+    solid (§14.1). Alternative: also dash `.at()` lookups, which read a field at
+    other coordinates rather than pass it through.
 31. **M5 wiring rules after #11** — *decided (#11)*: per-port wiring applies to
     **block inputs** only: dropping a wire on a block input rewrites that input's
     binding in the header. Plain `let` and `out` nodes keep the M5 rules: dropping on

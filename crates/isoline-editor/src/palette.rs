@@ -688,9 +688,13 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                 }
                                 if r.hovered() {
                                     hovered_row = Some(row);
-                                }
-                                if r.hovered() {
-                                    r.clone().on_hover_text(it.doc);
+                                    // The signature too (#40).
+                                    r.clone().on_hover_ui(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(crate::help::palette(it))
+                                                .monospace(),
+                                        );
+                                    });
                                 }
                                 if sel && std::mem::take(&mut state.scroll) {
                                     r.scroll_to_me(None);
