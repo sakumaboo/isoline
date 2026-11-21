@@ -1378,18 +1378,23 @@ impl Canvas {
                     continue;
                 }
                 let (f, t) = (&nodes[e.from], &nodes[e.to]);
+                // Secondary wires (params, `uv`) are dashed and dimmer (#42);
+                // highlighted, they are drawn at full strength, still dashed.
+                let dashed = crate::graph::secondary(nodes, e);
                 let stroke = if hot {
                     Stroke::new(2.0, ACCENT)
                 } else {
                     let ty = f.outputs.get(e.out).and_then(|p| p.ty);
-                    Stroke::new(1.5, theme::type_color(ty).gamma_multiply(0.55))
+                    wire_stroke(theme::type_color(ty), dashed)
                 };
-                painter.add(wire_shape(
+                draw_wire(
+                    &painter,
                     out_port(f, screen[e.from], e.out, z),
                     in_port(t, screen[e.to], e.input, z),
                     z,
                     stroke,
-                ));
+                    dashed,
+                );
             }
         }
         if let (Some((i, k)), Some(p)) = (connecting, pointer) {
@@ -2411,6 +2416,37 @@ pub fn kind_color(n: &Node) -> Color32 {
     }
 }
 
+/// The stroke of a wire that is not highlighted, in its source type's
+/// colour `c`: a secondary wire (#42) is thinner and dimmer.
+pub fn wire_stroke(c: Color32, secondary: bool) -> Stroke {
+    if secondary {
+        Stroke::new(1.2, c.gamma_multiply(0.35))
+    } else {
+        Stroke::new(1.5, c.gamma_multiply(0.55))
+    }
+}
+
+/// Dash and gap lengths of a secondary wire at `zoom` (screen pixels).
+pub fn dash(zoom: f32) -> (f32, f32) {
+    ((6.0 * zoom).max(3.0), (4.0 * zoom).max(2.0))
+}
+
+/// The wire from `a` to `b` as a polyline along its bezier (screen pixels),
+/// for dashing and hit-testing.
+pub fn wire_points(a: Pos2, b: Pos2, zoom: f32) -> Vec<Pos2> {
+    wire_shape(a, b, zoom, Stroke::NONE).flatten(Some(0.5))
+}
+
+/// Draw the wire from `a` to `b`, solid or `dashed`.
+fn draw_wire(painter: &Painter, a: Pos2, b: Pos2, zoom: f32, stroke: Stroke, dashed: bool) {
+    if dashed {
+        let (d, g) = dash(zoom);
+        painter.extend(Shape::dashed_line(&wire_points(a, b, zoom), stroke, d, g));
+    } else {
+        painter.add(wire_shape(a, b, zoom, stroke));
+    }
+}
+
 fn wire_shape(a: Pos2, b: Pos2, zoom: f32, stroke: Stroke) -> CubicBezierShape {
     let dx = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
     CubicBezierShape::from_points_stroke(
@@ -2957,5 +2993,20 @@ out o = mix2
         // A compact node's ports stay level with its name.
         let r = rects[albedo];
         assert_eq!(in_port(&nodes[albedo], r, 0, 1.0).y, r.top() + NODE_H * 0.5);
+    }
+
+    #[test]
+    fn secondary_wires_are_thinner_dimmer_and_follow_the_curve() {
+        let c = theme::type_color(None);
+        let (solid, dashed) = (wire_stroke(c, false), wire_stroke(c, true));
+        assert!(dashed.width < solid.width);
+        assert!(dashed.color.a() < solid.color.a());
+        // Dashes scale with the zoom, but never vanish.
+        assert!(dash(1.0).0 > dash(0.5).0 && dash(0.25).0 >= 3.0);
+        // The polyline runs from port to port.
+        let (a, b) = (pos2(10.0, 20.0), pos2(200.0, 90.0));
+        let pts = wire_points(a, b, 1.0);
+        assert!(pts.len() > 4);
+        assert!(close(pts[0], a) && close(*pts.last().unwrap(), b));
     }
 }

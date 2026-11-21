@@ -167,6 +167,16 @@ pub struct Edge {
     pub input: usize,
 }
 
+/// Whether wire `e` is *secondary* (#42, docs/DESIGN.md §14.1): it does not
+/// carry an image-varying field, because its source is a param (a constant)
+/// or an implicit value (`uv`, `texel`). Secondary wires are drawn dashed
+/// and dimmer; every other wire, `.at()` lookups included, is solid.
+pub fn secondary(nodes: &[Node], e: &Edge) -> bool {
+    nodes
+        .get(e.from)
+        .is_some_and(|n| n.kind == Some(StmtKind::Param) || (n.kind.is_none() && n.stmt.is_none()))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -754,6 +764,51 @@ out albedo = shade.c
         assert!(!g.edges.iter().any(|e| e.to == sh && e.input >= 3));
         assert!(g.nodes.iter().all(|n| !n.error));
         assert!(g.nodes[o_a].layer > g.nodes[sh].layer);
+    }
+
+    #[test]
+    fn param_and_implicit_wires_are_secondary() {
+        let g = graph(BLOCKS);
+        let name = |i: usize| g.nodes[i].name.as_str();
+        let mut dashed: Vec<(&str, &str)> = Vec::new();
+        let mut solid: Vec<(&str, &str)> = Vec::new();
+        for e in &g.edges {
+            let pair = (name(e.from), name(e.to));
+            if secondary(&g.nodes, e) {
+                dashed.push(pair);
+            } else {
+                solid.push(pair);
+            }
+        }
+        // Params and `uv` feed secondary wires...
+        for w in [
+            ("scale", "terrain"),
+            ("sea", "terrain"),
+            ("uv", "shade"),
+            ("uv", "warp"),
+            ("uv", "lit"),
+        ] {
+            assert!(dashed.contains(&w), "{w:?} should be dashed: {dashed:?}");
+        }
+        // ...everything else is solid, `.at()` lookups and outs included.
+        for w in [
+            ("terrain", "shade"),
+            ("terrain", "lit"),
+            ("warp", "lit"),
+            ("lit", "height"),
+            ("shade", "albedo"),
+        ] {
+            assert!(solid.contains(&w), "{w:?} should be solid: {solid:?}");
+        }
+        assert!(
+            dashed
+                .iter()
+                .all(|(f, _)| ["scale", "sea", "uv"].contains(f))
+        );
+        // A param reading another param is a secondary wire too.
+        let g = graph("param a = 1.0\nparam b = a * 2.0\nlet c = b\nout o = c\n");
+        let e = g.edges.iter().find(|e| g.nodes[e.to].name == "b").unwrap();
+        assert!(secondary(&g.nodes, e));
     }
 
     #[test]

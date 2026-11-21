@@ -1100,16 +1100,25 @@ The canvas as built (#8–#17):
   `let`, `param`, `out` and `uv` nodes are compact, with at most one input port and
   one output port (open question 29). Nodes with diagnostics carry an error mark.
 - **Wires.** Cubic beziers with horizontal tangents, from an output port to an input
-  port, 1.5 px in `WIRE`. Wires that touch the node under the code cursor are drawn
-  on top, 2 px in `ACCENT`, as is the wire that follows the pointer while connecting.
+  port, 1.5 px in the source type's colour, dimmed. Wires that touch the node under
+  the code cursor are drawn on top, 2 px in `ACCENT`, as is the wire that follows the
+  pointer while connecting.
+- **Secondary wires** (#42, open question 30) **[decided]**. A wire that does not
+  carry an image-varying field is *secondary*: one from a **param** (a constant) or
+  from an **implicit value** (the `uv` node, and `texel` when it is drawn). Secondary
+  wires are drawn **dashed** (6 on, 4 off at 100%) and dimmer: the same colour at a
+  lower alpha, 1.2 px. Every other wire is solid, `.at()` lookups and plain `let` /
+  `out` references included. Hover, highlight, selection and unplugging work the
+  same on dashed wires; a highlighted one is drawn at full strength, still dashed.
+  The classifier is `graph::secondary`.
 
 - **On the nodes.** A round `+` on a hovered output port opens the add-node palette
   (#13). Block inputs bound to a literal show an inline widget (#12). Blocks marked
   `#[preview]` (or `#[preview(name)]`) show a live thumbnail under the node (#14).
   `#[collapsed]` blocks fold their port rows into the header (#17).
 
-Not built yet: dashed wires for secondary links (open question 30, #42), and drawing
-the `color` and `doc` attributes (§5.7.1), which are parsed but not drawn (#40).
+Not built yet: drawing the `color` and `doc` attributes (§5.7.1), which are parsed
+but not drawn (#40).
 
 ### 14.2 Layout
 
@@ -1515,9 +1524,13 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 29. **Compact nodes for plain `let`s**: today every `let` is drawn as a full node
     box, like a block. #9 (in progress) proposes a compact expression node for plain
     `let`s; how compact (a pill with the expression, or the operator only) is open.
-30. **Secondary wires**: #8 asks for dashed wires for "secondary links", but none
-    are drawn yet and which links count as secondary (for example params, or
-    references through `.at()` and field-taking builtins) is undecided.
+30. **Secondary wires** — *decided (#42)*: a wire is secondary when it does not carry
+    an image-varying field, that is, when its source is a **param** or an
+    **implicit value** (`uv`, `texel`, and `pi` / `tau` if they are ever drawn as
+    nodes). Secondary wires are **dashed and dimmer**; every other wire, including
+    `.at()` lookups, field-taking builtins and plain `let` / `out` references, stays
+    solid (§14.1). Alternative: also dash `.at()` lookups, which read a field at
+    other coordinates rather than pass it through.
 31. **M5 wiring rules after #11** — *decided (#11)*: per-port wiring applies to
     **block inputs** only: dropping a wire on a block input rewrites that input's
     binding in the header. Plain `let` and `out` nodes keep the M5 rules: dropping on
