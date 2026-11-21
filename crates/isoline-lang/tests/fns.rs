@@ -514,3 +514,34 @@ fn fmt_layout() {
     let verbatim = "fn g(x: float) -> float = f( // inside\n  x)\n";
     assert_eq!(fmt(verbatim), verbatim);
 }
+
+#[test]
+fn fns_cannot_take_the_shape_builtins_names() {
+    for name in ["ellipse", "arc", "bezier", "star", "heart", "scatter"] {
+        let src = format!("fn {name}(p: vec2) -> float = p.x\nout o = 1");
+        assert_eq!(codes(&src), ["E0222"], "{name}");
+    }
+}
+
+#[test]
+fn scatter_takes_a_fn_built_sdf_as_its_shape() {
+    // The shape is a field re-evaluated per copy with `uv` rebound: the
+    // inlined argument lets follow, as if written out by hand.
+    let pairs = [
+        (
+            "fn ring(p: vec2, r: float, w: float = 0.005) -> sdf = circle(p, r) |> onion(w)\nout o = ring(uv, 0.03) |> scatter(density=6, jitter=0.7) |> fill",
+            "out o = circle(uv, 0.03) |> onion(0.005) |> scatter(density=6, jitter=0.7) |> fill",
+        ),
+        (
+            "fn petal(p: vec2, s: float) -> sdf {\n    let q = p * 2\n    star(q, s, 5, 0.4)\n}\nout o = scatter(petal(uv, 0.04), density=8, rotation=pi, seed=2)",
+            "let q = uv * 2\nout o = scatter(star(q, 0.04, 5, 0.4), density=8, rotation=pi, seed=2)",
+        ),
+    ];
+    for (with_fn, inlined) in pairs {
+        clean(with_fn);
+        assert_eq!(ir(with_fn), ir(inlined), "\n{with_fn}\n---\n{inlined}");
+    }
+    // A density parameter of the fn must still be constant at the call.
+    let src = "fn dots(p: vec2, n: int) -> sdf = circle(p, 0.02) |> scatter(density=n)\nout o = dots(uv, 6) |> fill";
+    clean(src);
+}

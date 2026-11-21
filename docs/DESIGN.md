@@ -834,9 +834,12 @@ The checker checks the body in two steps:
 A `fn` with errors in its definition is poisoned: its calls are silently errors and
 report nothing more.
 
-**A `fn` as an argument is not supported today** (a bare name is E0211). Scatter
-(#67, §11.2) may later want its shape to be a function, as in `scatter(ring, …)`.
-That would add a builtin parameter kind, *function*, which accepts either of:
+**A `fn` as an argument is not supported today** (a bare name is E0211). It is not
+needed for scatter (§11.3): its `shape` is a field, so a call works as it is,
+`ring(uv, 0.03) |> scatter(density=6)`. The inlined call is re-evaluated for each copy
+with `uv` rebound, exactly like the same expression written out by hand. A later
+`scatter(ring, …)` form would add a builtin parameter kind, *function*, which accepts
+either of:
 
 - the bare name of a `fn` whose first parameter is `p: vec2` and whose result is
   `sdf` or `float`;
