@@ -157,6 +157,9 @@ pub struct App {
     replay: Vec<Event>,
     /// The literal widget gesture that is one undo step (#12).
     literal_run: widgets::Run,
+    /// The code pane's colour picker: the byte offset of its literal, and
+    /// whether it opened this frame (#50).
+    code_picker: Option<(usize, bool)>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -228,6 +231,7 @@ impl App {
             replaced: std::collections::HashMap::new(),
             replay: Vec::new(),
             literal_run: widgets::Run::default(),
+            code_picker: None,
             node_edit: None,
             mirror: None,
             layout: cc
@@ -1032,7 +1036,7 @@ impl App {
     fn code_pane(&mut self, ui: &mut Ui) {
         let diags = self.diag_list();
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-            let job = code_layout(buf.as_str(), &diags);
+            let job = code_layout(buf.as_str(), &diags, swatch_space(ui));
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
         let id = Id::unique(CODE_ID);
@@ -1108,10 +1112,100 @@ impl App {
                         self.history.typed(before, &self.doc.text, self.cursor, now);
                         self.pending = Some(now);
                     }
+                    self.code_swatches(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
                 });
             });
+    }
+
+    /// The code pane's colour swatches (#50): one in the room `code_layout`
+    /// leaves before each colour literal; a click opens a colour picker under
+    /// it, and picking rewrites only that literal, in its own form. One
+    /// press-drag-release in the picker is one undo step.
+    fn code_swatches(&mut self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
+        let space = swatch_space(ui);
+        let text = &self.doc.text;
+        let painter = ui.painter_at(out.response.response.rect);
+        let mut open = None;
+        let mut seen = false;
+        for (span, hex) in widgets::color_literals(text) {
+            let start = span.start as usize;
+            let pos = out
+                .galley
+                .pos_from_cursor(CCursor::new(doc::byte_to_char(text, start)));
+            let glyph = out.galley_pos + pos.left_top().to_vec2();
+            let h = pos.height();
+            let r = Rect::from_min_max(
+                pos2(glyph.x - space + 2.0, glyph.y + h * 0.2),
+                pos2(glyph.x - 3.0, glyph.y + h * 0.8),
+            );
+            let id = Id::unique(("isoline-code-swatch", start));
+            let resp = ui.interact(r, id, Sense::click());
+            let mine = self.code_picker.is_some_and(|(s, _)| s == start);
+            let stroke = if mine || resp.hovered() {
+                Stroke::new(1.5, ACCENT)
+            } else {
+                Stroke::new(1.0, theme::BORDER)
+            };
+            painter.rect(
+                r,
+                CornerRadius::same(2),
+                canvas::rgba_color(hex.rgba),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.code_picker = (!mine).then_some((start, true));
+            }
+            if self.code_picker.is_some_and(|(s, _)| s == start) {
+                seen = true;
+                open = Some((span, hex, r.left_bottom()));
+            }
+        }
+        let Some((span, hex, at)) = open else {
+            if !seen {
+                self.code_picker = None;
+            }
+            return;
+        };
+        let mut rgba = hex.rgba;
+        let area = egui::Area::new(Id::unique("isoline-code-picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        canvas::pick_color(ui, &mut rgba, hex.digits % 4 == 0)
+                    })
+                    .inner
+            });
+        if area.inner && rgba != hex.rgba {
+            let new = hex.write(rgba);
+            if let Ok(t) = widgets::set_span(&self.doc.text, span, &new) {
+                let (ln, col) = doc::line_col(&self.doc.text, span.start as usize);
+                let label = format!("set colour {ln}:{col}");
+                let down = ui.ctx().input(|i| i.pointer.any_down());
+                let before = self.snapshot();
+                self.literal_run
+                    .edit(&mut self.history, before, label.clone(), down);
+                self.doc.text = t;
+                self.doc.changed();
+                self.after_compile();
+                self.message = Some((format!("{label} = {new} · u to undo"), OK));
+            }
+        }
+        let fresh = self
+            .code_picker
+            .as_mut()
+            .is_some_and(|(_, f)| std::mem::take(f));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc || (!fresh && area.response.clicked_elsewhere()) {
+            self.code_picker = None;
+        }
     }
 
     /// What a node computes, shown under it on the canvas. Types come from
@@ -1454,7 +1548,7 @@ impl App {
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
                 let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, _w: f32| {
-                    let job = code_layout(b.as_str(), &diags);
+                    let job = code_layout(b.as_str(), &diags, 0.0);
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
                 let out = egui::TextEdit::multiline(&mut buf)
@@ -1662,12 +1756,28 @@ impl App {
         let Some(n) = self.graph.nodes.get(c.node) else {
             return;
         };
-        let (Some(stmt), Some(p)) = (n.stmt, n.inputs.get(c.input)) else {
+        let Some(stmt) = n.stmt else {
             return;
         };
-        let label = format!("set {}.{}", n.name, p.name);
         let file = &self.doc.compiled.file;
-        match widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text) {
+        let (label, result) = match n.inputs.get(c.input) {
+            Some(p) => (
+                format!("set {}.{}", n.name, p.name),
+                widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
+            ),
+            // A swatch in the node's strip (#50): its colour literal's span.
+            None => {
+                let j = c.input - n.inputs.len();
+                let Some(s) = n.swatches.get(j) else {
+                    return;
+                };
+                (
+                    format!("set {} colour {}", n.name, j + 1),
+                    widgets::set_span(&self.doc.text, s.span, &c.text),
+                )
+            }
+        };
+        match result {
             Ok(new) if new != self.doc.text => {
                 let before = self.snapshot();
                 self.literal_run
@@ -2613,7 +2723,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "dbl-click a value",
                 "type a literal input (Enter sets, Esc cancels)",
             ),
-            ("click a swatch", "pick a literal colour input"),
+            (
+                "click a swatch",
+                "pick a colour: an input, a gradient stop or any colour literal on the node",
+            ),
         ],
     ),
     (
@@ -2767,8 +2880,20 @@ fn paint_diags(
     }
 }
 
-/// Syntax-coloured layout of the code, with diagnostics underlined.
-fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)]) -> LayoutJob {
+/// The room left before each colour literal in the code pane for its swatch
+/// (#50): a character and a half.
+fn swatch_space(ui: &Ui) -> f32 {
+    (theme::char_width(ui) * 1.5).round()
+}
+
+/// Syntax-coloured layout of the code, with diagnostics underlined, and
+/// `swatch` points of room before each colour literal for its swatch (0 for
+/// none).
+fn code_layout(
+    text: &str,
+    diags: &[(std::ops::Range<usize>, Severity, String)],
+    swatch: f32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     // Split classified spans further at diagnostic boundaries.
@@ -2786,6 +2911,14 @@ fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)])
             Class::Builtin => Color32::from_rgb(0xe4, 0xe4, 0xe4),
             Class::Punct => Color32::from_rgb(0x9a, 0x9a, 0x9a),
             Class::Text => TEXT,
+        };
+        let lead = if swatch > 0.0
+            && class == Class::Color
+            && widgets::Hex::parse(&text[range.clone()]).is_some()
+        {
+            swatch
+        } else {
+            0.0
         };
         let mut at = range.start;
         let ends = cuts
@@ -2806,7 +2939,8 @@ fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)])
                 };
                 f.underline = Stroke::new(1.0, c);
             }
-            job.append(&text[at..end], 0.0, f);
+            let space = if at == range.start { lead } else { 0.0 };
+            job.append(&text[at..end], space, f);
             at = end;
         }
     }
@@ -3075,5 +3209,28 @@ mod help_tests {
                 "palette command `{p}` is not in the help"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod code_layout_tests {
+    use super::*;
+
+    /// Each well-formed colour literal gets room for its swatch (#50); the
+    /// text itself is laid out unchanged.
+    #[test]
+    fn colour_literals_get_swatch_room() {
+        let text = "param t = #fc8\nout o = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #fff]) * t\n";
+        let job = code_layout(text, &[], 12.0);
+        assert_eq!(job.text, text);
+        let spaced: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.leading_space > 0.0)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(spaced, ["#fc8", "#1a1c2c", "#fff"]);
+        let none = code_layout(text, &[], 0.0);
+        assert!(none.sections.iter().all(|s| s.leading_space == 0.0));
     }
 }

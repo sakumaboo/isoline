@@ -7,7 +7,11 @@
 //!   Dragging sideways scrubs it, in steps scaled to the value's magnitude
 //!   when the drag started ([`quantum`]; ints step by 1); Shift makes the
 //!   steps ten times finer. A double-click types a value.
-//! - **colours** (`#rrggbb`): a swatch that opens a colour picker.
+//! - **colours** (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`): a swatch that
+//!   opens a colour picker. Picking rewrites the literal in its own form
+//!   ([`Hex::write`]). Colour literals that are not a whole input binding
+//!   (`gradient_map` stops, a colour param, a colour in an expression) get a
+//!   swatch in the node's strip instead (#50).
 //!
 //! Block inputs have no enum type, so there is no dropdown: the enum-valued
 //! arguments of builtins (`basis=`, `mode=`) only appear inside expressions.
@@ -113,22 +117,20 @@ pub const MIN_ZOOM: f32 = 0.6;
 pub enum Lit {
     Int(i64),
     Float(f64),
-    /// `#rrggbb`, and whether its hex digits were written in upper case.
-    Color([u8; 3], bool),
+    /// A colour literal, in any of its forms.
+    Color(Hex),
 }
 
 /// The widget literal in `text` (a binding's source), for an input of type
-/// `ty`: a number for a `float`, `int` or untyped input, a `#rrggbb` colour
-/// for a `color` or untyped input. `None` for anything else.
+/// `ty`: a number for a `float`, `int` or untyped input, a colour literal
+/// for a `color`, `vec4` or untyped input. `None` for anything else.
 pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
     let t = text.trim();
-    if let Some(hex) = t.strip_prefix('#') {
-        if !matches!(ty, None | Some(Type::Color)) || hex.len() != 6 {
+    if t.starts_with('#') {
+        if !matches!(ty, None | Some(Type::Color | Type::Vec4)) {
             return None;
         }
-        let byte = |k: usize| u8::from_str_radix(hex.get(k..k + 2)?, 16).ok();
-        let upper = hex.chars().any(|c| c.is_ascii_uppercase());
-        return Some(Lit::Color([byte(0)?, byte(2)?, byte(4)?], upper));
+        return Hex::parse(t).map(Lit::Color);
     }
     let digits = t.strip_prefix('-').unwrap_or(t);
     if digits.is_empty()
@@ -153,10 +155,7 @@ pub fn text(lit: Lit) -> String {
     match lit {
         Lit::Int(i) => i.to_string(),
         Lit::Float(v) => shortest(v),
-        Lit::Color([r, g, b], upper) => {
-            let s = format!("#{r:02x}{g:02x}{b:02x}");
-            if upper { s.to_uppercase() } else { s }
-        }
+        Lit::Color(h) => h.write(h.rgba),
     }
 }
 
@@ -255,6 +254,32 @@ pub fn set_literal(
     Ok(out)
 }
 
+/// `text` with the literal at `span` replaced by `lit` (a colour literal in a
+/// swatch strip or the code pane, #50). `Err` unless `span` holds a colour
+/// literal, so a stale span never rewrites anything else.
+pub fn set_span(text: &str, span: isoline_lang::Span, lit: &str) -> Result<String, String> {
+    match text.get(span.range()) {
+        Some(old) if Hex::parse(old).is_some() => {
+            let mut out = text.to_string();
+            out.replace_range(span.range(), lit);
+            Ok(out)
+        }
+        _ => Err("that colour literal has moved; try again".into()),
+    }
+}
+
+/// The colour literals of `text` (`#` and 3, 4, 6 or 8 hex digits, as the
+/// lexer reads them, attributes included), with their spans: every swatch of
+/// the code pane (#50).
+pub fn color_literals(text: &str) -> Vec<(isoline_lang::Span, Hex)> {
+    isoline_lang::lexer::lex(text)
+        .tokens
+        .iter()
+        .filter(|t| t.tok == isoline_lang::lexer::Tok::Color)
+        .filter_map(|t| Some((t.span, Hex::parse(text.get(t.span.range())?)?)))
+        .collect()
+}
+
 /// Coalesces the edits of one gesture (a press-drag-release on a widget)
 /// into one undo step, as the params pane does for its sliders: the step is
 /// recorded at the gesture's first edit; later edits with the same label
@@ -316,14 +341,14 @@ mod tests {
         assert_eq!(parse("1.5", Some(Int)), None);
         assert_eq!(
             parse("#8a4b2f", Some(Color)),
-            Some(Lit::Color([0x8a, 0x4b, 0x2f], false))
+            Some(Lit::Color(Hex::parse("#8a4b2f").unwrap()))
         );
         assert_eq!(
             parse("#C47A52", None),
-            Some(Lit::Color([0xc4, 0x7a, 0x52], true))
+            Some(Lit::Color(Hex::parse("#C47A52").unwrap()))
         );
         for no in [
-            "#fff",
+            "#ffff0",
             "vec2(0.5, 0.5)",
             "gap",
             "sea * 2",
@@ -336,6 +361,15 @@ mod tests {
         }
         assert_eq!(parse("#8a4b2f", Some(Float)), None);
         assert_eq!(parse("0.5", Some(Vec2)), None);
+        // Every colour form, in colour, vec4 and untyped inputs.
+        for (t, ty) in [
+            ("#fff", None),
+            ("#fc8a", Some(Color)),
+            ("#00000080", Some(Vec4)),
+        ] {
+            assert_eq!(parse(t, ty), Hex::parse(t).map(Lit::Color), "{t}");
+        }
+        assert_eq!(parse("#fff", Some(Vec3)), None);
         assert_eq!(parse("as_sdf(1.0)", Some(Sdf)), None);
     }
 
@@ -398,7 +432,7 @@ mod tests {
         assert_eq!(i(8, INT_PX * 3.0, false), "11");
         assert_eq!(i(8, INT_PX * 3.0, true), "9");
         assert_eq!(i(2, -INT_PX * 5.0, false), "-3");
-        assert_eq!(dragged(Lit::Color([0; 3], false), 10.0, false), None);
+        assert_eq!(dragged(Lit::Color(Hex::default()), 10.0, false), None);
     }
 
     #[test]
@@ -410,10 +444,11 @@ mod tests {
         assert_eq!(typed("abc", Lit::Int(0)), None);
         assert_eq!(typed("inf", Lit::Float(0.0)), None);
         assert_eq!(
-            text(Lit::Color([0x2b, 0x1d, 0x14], false)),
+            text(Lit::Color(Hex::parse("#2b1d14").unwrap())),
             "#2b1d14".to_string()
         );
-        assert_eq!(text(Lit::Color([0x2b, 0x1d, 0x14], true)), "#2B1D14");
+        assert_eq!(text(Lit::Color(Hex::parse("#2B1D14").unwrap())), "#2B1D14");
+        assert_eq!(text(Lit::Color(Hex::parse("#fC8a").unwrap())), "#FC8A");
     }
 
     /// The block statement called `name` in `text`.
@@ -459,13 +494,46 @@ mod tests {
         clean(&t3);
         let file3 = compiled(&t3).file;
         let tint = block(&t3, "tint");
-        let lit = text(Lit::Color([0x10, 0xa0, 0xff], false));
+        let lit = Hex::parse("#8a4b2f")
+            .unwrap()
+            .write([0x10, 0xa0, 0xff, 0xff]);
         let out = set_literal(&t3, &file3, tint, 0, &lit).unwrap();
         assert!(out.contains("block tint(c: color = #10a0ff) -> o: color {"));
         clean(&out);
         // Errors.
         assert!(set_literal(&t, &file, 0, 0, "1").is_err());
         assert!(set_literal(&t, &file, mask, 9, "1").is_err());
+    }
+
+    /// A pick in a swatch strip or the code pane rewrites only that literal,
+    /// keeps the file compiling and fmt-clean, and refuses a stale span.
+    #[test]
+    fn picks_rewrite_only_the_literal() {
+        let t = isoline_lang::fmt::format(
+            "#[color(#ffb000)]\nparam tint = #fc8\nout albedo = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #FFCD75]) * tint\n",
+        )
+        .unwrap();
+        clean(&t);
+        let lits = color_literals(&t);
+        let texts: Vec<&str> = lits.iter().map(|(s, _)| &t[s.range()]).collect();
+        assert_eq!(texts, ["#ffb000", "#fc8", "#1a1c2c", "#FFCD75"]);
+        // The last stop: upper case kept.
+        let (span, hex) = lits[3];
+        let out = set_span(&t, span, &hex.write([0x10, 0x20, 0x30, 0xff])).unwrap();
+        assert_eq!(out, t.replace("#FFCD75", "#102030"));
+        clean(&out);
+        // The short param keeps its form when the colour fits.
+        let (span, hex) = lits[1];
+        let out = set_span(&t, span, &hex.write([0, 0x11, 0xff, 0xff])).unwrap();
+        assert_eq!(out, t.replace("#fc8", "#01f"));
+        clean(&out);
+        // Translucent: alpha digits appear and it still compiles.
+        let out = set_span(&t, span, &hex.write([0, 0x11, 0xff, 0x80])).unwrap();
+        assert_eq!(out, t.replace("#fc8", "#0011ff80"));
+        clean(&out);
+        // A span that no longer holds a colour literal is refused.
+        assert!(set_span(&t, isoline_lang::Span::new(0, 2), "#000").is_err());
+        assert!(set_span(&t, isoline_lang::Span::new(t.len(), t.len() + 4), "#000").is_err());
     }
 
     #[test]

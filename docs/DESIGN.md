@@ -1263,9 +1263,28 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
     their original order. The status line names what moved. The wire is refused
     only when it would close a cycle.
 - **Inline widgets** (#12): block inputs bound to a number literal are drag-values
-  (Shift for finer steps; double-click to type a value), and `#rrggbb` literals are
+  (Shift for finer steps; double-click to type a value), and colour literals are
   swatches with a colour picker. Each change rewrites the literal's span; a whole
   drag is one undo step. Block inputs have no enum type, so there are no dropdowns.
+- **A colour picker on every colour literal** (#50). Every colour literal written in
+  the source (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) can be picked:
+  - on a block input bound to the literal (`tint: color = #ffcd75`), as its inline
+    widget (also for `vec4` and untyped inputs);
+  - on a node, in a *swatch strip* along its bottom: one swatch per colour literal in
+    the statement that has no input widget, in source order (`gradient_map` stops, a
+    `color` param's value, `#fff` inside an expression or a block body). Colours in
+    `#[...]` attributes are editor metadata and get no node swatch;
+  - in the params pane, for a `color` param (above);
+  - in the code pane, as a small swatch drawn in room left before the literal
+    (attribute colours included); clicking it opens the picker under it.
+
+  Picking rewrites only that literal's span, keeping its form where it can: the
+  short `#rgb` / `#rgba` form only if the new colour fits it (every byte `0xNN` with
+  equal nibbles), else `#rrggbb`; alpha digits stay if the literal had them and are
+  added when the colour becomes translucent (the picker shows alpha only for a
+  literal with alpha digits); the letter case is kept. Each pick is one undo step,
+  and a drag in the picker is coalesced into one, like a slider drag. A pick on a
+  span that no longer holds a colour literal (a stale graph) is refused.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on
   empty canvas, opens a fuzzy-search palette of builtins (by category) plus "empty
   block". The inserted item gets a fresh name and a `#[pos]` at the cursor; from a
