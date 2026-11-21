@@ -106,7 +106,7 @@ so it shows up in git like a hand edit.
 | drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
-| drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane and in the code pane |
+| drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |

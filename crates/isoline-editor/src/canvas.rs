@@ -343,22 +343,6 @@ pub fn rgba_color([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-/// The colour picker for a literal: edits sRGBA bytes in place, with an
-/// alpha slider when the literal has alpha digits. `true` if it changed.
-pub fn pick_color(ui: &mut Ui, rgba: &mut [u8; 4], alpha: bool) -> bool {
-    let mut c = rgba_color(*rgba);
-    let mode = if alpha {
-        egui::color_picker::Alpha::OnlyBlend
-    } else {
-        egui::color_picker::Alpha::Opaque
-    };
-    let changed = egui::color_picker::color_picker_color32(ui, &mut c, mode);
-    if changed {
-        *rgba = c.to_srgba_unmultiplied();
-    }
-    changed
-}
-
 /// The widget slot of swatch `j` of `n`: slots `0..inputs` are the inputs'
 /// widgets, and the strip's swatches follow them.
 pub fn swatch_slot(n: &Node, j: usize) -> usize {
@@ -870,6 +854,8 @@ pub struct Canvas {
     /// Whether node keys (F2, Ctrl+D, Del) may act this frame: the app is in
     /// NORMAL mode with no overlay open.
     pub keys: bool,
+    /// The colours of the file's literals, offered in the colour picker (#50).
+    pub colours: Vec<[u8; 4]>,
 }
 
 impl Default for Canvas {
@@ -894,6 +880,7 @@ impl Default for Canvas {
             plus: None,
             renaming: None,
             keys: false,
+            colours: Vec::new(),
         }
     }
 }
@@ -2301,27 +2288,32 @@ impl Canvas {
             return;
         };
         let mut rgba = h.rgba;
-        let area = egui::Area::new(Id::unique("isoline-lit-picker"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at + vec2(0.0, 4.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .show(ui, |ui| pick_color(ui, &mut rgba, h.digits % 4 == 0))
-                    .inner
-            });
-        if area.inner && rgba != h.rgba {
+        let n = &nodes[i];
+        let title = match n.inputs.get(k) {
+            Some(p) => format!("{}.{}", n.name, p.name),
+            None => format!("{} · colour {}", n.name, k - n.inputs.len() + 1),
+        };
+        let fresh = self
+            .picker
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.fresh));
+        let pop = crate::colorpick::popup(
+            ui.ctx(),
+            at + vec2(0.0, 4.0),
+            &title,
+            &mut rgba,
+            h.digits % 4 == 0,
+            &self.colours,
+            fresh,
+        );
+        if pop.changed && rgba != h.rgba {
             out.literal = Some(LitChange {
                 node: i,
                 input: k,
                 text: h.write(rgba),
             });
         }
-        let fresh = self
-            .picker
-            .as_mut()
-            .is_some_and(|p| std::mem::take(&mut p.fresh));
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc || (!fresh && area.response.clicked_elsewhere()) {
+        if pop.close {
             self.picker = None;
         }
     }

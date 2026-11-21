@@ -1275,8 +1275,18 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
     `color` param's value, `#fff` inside an expression or a block body). Colours in
     `#[...]` attributes are editor metadata and get no node swatch;
   - in the params pane, for a `color` param (above);
-  - in the code pane, as a small swatch drawn in room left before the literal
-    (attribute colours included); clicking it opens the picker under it.
+  - in the code pane and in the code editor open on a node, as a small swatch
+    drawn in room left before the literal (attribute colours included); clicking
+    it opens the picker under it. A pick in the node editor keeps it open.
+
+  Every swatch opens the same compact picker: a title naming what is picked
+  (`tint`, `albedo · colour 3`, `colour 19:54`), a saturation × value square, a hue
+  bar beside a preview swatch (and an alpha bar under it for a literal with alpha
+  digits), a hex field and 0–255 `r g b (a)` fields, and the colours already in the
+  file as swatches to pick from. Hue and saturation survive dragging through grey
+  or black. While one of its fields has the keyboard, NORMAL-mode keys go to it;
+  Esc, `×` or a click elsewhere closes it (Esc in the node editor closes only the
+  picker).
 
   Picking rewrites only that literal's span, keeping its form where it can: the
   short `#rgb` / `#rgba` form only if the new colour fits it (every byte `0xNN` with

@@ -18,6 +18,7 @@ use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
+use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
@@ -157,9 +158,13 @@ pub struct App {
     replay: Vec<Event>,
     /// The literal widget gesture that is one undo step (#12).
     literal_run: widgets::Run,
-    /// The code pane's colour picker: the byte offset of its literal, and
+    /// The colour picker open on a code swatch: its text field, the byte
+    /// offset of its literal there, and
     /// whether it opened this frame (#50).
-    code_picker: Option<(usize, bool)>,
+    code_picker: Option<(SwatchHost, usize, bool)>,
+    /// The colour picker open on a colour param: its index, and whether it
+    /// opened this frame (#50).
+    param_picker: Option<(usize, bool)>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -232,6 +237,7 @@ impl App {
             replay: Vec::new(),
             literal_run: widgets::Run::default(),
             code_picker: None,
+            param_picker: None,
             node_edit: None,
             mirror: None,
             layout: cc
@@ -831,7 +837,10 @@ impl App {
         if !self.insert {
             self.history.end_typing();
         }
-        if !matches!(self.overlay, Overlay::None) || self.canvas.wants_keys() {
+        if !matches!(self.overlay, Overlay::None)
+            || self.canvas.wants_keys()
+            || colorpick::has_keyboard(ctx)
+        {
             return;
         }
         if self.insert {
@@ -1119,16 +1128,23 @@ impl App {
             });
     }
 
-    /// The code pane's colour swatches (#50): one in the room `code_layout`
-    /// leaves before each colour literal; a click opens a colour picker under
-    /// it, and picking rewrites only that literal, in its own form. One
-    /// press-drag-release in the picker is one undo step.
-    fn code_swatches(&mut self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
+    /// Colour swatches in a code text field (#50): one in the room
+    /// `code_layout` leaves before each colour literal of `text` (the field's
+    /// own text); a click opens the colour picker under it. Returns the pick,
+    /// if any (the literal's span in `text` and its new text, in the literal's
+    /// own form), and the picker's rectangle while it is open.
+    fn text_swatches(
+        &mut self,
+        ui: &Ui,
+        out: &egui::text_edit::TextEditOutput,
+        text: &str,
+        host: SwatchHost,
+        title: &str,
+        to_file: &dyn Fn(usize) -> usize,
+    ) -> (Option<(isoline_lang::Span, String)>, Option<Rect>) {
         let space = swatch_space(ui);
-        let text = &self.doc.text;
         let painter = ui.painter_at(out.response.response.rect);
         let mut open = None;
-        let mut seen = false;
         for (span, hex) in widgets::color_literals(text) {
             let start = span.start as usize;
             let pos = out
@@ -1140,9 +1156,11 @@ impl App {
                 pos2(glyph.x - space + 2.0, glyph.y + h * 0.2),
                 pos2(glyph.x - 3.0, glyph.y + h * 0.8),
             );
-            let id = Id::unique(("isoline-code-swatch", start));
+            let id = Id::unique(("isoline-code-swatch", host, start));
             let resp = ui.interact(r, id, Sense::click());
-            let mine = self.code_picker.is_some_and(|(s, _)| s == start);
+            let mine = self
+                .code_picker
+                .is_some_and(|(o, s, _)| o == host && s == start);
             let stroke = if mine || resp.hovered() {
                 Stroke::new(1.5, ACCENT)
             } else {
@@ -1159,52 +1177,63 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
-                self.code_picker = (!mine).then_some((start, true));
+                self.code_picker = (!mine).then_some((host, start, true));
             }
-            if self.code_picker.is_some_and(|(s, _)| s == start) {
-                seen = true;
+            if self
+                .code_picker
+                .is_some_and(|(o, s, _)| o == host && s == start)
+            {
                 open = Some((span, hex, r.left_bottom()));
             }
         }
         let Some((span, hex, at)) = open else {
-            if !seen {
+            if self.code_picker.is_some_and(|(o, _, _)| o == host) {
                 self.code_picker = None;
             }
-            return;
+            return (None, None);
         };
-        let mut rgba = hex.rgba;
-        let area = egui::Area::new(Id::unique("isoline-code-picker"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at + vec2(0.0, 4.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .show(ui, |ui| {
-                        canvas::pick_color(ui, &mut rgba, hex.digits % 4 == 0)
-                    })
-                    .inner
-            });
-        if area.inner && rgba != hex.rgba {
-            let new = hex.write(rgba);
-            if let Ok(t) = widgets::set_span(&self.doc.text, span, &new) {
-                let (ln, col) = doc::line_col(&self.doc.text, span.start as usize);
-                let label = format!("set colour {ln}:{col}");
-                let down = ui.ctx().input(|i| i.pointer.any_down());
-                let before = self.snapshot();
-                self.literal_run
-                    .edit(&mut self.history, before, label.clone(), down);
-                self.doc.text = t;
-                self.doc.changed();
-                self.after_compile();
-                self.message = Some((format!("{label} = {new} · u to undo"), OK));
-            }
-        }
         let fresh = self
             .code_picker
             .as_mut()
-            .is_some_and(|(_, f)| std::mem::take(f));
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc || (!fresh && area.response.clicked_elsewhere()) {
+            .is_some_and(|(_, _, f)| std::mem::take(f));
+        let mut rgba = hex.rgba;
+        let (ln, col) = doc::line_col(&self.doc.text, to_file(span.start as usize));
+        let pop = colorpick::popup(
+            ui.ctx(),
+            at + vec2(0.0, 4.0),
+            &format!("{title}{ln}:{col}"),
+            &mut rgba,
+            hex.digits % 4 == 0,
+            &colorpick::palette(&self.doc.text),
+            fresh,
+        );
+        if pop.close {
             self.code_picker = None;
+        }
+        let pick = (pop.changed && rgba != hex.rgba).then(|| (span, hex.write(rgba)));
+        (pick, Some(pop.rect))
+    }
+
+    /// The code pane's colour swatches (#50): a pick rewrites only that
+    /// literal; one press-drag-release in the picker is one undo step.
+    fn code_swatches(&mut self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
+        let text = self.doc.text.clone();
+        let (Some((span, new)), _) =
+            self.text_swatches(ui, out, &text, SwatchHost::Code, "colour ", &|b| b)
+        else {
+            return;
+        };
+        if let Ok(t) = widgets::set_span(&self.doc.text, span, &new) {
+            let (ln, col) = doc::line_col(&self.doc.text, span.start as usize);
+            let label = format!("set colour {ln}:{col}");
+            let down = ui.ctx().input(|i| i.pointer.any_down());
+            let before = self.snapshot();
+            self.literal_run
+                .edit(&mut self.history, before, label.clone(), down);
+            self.doc.text = t;
+            self.doc.changed();
+            self.after_compile();
+            self.message = Some((format!("{label} = {new} · u to undo"), OK));
         }
     }
 
@@ -1260,8 +1289,11 @@ impl App {
             );
             ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
         };
-        self.canvas.keys =
-            !self.insert && self.node_edit.is_none() && matches!(self.overlay, Overlay::None);
+        self.canvas.keys = !self.insert
+            && self.node_edit.is_none()
+            && matches!(self.overlay, Overlay::None)
+            && !colorpick::has_keyboard(ui.ctx());
+        self.canvas.colours = colorpick::palette(&self.doc.text);
         let mut out = self
             .canvas
             .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
@@ -1482,9 +1514,13 @@ impl App {
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
         // egui drops a text field's focus on Esc before the frame starts, so
-        // an Esc with nothing focused is the editor's too.
+        // an Esc with nothing focused is the editor's too, unless it closes
+        // a colour picker.
         let esc = ctx.input(|i| i.key_pressed(Key::Escape))
-            && (focused_before || ctx.memory(|m| m.focused().is_none()));
+            && (focused_before || ctx.memory(|m| m.focused().is_none()))
+            && !self
+                .code_picker
+                .is_some_and(|(h, _, _)| h == SwatchHost::Node);
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -1548,7 +1584,7 @@ impl App {
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
                 let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, _w: f32| {
-                    let job = code_layout(b.as_str(), &diags, 0.0);
+                    let job = code_layout(b.as_str(), &diags, swatch_space(ui));
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
                 let out = egui::TextEdit::multiline(&mut buf)
@@ -1564,12 +1600,37 @@ impl App {
                 out
             })
             .inner;
+        // Colour swatches on the node's code (#50): a pick edits the buffer
+        // like typing would, but as its own undo step.
+        let title = format!("{} · ", ne.key.name);
+        let (file, reg) = (self.doc.text.clone(), region.clone());
+        let to_file = |b: usize| nodecode::to_file(&file, &reg, b);
+        let (pick, picker) = self.text_swatches(ui, &out, &buf, SwatchHost::Node, &title, &to_file);
+        let mut picked = None;
+        if let Some((span, new)) = pick
+            && let Ok(b) = widgets::set_span(&buf, span, &new)
+        {
+            let (ln, col) = doc::line_col(&file, to_file(span.start as usize));
+            picked = Some((format!("set {} colour {ln}:{col}", ne.key.name), new));
+            buf = b;
+        }
         let focused = out.response.response.has_focus();
         ne.fresh = false;
         if focused {
             self.insert = true;
         }
-        if buf != shown {
+        if let Some((label, new)) = picked {
+            let (text, r2) = nodecode::write(&self.doc.text, &region, &buf);
+            let down = ctx.input(|i| i.pointer.any_down());
+            let before = self.snapshot();
+            self.literal_run
+                .edit(&mut self.history, before, label.clone(), down);
+            self.doc.text = text;
+            self.pending = Some(Instant::now());
+            ne.region = r2;
+            ne.seen = self.doc.text.clone();
+            self.message = Some((format!("{label} = {new} · u to undo"), OK));
+        } else if buf != shown {
             let (new, r2) = nodecode::write(&self.doc.text, &region, &buf);
             let cursor = out.cursor_range.map_or(r2.end, |c| {
                 let b = doc::char_to_byte(&buf, c.primary.index.into());
@@ -1598,9 +1659,15 @@ impl App {
         // another text field taking the keyboard; losing the window's focus
         // keeps it open (#43).
         let pressed_outside = ctx.input(|i| {
-            i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !panel.contains(p))
+            i.pointer.any_pressed()
+                && i.pointer
+                    .press_origin()
+                    .is_some_and(|p| !panel.contains(p) && !picker.is_some_and(|r| r.contains(p)))
         });
-        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id));
+        // The colour picker's own fields may take the keyboard.
+        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id))
+            && !colorpick::has_keyboard(&ctx)
+            && picker.is_none();
         let frame = nodecode::Frame {
             esc,
             enter,
@@ -2154,6 +2221,7 @@ impl App {
             .collect();
         let mut change: Option<(usize, usize, f64)> = None;
         let mut pick: Option<(usize, [u8; 4])> = None;
+        let mut picker_at: Option<(usize, [u8; 4], bool, egui::Pos2)> = None;
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
@@ -2185,21 +2253,31 @@ impl App {
                                 // A colour: its literal, and a swatch that opens the picker.
                                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
                                 ui.colored_label(TEXT, format!("{:>9}", text));
-                                let mut hsva = egui::ecolor::Hsva::from_srgba_unmultiplied(rgba);
-                                let mode = if alpha {
-                                    egui::color_picker::Alpha::OnlyBlend
+                                let h = theme::row_height(ui);
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(h * 1.6, h), Sense::click());
+                                let open = self.param_picker.is_some_and(|(j, _)| j == i);
+                                let stroke = if open || resp.hovered() {
+                                    Stroke::new(1.5, ACCENT)
                                 } else {
-                                    egui::color_picker::Alpha::Opaque
+                                    Stroke::new(1.0, theme::BORDER)
                                 };
-                                let r = ui.push_id(("param-color", i), |ui| {
-                                    egui::color_picker::color_edit_button_hsva(ui, &mut hsva, mode)
-                                });
-                                let r = r.inner;
-                                if r.changed() {
-                                    pick = Some((i, hsva.to_srgba_unmultiplied()));
+                                ui.painter().rect(
+                                    r.shrink(1.0),
+                                    CornerRadius::same(2),
+                                    canvas::rgba_color(rgba),
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                if r.clicked() {
+                                if resp.clicked() {
                                     select = Some((i, 0));
+                                    self.param_picker = (!open).then_some((i, true));
+                                }
+                                if self.param_picker.is_some_and(|(j, _)| j == i) {
+                                    picker_at = Some((i, rgba, alpha, r.left_bottom()));
                                 }
                                 ui.add_space(ui.available_width() - theme::char_width(ui) * 5.0);
                                 ui.colored_label(DIM, "color");
@@ -2243,6 +2321,31 @@ impl App {
         if let Some((i, k)) = select {
             self.param = i;
             self.param_comp = k;
+        }
+        // The colour param's picker, under its swatch (#50).
+        if let Some((i, mut rgba, alpha, at)) = picker_at {
+            let fresh = self
+                .param_picker
+                .as_mut()
+                .is_some_and(|(_, f)| std::mem::take(f));
+            let name = self.doc.compiled.params[i].name.clone();
+            let pop = colorpick::popup(
+                ui.ctx(),
+                at + vec2(0.0, 4.0),
+                &name,
+                &mut rgba,
+                alpha,
+                &colorpick::palette(&self.doc.text),
+                fresh,
+            );
+            if pop.changed {
+                pick = Some((i, rgba));
+            }
+            if pop.close {
+                self.param_picker = None;
+            }
+        } else {
+            self.param_picker = None;
         }
         // One press-drag-release on a slider or in the picker is one undo
         // step, recorded when it first changes the value.
@@ -2725,7 +2828,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click a swatch",
-                "pick a colour: an input, a gradient stop or any colour literal on the node",
+                "pick a colour: any colour literal, on its node, in the params or in code",
             ),
         ],
     ),
@@ -2880,7 +2983,16 @@ fn paint_diags(
     }
 }
 
-/// The room left before each colour literal in the code pane for its swatch
+/// The text field a code swatch belongs to (#50).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SwatchHost {
+    /// The code pane.
+    Code,
+    /// The code editor open on a node.
+    Node,
+}
+
+/// The room left before each colour literal in a code field for its swatch
 /// (#50): a character and a half.
 fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
