@@ -20,6 +20,7 @@ use isoline_lang::ast::StmtKind;
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
+use crate::complete;
 use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
 use crate::graph;
@@ -196,6 +197,8 @@ pub struct App {
     /// The text of the last whole-line copy or cut (#44): pasting exactly
     /// that text puts it above the cursor's line.
     line_clip: Option<String>,
+    /// The completion popup of the field INSERT types into (#57).
+    complete: complete::Popup,
 }
 
 impl App {
@@ -269,6 +272,7 @@ impl App {
             button_focus: false,
             enter: None,
             line_clip: None,
+            complete: complete::Popup::default(),
         };
         app.remember_good();
         if app.graph.stale {
@@ -927,6 +931,17 @@ impl App {
         if !self.insert {
             self.normal_keys(ctx);
         }
+        if self.insert {
+            // A completion key typed after text in one frame waits for the
+            // list that text filters (#57).
+            let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+            let (now, mut later) = keys::split_at_popup_key(events);
+            ctx.input_mut(|i| i.events = now);
+            if !later.is_empty() {
+                later.append(&mut self.replay);
+                self.defer(ctx, later);
+            }
+        }
     }
 
     /// INSERT mode: undo / redo, then the code pane types the rest.
@@ -934,7 +949,15 @@ impl App {
         // Replayed input is handled one segment per frame, so text typed
         // before an Escape or an undo lands before it acts (#27).
         if replayed {
-            let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+            let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+            // An Esc replayed while the completion list is open closes the
+            // list; INSERT stays (#57).
+            if self.complete.is_open(self.typing_id())
+                && events.first().is_some_and(keys::is_escape)
+            {
+                events.remove(0);
+                self.complete.close();
+            }
             match keys::split_insert(events) {
                 Replay::Leave(rest) => {
                     // egui handles Escape before the frame starts, so a
@@ -1208,6 +1231,29 @@ impl App {
                 state.cursor.set_char_range(Some(CCursorRange::one(ch)));
                 state.store(&ctx, id);
             }
+            // The completion list's keys (#57); accepting is one undo step.
+            let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            let at = state.cursor.char_range().map_or(self.cursor, |r| {
+                doc::char_to_byte(&self.doc.text, r.primary.index.into())
+            });
+            if let Some((ins, name)) =
+                self.complete
+                    .keys(&ctx, id, &self.doc.text, at, &self.doc.compiled)
+            {
+                let (new, sel) = ins.apply(&self.doc.text);
+                let before = self.snapshot();
+                self.history
+                    .record(before, Some(format!("completed {name}")));
+                self.doc.text = new;
+                self.cursor = sel.end;
+                self.pending = Some(Instant::now());
+                let text = &self.doc.text;
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(doc::byte_to_char(text, sel.start)),
+                    CCursor::new(doc::byte_to_char(text, sel.end)),
+                )));
+                state.store(&ctx, id);
+            }
         }
         let line_count = self.doc.text.matches('\n').count() + 1;
         let (cur_line, _) = doc::line_col(&self.doc.text, self.cursor);
@@ -1238,7 +1284,7 @@ impl App {
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .desired_rows(line_count.max(20))
-                        .lock_focus(true)
+                        .event_filter(complete::filter(self.complete.is_open(id)))
                         .layouter(&mut layouter)
                         .show(ui);
                     let resp = &out.response.response;
@@ -1253,7 +1299,9 @@ impl App {
                     if let Some(r) = out.cursor_range {
                         self.cursor = doc::char_to_byte(&self.doc.text, r.primary.index.into());
                     }
-                    if self.doc.text != before {
+                    let changed = self.doc.text != before;
+                    let shrank = self.doc.text.len() < before.len();
+                    if changed {
                         let now = Instant::now();
                         let before = Snapshot {
                             text: before,
@@ -1262,6 +1310,13 @@ impl App {
                         self.history.typed(before, &self.doc.text, self.cursor, now);
                         self.pending = Some(now);
                     }
+                    if out.response.response.has_focus() {
+                        let moved = self.cursor != cursor_before;
+                        let text = self.doc.text.clone();
+                        self.complete_after(ui, id, &out, (changed, shrank, moved), &text, |b| b);
+                    } else if self.complete.is_open(id) {
+                        self.complete.close();
+                    }
                     self.code_swatches(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
@@ -1269,6 +1324,44 @@ impl App {
                     self.code_hover(ui, &out, &text, &|b| b);
                 });
             });
+    }
+
+    /// The completion popup and signature hint of the text field `id` after
+    /// it ran (#57): `field` is its text and `to_file` maps its bytes to the
+    /// file's; `edit` says whether this frame changed its text, shortened
+    /// it, or moved its cursor.
+    fn complete_after(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        out: &egui::text_edit::TextEditOutput,
+        (changed, shrank, moved): (bool, bool, bool),
+        field: &str,
+        to_file: impl Fn(usize) -> usize,
+    ) {
+        let ctx = ui.ctx().clone();
+        let Some(r) = out.cursor_range else {
+            self.complete.close();
+            return;
+        };
+        let typed = ctx.input(|i| complete::typed(&i.events, changed, shrank, moved));
+        let at = to_file(doc::char_to_byte(field, r.primary.index.into()));
+        let (site, list) = self
+            .complete
+            .after(id, typed, &self.doc.text, at, &self.doc.compiled);
+        let caret = out
+            .galley
+            .pos_from_cursor(r.primary)
+            .translate(out.galley_pos.to_vec2());
+        let (g, file, src) = (&self.graph, &self.doc.compiled.file, &self.doc.text);
+        let above = self
+            .complete
+            .show(&ctx, caret, &list, |c| complete::tip(c, g, file, src));
+        if let Some(call) = &site.call {
+            complete::show_hint(&ctx, caret, call, above);
+        }
+        let open = self.complete.is_open(id);
+        ctx.memory_mut(|m| m.set_focus_lock_filter(id, complete::filter(open)));
     }
 
     /// The line-wise keys of the text field that has the keyboard, over its
@@ -1813,6 +1906,33 @@ impl App {
             ctx.request_repaint();
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
+        // The completion list's keys (#57), before Esc and Enter act on the
+        // editor; accepting is one undo step.
+        let mut line_step: Option<String> = None;
+        if focused_before {
+            let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            let d = state
+                .cursor
+                .char_range()
+                .map_or(0, |r| doc::char_to_byte(&buf, r.primary.index.into()));
+            let at = nodecode::to_file(&self.doc.text, &region, d);
+            if let Some((ins, name)) =
+                self.complete
+                    .keys(&ctx, id, &self.doc.text, at, &self.doc.compiled)
+            {
+                let text = &self.doc.text;
+                let a = nodecode::to_display(text, &region, ins.range.start);
+                let b = nodecode::to_display(text, &region, ins.range.end).max(a);
+                buf.replace_range(a..b, &ins.text);
+                let (s, e) = (a + ins.select.start, a + ins.select.end);
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(doc::byte_to_char(&buf, s)),
+                    CCursor::new(doc::byte_to_char(&buf, e)),
+                )));
+                state.store(&ctx, id);
+                line_step = Some(format!("completed {name}"));
+            }
+        }
         // egui drops a text field's focus on Esc before the frame starts, so
         // an Esc with nothing focused is the editor's too, unless it closes
         // a colour picker.
@@ -1831,8 +1951,7 @@ impl App {
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // Vim's `a A I o O` and the line clipboard, on the text shown (#44).
-        let mut line_step = None;
-        if focused_before {
+        if focused_before && line_step.is_none() {
             let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
             let sel = state.cursor.char_range().map_or((0, 0), |r| {
                 (
@@ -1845,9 +1964,12 @@ impl App {
                 state.cursor.set_char_range(Some(CCursorRange::one(ch)));
                 state.store(&ctx, id);
                 buf = new;
-                line_step = step;
+                line_step = step.map(String::from);
             }
         }
+        let caret_before = egui::text_edit::TextEditState::load(&ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.primary.index);
 
         // Geometry: wide enough for the code and its inline diagnostics,
         // inside the canvas, never over the node and its ports (#43).
@@ -1937,7 +2059,7 @@ impl App {
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY)
                     .desired_rows(rows)
-                    .lock_focus(true)
+                    .event_filter(complete::filter(self.complete.is_open(id)))
                     .layouter(&mut layouter)
                     .show(ui);
                 paint_diags(ui, &out, &buf, &diags);
@@ -1986,7 +2108,7 @@ impl App {
             let now = Instant::now();
             let before = self.snapshot();
             match line_step {
-                Some(label) => self.history.record(before, Some(label.into())),
+                Some(label) => self.history.record(before, Some(label)),
                 None => self.history.typed(before, &new, cursor, now),
             }
             self.doc.text = new;
@@ -2004,6 +2126,19 @@ impl App {
                 ne.mirrored = Some(sel);
                 self.mirror = Some(sel);
             }
+        }
+        if focused {
+            let edit = (
+                buf != shown,
+                buf.len() < shown.len(),
+                out.cursor_range.map(|r| r.primary.index) != caret_before,
+            );
+            let (file, reg) = (self.doc.text.clone(), ne.region.clone());
+            self.complete_after(ui, id, &out, edit, &buf, |b| {
+                nodecode::to_file(&file, &reg, b)
+            });
+        } else if self.complete.is_open(id) {
+            self.complete.close();
         }
         // Close only on Esc, Enter (one-line), a click outside the panel or
         // another text field taking the keyboard; losing the window's focus
@@ -3314,6 +3449,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Esc", "back to NORMAL"),
             (
+                "Ctrl+Space",
+                "in INSERT: list completions here (the list also opens as you type a name)",
+            ),
+            (
+                "↑ / ↓ / Tab / Enter / Esc",
+                "in the completion list: move, accept (a builtin writes its call with the required arguments), close it (INSERT stays)",
+            ),
+            (
                 "a / A / I",
                 "INSERT after the cursor / at the end of the line / at its first non-blank",
             ),
@@ -3709,6 +3852,7 @@ mod help_tests {
         include_str!("files.rs"),
         include_str!("canvas.rs"),
         include_str!("keys.rs"),
+        include_str!("complete.rs"),
         include_str!("palette.rs"),
         include_str!("nodecode.rs"),
         include_str!("refactor.rs"),

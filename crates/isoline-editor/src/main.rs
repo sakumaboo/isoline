@@ -5,6 +5,7 @@ mod app;
 mod canvas;
 mod colorpick;
 mod commands;
+mod complete;
 mod doc;
 mod files;
 mod graph;

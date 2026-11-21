@@ -134,7 +134,7 @@ fn until_barrier(mut events: Vec<Event>, from: usize) -> (Vec<Event>, Vec<Event>
     (events, later)
 }
 
-fn is_escape(e: &Event) -> bool {
+pub fn is_escape(e: &Event) -> bool {
     matches!(
         e,
         Event::Key {
@@ -218,6 +218,41 @@ pub fn split_at_tab(mut events: Vec<Event>) -> (Vec<Event>, Vec<Event>) {
         }
         None => (events, Vec::new()),
     }
+}
+
+/// A key the completion popup (#57) handles while it is open: ↑ / ↓ move,
+/// Tab / Enter accept, Esc closes. Unmodified only.
+pub fn is_popup_key(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::Key {
+            key: Key::ArrowUp | Key::ArrowDown | Key::Tab | Key::Enter | Key::Escape,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.is_none()
+    )
+}
+
+/// Splits a live INSERT frame for the completion popup (#57): a popup key
+/// typed after keys that change the word (text, Backspace, Ctrl+Space, …)
+/// in the same frame waits a frame, with everything after it. Then `fb`
+/// and Enter in one frame accepts from the list `fb` filters (or opens),
+/// as it does when typed slowly, instead of acting on the list before
+/// `fb`. Popup keys at the front of the frame act at once.
+pub fn split_at_popup_key(mut events: Vec<Event>) -> (Vec<Event>, Vec<Event>) {
+    let mut typed = false;
+    for (k, e) in events.iter().enumerate() {
+        if is_popup_key(e) {
+            if typed {
+                let later = events.split_off(k);
+                return (events, later);
+            }
+            continue;
+        }
+        typed |= matches!(e, Event::Text(_) | Event::Key { pressed: true, .. });
+    }
+    (events, Vec::new())
 }
 
 /// Whether `e` presses undo (Ctrl+Z) or redo (Ctrl+Shift+Z, Ctrl+Y), as
@@ -503,6 +538,29 @@ mod tests {
         assert!(!needs_split(&[Event::Copy, text("x")]));
         assert!(!needs_split(&[text("x"), key(Key::ArrowUp)]));
         assert!(needs_split(&[text("x"), toggle()]));
+    }
+
+    #[test]
+    fn popup_keys_wait_for_the_typing_before_them() {
+        // `fb` then Enter in one frame: Enter (and what follows) waits.
+        let (now, later) =
+            split_at_popup_key(vec![key(Key::F), text("fb"), key(Key::Enter), text("x")]);
+        assert_eq!(now, vec![key(Key::F), text("fb")]);
+        assert_eq!(later, vec![key(Key::Enter), text("x")]);
+        // Ctrl+Space then ↓: the ↓ moves in the list it opens.
+        let space = ctrl(Key::Space);
+        let (now, later) = split_at_popup_key(vec![space.clone(), key(Key::ArrowDown)]);
+        assert_eq!(now, vec![space]);
+        assert_eq!(later, vec![key(Key::ArrowDown)]);
+        // Popup keys first act at once, typing after them included.
+        let frame = vec![key(Key::ArrowDown), key(Key::Tab), text("a")];
+        assert_eq!(split_at_popup_key(frame.clone()), (frame, vec![]));
+        // Backspace changes the word too; Shift+Tab is not a popup key.
+        let bs = key(Key::Backspace);
+        let (now, later) = split_at_popup_key(vec![bs.clone(), key(Key::Escape)]);
+        assert_eq!((now, later), (vec![bs], vec![key(Key::Escape)]));
+        assert!(!is_popup_key(&key_with(Key::Tab, Modifiers::SHIFT)));
+        assert!(is_popup_key(&key(Key::Escape)));
     }
 
     #[test]
