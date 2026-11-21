@@ -1212,6 +1212,20 @@ stacked on the right, above a full-width status line.
   exactly that text pastes it above the cursor's line whatever the column, and the
   cursor stays on its text. Any other paste, or any copy with a selection, works as
   usual. A line cut or paste is one undo step.
+- **Focused buttons** (#58). `Tab` moves the keyboard focus through a dialog's or a
+  menu's buttons, and `Enter` or `Space` presses the focused one. In "save changes?"
+  `Enter` saves only while no button has the focus. In NORMAL, a button that has
+  the focus keeps `Enter` and `Space` from the NORMAL keys. In the add-node list and
+  the command palette, hovering an entry selects it: the pointer and `↑` / `↓` move
+  one selection (a list scrolled under a resting pointer keeps it), and `Enter`
+  takes the selected entry.
+- **Canvas keys** (when no text field has the keyboard): `Tab` add a node at the
+  cursor, `Enter` open the one selected node's editor, `F2` rename, `Ctrl+D`
+  duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
+  a unit test checks it against the key handlers (#20).
+- **Commands:** `:w`, `:e FILE`, `:q`, `:wq`, `:x`, `:q!`, `:e!`, `:bake [size]` (full-res
+  bake to disk via the same code path as the CLI), `:size N`, `:backend cpu|gpu`,
+  `:tile N`, `:fmt`, `:help`.
 
 `isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer). The CLI is also
 a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process with a
@@ -1445,7 +1459,7 @@ a windowing crate, so the headless path never links winit.
 | **M7** ✓ Node canvas | The graph pane becomes a node canvas: canvas, pan/zoom and theme #8, graph model and typed ports built from blocks #9, free placement persisted as `#[pos]` #10, wiring by editing input bindings #11, inline widgets for literal inputs #12, a node palette #13, `#[preview]` thumbnails #14. |
 | **M8** ✓ Per-node code | Edit a block's code on its node #15, promote a `let` to a block / inline a block #16, node operations (rename, duplicate, delete, collapse) #17, one undo history across canvas, node editors and code pane #18. |
 | **M9** ✓ Docs & examples | §14 rewritten for the node canvas (#19); README, editor help and examples for blocks (#20). |
-| **M10** Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it). |
+| **M10** Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it), Enter on the focused dialog button and hover selection in the palettes #58. |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 

@@ -309,6 +309,16 @@ impl Run {
     }
 }
 
+/// Call inside an open menu (#58): Tab moves the keyboard focus through the
+/// menu's own entries, and Enter or Space presses the focused one. Without
+/// this, egui hands Tab focus to the first focusable widget of the frame,
+/// which is under the menu. While the menu is open, the widgets under it
+/// take no clicks: a click outside only closes the menu.
+pub fn menu_keys(ui: &egui::Ui) {
+    let layer = ui.layer_id();
+    ui.ctx().memory_mut(|m| m.set_modal_layer(layer));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -111,7 +111,7 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
 | drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
-| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
+| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
 | right-click a node | edit, preview, collapse, promote to block / inline, … |
@@ -121,6 +121,7 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
 | `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
+| `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 
 Press `?` inside the editor for every key and mouse action.

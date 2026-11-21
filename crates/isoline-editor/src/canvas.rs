@@ -1745,6 +1745,7 @@ impl Canvas {
             placement::snap(self.menu_at.y),
         );
         resp.context_menu(|ui| {
+            widgets::menu_keys(ui);
             let Some(i) = menu else {
                 if ui.button("fit view           f").clicked() {
                     fit = true;

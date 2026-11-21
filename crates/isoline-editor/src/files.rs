@@ -93,6 +93,18 @@ impl Choice {
     }
 }
 
+/// What a key does in "save changes?" (#58), when `focused` is the button
+/// with keyboard focus (moved there with Tab): Enter and Space press the
+/// focused button; with none focused, Enter saves. Esc always cancels.
+pub fn key_choice(key: Key, focused: Option<Choice>) -> Option<Choice> {
+    match key {
+        Key::Escape => Some(Choice::Cancel),
+        Key::Enter => Some(focused.unwrap_or(Choice::Save)),
+        Key::Space => focused,
+        _ => None,
+    }
+}
+
 /// Save As keeps the name typed in the dialog, adding `.isoline` when it
 /// has no extension (some platforms' dialogs don't add it).
 pub fn with_ext(path: PathBuf) -> PathBuf {
@@ -198,6 +210,20 @@ mod tests {
     fn only_ops_that_drop_the_buffer_ask() {
         let ask: Vec<_> = Op::ALL.into_iter().filter(|o| o.asks_first()).collect();
         assert_eq!(ask, [Op::New, Op::Open, Op::Exit]);
+    }
+
+    #[test]
+    fn enter_presses_the_focused_button() {
+        // Tab to Discard, then Enter or Space: discard (#58).
+        let on = Some(Choice::Discard);
+        assert_eq!(key_choice(Key::Enter, on), Some(Choice::Discard));
+        assert_eq!(key_choice(Key::Space, on), Some(Choice::Discard));
+        assert_eq!(key_choice(Key::Escape, on), Some(Choice::Cancel));
+        // Nothing focused: Enter saves, Space does nothing.
+        assert_eq!(key_choice(Key::Enter, None), Some(Choice::Save));
+        assert_eq!(key_choice(Key::Space, None), None);
+        assert_eq!(key_choice(Key::Escape, None), Some(Choice::Cancel));
+        assert_eq!(key_choice(Key::A, on), None);
     }
 
     #[test]

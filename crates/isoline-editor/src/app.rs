@@ -181,8 +181,14 @@ pub struct App {
     file_op: Option<Op>,
     /// The op waiting on "save changes?" (#48).
     confirm: Option<Op>,
-    /// Enter or Esc pressed while `confirm` is up.
+    /// Enter, Space or Esc pressed while `confirm` is up.
     confirm_key: Option<Choice>,
+    /// The confirm dialog's buttons as last drawn, so Enter and Space go to
+    /// the one with keyboard focus (#58).
+    confirm_ids: Vec<(Id, Choice)>,
+    /// A widget other than a text field had the keyboard this frame (a
+    /// button focused with Tab): NORMAL leaves Enter and Space to it (#58).
+    button_focus: bool,
     /// How a vim key (`a A I o O`) entered INSERT, applied by the field
     /// that takes the keyboard (#44).
     enter: Option<lines::Enter>,
@@ -258,6 +264,8 @@ impl App {
             file_op: None,
             confirm: None,
             confirm_key: None,
+            confirm_ids: Vec::new(),
+            button_focus: false,
             enter: None,
             line_clip: None,
         };
@@ -704,11 +712,24 @@ impl App {
     /// Run a File op; New, Open and Exit on a dirty buffer ask first.
     fn file(&mut self, ctx: &egui::Context, op: Op) {
         if op.asks_first() && self.doc.dirty() {
-            self.confirm = Some(op);
-            self.confirm_key = None;
+            self.ask(ctx, op);
             return;
         }
         self.file_now(ctx, op);
+    }
+
+    /// Put up "save changes?" for `op`. A text field holding the keyboard
+    /// lets it go, so Tab reaches the dialog's buttons (#58).
+    fn ask(&mut self, ctx: &egui::Context, op: Op) {
+        self.confirm = Some(op);
+        self.confirm_key = None;
+        self.insert = false;
+        self.history.end_typing();
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
     }
 
     /// Run a File op without asking.
@@ -848,19 +869,25 @@ impl App {
         }
         // "Save changes?" takes the keyboard while it is up.
         if self.confirm.is_some() {
-            let (enter, esc) = ctx.input_mut(|i| {
-                let keys = (
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                );
+            // Enter and Space go to the button Tab focused; with none,
+            // Enter saves (#58).
+            let focused = ctx.memory(|m| m.focused());
+            let on = self
+                .confirm_ids
+                .iter()
+                .find(|(id, _)| Some(*id) == focused)
+                .map(|&(_, c)| c);
+            let pressed = ctx.input_mut(|i| {
+                let keys = [Key::Escape, Key::Enter, Key::Space]
+                    .into_iter()
+                    .filter(|k| i.consume_key(Modifiers::NONE, *k))
+                    .collect::<Vec<_>>();
                 i.events
                     .retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
                 keys
             });
-            if esc {
-                self.confirm_key = Some(Choice::Cancel);
-            } else if enter {
-                self.confirm_key = Some(Choice::Save);
+            if let Some(c) = pressed.into_iter().find_map(|k| files::key_choice(k, on)) {
+                self.confirm_key = Some(c);
             }
             return;
         }
@@ -960,6 +987,9 @@ impl App {
     /// order; a key that enters INSERT (or opens the command line) hands the
     /// rest of the frame to that text field (#27, #44).
     fn normal_keys(&mut self, ctx: &egui::Context) {
+        // In NORMAL no text field has the keyboard, so anything focused is
+        // a button or menu entry reached with Tab (#58).
+        self.button_focus = ctx.memory(|m| m.focused().is_some());
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         // Tab may open the add-node palette (#13): what follows it waits a
         // frame, for the palette's text field.
@@ -994,18 +1024,22 @@ impl App {
                 pressed: true,
                 modifiers,
                 ..
-            } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
-                Key::Space => self.force_rebake(),
-                Key::ArrowUp => self.move_param_row(-1),
-                Key::ArrowDown => self.move_param_row(1),
-                Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
-                Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
-                Key::Enter => match self.picked_node() {
-                    Some(i) if self.node_edit.is_none() => self.open_node_edit(i, Expand::Code),
-                    _ => self.insert_mode(),
-                },
-                _ => return Normal::Keep,
-            },
+            } if (modifiers.is_none() || *modifiers == Modifiers::SHIFT)
+                && !(self.button_focus && matches!(key, Key::Enter | Key::Space)) =>
+            {
+                match key {
+                    Key::Space => self.force_rebake(),
+                    Key::ArrowUp => self.move_param_row(-1),
+                    Key::ArrowDown => self.move_param_row(1),
+                    Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
+                    Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
+                    Key::Enter => match self.picked_node() {
+                        Some(i) if self.node_edit.is_none() => self.open_node_edit(i, Expand::Code),
+                        _ => self.insert_mode(),
+                    },
+                    _ => return Normal::Keep,
+                }
+            }
             // Ctrl+` (or Ctrl+~) enters INSERT at the last cursor (#44).
             e if keys::is_toggle(e) => self.insert_mode(),
             // Undo / redo in order with the other NORMAL keys, so one typed
@@ -1728,6 +1762,12 @@ impl App {
             && !self
                 .code_picker
                 .is_some_and(|(h, _, _)| h == SwatchHost::Node);
+        // The Enter that pressed a focused menu entry (#58) is still in the
+        // input on the frame the editor opens: it neither closes the editor
+        // nor types a newline.
+        if ne.fresh {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        }
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -2795,6 +2835,7 @@ impl App {
             .rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                widgets::menu_keys(ui);
                 ui.set_min_width(220.0);
                 for op in Op::ALL {
                     if op == Op::Exit {
@@ -2862,19 +2903,27 @@ impl App {
                 ui.colored_label(BORDER, "─".repeat(44));
                 ui.colored_label(TEXT, format!("save {} before {what}?", self.doc.name()));
                 ui.add_space(8.0);
+                let mut ids = Vec::new();
                 ui.horizontal(|ui| {
                     for c in Choice::ALL {
-                        if ui.button(c.label()).clicked() {
+                        let b = ui.button(c.label());
+                        ids.push((b.id, c));
+                        if b.clicked() {
                             choice = Some(c);
                         }
                     }
                 });
                 ui.add_space(4.0);
-                ui.colored_label(DIM, "Enter save · Esc cancel");
+                ui.colored_label(
+                    DIM,
+                    "Enter save · Tab, then Enter / Space, picks a button · Esc cancel",
+                );
+                ids
             });
         if r.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
         }
+        self.confirm_ids = r.inner;
         if let Some(c) = choice {
             self.choose(ctx, op, c);
         }
@@ -2913,13 +2962,17 @@ impl App {
                             r.request_focus();
                         });
                         ui.colored_label(BORDER, "─".repeat(64));
-                        if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                            *selected = (*selected + 1).min(matches.len().saturating_sub(1));
-                        }
-                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                            *selected = selected.saturating_sub(1);
-                        }
-                        *selected = (*selected).min(matches.len().saturating_sub(1));
+                        // ↑ / ↓ and the hovered entry share one selection,
+                        // as in the add-node list (#58).
+                        let (down, up, moved) = ui.input(|i| {
+                            (
+                                i.key_pressed(Key::ArrowDown),
+                                i.key_pressed(Key::ArrowUp),
+                                i.pointer.delta() != egui::Vec2::ZERO,
+                            )
+                        });
+                        *selected = palette::step(*selected, matches.len(), down, up);
+                        let mut hovered = None;
                         for (i, (c, d)) in matches.iter().enumerate() {
                             let sel = i == *selected;
                             let text = egui::RichText::new(format!(
@@ -2927,11 +2980,19 @@ impl App {
                                 if sel { "▸" } else { " " }
                             ))
                             .color(if sel { ACCENT } else { TEXT });
-                            if ui
-                                .add(egui::Label::new(text).sense(Sense::click()))
-                                .clicked()
-                            {
+                            let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+                            if r.clicked() {
                                 run = Some(c.to_string());
+                            }
+                            if r.hovered() {
+                                hovered = Some(i);
+                            }
+                        }
+                        if let Some(row) = hovered {
+                            let to = palette::hover(*selected, row, true, moved);
+                            if to != *selected {
+                                *selected = to;
+                                ui.ctx().request_repaint();
                             }
                         }
                         if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -3033,7 +3094,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "↑ / ↓ / Enter / Esc",
-                "in the add-node list: type to filter, pick, insert, close",
+                "in the add-node list: type to filter, pick (or hover), insert, close",
             ),
         ],
     ),
@@ -3194,7 +3255,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "bake every output to disk (same path as `isoline build`)",
             ),
             (":", "command line"),
-            ("Ctrl+P", "command palette"),
+            ("Ctrl+P", "command palette (↑ / ↓ or hover, Enter runs)"),
+            (
+                "Tab / Enter / Space",
+                "in a dialog or menu: focus a button, then press it",
+            ),
             (":e FILE / :e! FILE", "open (! discards changes)"),
             (":q / :q! / :wq / :x", "quit"),
             (":fmt", "format the graph (also done on save)"),
@@ -3354,8 +3419,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.doc.dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm = Some(Op::Exit);
-            self.confirm_key = None;
+            self.ask(&ctx, Op::Exit);
         }
         self.receive();
         if let Some(t) = self.pending
