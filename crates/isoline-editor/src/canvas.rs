@@ -1443,13 +1443,19 @@ impl Canvas {
                     .iter()
                     .map(|e| {
                         let (f, t) = (&nodes[e.from], &nodes[e.to]);
-                        wire_points(
-                            self.view
-                                .to_screen(origin, out_port(f, rects[e.from], e.out, 1.0)),
-                            self.view
-                                .to_screen(origin, in_port(t, rects[e.to], e.input, 1.0)),
-                            z,
-                        )
+                        let a = self
+                            .view
+                            .to_screen(origin, out_port(f, rects[e.from], e.out, 1.0));
+                        let b = self
+                            .view
+                            .to_screen(origin, in_port(t, rects[e.to], e.input, 1.0));
+                        // Only wires whose curve can come near the pointer
+                        // are flattened (#41).
+                        if wire_bounds(a, b, z).expand(WIRE_SLOP).contains(p) {
+                            wire_points(a, b, z)
+                        } else {
+                            Vec::new()
+                        }
                     })
                     .collect();
                 nearest_wire(&paths, p, WIRE_SLOP)
@@ -1614,14 +1620,15 @@ impl Canvas {
                 } else {
                     wire_stroke(theme::type_color(ty), dashed)
                 };
-                draw_wire(
-                    &painter,
+                let (a, b) = (
                     out_port(f, screen[e.from], e.out, z),
                     in_port(t, screen[e.to], e.input, z),
-                    z,
-                    stroke,
-                    dashed,
                 );
+                // Wires wholly off the canvas are not drawn at all (#41).
+                if !wire_visible(a, b, z, stroke.width, rect) {
+                    continue;
+                }
+                draw_wire(&painter, a, b, z, stroke, dashed);
             }
         }
         if let (Some((i, k)), Some(p)) = (connecting, pointer) {
@@ -2928,6 +2935,17 @@ pub fn wire_points(a: Pos2, b: Pos2, zoom: f32) -> Vec<Pos2> {
     wire_shape(a, b, zoom, Stroke::NONE).flatten(Some(0.5))
 }
 
+/// The screen rect the wire from `a` to `b` stays inside: the bounds of its
+/// bezier's control points, since a bezier lies in their convex hull.
+pub fn wire_bounds(a: Pos2, b: Pos2, zoom: f32) -> Rect {
+    Rect::from_points(&wire_shape(a, b, zoom, Stroke::NONE).points)
+}
+
+/// Whether any of the wire from `a` to `b`, `width` wide, can show in `clip`.
+pub fn wire_visible(a: Pos2, b: Pos2, zoom: f32, width: f32, clip: Rect) -> bool {
+    wire_bounds(a, b, zoom).expand(width + 1.0).intersects(clip)
+}
+
 /// Draw the wire from `a` to `b`, solid or `dashed`.
 fn draw_wire(painter: &Painter, a: Pos2, b: Pos2, zoom: f32, stroke: Stroke, dashed: bool) {
     if dashed {
@@ -3565,5 +3583,35 @@ out o = mix2
             graph::tests::BLOCKS.replace("terrain.height.at(uv + warp)", "terrain.height.at(uv)");
         let gone = graph::build(&gone, &crate::doc::compile_at(&gone, 16));
         assert_eq!(find_wire(&gone, &k), None);
+    }
+
+    #[test]
+    fn off_canvas_wires_are_culled_but_every_visible_one_is_kept() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        for zoom in [0.25, 1.0, 2.0] {
+            for (a, b) in [
+                (pos2(100.0, 100.0), pos2(500.0, 300.0)),
+                (pos2(-900.0, 50.0), pos2(-100.0, 400.0)),
+                // Both ends off to the left and right: the curve crosses.
+                (pos2(-300.0, 200.0), pos2(1200.0, 260.0)),
+                (pos2(500.0, -50.0), pos2(-200.0, 900.0)),
+                (pos2(100.0, -400.0), pos2(600.0, -30.0)),
+            ] {
+                let pts = wire_points(a, b, zoom);
+                let bounds = wire_bounds(a, b, zoom);
+                assert!(pts.iter().all(|p| bounds.expand(0.01).contains(*p)));
+                let shows = pts.iter().any(|p| clip.expand(1.5).contains(*p));
+                if shows {
+                    assert!(wire_visible(a, b, zoom, 1.5, clip), "{a:?} {b:?} {zoom}");
+                }
+            }
+            assert!(!wire_visible(
+                pos2(-900.0, 50.0),
+                pos2(-300.0, 400.0),
+                zoom,
+                1.5,
+                clip
+            ));
+        }
     }
 }
