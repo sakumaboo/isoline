@@ -1303,6 +1303,20 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
     block input that can take it, the wire moves there, in one edit. Anywhere else
     it snaps back.
   - **Esc** cancels any wire drag; nothing is written.
+  - **Deleting wires** (#56). Clicking a wire selects it (within 5 px of its
+    curve, when no node or port is under the pointer): it is drawn in `ACCENT`,
+    and `Del` or `Backspace` removes it. Right-clicking a wire selects it and opens
+    a menu with "disconnect" and "go to source"; right-clicking a connected input
+    adds "disconnect" to the node's menu (one entry per wire, "disconnect `X`",
+    for a plain input fed by several names). A block input reverts by the #11 rules
+    above. A plain `let` / `out` (or `param`) input is **unplugged**: every
+    reference to that source in the statement becomes a literal, by the rule for
+    deleting a node (#17): a param's own value, else the zero of the source's type
+    (`uv` becomes `vec2(0.0, 0.0)`). Dragging a plain input's wire picks up its
+    first wire (the source input's); dropped on empty canvas it is unplugged, on
+    an output that output replaces it (the M5 connect), anywhere else it snaps
+    back. Each removal is one undo step with a status message
+    (`disconnected mask.d`, `disconnected chip → shape · = 0.0`).
   - **Order (hoisting).** When the source is defined after the input's statement,
     its definition moves to just above that statement, so the file stays
     define-before-use (§5.7.5): it goes with its attribute lines, and so does,

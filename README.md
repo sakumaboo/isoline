@@ -109,7 +109,8 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag a node | move it; writes `#[pos(x, y)]`, snapped to a 20-unit grid |
 | drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
-| drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
+| drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input reverts to its default, a `let` / `out` reference to a literal) · move it there · cancel |
+| click a wire, then `Del` / `Backspace` · right-click a wire or a connected input | remove it · "disconnect" (dashed wires come from params and `uv`) |
 | drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |

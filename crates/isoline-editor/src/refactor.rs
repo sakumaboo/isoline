@@ -803,6 +803,73 @@ pub fn delete(
     })
 }
 
+/// The result of [`unplug`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unplugged {
+    pub text: String,
+    /// The literal that replaced the reference.
+    pub literal: String,
+}
+
+/// Unplug the wire from `name` (or `name.output`; with no output, any
+/// reference to `name`) into the plain `let`, `out` or `param` at statement
+/// `stmt` (#56): every reference to it there
+/// becomes a literal of its type, by the rule [`delete`] uses for plain
+/// references (a param's own value, else the zero of the type).
+pub fn unplug(
+    text: &str,
+    compiled: &Compiled,
+    stmt: usize,
+    name: &str,
+    output: Option<&str>,
+) -> Result<Unplugged, String> {
+    let typed_view;
+    let compiled = match typed(text, compiled) {
+        Some(c) => {
+            typed_view = c;
+            &typed_view
+        }
+        None => compiled,
+    };
+    let file = &compiled.file;
+    let s = file.stmts.get(stmt).ok_or("no such statement")?;
+    if s.block.is_some() {
+        return Err(format!(
+            "`{}` is a block: disconnect its input",
+            s.name.name
+        ));
+    }
+    let def = def_of(file, name);
+    let literal = match def.map(|d| &file.stmts[d]) {
+        Some(p) if p.kind == StmtKind::Param => text[p.value.span.range()].trim().to_string(),
+        _ => {
+            let ty = match def {
+                Some(_) => type_of(compiled, name, output),
+                None => crate::graph::IMPLICIT
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, t)| *t),
+            };
+            crate::ports::zero(ty).unwrap_or("0.0").to_string()
+        }
+    };
+    let edits: Vec<Edit> = refs(file, name)
+        .into_iter()
+        .filter(|r| {
+            r.stmt == stmt && output.is_none_or(|o| r.output.as_ref().is_some_and(|(x, _)| x == o))
+        })
+        .map(|r| (r.span().range(), wrap(&literal, r.ctx)))
+        .collect();
+    if edits.is_empty() {
+        let what = output.map_or(name.to_string(), |o| format!("{name}.{o}"));
+        return Err(format!("{what} is not wired into {}", s.name.name));
+    }
+    Ok(Unplugged {
+        text: tidy(text, apply(text, edits)),
+        literal,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,6 +1177,54 @@ out o = w
         })
         .unwrap();
         assert_eq!(d.reset, ["mask.d = as_sdf(0.25)"]);
+    }
+
+    #[test]
+    fn unplug_replaces_references_in_one_plain_statement() {
+        let c = compile(BRICKS);
+        // A block's (single) output into a plain `let`: only that statement
+        // changes, and `out orm` still reads `mask`.
+        let u = unplug(BRICKS, &c, stmt(&c.file, "height"), "mask", None).unwrap();
+        clean(&u.text);
+        assert_eq!(u.literal, "0.0");
+        assert!(u.text.contains("let height = 0.0 * (0.85"), "{}", u.text);
+        assert!(u.text.contains("mix(0.9, 0.6, mask)"), "{}", u.text);
+        // Every reference in the statement goes: `orm` reads `mask` twice.
+        let orm = c
+            .file
+            .stmts
+            .iter()
+            .position(|s| s.kind == StmtKind::Out && s.name.name == "orm")
+            .unwrap();
+        let u = unplug(BRICKS, &c, orm, "mask", None).unwrap();
+        clean(&u.text);
+        assert!(
+            u.text
+                .contains("pack(r=1.0 - 0.3 * (1.0 - 0.0), g=mix(0.9, 0.6, 0.0), b=0.0)"),
+            "{}",
+            u.text
+        );
+        // An implicit value reverts to its type's zero; a param to its value.
+        let src = "param k = 0.5\nlet a = fbm(uv, freq=4) * k\nout o = a\n";
+        let c = compile(src);
+        let u = unplug(src, &c, 1, "uv", None).unwrap();
+        assert_eq!(
+            u.text,
+            "param k = 0.5\nlet a = fbm(vec2(0.0, 0.0), freq=4) * k\nout o = a\n"
+        );
+        let u = unplug(src, &c, 1, "k", None).unwrap();
+        assert_eq!(
+            u.text,
+            "param k = 0.5\nlet a = fbm(uv, freq=4) * 0.5\nout o = a\n"
+        );
+        assert!(!compile(&u.text).has_errors());
+        // `out o = a`: an `out` is unplugged the same way.
+        let u = unplug(src, &c, 2, "a", None).unwrap();
+        assert!(u.text.ends_with("out o = 0.0\n"), "{}", u.text);
+        // Refusals: not wired there, or a block (use its input instead).
+        assert!(unplug(src, &c, 2, "k", None).is_err());
+        let c = compile(BRICKS);
+        assert!(unplug(BRICKS, &c, stmt(&c.file, "mask"), "shape", None).is_err());
     }
 
     #[test]

@@ -47,7 +47,7 @@ use egui::{
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
 
-use crate::graph::{Binding, Graph, Node, Port};
+use crate::graph::{Binding, Edge, Graph, Node, Port};
 use crate::palette;
 use crate::placement::{self, GRID};
 use crate::theme::{
@@ -93,6 +93,8 @@ const STRIP_H: f32 = 18.0;
 /// Width of a swatch in the strip, and the gap after it (canvas units).
 const STRIP_SWATCH: f32 = 18.0;
 const STRIP_GAP: f32 = 4.0;
+/// How close the pointer must be to a wire to pick it (screen pixels).
+const WIRE_SLOP: f32 = 5.0;
 /// Fill of an inline widget.
 const WIDGET_FILL: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
 
@@ -110,6 +112,9 @@ pub enum Wire {
     },
     /// Remove the wire into input `input` of block `node`.
     Disconnect { node: usize, input: usize },
+    /// Remove the wire from output `out` of node `from` into plain node `to`
+    /// (#56): its references there become a literal default.
+    Unplug { from: usize, out: usize, to: usize },
     /// Move the wire into input `input` of block `node` to input `to_input`
     /// of block `to`.
     Move {
@@ -120,6 +125,79 @@ pub enum Wire {
     },
     /// Replace references to `node` inside `inside` by `node`'s input.
     Bypass { node: usize, inside: usize },
+}
+
+/// The edit that removes wire `e` (#56): a block input reverts by the #11
+/// rules, a plain `let` / `out` input by the delete rule (#17).
+pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
+    if nodes[e.to].is_block() {
+        Wire::Disconnect {
+            node: e.to,
+            input: e.input,
+        }
+    } else {
+        Wire::Unplug {
+            from: e.from,
+            out: e.out,
+            to: e.to,
+        }
+    }
+}
+
+/// A wire, by its ends, so a selection survives the graph being rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireKey {
+    pub from: NodeKey,
+    pub out: usize,
+    pub to: NodeKey,
+    pub input: usize,
+}
+
+pub fn wire_key(nodes: &[Node], e: &Edge) -> WireKey {
+    WireKey {
+        from: key(&nodes[e.from]),
+        out: e.out,
+        to: key(&nodes[e.to]),
+        input: e.input,
+    }
+}
+
+/// The index of the edge `k` names in `g`, if it is still there.
+pub fn find_wire(g: &Graph, k: &WireKey) -> Option<usize> {
+    g.edges.iter().position(|e| wire_key(&g.nodes, e) == *k)
+}
+
+/// How far `p` is from the polyline `pts`.
+pub fn polyline_distance(pts: &[Pos2], p: Pos2) -> f32 {
+    match pts {
+        [] => f32::INFINITY,
+        [a] => a.distance(p),
+        _ => pts
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let ab = b - a;
+                let t = if ab.length_sq() > 0.0 {
+                    ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (a + ab * t).distance(p)
+            })
+            .fold(f32::INFINITY, f32::min),
+    }
+}
+
+/// The wire (an index into `paths`, each a wire's polyline on screen)
+/// nearest `p`, if one is within `tolerance` pixels.
+pub fn nearest_wire(paths: &[Vec<Pos2>], p: Pos2, tolerance: f32) -> Option<usize> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, pts)| (i, polyline_distance(pts, p)))
+        .filter(|&(_, d)| d <= tolerance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 /// Pan and zoom: `screen = origin + pan + canvas * zoom`, where `origin` is
@@ -620,6 +698,15 @@ pub fn grid_step(zoom: f32) -> (f32, f32) {
     (step, zoom.clamp(0.3, 1.0))
 }
 
+/// What feeds wire `e`: its source's name, or `block.output`.
+pub fn source_label(nodes: &[Node], e: &Edge) -> String {
+    let s = &nodes[e.from];
+    match s.outputs.get(e.out) {
+        Some(o) if s.is_block() => format!("{}.{}", s.name, o.name),
+        _ => s.name.clone(),
+    }
+}
+
 /// The hover text for a port: its name and type, and what feeds an input.
 pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
     let ty = |p: &Port| p.ty.map_or("?", |t| t.name());
@@ -640,13 +727,7 @@ pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
                 .edges
                 .iter()
                 .filter(|e| e.to == i && e.input == k)
-                .map(|e| {
-                    let s = &g.nodes[e.from];
-                    match s.outputs.get(e.out) {
-                        Some(o) if s.is_block() => format!("{}.{}", s.name, o.name),
-                        _ => s.name.clone(),
-                    }
-                })
+                .map(|e| source_label(&g.nodes, e))
                 .collect();
             let name = if n.is_block() { p.name.as_str() } else { "in" };
             Some(match &p.binding {
@@ -859,6 +940,14 @@ pub struct Canvas {
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
+    /// The connected input the context menu was opened on (#56).
+    menu_input: Option<(usize, usize)>,
+    /// The wire the context menu was opened on (#56).
+    menu_wire: Option<WireKey>,
+    /// The selected wire: Del or Backspace removes it (#56).
+    wire_sel: Option<WireKey>,
+    /// The context menu was open last frame: no hover tips over it.
+    menu_open: bool,
     /// Where the context menu was opened (canvas units), for the nodes its
     /// empty-canvas entries add (#47).
     menu_at: Pos2,
@@ -894,6 +983,10 @@ impl Default for Canvas {
             press_ctrl: false,
             drag: None,
             menu: None,
+            menu_input: None,
+            menu_wire: None,
+            wire_sel: None,
+            menu_open: false,
             menu_at: Pos2::ZERO,
             fit: true,
             lit_drag: None,
@@ -1042,11 +1135,11 @@ impl Canvas {
             {
                 Some(Drag::Pan)
             } else if resp.dragged_by(PointerButton::Primary) {
-                // The source of the wire into block input `k` of node `i`.
+                // The source of the wire into input `k` of node `i`: a block
+                // input's, or a plain node's first (its source input's, #56).
                 let wire_in = |i: usize, k: usize| {
                     let n = &nodes[i];
-                    let wired =
-                        n.is_block() && n.inputs.get(k).is_some_and(|p| p.binding == Binding::Wire);
+                    let wired = n.inputs.get(k).is_some_and(|p| p.binding == Binding::Wire);
                     graph
                         .edges
                         .iter()
@@ -1062,13 +1155,19 @@ impl Canvas {
                             node: i,
                             input: k,
                             from: (f, o),
-                            targets: targets(nodes, &mut |t, input| {
-                                if (t, input) == (i, k) {
-                                    Err("the wire is already here".into())
-                                } else {
-                                    check(f, o, t, input)
-                                }
-                            }),
+                            // A plain node's wire can only be unplugged, or
+                            // replaced by dropping it on an output.
+                            targets: if nodes[i].is_block() {
+                                targets(nodes, &mut |t, input| {
+                                    if (t, input) == (i, k) {
+                                        Err("the wire is already here".into())
+                                    } else {
+                                        check(f, o, t, input)
+                                    }
+                                })
+                            } else {
+                                Targets::new()
+                            },
                         },
                         None => Drag::ConnectIn {
                             node: i,
@@ -1175,6 +1274,40 @@ impl Canvas {
                     }
                 }
                 Some(Drag::Detach {
+                    node, from: (f, o), ..
+                }) if node < nodes.len() && f < nodes.len() && !nodes[node].is_block() => {
+                    // A plain node's wire (#56): dropped on empty canvas it
+                    // is unplugged; on an output, that output replaces it as
+                    // the source input (the M5 rule). Elsewhere it snaps back.
+                    if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+                        match drop_at(&self.view, p, &rects) {
+                            None => {
+                                out.wire = Some(Wire::Unplug {
+                                    from: f,
+                                    out: o,
+                                    to: node,
+                                })
+                            }
+                            Some(h) => {
+                                if let Some((src, k)) = output_of(nodes, h)
+                                    && (src, k) != (f, o)
+                                {
+                                    match can_connect(nodes, src, node) {
+                                        Ok(()) => {
+                                            out.wire = Some(Wire::Connect {
+                                                from: src,
+                                                out: k,
+                                                to: node,
+                                            })
+                                        }
+                                        Err(e) => out.refused = Some(e),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Drag::Detach {
                     node,
                     input,
                     targets,
@@ -1259,7 +1392,40 @@ impl Canvas {
         } else {
             None
         };
-        if resp.clicked() {
+        // The wire under the pointer (#56), when no node or port is: within
+        // a few pixels of its curve.
+        let wire_hover = match (hover, pointer, &self.drag) {
+            (None, Some(p), None) if resp.hovered() && rect.contains(p) => {
+                let z = self.view.zoom;
+                let paths: Vec<Vec<Pos2>> = graph
+                    .edges
+                    .iter()
+                    .map(|e| {
+                        let (f, t) = (&nodes[e.from], &nodes[e.to]);
+                        wire_points(
+                            self.view
+                                .to_screen(origin, out_port(f, rects[e.from], e.out, 1.0)),
+                            self.view
+                                .to_screen(origin, in_port(t, rects[e.to], e.input, 1.0)),
+                            z,
+                        )
+                    })
+                    .collect();
+                nearest_wire(&paths, p, WIRE_SLOP)
+            }
+            _ => None,
+        };
+        if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
+            self.wire_sel = None;
+        }
+        if resp.clicked()
+            && let Some(w) = wire_hover
+        {
+            self.wire_sel = Some(wire_key(nodes, &graph.edges[w]));
+            if !shift {
+                self.selection.clear();
+            }
+        } else if resp.clicked() {
             match hover {
                 Some(h) if shift => {
                     let k = key(&nodes[h.node()]);
@@ -1283,6 +1449,17 @@ impl Canvas {
         }
         if resp.secondary_clicked() {
             self.menu = hover.map(Hit::node);
+            self.menu_input = match hover {
+                Some(Hit::Input(i, k)) if graph.edges.iter().any(|e| e.to == i && e.input == k) => {
+                    Some((i, k))
+                }
+                _ => None,
+            };
+            self.menu_wire = wire_hover.map(|w| wire_key(nodes, &graph.edges[w]));
+            if let Some(w) = wire_hover {
+                // Right-clicking a wire selects it, too.
+                self.wire_sel = Some(wire_key(nodes, &graph.edges[w]));
+            }
             if let Some(p) = pointer {
                 self.menu_at = self.view.to_canvas(origin, p);
             }
@@ -1349,6 +1526,7 @@ impl Canvas {
             )
             | (None, Some(Hit::Output(..) | Hit::Input(..))) => Some(CursorIcon::Crosshair),
             (None, Some(_)) => Some(CursorIcon::Grab),
+            (None, None) if wire_hover.is_some() => Some(CursorIcon::PointingHand),
             (None, None) => None,
         };
         if let Some(icon) = icon {
@@ -1370,10 +1548,14 @@ impl Canvas {
             .iter()
             .map(|n| self.selection.contains(&key(n)))
             .collect();
+        let wire_sel = self.wire_sel.as_ref().and_then(|k| find_wire(graph, k));
         for hot_pass in [false, true] {
-            for e in &graph.edges {
-                let hot = is_sel(e.to) || is_sel(e.from);
-                let pulled = detaching.is_some_and(|(n, k, _)| e.to == n && e.input == k);
+            for (ei, e) in graph.edges.iter().enumerate() {
+                let picked_wire = wire_sel == Some(ei);
+                let hovered_wire = wire_hover == Some(ei);
+                let hot = is_sel(e.to) || is_sel(e.from) || picked_wire || hovered_wire;
+                let pulled = detaching
+                    .is_some_and(|(n, k, f)| e.to == n && e.input == k && (e.from, e.out) == f);
                 if hot != hot_pass || pulled {
                     continue;
                 }
@@ -1381,10 +1563,14 @@ impl Canvas {
                 // Secondary wires (params, `uv`) are dashed and dimmer (#42);
                 // highlighted, they are drawn at full strength, still dashed.
                 let dashed = crate::graph::secondary(nodes, e);
-                let stroke = if hot {
+                let ty = f.outputs.get(e.out).and_then(|p| p.ty);
+                let stroke = if picked_wire {
+                    Stroke::new(2.5, ACCENT)
+                } else if hovered_wire {
+                    Stroke::new(2.0, theme::type_color(ty))
+                } else if hot {
                     Stroke::new(2.0, ACCENT)
                 } else {
-                    let ty = f.outputs.get(e.out).and_then(|p| p.ty);
                     wire_stroke(theme::type_color(ty), dashed)
                 };
                 draw_wire(
@@ -1678,7 +1864,11 @@ impl Canvas {
             },
             None => None,
         };
+        // No tip while a menu or popup is open: it would cover the menu's
+        // first entries (a port's "disconnect", #56).
+        let popup = self.menu_open || resp.secondary_clicked() || ui.ctx().any_popup_open();
         if let (Some(h), Some(p)) = (hover, pointer)
+            && !popup
             && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
             // On a tooltip layer, above the node content and the literal
@@ -1709,7 +1899,7 @@ impl Canvas {
             &mut out,
         );
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
-        self.node_keys(ui, nodes, &rects, selected, &mut out);
+        self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
@@ -1744,12 +1934,32 @@ impl Canvas {
 
         // ---- context menu -------------------------------------------------
         let menu = self.menu.filter(|&i| i < nodes.len());
+        let menu_input = self.menu_input;
+        let menu_wire = self
+            .menu_wire
+            .as_ref()
+            .and_then(|k| find_wire(graph, k))
+            .map(|w| graph.edges[w]);
         let mut fit = false;
         let menu_at = (
             placement::snap(self.menu_at.x),
             placement::snap(self.menu_at.y),
         );
-        resp.context_menu(|ui| {
+        let shown = resp.context_menu(|ui| {
+            // A wire (#56): remove it, or jump to where it comes from.
+            if let Some(e) = menu_wire {
+                if ui.button("disconnect       Del").clicked() {
+                    out.wire = Some(remove_wire(nodes, &e));
+                    ui.close();
+                }
+                if let Some(s) = nodes[e.from].stmt
+                    && ui.button("go to source").clicked()
+                {
+                    out.select = Some(s);
+                    ui.close();
+                }
+                return;
+            }
             let Some(i) = menu else {
                 if ui.button("fit view           f").clicked() {
                     fit = true;
@@ -1770,6 +1980,29 @@ impl Canvas {
                 return;
             };
             let n = &nodes[i];
+            // A connected input (#56): one entry per wire into it.
+            if let Some((mi, k)) = menu_input
+                && mi == i
+            {
+                let feeds: Vec<Edge> = graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.to == i && e.input == k)
+                    .copied()
+                    .collect();
+                for e in &feeds {
+                    let label = if feeds.len() == 1 {
+                        "disconnect".to_string()
+                    } else {
+                        format!("disconnect {}", source_label(nodes, e))
+                    };
+                    if ui.button(label).clicked() {
+                        out.wire = Some(remove_wire(nodes, e));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
             if let Some(s) = n.stmt
                 && ui.button("go to definition").clicked()
             {
@@ -1876,6 +2109,7 @@ impl Canvas {
                 }
             }
         });
+        self.menu_open = shown.is_some();
         if fit {
             self.fit = true;
         }
@@ -2045,11 +2279,12 @@ impl Canvas {
     fn node_keys(
         &mut self,
         ui: &mut Ui,
-        nodes: &[Node],
+        graph: &Graph,
         rects: &[Rect],
         selected: Option<usize>,
         out: &mut Output,
     ) {
+        let nodes = graph.nodes.as_slice();
         if !self.keys || self.wants_keys() || out.op.is_some() {
             return;
         }
@@ -2059,6 +2294,18 @@ impl Canvas {
             })
         });
         if typing {
+            return;
+        }
+        // A selected wire (#56): Del or Backspace removes it.
+        if let Some(w) = self.wire_sel.as_ref().and_then(|k| find_wire(graph, k)) {
+            let del = ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace)
+            });
+            if del {
+                out.wire = Some(remove_wire(nodes, &graph.edges[w]));
+                self.wire_sel = None;
+            }
             return;
         }
         let mut group = self.targets(nodes, rects, None);
@@ -3008,5 +3255,71 @@ out o = mix2
         let pts = wire_points(a, b, 1.0);
         assert!(pts.len() > 4);
         assert!(close(pts[0], a) && close(*pts.last().unwrap(), b));
+    }
+
+    #[test]
+    fn wires_are_picked_near_their_curve() {
+        // A straight segment: distance to the nearest point on it.
+        let seg = [pos2(0.0, 0.0), pos2(10.0, 0.0)];
+        assert!((polyline_distance(&seg, pos2(5.0, 3.0)) - 3.0).abs() < 1e-5);
+        assert!((polyline_distance(&seg, pos2(13.0, 4.0)) - 5.0).abs() < 1e-5);
+        assert_eq!(polyline_distance(&[], pos2(0.0, 0.0)), f32::INFINITY);
+        // Along a bezier, a point a few pixels off picks it; the nearest of
+        // two wins; far away picks nothing.
+        let a = wire_points(pos2(0.0, 0.0), pos2(200.0, 100.0), 1.0);
+        let b = wire_points(pos2(0.0, 40.0), pos2(200.0, 140.0), 1.0);
+        let mid_a = a[a.len() / 2];
+        let paths = vec![a.clone(), b];
+        assert_eq!(nearest_wire(&paths, mid_a + vec2(0.0, 3.0), 5.0), Some(0));
+        assert_eq!(nearest_wire(&paths, pos2(200.0, 137.0), 5.0), Some(1));
+        assert_eq!(nearest_wire(&paths, mid_a + vec2(0.0, 12.0), 5.0), None);
+    }
+
+    #[test]
+    fn removing_a_wire_follows_its_target() {
+        let g = graph::build(
+            graph::tests::BLOCKS,
+            &crate::doc::compile_at(graph::tests::BLOCKS, 16),
+        );
+        let find = |from: &str, to: &str| {
+            *g.edges
+                .iter()
+                .find(|e| g.nodes[e.from].name == from && g.nodes[e.to].name == to)
+                .unwrap()
+        };
+        // Into a block input: the #11 disconnect.
+        let e = find("terrain", "shade");
+        assert_eq!(
+            remove_wire(&g.nodes, &e),
+            Wire::Disconnect {
+                node: e.to,
+                input: e.input
+            }
+        );
+        // Into a plain `let`: unplug that one source.
+        let e = find("warp", "lit");
+        assert_eq!(
+            remove_wire(&g.nodes, &e),
+            Wire::Unplug {
+                from: e.from,
+                out: e.out,
+                to: e.to
+            }
+        );
+        assert_eq!(
+            source_label(&g.nodes, &find("terrain", "lit")),
+            "terrain.height"
+        );
+        // A selected wire is found again in a rebuilt graph, by its ends.
+        let k = wire_key(&g.nodes, &e);
+        let again = graph::build(
+            graph::tests::BLOCKS,
+            &crate::doc::compile_at(graph::tests::BLOCKS, 16),
+        );
+        assert_eq!(find_wire(&again, &k).map(|w| again.edges[w]), Some(e));
+        let gone =
+            graph::tests::BLOCKS.replace("terrain.height.at(uv + warp)", "terrain.height.at(uv)");
+        let gone = graph::build(&gone, &crate::doc::compile_at(&gone, 16));
+        assert_eq!(find_wire(&gone, &k), None);
     }
 }

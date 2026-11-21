@@ -2085,6 +2085,25 @@ impl App {
                 }
                 None => Err("no such block".into()),
             },
+            // A plain `let` / `out` input (#56): the reference becomes a
+            // literal, as when its source is deleted (#17).
+            Wire::Unplug { from, out, to } => match nodes[to].stmt {
+                Some(s) => {
+                    let src = ports::source(nodes, from, out);
+                    refactor::unplug(
+                        text,
+                        &self.doc.compiled,
+                        s,
+                        &src.name,
+                        src.output.as_deref(),
+                    )
+                    .map(|u| {
+                        let label = format!("disconnected {} → {}", src.text(), name(to));
+                        (u.text, label, format!(" · = {}", u.literal))
+                    })
+                }
+                None => Err(format!("`{}` has no inputs", name(to))),
+            },
             Wire::Move {
                 node,
                 input,
@@ -2919,7 +2938,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to empty",
-                "unplug a block input (reverts it to its default)",
+                "unplug it: a block input reverts to its default, a let / out reference to a literal",
+            ),
+            (
+                "click a wire",
+                "select it (dashed wires come from params and uv)",
+            ),
+            ("Del / Backspace", "remove the selected wire"),
+            (
+                "right-click a wire or input",
+                "menu: disconnect (and go to source, on a wire)",
             ),
             (
                 "drag wired input to input",
@@ -3375,6 +3403,7 @@ mod help_tests {
                     let named = match key {
                         "Esc" => Some("Escape"),
                         "Del" => Some("Delete"),
+                        "Backspace" => Some("Backspace"),
                         "↑" => Some("ArrowUp"),
                         "↓" => Some("ArrowDown"),
                         "←" => Some("ArrowLeft"),

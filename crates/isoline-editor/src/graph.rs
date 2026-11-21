@@ -639,7 +639,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use isoline_lang::ast::File;
 
