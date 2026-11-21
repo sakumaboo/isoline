@@ -13,6 +13,7 @@ mod highlight;
 mod history;
 mod keys;
 mod layout;
+mod lines;
 mod nodecode;
 mod palette;
 mod placement;

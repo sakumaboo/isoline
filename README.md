@@ -112,14 +112,18 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input reverts to its default, a `let` / `out` reference to a literal) · move it there · cancel |
 | click a wire, then `Del` / `Backspace` · right-click a wire or a connected input | remove it · "disconnect" (dashed wires come from params and `uv`) |
 | drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
-| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
+| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
 | right-click a node | edit, preview, set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
 | hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
+| `a` · `A` · `I` · `o` / `O` | INSERT after the cursor · at the line's end · at its first non-blank · on a new line below / above |
+| ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
+| `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
+| `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 
 Press `?` inside the editor for every key and mouse action.

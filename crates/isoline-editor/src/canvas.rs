@@ -2007,6 +2007,7 @@ impl Canvas {
             placement::snap(self.menu_at.y),
         );
         let shown = resp.context_menu(|ui| {
+            widgets::menu_keys(ui);
             // A wire (#56): remove it, or jump to where it comes from.
             if let Some(e) = menu_wire {
                 if ui.button("disconnect       Del").clicked() {
@@ -2281,7 +2282,11 @@ impl Canvas {
                         || f == Id::unique(crate::nodecode::NODE_CODE_ID)
                 })
             });
+            // An open menu (a wire's, over empty canvas) keeps Tab for its
+            // own entries (#58).
+            let menu = self.menu_open || ui.ctx().any_popup_open();
             let tab = !typing
+                && !menu
                 && self.lit_type.is_none()
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
             if tab || resp.double_clicked() {

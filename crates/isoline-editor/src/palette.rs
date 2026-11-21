@@ -560,6 +560,27 @@ pub fn hold_keys(events: &mut Vec<Event>, fresh: bool) -> Vec<Event> {
     held
 }
 
+/// The list selection after ↑ / ↓ (#58), kept inside a list of `len` rows.
+/// The keys move on from wherever the selection is, a hovered row included.
+pub fn step(selected: usize, len: usize, down: bool, up: bool) -> usize {
+    let mut s = selected;
+    if down {
+        s += 1;
+    }
+    if up {
+        s = s.saturating_sub(1);
+    }
+    s.min(len.saturating_sub(1))
+}
+
+/// The list selection after drawing `row` (#58): hovering a row selects it,
+/// so the pointer and ↑ / ↓ share one highlight. Only a pointer that moved
+/// this frame counts, so a list scrolled under a resting pointer (by the
+/// keys or the wheel) keeps the keys' selection.
+pub fn hover(selected: usize, row: usize, hovered: bool, moved: bool) -> usize {
+    if hovered && moved { row } else { selected }
+}
+
 pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     // Input held back last frame goes first, then this frame's.
     let ctx = ui.ctx();
@@ -586,15 +607,9 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     if esc {
         return Action::Close;
     }
-    if down {
-        state.selected = (state.selected + 1).min(matches.len().saturating_sub(1));
-        state.scroll = true;
-    }
-    if up {
-        state.selected = state.selected.saturating_sub(1);
-        state.scroll = true;
-    }
-    state.selected = state.selected.min(matches.len().saturating_sub(1));
+    state.selected = step(state.selected, matches.len(), down, up);
+    state.scroll |= down || up;
+    let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     if enter {
         return matches
             .get(state.selected)
@@ -646,6 +661,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let mut group = "";
+                            let mut hovered_row = None;
                             for (row, &i) in matches.iter().enumerate() {
                                 let it = &items[i];
                                 if grouped && it.group != group {
@@ -671,6 +687,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                     action = Action::Choose(i);
                                 }
                                 if r.hovered() {
+                                    hovered_row = Some(row);
                                     // The signature too (#40).
                                     r.clone().on_hover_ui(|ui| {
                                         ui.label(
@@ -681,6 +698,14 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                 }
                                 if sel && std::mem::take(&mut state.scroll) {
                                     r.scroll_to_me(None);
+                                }
+                            }
+                            if let Some(row) = hovered_row {
+                                let to = hover(state.selected, row, true, moved);
+                                if to != state.selected {
+                                    // Drawn with the new highlight next frame.
+                                    state.selected = to;
+                                    ui.ctx().request_repaint();
                                 }
                             }
                         });
@@ -701,6 +726,26 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_and_keys_share_one_selection() {
+        // The pointer moves onto row 3: it is selected.
+        let s = hover(0, 3, true, true);
+        assert_eq!(s, 3);
+        // ↓ goes on from there, while the resting pointer stays on row 3.
+        let s = step(s, 10, true, false);
+        assert_eq!(s, 4);
+        assert_eq!(hover(s, 3, true, false), 4);
+        // ↑ at the top and ↓ at the bottom stay inside the list.
+        assert_eq!(step(0, 10, false, true), 0);
+        assert_eq!(step(9, 10, true, false), 9);
+        assert_eq!(step(5, 0, true, false), 0);
+        // A shorter list (the query changed) pulls it back in.
+        assert_eq!(step(7, 3, false, false), 2);
+        // Moving onto another row selects it again.
+        assert_eq!(hover(4, 1, true, true), 1);
+        assert_eq!(hover(4, 1, false, true), 4);
+    }
 
     fn compiled(src: &str) -> isoline_lang::Compiled {
         crate::doc::compile_at(src, 16)
