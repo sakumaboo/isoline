@@ -117,6 +117,9 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | right-click a node | edit, preview, collapse, promote to block / inline, … |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
+| `a` · `A` · `I` · `o` / `O` | INSERT after the cursor · at the line's end · at its first non-blank · on a new line below / above |
+| ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
+| `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 

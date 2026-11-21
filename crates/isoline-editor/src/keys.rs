@@ -17,6 +17,12 @@
 //! applied, but which egui would otherwise handle out of order. Escape is
 //! applied by egui's focus handling at the start of a frame, before any
 //! widget runs. Undo and redo are consumed before the `TextEdit` runs.
+//! Ctrl+` (the INSERT toggle, #44) leaves INSERT like Escape. Copy, cut
+//! and paste act on the cursor before the `TextEdit` moves it, so the keys
+//! that move the cursor must be applied first (the line clipboard, #44).
+//!
+//! The `:` command line (#39, merged into #44) uses the same split: NORMAL
+//! hands the rest of the frame to whichever text field took the keyboard.
 //!
 //! The functions here are pure, so the splitting is tested with synthetic
 //! event lists.
@@ -30,7 +36,8 @@ pub enum Normal {
     Done,
     /// Not a NORMAL key: leave the event in egui's queue for other widgets.
     Keep,
-    /// Handled, and the editor is now in INSERT: the rest is INSERT input.
+    /// Handled, and a text field now has the keyboard (INSERT, or the `:`
+    /// command line): the rest of the frame is its input.
     Insert,
 }
 
@@ -89,17 +96,28 @@ pub fn split_normal(events: Vec<Event>, mut normal: impl FnMut(&Event) -> Normal
 pub enum Replay {
     /// It starts with Escape: leave INSERT, then handle these as NORMAL.
     Leave(Vec<Event>),
+    /// It starts with Ctrl+` (#44): back to NORMAL like Escape, but a node
+    /// editor stays open. Then handle these as NORMAL.
+    Toggle(Vec<Event>),
     /// Type `now` this frame and replay `later` next frame.
     Type { now: Vec<Event>, later: Vec<Event> },
 }
 
 /// Splits replayed input in INSERT mode. Each frame handles one segment:
-/// a leading Escape leaves INSERT, and otherwise the input runs up to the
-/// next barrier. A leading undo or redo belongs to this frame's segment.
+/// a leading Escape or Ctrl+` leaves INSERT, and otherwise the input runs up
+/// to the next barrier. A leading undo or redo belongs to this frame's
+/// segment.
+///
+/// A live INSERT frame holding a Ctrl+` goes through here too, so text typed
+/// before the toggle in that frame is typed before it acts.
 pub fn split_insert(mut events: Vec<Event>) -> Replay {
     if events.first().is_some_and(is_escape) {
         events.remove(0);
         return Replay::Leave(events);
+    }
+    if events.first().is_some_and(is_toggle) {
+        events.remove(0);
+        return Replay::Toggle(events);
     }
     let (now, later) = until_barrier(events, 1);
     Replay::Type { now, later }
@@ -128,9 +146,45 @@ fn is_escape(e: &Event) -> bool {
     )
 }
 
-/// Escape, or an undo / redo shortcut (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y).
+/// Escape, Ctrl+`, copy / cut / paste, or an undo / redo shortcut
+/// (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y).
 fn is_barrier(e: &Event) -> bool {
-    is_escape(e) || history_key(e).is_some()
+    is_escape(e) || is_toggle(e) || is_clip(e) || history_key(e).is_some()
+}
+
+/// A clipboard event: copy, cut or paste.
+fn is_clip(e: &Event) -> bool {
+    matches!(e, Event::Copy | Event::Cut | Event::Paste(_))
+}
+
+/// Whether a live INSERT frame must be split like replayed input
+/// ([`split_insert`]): it holds a Ctrl+`, or a copy, cut or paste comes
+/// after other keys (an arrow, say) that must move the cursor first.
+pub fn needs_split(events: &[Event]) -> bool {
+    let mut typed = false;
+    for e in events {
+        if is_toggle(e) || (typed && is_clip(e)) {
+            return true;
+        }
+        typed |= matches!(e, Event::Key { pressed: true, .. } | Event::Text(_));
+    }
+    false
+}
+
+/// Ctrl+` or Ctrl+~, which toggles INSERT and NORMAL (#44). egui reports
+/// both as [`Key::Backtick`] with Ctrl (Ctrl+~ with Shift too, as `~` has no
+/// key of its own and egui-winit falls back to the physical key); no text
+/// event comes with them while Ctrl is held.
+pub fn is_toggle(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::Key {
+            key: Key::Backtick,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.command && !modifiers.alt
+    )
 }
 
 /// An undo or redo shortcut.
@@ -348,6 +402,107 @@ mod tests {
         };
         assert_eq!(now, vec![ctrl(Key::Y)]);
         assert_eq!(split_insert(later), Replay::Leave(vec![text("k")]));
+    }
+
+    fn toggle() -> Event {
+        ctrl(Key::Backtick)
+    }
+
+    #[test]
+    fn ctrl_backtick_and_ctrl_tilde_toggle() {
+        assert!(is_toggle(&toggle()));
+        // Ctrl+~ is Ctrl+Shift+` on a US keyboard.
+        assert!(is_toggle(&key_with(
+            Key::Backtick,
+            Modifiers::COMMAND | Modifiers::SHIFT
+        )));
+        assert!(!is_toggle(&key(Key::Backtick)));
+        assert!(!is_toggle(&key_with(
+            Key::Backtick,
+            Modifiers::COMMAND | Modifiers::ALT
+        )));
+        assert!(!is_toggle(&ctrl(Key::Z)));
+    }
+
+    /// NORMAL as the editor has it, with Ctrl+` entering INSERT too.
+    fn vim_toggle(e: &Event) -> Normal {
+        if is_toggle(e) {
+            Normal::Insert
+        } else {
+            vim(&mut Vec::new())(e)
+        }
+    }
+
+    #[test]
+    fn text_after_the_toggle_is_insert_input() {
+        let split = split_normal(vec![text("j"), toggle(), text("ab")], vim_toggle);
+        assert_eq!(split.insert, vec![text("ab")]);
+        assert!(split.later.is_empty());
+    }
+
+    #[test]
+    fn toggle_in_insert_waits_for_the_text_before_it() {
+        // A live INSERT frame: `ab` is typed, then the toggle leaves INSERT
+        // next frame and `j` is a NORMAL command.
+        let Replay::Type { now, later } = split_insert(vec![text("ab"), toggle(), text("j")])
+        else {
+            panic!("expected typing");
+        };
+        assert_eq!(now, vec![text("ab")]);
+        assert_eq!(split_insert(later), Replay::Toggle(vec![text("j")]));
+        // On its own, it leaves at once.
+        assert_eq!(split_insert(vec![toggle()]), Replay::Toggle(vec![]));
+    }
+
+    #[test]
+    fn toggle_typed_after_i_is_replayed() {
+        let split = split_normal(vec![text("i"), text("x"), toggle(), text("k")], vim_toggle);
+        assert_eq!(split.insert, vec![text("x")]);
+        assert_eq!(split.later, vec![toggle(), text("k")]);
+    }
+
+    /// NORMAL with `:` opening the command line (#39): it hands over the
+    /// keyboard like `i` does.
+    #[test]
+    fn text_after_colon_goes_to_the_command_line() {
+        let mut normal = |e: &Event| match e {
+            Event::Text(t) if t == ":" => Normal::Insert,
+            Event::Text(_) => Normal::Done,
+            _ => Normal::Keep,
+        };
+        let split = split_normal(vec![text(":wq"), key(Key::Enter)], &mut normal);
+        assert_eq!(split.insert, vec![text("wq"), key(Key::Enter)]);
+        // `j` before the `:` is still a NORMAL command; Escape after the
+        // command waits a frame, so it closes the command line after `w`.
+        let split = split_normal(
+            vec![text("j"), text(":"), text("w"), key(Key::Escape)],
+            &mut normal,
+        );
+        assert_eq!(split.insert, vec![text("w")]);
+        assert_eq!(split.later, vec![key(Key::Escape)]);
+    }
+
+    #[test]
+    fn a_paste_after_an_arrow_waits_for_the_cursor() {
+        let up = key(Key::ArrowUp);
+        let frame = vec![up.clone(), Event::Cut, text("x")];
+        assert!(needs_split(&frame));
+        let Replay::Type { now, later } = split_insert(frame) else {
+            panic!("expected typing");
+        };
+        assert_eq!(now, vec![up]);
+        // Next frame the cut leads its own segment, with the text after it.
+        assert_eq!(
+            split_insert(later),
+            Replay::Type {
+                now: vec![Event::Cut, text("x")],
+                later: vec![],
+            }
+        );
+        // A leading clipboard event, or none, needs no split.
+        assert!(!needs_split(&[Event::Copy, text("x")]));
+        assert!(!needs_split(&[text("x"), key(Key::ArrowUp)]));
+        assert!(needs_split(&[text("x"), toggle()]));
     }
 
     #[test]
