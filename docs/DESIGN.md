@@ -516,10 +516,11 @@ to the block itself, is E0201 "used before it is defined"), so the dependency gr
 stays acyclic by construction. Inside a body, `let`s follow define-before-use too,
 and the tail sees all of them.
 
-Future work: when the canvas wires a later node into an earlier one, the editor
-reorders the text so the file stays define-before-use (#11). Order-independent
-top-level wiring with cycle detection may replace this rule later; it would not
-change the meaning of any file that is valid today.
+When the canvas wires a later node into an earlier one, the editor hoists the
+source's definition (and, recursively, what it reads) above its user, so the file
+stays define-before-use, and refuses only a wire that would close a cycle (#46,
+§14.3). Order-independent top-level wiring with cycle detection may replace this
+rule later; it would not change the meaning of any file that is valid today.
 
 #### 5.7.6 Fields, `at()` and lowering
 
@@ -1537,7 +1538,8 @@ a windowing crate, so the headless path never links winit.
 | **M7** ✓ Node canvas | The graph pane becomes a node canvas: canvas, pan/zoom and theme #8, graph model and typed ports built from blocks #9, free placement persisted as `#[pos]` #10, wiring by editing input bindings #11, inline widgets for literal inputs #12, a node palette #13, `#[preview]` thumbnails #14. |
 | **M8** ✓ Per-node code | Edit a block's code on its node #15, promote a `let` to a block / inline a block #16, node operations (rename, duplicate, delete, collapse) #17, one undo history across canvas, node editors and code pane #18. |
 | **M9** ✓ Docs & examples | §14 rewritten for the node canvas (#19); README, editor help and examples for blocks (#20). |
-| **M10** Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it), Enter on the focused dialog button and hover selection in the palettes #58, INSERT-mode autocompletion and signature hints #57. |
+| **M10** ✓ Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it), Enter on the focused dialog button and hover selection in the palettes #58, INSERT-mode autocompletion and signature hints #57, deleting wires (select + Del, right-click disconnect, unplugging plain inputs) #56. |
+| **M11** ✓ Editor UX | Feedback from using the editor: right-drag pan, drag to box-select, cursors, tooltips, wiring from and unplugging inputs, hoisting #46; editing the whole node, params and outs from the palette #47; File menu, standard shortcuts and resizable panes #48; an editable canvas during parse errors #49; vector and colour params, and a colour picker on every colour literal #50. |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 
@@ -1545,19 +1547,19 @@ a windowing crate, so the headless path never links winit.
 
 Decisions the owner should confirm; the default in **bold** is what is implemented.
 
-1. **File extension**: **`.isoline`** vs `.isl` (clashes with Inno Setup) vs `.iso`
+1. **File extension** — *confirmed*: **`.isoline`** vs `.isl` (clashes with Inno Setup) vs `.iso`
    (clashes with disk images).
-2. **Noise range**: **[0,1]** (texture-friendly) vs signed [-1,1] (math-friendly)?
-3. **Tiling default**: **on** for every graph, or opt-in?
-4. **Seeds**: per-node seeds are **explicit** (`seed=` defaults to 0, so two identical
+2. **Noise range** — *confirmed*: **[0,1]** (texture-friendly) vs signed [-1,1] (math-friendly)?
+3. **Tiling default** — *confirmed*: **on** for every graph, or opt-in?
+4. **Seeds** — *confirmed*: per-node seeds are **explicit** (`seed=` defaults to 0, so two identical
    `perlin(uv)` calls are identical). Alternative: derive default seeds from the `let`
    name, which is stable under edits elsewhere but surprising when renaming.
 5. **Coordinate convention**: **origin top-left, v down** (image/DirectX/most engines)
    vs math convention y-up.
-6. **Normal map convention**: **OpenGL (Y+)** by default with `flip_y=true` for DirectX?
+6. **Normal map convention** — *confirmed*: **OpenGL (Y+)** by default with `flip_y=true` for DirectX?
 7. **Params as compile-time constants** (recompile on change) vs uniforms. Simpler and
    folds better; may need revisiting for very large graphs in the editor.
-8. **Accent colour** for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
+8. **Accent colour** — *confirmed* — for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
 9. **Multi-pass operators** (blur, distance transform, erosion) break the "one
    function of uv" model. Proposal for v2: an explicit `pass` construct that bakes a
    field to an intermediate texture at a declared resolution and exposes it as a
@@ -1618,9 +1620,11 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 28. **Code pane placement** — *decided (#8)*: the code pane is **collapsible, docked
     at the bottom of the left column** under the canvas, closed by default; `e` /
     `Ctrl+E` toggle it and `i` / `Enter` open it (§14.2).
-29. **Compact nodes for plain `let`s**: today every `let` is drawn as a full node
-    box, like a block. #9 (in progress) proposes a compact expression node for plain
-    `let`s; how compact (a pill with the expression, or the operator only) is open.
+29. **Compact nodes for plain `let`s** — *decided (#9)*: plain `let`, `param`, `out`
+    and `uv` nodes are **compact**: a small box with the name and a subtitle (the
+    operation, or `param int` / `out vec3` / `input`), with at most one input port
+    and one output port (§14.1). The expression itself is shown in the node editor
+    and the hover tooltip (#40), not on the node.
 30. **Secondary wires** — *decided (#42)*: a wire is secondary when it does not carry
     an image-varying field, that is, when its source is a **param** or an
     **implicit value** (`uv`, `texel`, and `pi` / `tau` if they are ever drawn as
