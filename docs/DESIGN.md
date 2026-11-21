@@ -1561,8 +1561,8 @@ Decisions the owner should confirm; the default in **bold** is what is implement
    folds better; may need revisiting for very large graphs in the editor.
 8. **Accent colour** — *confirmed* — for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
 9. **Multi-pass operators** (blur, distance transform, erosion) break the "one
-   function of uv" model. *Specified in §19 (#69), awaiting the owner's decisions
-   (§19.12):* an explicit top-level `pass` item that bakes a field to an
+   function of uv" model. *Decided (#69), specified in §19, with the decisions
+   in §19.12:* an explicit top-level `pass` item that bakes a field to an
    intermediate texture at a declared resolution and exposes it as a sampled field,
    plus multi-pass builtins that create passes implicitly.
 10. **Editor as subcommand vs separate binary**: MVP ships **`isoline-editor`
@@ -1644,12 +1644,11 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     not saved and `:e` clears it. Alternative: span-based diffs instead of snapshots
     if large files make snapshots too costly.
 
-## 19. Multi-pass operators and `pass` (proposal, #69)
+## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
-Status: **proposal for review; nothing here is implemented.** Defaults chosen while
-writing the spec are marked **[proposed]** and collected in §19.12 as decisions for
-the owner. Implementation issues are filed once those are settled. This section
-answers open question 9.
+Status: **specified, not implemented.** The owner accepted every default proposed
+in this spec (2026-11-21); they are marked **[decided]** and listed in §19.12.
+Implementation issues follow §19.11. This section answers open question 9.
 
 ### 19.1 Problem
 
@@ -1683,7 +1682,7 @@ Reading a pass gives a field like any other: it can be used in `let`s, block inp
 A compiled graph becomes a **stage DAG**: each pass is a stage that must finish
 before any stage that samples it, and the outputs are the final stage. A graph with
 no pass has exactly one stage, and its IR is exactly today's `Program`, so every
-existing example, golden image and stamp is unchanged **[proposed]**.
+existing example, golden image and stamp is unchanged **[decided]**.
 
 Two ways create a pass:
 
@@ -1735,26 +1734,26 @@ out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§
 ```
 
 - **`res`**: a constant `int` (params allowed; it is structural under #66) in
-  `16..=16384`, giving a square `R×R` grid, or `auto` **[proposed default]**: the
+  `16..=16384`, giving a square `R×R` grid, or `auto` **[decided]**: the
   current bake size (`W×H` when not square; the editor's preview size in the editor).
   Distances and radii are in uv units everywhere, so an `auto` pass looks the same at
   every size, only sharper.
 - **`addr`**: `wrap` when the graph tiles (`set tile = true`, the default), else
-  `clamp` **[proposed default]**. `addr = clamp` in a tiled graph is a warning
+  `clamp` **[decided]**. `addr = clamp` in a tiled graph is a warning
   ("pass `NAME` uses clamp addressing in a tiled graph; the output may not tile").
 - **Type**: the expression's type (`float`, `vecN`, `color`, `sdf`), stored with 1–4
   channels. `stops` and enum values cannot be passed (E0306, as for a `let`). A pass
   whose expression does not depend on `uv` is a warning ("pass `NAME` is constant")
   and compiles to the constant.
-- **Where**: `pass` items are **top-level only** **[proposed]**. In a block body
+- **Where**: `pass` items are **top-level only** **[decided]**. In a block body
   they are E0101, like `param` and `out`, and a `fn` body (§5) cannot hold one either.
   Multi-pass *builtins* are allowed everywhere a builtin is: in block bodies, `fn`
   bodies and inside `at()`.
-- **Inside a pass**, `texel` is the pass's texel (`1/R`) **[proposed]**, so
+- **Inside a pass**, `texel` is the pass's texel (`1/R`) **[decided]**, so
   `rand(uv / texel)` is per pass pixel.
 - **Resolution of builtins**: a multi-pass builtin that is the whole value of a
   `pass` item runs at that item's `res`. Any other call runs at `auto`, except the
-  erosion builtins, whose default grid is **512²** **[proposed]**, because a
+  erosion builtins, whose default grid is **512²** **[decided]**, because a
   simulation's result depends on its resolution (§19.5) and the preview and the
   final bake should agree.
 - **`fmt`**: `with` stays on the statement's line, and settings print as
@@ -1783,7 +1782,7 @@ bake failure (exit 3) that names the pass, its size and the limit, and suggests
   compiler emits a direct texel load. Without this, `(x + 0.5)/W · W − 0.5` is not
   always exactly `x` in `f32`, and reading a pass would blur it slightly.
 - **Precision**: `f32` throughout, on both backends. No `f16` intermediates
-  **[proposed]**; an opt-in `format=f16` setting can come later if memory matters.
+  **[decided]**; an opt-in `format=f16` setting can come later if memory matters.
 - **Derivatives of a pass.** A bilinear field has piecewise-constant slopes, so
   `normal_from_height` of a pass shows the grid when its step is smaller than the
   pass texel. The finite-difference builtins clamp their step to at least one pass
@@ -1829,7 +1828,7 @@ Notes:
   one texel, so the same `steps` at a higher `R` erodes less in uv terms. Hence the
   fixed 512² default for erosion, and `with res=…` to choose another.
 - **Large blurs** cost `O(r_px)` per texel. v1 caps `r_px` at 512 (above that, an
-  error names the pass and suggests a lower `res`) **[proposed]**. Automatic
+  error names the pass and suggests a lower `res`) **[decided]**. Automatic
   downsampling (blur at `R/2ᵏ`, then upsample) is a later optimisation.
 - **Flood fill and connected components** (§11.2) fit the same kernel model
   (iterative label propagation with pointer jumping, gather-only) but are not in
@@ -1902,12 +1901,12 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   (`max_sampled_textures_per_shader_stage`) and write at most 4
   (`max_storage_textures_per_shader_stage`; the hydraulic state fits 3 `rgba32float`
   textures). An `Eval` stage that samples more than 16 distinct passes is split by
-  the compiler into a chain of stages **[proposed]**, so the limit never reaches the
+  the compiler into a chain of stages **[decided]**, so the limit never reaches the
   language.
 - **The output stage is still banded** exactly as today (§8.1): it writes the output
   storage buffer in row bands and samples whole pass textures. Pass stages are not
   banded, but long iterative kernels are split into several **submissions** (16 steps
-  each **[proposed]**) to stay under the OS GPU watchdog (2 s on Windows) and to give
+  each **[decided]**) to stay under the OS GPU watchdog (2 s on Windows) and to give
   the editor a point at which to cancel.
 - Memory is estimated before the bake from the live passes. Over a budget derived
   from the adapter's limits, the bake fails with a message naming the largest passes
@@ -1926,7 +1925,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   distance transform. Iterative kernels amplify `f32` differences (GPU compilers may
   fuse `a * b + c` into an FMA, and WGSL division is not correctly rounded), so
   erosion is cross-checked on unit graphs with 8 steps at `1e-3`, and on full
-  examples at mean `|Δ| ≤ 1e-3` and `max |Δ| ≤ 1e-2` **[proposed]**.
+  examples at mean `|Δ| ≤ 1e-3` and `max |Δ| ≤ 1e-2` **[decided]**.
 - **Golden images** stay CPU-only. Existing goldens are unchanged by construction (no
   passes means the same `Program`). New examples (`examples/erosion.isoline`,
   `examples/blur_mask.isoline`) get new goldens. Seam tests apply as usual: a wrapped
@@ -1948,7 +1947,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   the single program. A graph without passes hashes exactly as today, so existing
   stamps stay valid. Within one `isoline build` run, targets that produce an
   identical pass (same graph, params and size) reuse it from memory. There is no
-  on-disk pass cache in v1 **[proposed]**.
+  on-disk pass cache in v1 **[decided]**.
 - **Editor preview.** The preview worker keeps the last result of every pass, keyed
   by its hash plus the values of the params that reach it. A slider that does not
   reach a pass re-runs only the output stage, so tweaking a gradient map over an
@@ -2001,7 +2000,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 
 ### 19.11 Implementation outline
 
-Issues to file once the decisions below are made, in this order:
+Implementation issues to file, in this order:
 
 1. Staged IR, `Sample` / `Load`, and the CPU stage runner.
 2. The `pass` item: lexer, parser, checker, lowering, `fmt`, diagnostics.
@@ -2012,43 +2011,43 @@ Issues to file once the decisions below are made, in this order:
    toggle.
 7. Examples, goldens, cross-check graphs, and docs (`docs/nodes.md`, §11).
 
-### 19.12 Decisions for the owner
+### 19.12 Decisions
 
-Each with the recommended default.
+The owner accepted every recommended default (2026-11-21); alternatives are in §19.10.
 
 1. **Construct.** An explicit top-level `pass` item *and* multi-pass builtins that
-   create implicit passes. *Recommended:* both (§19.2). Alternative: a `bake()`
-   builtin (§19.10, item 3).
+   create implicit passes, both (§19.2). **[decided]** Rejected alternative: a
+   `bake()` builtin (§19.10, item 3).
 2. **Settings syntax.** `pass x = EXPR with res=512, addr=clamp`, adding the
-   keywords `pass` and `with`. *Recommended:* yes.
+   keywords `pass` and `with`. **[decided]**
 3. **Default resolution.** `auto` (the bake size) for `pass` items, `blur` and
    `distance_transform`; a fixed **512²** for erosion builtins outside a `pass` item.
-   *Recommended:* yes.
+   **[decided]**
 4. **Default addressing.** `wrap` in tiled graphs, `clamp` otherwise, with a warning
-   for `clamp` in a tiled graph. *Recommended:* yes.
+   for `clamp` in a tiled graph. **[decided]**
 5. **Sampling.** Bilinear with `f32` weights computed by hand on both backends, exact
    aligned reads, and finite differences clamped to one pass texel; bicubic later.
-   *Recommended:* yes.
+   **[decided]**
 6. **Storage.** `f32` only: planes on the CPU, `r32float` / `rgba32float` textures on
-   the GPU; no `f16` in v1. *Recommended:* yes.
-7. **`texel` inside a pass** is the pass's texel. *Recommended:* yes.
+   the GPU; no `f16` in v1. **[decided]**
+7. **`texel` inside a pass** is the pass's texel. **[decided]**
 8. **Scope.** `pass` items are top-level only; multi-pass builtins are allowed
-   anywhere, including block and `fn` bodies. *Recommended:* yes.
+   anywhere, including block and `fn` bodies. **[decided]**
 9. **Distance transform.** An exact separable EDT on both backends, not JFA; signed,
-   negative inside, in uv units. *Recommended:* yes.
+   negative inside, in uv units. **[decided]**
 10. **Erosion.** Grid-based thermal (gather form) and virtual-pipe hydraulic, no
     droplets; flow and deposition maps as sibling builtins that share the
-    simulation. *Recommended:* yes.
+    simulation. **[decided]**
 11. **Blur.** `radius` in uv (σ = radius/3 for Gaussian), host-computed weights,
-    `r_px` capped at 512 in v1, no automatic downsampling yet. *Recommended:* yes.
+    `r_px` capped at 512 in v1, no automatic downsampling yet. **[decided]**
 12. **Cross-check for iterative kernels.** 8-step unit graphs at `max |Δ| ≤ 1e-3`;
-    full examples at mean `≤ 1e-3` and max `≤ 1e-2`. *Recommended:* yes.
+    full examples at mean `≤ 1e-3` and max `≤ 1e-2`. **[decided]**
 13. **Caching.** Pass results are cached in memory in the editor and within one
-    `isoline build` run; no on-disk pass cache in v1. *Recommended:* yes.
+    `isoline build` run; no on-disk pass cache in v1. **[decided]**
 14. **GPU submissions.** 16 steps per submission, for the watchdog and for
-    cancelling. *Recommended:* yes.
+    cancelling. **[decided]**
 15. **Canvas.** A `PASS` kind stripe (muted blue), a `▦` mark on nodes that call
-    multi-pass builtins, and a "materialise as pass" toggle. *Recommended:* yes.
+    multi-pass builtins, and a "materialise as pass" toggle. **[decided]**
 16. **Order.** Implement after #66 (uniforms), so operator arguments are uniforms
     from the start; blur and the distance transform first, erosion second.
-    *Recommended:* yes.
+    **[decided]**
