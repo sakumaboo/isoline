@@ -23,6 +23,8 @@ use isoline_core::Type;
 use isoline_lang::ast::{CallStyle, Expr, ExprKind, StmtKind};
 use isoline_lang::{BlockInfo, Compiled, Span};
 
+use crate::widgets;
+
 /// Implicit values shown as source nodes when referenced.
 pub const IMPLICIT: [(&str, Type); 2] = [("uv", Type::Vec2), ("texel", Type::Vec2)];
 
@@ -76,6 +78,15 @@ pub struct Node {
     pub error: bool,
     /// The statement has `#[collapsed]`: drawn as its header only (#17).
     pub collapsed: bool,
+    /// Colour literals shown in the node's swatch strip (#50).
+    pub swatches: Vec<Swatch>,
+}
+
+/// A colour literal in a node's statement, edited by a swatch on the node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swatch {
+    pub span: Span,
+    pub hex: widgets::Hex,
 }
 
 impl Node {
@@ -167,6 +178,44 @@ fn op_of(e: &Expr) -> String {
     }
 }
 
+/// The colour literals of statement `s` (attributes not included) that a
+/// node shows in its swatch strip: every one whose block input does not
+/// already have its own swatch widget (`inputs`, in header order), such as
+/// `gradient_map` stops, a colour param's value or a colour in an expression.
+fn swatches(
+    src: &str,
+    tokens: &[isoline_lang::lexer::Token],
+    s: &isoline_lang::ast::Stmt,
+    inputs: &[Port],
+) -> Vec<Swatch> {
+    let widgets: Vec<Span> = s
+        .block
+        .iter()
+        .flat_map(|b| b.inputs.iter().zip(inputs))
+        .filter_map(|(inp, port)| {
+            let x = inp.binding.as_ref()?;
+            matches!(&port.binding, Binding::Expr(t)
+                if matches!(widgets::parse(t, port.ty), Some(widgets::Lit::Color(_))))
+            .then_some(x.span)
+        })
+        .collect();
+    tokens
+        .iter()
+        .filter(|t| {
+            t.tok == isoline_lang::lexer::Tok::Color
+                && t.span.start >= s.span.start
+                && t.span.end <= s.span.end
+                && !widgets.contains(&t.span)
+        })
+        .filter_map(|t| {
+            Some(Swatch {
+                span: t.span,
+                hex: widgets::Hex::parse(src.get(t.span.range())?)?,
+            })
+        })
+        .collect()
+}
+
 /// Build the graph from a compile of `src`.
 pub fn build(src: &str, compiled: &Compiled) -> Graph {
     let file = &compiled.file;
@@ -179,6 +228,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         compiled.blocks.iter().map(|b| (b.stmt, b)).collect();
     let lets: HashMap<usize, Type> = compiled.let_types.iter().copied().collect();
     let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
+    let tokens = isoline_lang::lexer::lex(src).tokens;
 
     let mut g = Graph::default();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -205,6 +255,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     row: 0,
                     error: false,
                     collapsed: false,
+                    swatches: Vec::new(),
                 });
                 nodes.len() - 1
             });
@@ -235,6 +286,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             row: 0,
             error: false,
             collapsed: s.attr("collapsed").is_some(),
+            swatches: Vec::new(),
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
@@ -327,6 +379,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 }
             }
         }
+        node.swatches = swatches(src, &tokens, s, &node.inputs);
         // Implicit nodes may have been added while resolving inputs, so this
         // node's index is only known now.
         let me = g.nodes.len();

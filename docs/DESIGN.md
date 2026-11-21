@@ -172,6 +172,25 @@ the compiler ignores semantically. They may precede any top-level statement
 unchanged: every existing file keeps exactly its current meaning. §5.7 specifies
 blocks and attributes in full.
 
+**Params** **[decided, #50]** are compile-time constants of type `int`, `float`,
+`vec2`, `vec3`, `vec4` or `color` (any other type is E0301, "params must be `int`,
+`float`, `vec2`, `vec3`, `vec4` or `color`, not `T`"). Without an annotation the type
+is the value's. The value must fold to a constant (E0303): numbers, other params and
+arithmetic on them for a scalar; for a vector or colour, a constructor of constants
+(`vec2(0.1, 0.0)`, `rgb(1.0, 0.5, 0.0)`), a colour literal (`#ffcd75`), a scalar that
+splats (`param s: vec3 = 0.5`), or arithmetic, negation and swizzles of those. A
+`color` value is linear RGBA, exactly as the literal or `rgba(…)` means it.
+`in LO..HI` on a vector param applies to every component (W0002 names the whole value
+when any component is outside). A `color` param takes no range (E0307, "`color` param
+`NAME` cannot have a range"). Lowering treats every param as constants, so a param and
+its value written inline lower to the same IR.
+
+```text
+param offset = vec2(0.1, 0.0) in -1.0..1.0
+param tint: color = #ffcd75
+param tiles: vec2 = 4.0          // splat: vec2(4.0, 4.0)
+```
+
 Order of statements matters only for name resolution: a name must be defined before
 use (this keeps files readable top-to-bottom and prevents cycles by construction).
 Redefinition is an error. Blocks follow the same rule (§5.7.5).
@@ -914,7 +933,8 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --backend auto|cpu|gpu
         --format png|exr       --bits 8|16|32
         --only OUTPUT[,..]     bake a subset of outputs
-        --param NAME=VALUE     override a param (repeatable)
+        --param NAME=VALUE     override a param (repeatable): scale=8, offset=0.1,0.0,
+                               tint=#ffcd75
         --seed N               global seed mixed into every node
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
@@ -930,6 +950,13 @@ isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
 ```
+
+A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
+for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like
+one in the source). One number splats to every component; a `color` also takes three
+or four linear components (alpha 1 when left out). Text that is none of these is a
+usage error; a value with the wrong number of components for its param is E0308
+("param `NAME` is `vec2` but the override has 3 values").
 
 Exit codes: `0` success, `1` diagnostics (errors), `2` usage error, `3` I/O or GPU
 failure. `--message-format json` prints one JSON object per diagnostic/artefact for
@@ -973,6 +1000,10 @@ params = { rows = 10, gap = 0.02 }
   [target.outputs.albedo]
   file   = "bricks_BaseColor.png"
 ```
+
+A target's `params` take a number or boolean, an array of numbers for a vector
+(`offset = [0.1, 0.0]`), or a string in `--param` syntax (`tint = "#ffcd75"`,
+`offset = "0.1,0.0"`); anything else is a usage error naming the param.
 
 `isoline build` with no paths builds every target in the nearest manifest (searching
 upwards from the current directory). Paths given explicitly are baked with defaults
@@ -1118,7 +1149,7 @@ stacked on the right, above a full-width status line.
 - **Modes (vim-ish).** `INSERT` while the code pane has focus; `Esc` → `NORMAL`.
   In NORMAL: `i` or `Enter` edit text, `:` command line, `Ctrl+P` command palette,
   `1`–`9` select output, `t` cycle tile view (1×1/2×2/3×3), `c` cycle channel
-  (rgb/r/g/b/a), `j`/`k` select param, `h`/`l` decrement/increment
+  (rgb/r/g/b/a), `j`/`k` select a param row (one per vector component), `h`/`l` decrement/increment
   (`H`/`L` ×10; arrow keys mirror these), `gg`/`G` first/last param, `Space` force
   re-bake, `f` fit the canvas, `e` show/hide the code pane, `?` help. In any mode:
   `Ctrl+S` save, `F5` bake, `Ctrl+E` show/hide the code pane.
@@ -1135,6 +1166,16 @@ a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process with a
 capturing terminal, so editor bakes and `isoline build` cannot diverge. Params
 without a declared range get a slider range fixed when first seen. `:fmt` and save
 both run `isoline fmt` (save skips it while the buffer has parse errors).
+
+**Vector and colour params (#50).** The params pane shows one slider row per
+component of a `vec2`/`vec3`/`vec4` param (labelled `x`, `y`, `z`, `w`; the declared
+or guessed range is shared by every component), and a swatch for a `color` param that
+opens a colour picker (with alpha when the literal has alpha digits). Moving a
+component's slider rewrites only that argument of `vecN(a, b, …)`, so `vec2(gap, 0.0)`
+keeps its reference to `gap`; any other value (a splat, an expression) is rewritten
+as `vecN(…)` of the current components. Picking a colour rewrites the value as a
+colour literal in the literal's form (see the colour picker below); a value that was
+not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step.
 
 #### Canvas (built)
 
@@ -1222,9 +1263,38 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
     their original order. The status line names what moved. The wire is refused
     only when it would close a cycle.
 - **Inline widgets** (#12): block inputs bound to a number literal are drag-values
-  (Shift for finer steps; double-click to type a value), and `#rrggbb` literals are
+  (Shift for finer steps; double-click to type a value), and colour literals are
   swatches with a colour picker. Each change rewrites the literal's span; a whole
   drag is one undo step. Block inputs have no enum type, so there are no dropdowns.
+- **A colour picker on every colour literal** (#50). Every colour literal written in
+  the source (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) can be picked:
+  - on a block input bound to the literal (`tint: color = #ffcd75`), as its inline
+    widget (also for `vec4` and untyped inputs);
+  - on a node, in a *swatch strip* along its bottom: one swatch per colour literal in
+    the statement that has no input widget, in source order (`gradient_map` stops, a
+    `color` param's value, `#fff` inside an expression or a block body). Colours in
+    `#[...]` attributes are editor metadata and get no node swatch;
+  - in the params pane, for a `color` param (above);
+  - in the code pane and in the code editor open on a node, as a small swatch
+    drawn in room left before the literal (attribute colours included); clicking
+    it opens the picker under it. A pick in the node editor keeps it open.
+
+  Every swatch opens the same compact picker: a title naming what is picked
+  (`tint`, `albedo · colour 3`, `colour 19:54`), a saturation × value square, a hue
+  bar beside a preview swatch (and an alpha bar under it for a literal with alpha
+  digits), a hex field and 0–255 `r g b (a)` fields, and the colours already in the
+  file as swatches to pick from. Hue and saturation survive dragging through grey
+  or black. While one of its fields has the keyboard, NORMAL-mode keys go to it;
+  Esc, `×` or a click elsewhere closes it (Esc in the node editor closes only the
+  picker).
+
+  Picking rewrites only that literal's span, keeping its form where it can: the
+  short `#rgb` / `#rgba` form only if the new colour fits it (every byte `0xNN` with
+  equal nibbles), else `#rrggbb`; alpha digits stay if the literal had them and are
+  added when the colour becomes translucent (the picker shows alpha only for a
+  literal with alpha digits); the letter case is kept. Each pick is one undo step,
+  and a drag in the picker is coalesced into one, like a slider drag. A pick on a
+  span that no longer holds a colour literal (a stale graph) is refused.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on
   empty canvas, opens a fuzzy-search palette of builtins (by category) plus "empty
   block". The inserted item gets a fresh name and a `#[pos]` at the cursor; from a
@@ -1232,11 +1302,15 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
   source's statement.
 - **Params and outs from the palette** (#47): "param int" inserts
   `param count: int = 4 in 1..16` and "param float" inserts
-  `param amount: float = 0.5 in 0.0..1.0`, after the last param (or at the end of
+  `param amount: float = 0.5 in 0.0..1.0`; "param vec2", "param vec3", "param vec4"
+  and "param color" (#50) insert `param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0`,
+  `param vector: vec3 = vec3(0.5, 0.5, 0.5) in 0.0..1.0`,
+  `param vector: vec4 = vec4(0.5, 0.5, 0.5, 1.0) in 0.0..1.0` and
+  `param tint: color = #ffffff`. Each goes after the last param (or at the end of
   the file), with a fresh name and `#[pos]` at the cursor; the rename editor then
   opens on the new param. "out" inserts `out output = SOURCE` when the palette was
   opened from an output port, else `out output = uv.x`, at the end of the file. A
-  palette opened from a port hides the params, which take no wire. The same three
+  palette opened from a port hides the params, which take no wire. The same
   entries are in the empty-canvas right-click menu, placed at the click.
 - **Thumbnails** (#14, #33): blocks with `#[preview]` show a small live thumbnail of
   their first output (or the one named by `#[preview(name)]`), baked as extra
@@ -1250,8 +1324,10 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
   open, and the code pane stays in sync.
 - **Node editor panel** (#43): the panel goes below its node when there is room,
   else above, else beside it (clear of the output ports' `+`), so it never covers
-  the node or its ports. It closes on `Esc`, `Enter` in a one-line editor, a click
-  outside it, or another text field taking the keyboard. Losing the OS window's
+  the node or its ports. It stays inside the canvas: its width counts the room of
+  colour swatches (#50), and a line too long for the canvas wraps. It closes on
+  `Esc`, `Enter` in a one-line editor, a click outside it, or another text field
+  taking the keyboard. Losing the OS window's
   focus (alt-tab) keeps it open, and it takes the keyboard back when the window is
   focused again.
 - **Promote to block / inline block** (#16): wrap a plain `let` in a block whose

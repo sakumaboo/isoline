@@ -88,6 +88,11 @@ const BINDING_CHARS: usize = 12;
 const NUMBER_CHARS: f32 = 9.0;
 /// Width of a colour swatch, in characters.
 const SWATCH_CHARS: f32 = 3.0;
+/// Height of a node's swatch strip (its colour literals, #50).
+const STRIP_H: f32 = 18.0;
+/// Width of a swatch in the strip, and the gap after it (canvas units).
+const STRIP_SWATCH: f32 = 18.0;
+const STRIP_GAP: f32 = 4.0;
 /// Fill of an inline widget.
 const WIDGET_FILL: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
 
@@ -285,11 +290,13 @@ pub fn port_rows(n: &Node) -> usize {
 pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     let chars = |s: &str| s.chars().count() as f32 * ch;
     let w = chars(&n.name) + 2.0 * PAD + STRIPE;
-    if !n.is_block() {
-        return vec2(w.max(MIN_NODE_W).ceil(), NODE_H);
-    }
     if n.collapsed {
         return vec2(w.max(MIN_NODE_W).ceil(), HEADER_H);
+    }
+    let w = w.max(strip_width(n));
+    let strip = if n.swatches.is_empty() { 0.0 } else { STRIP_H };
+    if !n.is_block() {
+        return vec2(w.max(MIN_NODE_W).ceil(), NODE_H + strip);
     }
     let in_w = n
         .inputs
@@ -304,8 +311,57 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
         .fold(0.0, f32::max);
     let out_w = n.outputs.iter().map(|p| chars(&p.name)).fold(0.0, f32::max);
     let ports_w = STRIPE + 2.0 * PAD + in_w + out_w + 3.0 * ch;
-    let h = HEADER_H + port_rows(n) as f32 * PORT_ROW + BODY_PAD;
+    let h = HEADER_H + port_rows(n) as f32 * PORT_ROW + BODY_PAD + strip;
     vec2(w.max(ports_w).max(MIN_NODE_W).ceil(), h)
+}
+
+/// The width the swatch strip of `n` needs, padding included (0 without one).
+fn strip_width(n: &Node) -> f32 {
+    match n.swatches.len() {
+        0 => 0.0,
+        k => STRIPE + 2.0 * PAD + k as f32 * (STRIP_SWATCH + STRIP_GAP) - STRIP_GAP,
+    }
+}
+
+/// Where swatch `j` of the strip of `n` sits on its rectangle `r` (canvas
+/// units): a row along the bottom of the node, under its ports. `None` for a
+/// collapsed node or past the last swatch.
+pub fn swatch_rect(n: &Node, r: Rect, j: usize) -> Option<Rect> {
+    if n.collapsed || j >= n.swatches.len() {
+        return None;
+    }
+    let bottom = r.bottom() - if n.is_block() { BODY_PAD } else { 4.0 };
+    let x = r.left() + STRIPE + PAD + j as f32 * (STRIP_SWATCH + STRIP_GAP);
+    Some(Rect::from_min_max(
+        pos2(x, bottom - STRIP_H + 3.0),
+        pos2(x + STRIP_SWATCH, bottom - 1.0),
+    ))
+}
+
+/// The swatch fill for sRGBA bytes (unmultiplied, as a literal writes them).
+pub fn rgba_color([r, g, b, a]: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// The widget slot of swatch `j` of `n`: slots `0..inputs` are the inputs'
+/// widgets, and the strip's swatches follow them.
+pub fn swatch_slot(n: &Node, j: usize) -> usize {
+    n.inputs.len() + j
+}
+
+/// The literal edited by widget slot `k` of `n` (see [`swatch_slot`]) and its
+/// source text.
+pub fn slot_lit(n: &Node, k: usize) -> Option<(String, Lit)> {
+    match n.inputs.get(k) {
+        Some(p) => match (&p.binding, widget_lit(p)) {
+            (Binding::Expr(t), Some(lit)) => Some((t.clone(), lit)),
+            _ => None,
+        },
+        None => {
+            let s = n.swatches.get(k - n.inputs.len())?;
+            Some((widgets::text(Lit::Color(s.hex)), Lit::Color(s.hex)))
+        }
+    }
 }
 
 /// The height of port `k` of `count` on a block's edge, below its top, in
@@ -326,7 +382,7 @@ pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
     if n.is_block() {
         pos2(r.left(), r.top() + port_dy(n, k, n.inputs.len()) * z)
     } else {
-        r.left_center()
+        pos2(r.left(), r.top() + NODE_H * 0.5 * z)
     }
 }
 
@@ -335,7 +391,7 @@ pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
     if n.is_block() {
         pos2(r.right(), r.top() + port_dy(n, k, n.outputs.len()) * z)
     } else {
-        r.right_center()
+        pos2(r.right(), r.top() + NODE_H * 0.5 * z)
     }
 }
 
@@ -798,6 +854,8 @@ pub struct Canvas {
     /// Whether node keys (F2, Ctrl+D, Del) may act this frame: the app is in
     /// NORMAL mode with no overlay open.
     pub keys: bool,
+    /// The colours of the file's literals, offered in the colour picker (#50).
+    pub colours: Vec<[u8; 4]>,
 }
 
 impl Default for Canvas {
@@ -822,6 +880,7 @@ impl Default for Canvas {
             plus: None,
             renaming: None,
             keys: false,
+            colours: Vec::new(),
         }
     }
 }
@@ -1417,7 +1476,7 @@ impl Canvas {
             let header_y = if n.is_block() {
                 r.top() + HEADER_H * 0.5 * z
             } else {
-                r.center().y
+                r.top() + NODE_H * 0.5 * z
             };
             let renaming = self.renaming.as_ref().is_some_and(|rn| rn.key == key(n));
             if text_ok && !renaming {
@@ -1518,6 +1577,19 @@ impl Canvas {
                             DIM,
                         );
                     }
+                }
+            }
+            // The swatch strip: a widget per colour literal (#50); plain
+            // colour chips when zoomed out.
+            for (j, s) in n.swatches.iter().enumerate() {
+                let Some(w) = swatch_rect(n, rects[i], j) else {
+                    break;
+                };
+                let w = view.rect_to_screen(origin, w);
+                if live {
+                    lit_widgets.push((i, swatch_slot(n, j), w));
+                } else {
+                    painter.rect_filled(w, 1.0, rgba_color(s.hex.rgba));
                 }
             }
             for (k, p) in n.outputs.iter().enumerate() {
@@ -2041,7 +2113,7 @@ impl Canvas {
         }
     }
 
-    /// Draw and handle the inline literal widgets: `list` holds each one's
+    /// node, widget slot ([`swatch_slot`]) and screen rectangle (#12, #50).
     /// node, input and screen rectangle (#12).
     #[allow(clippy::too_many_arguments)]
     fn literal_widgets(
@@ -2059,10 +2131,10 @@ impl Canvas {
         let mut typing_seen = false;
         for &(i, k, wr) in list {
             let n = &nodes[i];
-            let p = &n.inputs[k];
-            let (Binding::Expr(t), Some(lit)) = (&p.binding, widget_lit(p)) else {
+            let Some((t, lit)) = slot_lit(n, k) else {
                 continue;
             };
+            let t = &t;
             let vis = wr.intersect(clip);
             if !vis.is_positive() {
                 continue;
@@ -2108,7 +2180,7 @@ impl Canvas {
             }
             let id = Id::unique(("isoline-lit", &nk.name, nk.kind, k));
             match lit {
-                Lit::Color([r, g, b], _) => {
+                Lit::Color(h) => {
                     let resp = ui.interact(vis, id, Sense::click());
                     let open = self.picker.as_ref().is_some_and(|s| mine(&s.key, s.input));
                     let stroke = if open || resp.hovered() {
@@ -2116,13 +2188,7 @@ impl Canvas {
                     } else {
                         Stroke::new(1.0, NODE_BORDER)
                     };
-                    painter.rect(
-                        wr,
-                        radius,
-                        Color32::from_rgb(r, g, b),
-                        stroke,
-                        StrokeKind::Inside,
-                    );
+                    painter.rect(wr, radius, rgba_color(h.rgba), stroke, StrokeKind::Inside);
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
@@ -2213,49 +2279,41 @@ impl Canvas {
             self.lit_type = None;
         }
         // The colour picker, under its swatch.
-        let Some((i, k, Lit::Color(_, upper), at)) = picker_at else {
+        let Some((i, k, Lit::Color(_), at)) = picker_at else {
             self.picker = None;
             return;
         };
-        let Some(mut c) = nodes[i]
-            .inputs
-            .get(k)
-            .and_then(widget_lit)
-            .and_then(|l| match l {
-                Lit::Color([r, g, b], _) => Some(Color32::from_rgb(r, g, b)),
-                _ => None,
-            })
-        else {
+        let Some((_, Lit::Color(h))) = slot_lit(&nodes[i], k) else {
             self.picker = None;
             return;
         };
-        let area = egui::Area::new(Id::unique("isoline-lit-picker"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at + vec2(0.0, 4.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .show(ui, |ui| {
-                        egui::color_picker::color_picker_color32(
-                            ui,
-                            &mut c,
-                            egui::color_picker::Alpha::Opaque,
-                        )
-                    })
-                    .inner
-            });
-        if area.inner {
-            out.literal = Some(LitChange {
-                node: i,
-                input: k,
-                text: widgets::text(Lit::Color([c.r(), c.g(), c.b()], upper)),
-            });
-        }
+        let mut rgba = h.rgba;
+        let n = &nodes[i];
+        let title = match n.inputs.get(k) {
+            Some(p) => format!("{}.{}", n.name, p.name),
+            None => format!("{} · colour {}", n.name, k - n.inputs.len() + 1),
+        };
         let fresh = self
             .picker
             .as_mut()
             .is_some_and(|p| std::mem::take(&mut p.fresh));
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc || (!fresh && area.response.clicked_elsewhere()) {
+        let pop = crate::colorpick::popup(
+            ui.ctx(),
+            at + vec2(0.0, 4.0),
+            &title,
+            &mut rgba,
+            h.digits % 4 == 0,
+            &self.colours,
+            fresh,
+        );
+        if pop.changed && rgba != h.rgba {
+            out.literal = Some(LitChange {
+                node: i,
+                input: k,
+                text: h.write(rgba),
+            });
+        }
+        if pop.close {
             self.picker = None;
         }
     }
@@ -2792,5 +2850,65 @@ out o = mix2
             "in: float ← mix2.m"
         );
         assert_eq!(port_tip(&g, Hit::Body(o)), None);
+    }
+
+    /// Every colour literal without its own input widget gets a swatch in the
+    /// node's strip (#50): gradient stops, a colour param, a colour in an
+    /// expression; never an attribute's colour.
+    #[test]
+    fn colour_literals_get_strip_swatches() {
+        let src = "#[color(#ffb000)]\nparam tint = #fc8\n\nblock b(c: color = #102030, d = #fff * 0.5) -> o: color {\n    c * d + #000\n}\n\nout albedo = gradient_map(uv.x, [0.0: #1a1c2c, 0.5: #5d275d, 1.0: #ffcd75]) * tint\nout plain = uv.x\n";
+        let nodes = nodes_of(src);
+        let idx = |n: &str| nodes.iter().position(|x| x.name == n).unwrap();
+        let hexes = |i: usize| -> Vec<String> {
+            nodes[i]
+                .swatches
+                .iter()
+                .map(|s| src[s.span.range()].to_string())
+                .collect()
+        };
+        let (tint, b, albedo, plain) = (idx("tint"), idx("b"), idx("albedo"), idx("plain"));
+        assert_eq!(
+            hexes(tint),
+            ["#fc8"],
+            "the attribute colour is not a swatch"
+        );
+        // `c` has an input widget; `d`'s colour is inside an expression.
+        assert_eq!(
+            widget_lit(&nodes[b].inputs[0]).map(|l| matches!(l, Lit::Color(_))),
+            Some(true)
+        );
+        assert_eq!(hexes(b), ["#fff", "#000"]);
+        assert_eq!(hexes(albedo), ["#1a1c2c", "#5d275d", "#ffcd75"]);
+        assert!(nodes[plain].swatches.is_empty());
+        // The strip adds a row and fits inside the node; plain nodes keep their size.
+        let ch = 8.0;
+        assert_eq!(node_size(&nodes[plain], ch).y, NODE_H);
+        assert_eq!(node_size(&nodes[albedo], ch).y, NODE_H + STRIP_H);
+        let rects = layout(&nodes, &HashMap::new(), &mut HashMap::new(), ch);
+        for i in [tint, b, albedo] {
+            let r = rects[i];
+            let mut last = r.left();
+            for j in 0..nodes[i].swatches.len() {
+                let w = swatch_rect(&nodes[i], r, j).unwrap();
+                assert!(r.contains_rect(w), "{w:?} in {r:?}");
+                assert!(w.left() >= last, "swatches run left to right");
+                last = w.right();
+                // Below the ports and the name.
+                assert!(w.top() > in_port(&nodes[i], r, 0, 1.0).y);
+                let (text, lit) = slot_lit(&nodes[i], swatch_slot(&nodes[i], j)).unwrap();
+                assert_eq!(text, src[nodes[i].swatches[j].span.range()]);
+                assert!(matches!(lit, Lit::Color(_)));
+            }
+            assert!(swatch_rect(&nodes[i], r, nodes[i].swatches.len()).is_none());
+        }
+        // Input slots still address the inputs.
+        assert_eq!(
+            slot_lit(&nodes[b], 0).map(|(t, _)| t).as_deref(),
+            Some("#102030")
+        );
+        // A compact node's ports stay level with its name.
+        let r = rects[albedo];
+        assert_eq!(in_port(&nodes[albedo], r, 0, 1.0).y, r.top() + NODE_H * 0.5);
     }
 }

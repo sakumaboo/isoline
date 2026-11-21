@@ -79,21 +79,34 @@ impl Size {
     }
 }
 
-/// A param value: number or boolean.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+/// A param value: a number or boolean, an array of numbers (a vector), or a
+/// string in `--param` syntax (`"#ffcd75"`, `"0.1,0.0"`), which the CLI parses.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ParamValue {
     Bool(bool),
     Int(i64),
     Float(f64),
+    List(Vec<ParamValue>),
+    Text(String),
 }
 
 impl ParamValue {
-    pub fn as_f64(self) -> f64 {
+    /// The components of a number, boolean or array of numbers; `None` for a
+    /// string or an array holding anything else.
+    pub fn numbers(&self) -> Option<Vec<f64>> {
         match self {
-            ParamValue::Bool(b) => f64::from(u8::from(b)),
-            ParamValue::Int(i) => i as f64,
-            ParamValue::Float(f) => f,
+            ParamValue::Bool(b) => Some(vec![f64::from(u8::from(*b))]),
+            ParamValue::Int(i) => Some(vec![*i as f64]),
+            ParamValue::Float(f) => Some(vec![*f]),
+            ParamValue::List(v) => v
+                .iter()
+                .map(|x| match x {
+                    ParamValue::List(_) | ParamValue::Text(_) => None,
+                    x => x.numbers().map(|v| v[0]),
+                })
+                .collect(),
+            ParamValue::Text(_) => None,
         }
     }
 }
@@ -258,7 +271,7 @@ params = { rows = 10, gap = 0.02 }
         assert_eq!(m.defaults.size.unwrap().get(), (1024, 1024));
         let t = &m.targets[0];
         assert_eq!(t.size.unwrap().get(), (2048, 2048));
-        assert_eq!(t.params["rows"].as_f64(), 10.0);
+        assert_eq!(t.params["rows"].numbers(), Some(vec![10.0]));
         assert_eq!(t.outputs["height"].bits, Some(16));
         assert_eq!(
             m.graph_path(t),
@@ -268,6 +281,21 @@ params = { rows = 10, gap = 0.02 }
             m.out_dir(Some(t)),
             Path::new("proj").join("assets/textures/generated")
         );
+    }
+
+    #[test]
+    fn vector_and_colour_params() {
+        let m = Manifest::parse(
+            "[[target]]\ngraph = \"a\"\nparams = { offset = [0.1, 0], tint = \"#ffcd75\", on = true, bad = [[1]] }",
+            Path::new("."),
+        )
+        .unwrap();
+        let p = &m.targets[0].params;
+        assert_eq!(p["offset"].numbers(), Some(vec![0.1, 0.0]));
+        assert_eq!(p["on"].numbers(), Some(vec![1.0]));
+        assert_eq!(p["tint"], ParamValue::Text("#ffcd75".into()));
+        assert_eq!(p["tint"].numbers(), None);
+        assert_eq!(p["bad"].numbers(), None);
     }
 
     #[test]
