@@ -291,6 +291,13 @@ fn number(v: f64, k: Kind) -> String {
 /// which takes `src`. Required inputs (and leading `uv` inputs) are
 /// positional; the rest are named.
 pub fn call(b: &Builtin, wire: Option<(usize, &str)>) -> String {
+    let args: Vec<String> = args(b, wire).into_iter().map(|(a, _)| a).collect();
+    format!("{}({})", b.name, args.join(", "))
+}
+
+/// The arguments of [`call`], in order, each with whether it is written by
+/// name (`freq=4`) rather than positionally.
+pub fn args(b: &Builtin, wire: Option<(usize, &str)>) -> Vec<(String, bool)> {
     let mut args = Vec::new();
     let mut named = false;
     for (j, p) in b.params.iter().enumerate() {
@@ -303,12 +310,12 @@ pub fn call(b: &Builtin, wire: Option<(usize, &str)>) -> String {
         };
         named |= !matches!(p.default, Dflt::Required | Dflt::Uv);
         args.push(if named {
-            format!("{}={value}", p.name)
+            (format!("{}={value}", p.name), true)
         } else {
-            value
+            (value, false)
         });
     }
-    format!("{}({})", b.name, args.join(", "))
+    args
 }
 
 /// Where the inserted node takes its wire from: an output port.

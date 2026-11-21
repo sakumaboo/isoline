@@ -1235,6 +1235,35 @@ stacked on the right, above a full-width status line.
   the command palette, hovering an entry selects it: the pointer and `↑` / `↓` move
   one selection (a list scrolled under a resting pointer keeps it), and `Enter`
   takes the selected entry.
+- **Autocompletion and signature hints** (#57). In INSERT, in the code pane and the
+  node editor, typing an identifier opens a list under the cursor; `Ctrl+Space`
+  opens it on demand. It lists what may go there, ranked with the add-node
+  palette's fuzzy scorer (`palette::score`): builtins; the params, lets, blocks and
+  block outputs (`b.out`) defined before the statement (define-before-use); inside a
+  block body only its inputs, its lets so far, builtins and implicit values (the
+  closed scope, E0214); the implicit values `uv`, `texel`, `pi`, `tau`; keywords at
+  the start of a statement (`let` alone in a body); attribute names after `#[`;
+  after `b.` the outputs of block `b`; and, where an argument starts in a builtin
+  call, its argument names not given yet (`freq=`, `octaves=`), listed first. Each
+  entry shows its kind and type; the selected one shows its help tooltip (#40)
+  beside the list. `↑` / `↓` move, `Tab` or `Enter` accept, `Esc` closes the list
+  and stays in INSERT, typing filters it, and any other character or moving the
+  cursor closes it; `Enter` inserts a newline when the list is closed, or when the
+  selected entry is already what is written. `.` opens the list only after a
+  block's name. (`Ctrl+N` / `Ctrl+P` from the issue are not list keys: they are New
+  file (#48) and the command palette.) Accepting a builtin writes `name(` and its
+  required arguments as placeholders, as the palette writes them (`mix(0.5, 0.5,
+  0.5)`, `fbm()`), with the first one selected; after `.` or `|>` the receiver is
+  the first argument, and with a `(` already after the word only the name is
+  written. Accepting is one undo step; the list's state is not in the history.
+  Inside a builtin call's parentheses a signature hint above the cursor shows its
+  parameters (one line per overload), the current one in the accent colour,
+  underlined. A list key typed after text in the same frame waits a frame
+  (`keys::split_at_popup_key`), so `fb` then `Enter` in one burst accepts from the
+  list `fb` filters. The list is keyboard-only. The context is classified from the
+  tokens (it works while the statement does not parse); scope comes from the AST
+  of the current text, types from the last compile (`Compiled::params`,
+  `let_types`, `blocks`). The pure parts are in `complete.rs`.
 - **Canvas keys** (when no text field has the keyboard): `Tab` add a node at the
   cursor, `Enter` open the one selected node's editor, `F2` rename, `Ctrl+D`
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
@@ -1508,7 +1537,7 @@ a windowing crate, so the headless path never links winit.
 | **M7** ✓ Node canvas | The graph pane becomes a node canvas: canvas, pan/zoom and theme #8, graph model and typed ports built from blocks #9, free placement persisted as `#[pos]` #10, wiring by editing input bindings #11, inline widgets for literal inputs #12, a node palette #13, `#[preview]` thumbnails #14. |
 | **M8** ✓ Per-node code | Edit a block's code on its node #15, promote a `let` to a block / inline a block #16, node operations (rename, duplicate, delete, collapse) #17, one undo history across canvas, node editors and code pane #18. |
 | **M9** ✓ Docs & examples | §14 rewritten for the node canvas (#19); README, editor help and examples for blocks (#20). |
-| **M10** Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it), Enter on the focused dialog button and hover selection in the palettes #58. |
+| **M10** Polish | Follow-ups from M6–M9: `:` command line dropping keys typed in the same frame #39, drawing `#[color]` and `#[doc]` #40, canvas performance with ~200 nodes #41, dashed secondary wires #42, the on-node code panel covering ports and closing on focus loss #43, mode and line keys #44 (vim `a`, `A`, `I`, `o`, `O`; Ctrl+` toggles INSERT; VS Code line copy, cut and paste; #39 merged into it), Enter on the focused dialog button and hover selection in the palettes #58, INSERT-mode autocompletion and signature hints #57. |
 | **v2** | 3D volumes and tileable 3D noise, KTX2/DDS/BCn/ASTC, mips, scatter, user functions, multi-pass ops (blur, distance transform, erosion). |
 | **v3** | Engine integrations: Unity ScriptedImporter and Godot import plugin reading `.isoline` directly (via the CLI or a C ABI), Unreal via CLI commandlet. |
 
