@@ -721,7 +721,7 @@ fn bricks_block_form_lowers_to_identical_ir() {
     let o = Options {
         width: 37,
         height: 21,
-        params: vec![("rows".into(), 5.0), ("gap".into(), 0.05)],
+        params: vec![("rows".into(), vec![5.0]), ("gap".into(), vec![0.05])],
         seed: 3,
     };
     let a = compile(BRICKS_BLOCKS, &o).program.unwrap().to_string();

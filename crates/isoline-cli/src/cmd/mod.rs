@@ -91,7 +91,7 @@ pub fn load(
     path: &Path,
     args: &CompileArgs,
     size: (u32, u32),
-    extra_params: &[(String, f64)],
+    extra_params: &[(String, Vec<f64>)],
 ) -> Result<Loaded, String> {
     let display = display_path(path);
     let src = std::fs::read_to_string(path).map_err(|e| format!("{display}: {e}"))?;

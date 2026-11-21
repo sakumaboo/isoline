@@ -18,6 +18,7 @@ use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
+use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
@@ -119,6 +120,8 @@ pub struct App {
     tile: u32,
     channel: Channel,
     param: usize,
+    /// The selected component of a vector param (its slider row).
+    param_comp: usize,
     backend: PreviewBackend,
     /// The canvas graph; the last good one while the text has a parse error.
     graph: graph::Graph,
@@ -144,7 +147,7 @@ pub struct App {
     /// Undo / redo for every edit: params, wiring, fmt, canvas and typing.
     history: History,
     /// The param slider whose press-drag-release gesture is one undo step.
-    slider_run: Option<usize>,
+    slider_run: Option<(usize, usize)>,
     /// Node thumbnails on `#[preview]` blocks (#14).
     thumbs: thumbs::Thumbs,
     /// Literals replaced by a wire this session, by `(block, input)`, so
@@ -155,6 +158,13 @@ pub struct App {
     replay: Vec<Event>,
     /// The literal widget gesture that is one undo step (#12).
     literal_run: widgets::Run,
+    /// The colour picker open on a code swatch: its text field, the byte
+    /// offset of its literal there, and
+    /// whether it opened this frame (#50).
+    code_picker: Option<(SwatchHost, usize, bool)>,
+    /// The colour picker open on a colour param: its index, and whether it
+    /// opened this frame (#50).
+    param_picker: Option<(usize, bool)>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -203,6 +213,7 @@ impl App {
             tile: 1,
             channel: Channel::Rgb,
             param: 0,
+            param_comp: 0,
             backend: PreviewBackend::Cpu,
             cursor: 0,
             jump: None,
@@ -225,6 +236,8 @@ impl App {
             replaced: std::collections::HashMap::new(),
             replay: Vec::new(),
             literal_run: widgets::Run::default(),
+            code_picker: None,
+            param_picker: None,
             node_edit: None,
             mirror: None,
             layout: cc
@@ -292,6 +305,9 @@ impl App {
         self.track_node_edit(true);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
+        self.param_comp = self
+            .param_comp
+            .min(self.param_comps(self.param).saturating_sub(1));
         self.submit();
     }
 
@@ -440,9 +456,49 @@ impl App {
             .entry(p.name.clone())
             .or_insert_with(|| doc::param_range(p));
         // Grow (never shrink) to keep typed-in values reachable.
-        r.0 = r.0.min(p.value);
-        r.1 = r.1.max(p.value);
+        for &v in &p.value {
+            r.0 = r.0.min(v);
+            r.1 = r.1.max(v);
+        }
         *r
+    }
+
+    /// Slider rows of param `i`: one per component of a vector, one for a
+    /// scalar, and one (the picker) for a colour.
+    fn param_comps(&self, i: usize) -> usize {
+        self.doc.compiled.params.get(i).map_or(1, |p| {
+            if p.ty == Type::Color {
+                1
+            } else {
+                p.value.len().max(1)
+            }
+        })
+    }
+
+    /// Every params-pane row as `(param, component)`.
+    fn param_rows(&self) -> Vec<(usize, usize)> {
+        (0..self.doc.compiled.params.len())
+            .flat_map(|i| (0..self.param_comps(i)).map(move |k| (i, k)))
+            .collect()
+    }
+
+    /// Select row `row` (clamped) of the params pane.
+    fn select_param_row(&mut self, row: usize) {
+        let rows = self.param_rows();
+        if let Some(&(i, k)) = rows.get(row.min(rows.len().saturating_sub(1))) {
+            self.param = i;
+            self.param_comp = k;
+        }
+    }
+
+    /// Move the selection `by` rows (components, then params).
+    fn move_param_row(&mut self, by: isize) {
+        let rows = self.param_rows();
+        let at = rows
+            .iter()
+            .position(|&r| r == (self.param, self.param_comp))
+            .unwrap_or(0);
+        self.select_param_row(at.saturating_add_signed(by));
     }
 
     fn nudge_param(&mut self, steps: f64) {
@@ -452,15 +508,21 @@ impl App {
         }
         let (lo, hi) = self.range_of(self.param);
         let p = &self.doc.compiled.params[self.param];
+        let Some(&cur) = p.value.get(self.param_comp) else {
+            return;
+        };
+        if p.ty == Type::Color {
+            return;
+        }
         let step = if p.ty == Type::Int {
             1.0
         } else {
             (hi - lo) / 100.0
         };
-        let v = p.value + step * steps;
+        let v = cur + step * steps;
         let label = format!("set {}", p.name);
         let before = self.snapshot();
-        if self.doc.set_param(self.param, v) {
+        if self.doc.set_param_component(self.param, self.param_comp, v) {
             self.history.record(before, Some(label));
             self.after_compile();
         }
@@ -487,6 +549,7 @@ impl App {
                     .position(|p| p.name == s.name.name)
             {
                 self.param = i;
+                self.param_comp = 0;
             }
             if s.kind == StmtKind::Out
                 && let Some(i) = self
@@ -596,6 +659,7 @@ impl App {
         self.ranges.clear();
         self.output = 0;
         self.param = 0;
+        self.param_comp = 0;
         self.last = None;
         self.texture = None;
         self.submitted = u64::MAX;
@@ -807,7 +871,10 @@ impl App {
         if !self.insert {
             self.history.end_typing();
         }
-        if !matches!(self.overlay, Overlay::None) || self.canvas.wants_keys() {
+        if !matches!(self.overlay, Overlay::None)
+            || self.canvas.wants_keys()
+            || colorpick::has_keyboard(ctx)
+        {
             return;
         }
         if self.insert {
@@ -899,8 +966,8 @@ impl App {
                 ..
             } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
                 Key::Space => self.force_rebake(),
-                Key::ArrowUp => self.param = self.param.saturating_sub(1),
-                Key::ArrowDown => self.next_param(1),
+                Key::ArrowUp => self.move_param_row(-1),
+                Key::ArrowDown => self.move_param_row(1),
                 Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
                 Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
                 Key::Enter => match self.picked_node() {
@@ -950,13 +1017,6 @@ impl App {
             .position(|n| canvas::key(n) == *k && n.stmt.is_some())
     }
 
-    fn next_param(&mut self, by: usize) {
-        let n = self.doc.compiled.params.len();
-        if n > 0 {
-            self.param = (self.param + by).min(n - 1);
-        }
-    }
-
     fn insert_mode(&mut self) {
         self.insert = true;
         self.code_open = true;
@@ -983,18 +1043,18 @@ impl App {
                 self.channel = self.channel.next();
                 self.texture_dirty = true;
             }
-            'j' => self.next_param(1),
-            'k' => self.param = self.param.saturating_sub(1),
+            'j' => self.move_param_row(1),
+            'k' => self.move_param_row(-1),
             'h' => self.nudge_param(-1.0),
             'l' => self.nudge_param(1.0),
             'H' => self.nudge_param(-10.0),
             'L' => self.nudge_param(10.0),
-            'g' if g => self.param = 0,
+            'g' if g => self.select_param_row(0),
             'g' => self.pending_g = true,
             'u' => self.undo(),
             'f' => self.canvas.request_fit(),
             'e' => self.toggle_code(),
-            'G' => self.param = self.doc.compiled.params.len().saturating_sub(1),
+            'G' => self.select_param_row(usize::MAX),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
             _ => {}
         }
@@ -1019,7 +1079,7 @@ impl App {
     fn code_pane(&mut self, ui: &mut Ui) {
         let diags = self.diag_list();
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-            let job = code_layout(buf.as_str(), &diags);
+            let job = code_layout(buf.as_str(), &diags, swatch_space(ui));
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
         let id = Id::unique(CODE_ID);
@@ -1095,10 +1155,120 @@ impl App {
                         self.history.typed(before, &self.doc.text, self.cursor, now);
                         self.pending = Some(now);
                     }
+                    self.code_swatches(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
                 });
             });
+    }
+
+    /// Colour swatches in a code text field (#50): one in the room
+    /// `code_layout` leaves before each colour literal of `text` (the field's
+    /// own text); a click opens the colour picker under it. Returns the pick,
+    /// if any (the literal's span in `text` and its new text, in the literal's
+    /// own form), and the picker's rectangle while it is open.
+    fn text_swatches(
+        &mut self,
+        ui: &Ui,
+        out: &egui::text_edit::TextEditOutput,
+        text: &str,
+        host: SwatchHost,
+        title: &str,
+        to_file: &dyn Fn(usize) -> usize,
+    ) -> (Option<(isoline_lang::Span, String)>, Option<Rect>) {
+        let space = swatch_space(ui);
+        let painter = ui.painter_at(out.response.response.rect);
+        let mut open = None;
+        for (span, hex) in widgets::color_literals(text) {
+            let start = span.start as usize;
+            let pos = out
+                .galley
+                .pos_from_cursor(CCursor::new(doc::byte_to_char(text, start)));
+            let glyph = out.galley_pos + pos.left_top().to_vec2();
+            let h = pos.height();
+            let r = Rect::from_min_max(
+                pos2(glyph.x - space + 2.0, glyph.y + h * 0.2),
+                pos2(glyph.x - 3.0, glyph.y + h * 0.8),
+            );
+            let id = Id::unique(("isoline-code-swatch", host, start));
+            let resp = ui.interact(r, id, Sense::click());
+            let mine = self
+                .code_picker
+                .is_some_and(|(o, s, _)| o == host && s == start);
+            let stroke = if mine || resp.hovered() {
+                Stroke::new(1.5, ACCENT)
+            } else {
+                Stroke::new(1.0, theme::BORDER)
+            };
+            painter.rect(
+                r,
+                CornerRadius::same(2),
+                canvas::rgba_color(hex.rgba),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.code_picker = (!mine).then_some((host, start, true));
+            }
+            if self
+                .code_picker
+                .is_some_and(|(o, s, _)| o == host && s == start)
+            {
+                open = Some((span, hex, r.left_bottom()));
+            }
+        }
+        let Some((span, hex, at)) = open else {
+            if self.code_picker.is_some_and(|(o, _, _)| o == host) {
+                self.code_picker = None;
+            }
+            return (None, None);
+        };
+        let fresh = self
+            .code_picker
+            .as_mut()
+            .is_some_and(|(_, _, f)| std::mem::take(f));
+        let mut rgba = hex.rgba;
+        let (ln, col) = doc::line_col(&self.doc.text, to_file(span.start as usize));
+        let pop = colorpick::popup(
+            ui.ctx(),
+            at + vec2(0.0, 4.0),
+            &format!("{title}{ln}:{col}"),
+            &mut rgba,
+            hex.digits % 4 == 0,
+            &colorpick::palette(&self.doc.text),
+            fresh,
+        );
+        if pop.close {
+            self.code_picker = None;
+        }
+        let pick = (pop.changed && rgba != hex.rgba).then(|| (span, hex.write(rgba)));
+        (pick, Some(pop.rect))
+    }
+
+    /// The code pane's colour swatches (#50): a pick rewrites only that
+    /// literal; one press-drag-release in the picker is one undo step.
+    fn code_swatches(&mut self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
+        let text = self.doc.text.clone();
+        let (Some((span, new)), _) =
+            self.text_swatches(ui, out, &text, SwatchHost::Code, "colour ", &|b| b)
+        else {
+            return;
+        };
+        if let Ok(t) = widgets::set_span(&self.doc.text, span, &new) {
+            let (ln, col) = doc::line_col(&self.doc.text, span.start as usize);
+            let label = format!("set colour {ln}:{col}");
+            let down = ui.ctx().input(|i| i.pointer.any_down());
+            let before = self.snapshot();
+            self.literal_run
+                .edit(&mut self.history, before, label.clone(), down);
+            self.doc.text = t;
+            self.doc.changed();
+            self.after_compile();
+            self.message = Some((format!("{label} = {new} · u to undo"), OK));
+        }
     }
 
     /// What a node computes, shown under it on the canvas. Types come from
@@ -1161,8 +1331,11 @@ impl App {
             );
             ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
         };
-        self.canvas.keys =
-            !self.insert && self.node_edit.is_none() && matches!(self.overlay, Overlay::None);
+        self.canvas.keys = !self.insert
+            && self.node_edit.is_none()
+            && matches!(self.overlay, Overlay::None)
+            && !colorpick::has_keyboard(ui.ctx());
+        self.canvas.colours = colorpick::palette(&self.doc.text);
         let mut out = self
             .canvas
             .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
@@ -1412,9 +1585,13 @@ impl App {
         }
         let focused_before = ctx.memory(|m| m.has_focus(id));
         // egui drops a text field's focus on Esc before the frame starts, so
-        // an Esc with nothing focused is the editor's too.
+        // an Esc with nothing focused is the editor's too, unless it closes
+        // a colour picker.
         let esc = ctx.input(|i| i.key_pressed(Key::Escape))
-            && (focused_before || ctx.memory(|m| m.focused().is_none()));
+            && (focused_before || ctx.memory(|m| m.focused().is_none()))
+            && !self
+                .code_picker
+                .is_some_and(|(h, _, _)| h == SwatchHost::Node);
         let enter = ne.kind.one_line()
             && focused_before
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -1422,18 +1599,35 @@ impl App {
         // Geometry: wide enough for the code and its inline diagnostics,
         // inside the canvas, never over the node and its ports (#43).
         let ch = theme::char_width(ui);
-        let longest = shown.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        // Each line's width in characters, with the room its colour
+        // swatches take (#50).
+        let swatch_cols = swatch_space(ui) / ch;
+        let cols: Vec<f32> = shown
+            .lines()
+            .map(|l| {
+                l.chars().count() as f32 + widgets::color_literals(l).len() as f32 * swatch_cols
+            })
+            .collect();
+        let longest = cols.iter().copied().fold(0.0, f32::max);
         let note = diags
             .iter()
             .map(|d| d.2.chars().count() + 5)
             .max()
             .unwrap_or(0);
         let max_w = (clip.width() - 24.0).max(ch * 20.0);
-        let width = (((longest + note + 2) as f32) * ch)
+        let width = ((longest + note as f32 + 2.0) * ch)
             .max(ch * 48.0)
             .max(ne.anchor.width())
             .min(max_w);
-        let rows = shown.matches('\n').count() + 1;
+        // Lines too long for the panel wrap, so it never grows past the
+        // canvas into the panes beside it.
+        let per_row = (width / ch - 1.0).max(1.0);
+        let rows: usize = cols
+            .iter()
+            .map(|c| (c / per_row).ceil().max(1.0) as usize)
+            .sum::<usize>()
+            .max(1)
+            + usize::from(shown.ends_with('\n'));
         let row_h = theme::row_height(ui);
         let height = (rows as f32 + 2.0) * (row_h + 2.0) + 16.0;
         let size = vec2(width + 12.0, height);
@@ -1477,8 +1671,9 @@ impl App {
                     });
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
-                let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, _w: f32| {
-                    let job = code_layout(b.as_str(), &diags);
+                let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, w: f32| {
+                    let mut job = code_layout(b.as_str(), &diags, swatch_space(ui));
+                    job.wrap.max_width = w;
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
                 let out = egui::TextEdit::multiline(&mut buf)
@@ -1494,12 +1689,37 @@ impl App {
                 out
             })
             .inner;
+        // Colour swatches on the node's code (#50): a pick edits the buffer
+        // like typing would, but as its own undo step.
+        let title = format!("{} · ", ne.key.name);
+        let (file, reg) = (self.doc.text.clone(), region.clone());
+        let to_file = |b: usize| nodecode::to_file(&file, &reg, b);
+        let (pick, picker) = self.text_swatches(ui, &out, &buf, SwatchHost::Node, &title, &to_file);
+        let mut picked = None;
+        if let Some((span, new)) = pick
+            && let Ok(b) = widgets::set_span(&buf, span, &new)
+        {
+            let (ln, col) = doc::line_col(&file, to_file(span.start as usize));
+            picked = Some((format!("set {} colour {ln}:{col}", ne.key.name), new));
+            buf = b;
+        }
         let focused = out.response.response.has_focus();
         ne.fresh = false;
         if focused {
             self.insert = true;
         }
-        if buf != shown {
+        if let Some((label, new)) = picked {
+            let (text, r2) = nodecode::write(&self.doc.text, &region, &buf);
+            let down = ctx.input(|i| i.pointer.any_down());
+            let before = self.snapshot();
+            self.literal_run
+                .edit(&mut self.history, before, label.clone(), down);
+            self.doc.text = text;
+            self.pending = Some(Instant::now());
+            ne.region = r2;
+            ne.seen = self.doc.text.clone();
+            self.message = Some((format!("{label} = {new} · u to undo"), OK));
+        } else if buf != shown {
             let (new, r2) = nodecode::write(&self.doc.text, &region, &buf);
             let cursor = out.cursor_range.map_or(r2.end, |c| {
                 let b = doc::char_to_byte(&buf, c.primary.index.into());
@@ -1528,9 +1748,15 @@ impl App {
         // another text field taking the keyboard; losing the window's focus
         // keeps it open (#43).
         let pressed_outside = ctx.input(|i| {
-            i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !panel.contains(p))
+            i.pointer.any_pressed()
+                && i.pointer
+                    .press_origin()
+                    .is_some_and(|p| !panel.contains(p) && !picker.is_some_and(|r| r.contains(p)))
         });
-        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id));
+        // The colour picker's own fields may take the keyboard.
+        let other_focused = ctx.memory(|m| m.focused().is_some_and(|f| f != id))
+            && !colorpick::has_keyboard(&ctx)
+            && picker.is_none();
         let frame = nodecode::Frame {
             esc,
             enter,
@@ -1565,7 +1791,7 @@ impl App {
             })
         });
         let file = &self.doc.compiled.file;
-        let param = matches!(a.entry, palette::Entry::Param { .. });
+        let param = matches!(a.entry, palette::Entry::Param(_));
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
             Ok(r) => {
                 let label = format!("added {}", r.name);
@@ -1695,18 +1921,34 @@ impl App {
     /// is one undo step, labelled like "set mask.soft".
     fn set_literal(&mut self, c: canvas::LitChange, down: bool) {
         self.flush();
-        if self.graph.stale {
+        if self.graph.stale || self.graph.recovered {
             return;
         }
         let Some(n) = self.graph.nodes.get(c.node) else {
             return;
         };
-        let (Some(stmt), Some(p)) = (n.stmt, n.inputs.get(c.input)) else {
+        let Some(stmt) = n.stmt else {
             return;
         };
-        let label = format!("set {}.{}", n.name, p.name);
         let file = &self.doc.compiled.file;
-        match widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text) {
+        let (label, result) = match n.inputs.get(c.input) {
+            Some(p) => (
+                format!("set {}.{}", n.name, p.name),
+                widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
+            ),
+            // A swatch in the node's strip (#50): its colour literal's span.
+            None => {
+                let j = c.input - n.inputs.len();
+                let Some(s) = n.swatches.get(j) else {
+                    return;
+                };
+                (
+                    format!("set {} colour {}", n.name, j + 1),
+                    widgets::set_span(&self.doc.text, s.span, &c.text),
+                )
+            }
+        };
+        match result {
             Ok(new) if new != self.doc.text => {
                 let before = self.snapshot();
                 self.literal_run
@@ -2056,10 +2298,7 @@ impl App {
             } else {
                 ui.colored_label(DIM, "fix the parse error to edit params");
                 for p in &self.good_params {
-                    ui.colored_label(
-                        DIM,
-                        format!(" {}  {}", p.name, doc::format_param(p.value, p.ty)),
-                    );
+                    ui.colored_label(DIM, format!(" {}  {}", p.name, doc::format_param_value(p)));
                 }
             }
             return;
@@ -2075,67 +2314,165 @@ impl App {
         let ranges: Vec<(f64, f64)> = (0..self.doc.compiled.params.len())
             .map(|i| self.range_of(i))
             .collect();
-        let mut change: Option<(usize, f64)> = None;
+        let colors: Vec<Option<([u8; 4], bool)>> = (0..self.doc.compiled.params.len())
+            .map(|i| {
+                let p = &self.doc.compiled.params[i];
+                let rgba = self.doc.param_rgba(i)?;
+                let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
+                let alpha = widgets::Hex::parse(text).is_some_and(|h| h.digits % 4 == 0);
+                Some((rgba, alpha))
+            })
+            .collect();
+        let mut change: Option<(usize, usize, f64)> = None;
+        let mut pick: Option<(usize, [u8; 4])> = None;
+        let mut picker_at: Option<(usize, [u8; 4], bool, egui::Pos2)> = None;
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, p) in self.doc.compiled.params.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let sel = i == self.param;
-                        let head = format!("{}{:<name_w$}", if sel { "▸" } else { " " }, p.name);
-                        let label = ui.add(
-                            egui::Label::new(egui::RichText::new(head).color(if sel {
-                                ACCENT
-                            } else {
-                                TEXT
-                            }))
-                            .sense(Sense::click()),
-                        );
-                        if label.clicked() {
-                            select = Some(i);
-                        }
-                        ui.colored_label(TEXT, format!("{:>8}", doc::format_param(p.value, p.ty)));
-                        let (lo, hi) = ranges[i];
-                        let mut v = p.value;
-                        let ty = if p.ty == Type::Int { "int" } else { "f32" };
-                        let slider_w =
-                            (ui.available_width() - theme::char_width(ui) * 5.0).max(40.0);
-                        ui.spacing_mut().slider_width = slider_w;
-                        let mut s = egui::Slider::new(&mut v, lo..=hi)
-                            .show_value(false)
-                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 });
-                        if p.ty == Type::Int {
-                            s = s.integer();
-                        }
-                        let r = ui.add(s);
-                        if r.changed() {
-                            change = Some((i, v));
-                        }
-                        if r.clicked() || r.drag_started() {
-                            select = Some(i);
-                        }
-                        ui.colored_label(DIM, ty);
-                    });
+                    let comps = if p.ty == Type::Color {
+                        1
+                    } else {
+                        p.value.len()
+                    };
+                    for k in 0..comps {
+                        ui.horizontal(|ui| {
+                            let sel = i == self.param && k == self.param_comp;
+                            let name = if k == 0 { p.name.as_str() } else { "" };
+                            let head = format!("{}{name:<name_w$}", if sel { "▸" } else { " " });
+                            let label = ui.add(
+                                egui::Label::new(egui::RichText::new(head).color(if sel {
+                                    ACCENT
+                                } else {
+                                    TEXT
+                                }))
+                                .sense(Sense::click()),
+                            );
+                            if label.clicked() {
+                                select = Some((i, k));
+                            }
+                            if let Some((rgba, alpha)) = colors[i] {
+                                // A colour: its literal, and a swatch that opens the picker.
+                                let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
+                                ui.colored_label(TEXT, format!("{text:>10}"));
+                                let h = theme::row_height(ui);
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(h * 1.6, h), Sense::click());
+                                let open = self.param_picker.is_some_and(|(j, _)| j == i);
+                                let stroke = if open || resp.hovered() {
+                                    Stroke::new(1.5, ACCENT)
+                                } else {
+                                    Stroke::new(1.0, theme::BORDER)
+                                };
+                                ui.painter().rect(
+                                    r.shrink(1.0),
+                                    CornerRadius::same(2),
+                                    canvas::rgba_color(rgba),
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    select = Some((i, 0));
+                                    self.param_picker = (!open).then_some((i, true));
+                                }
+                                if self.param_picker.is_some_and(|(j, _)| j == i) {
+                                    picker_at = Some((i, rgba, alpha, r.left_bottom()));
+                                }
+                                ui.add_space(ui.available_width() - theme::char_width(ui) * 5.0);
+                                ui.colored_label(DIM, "color");
+                                return;
+                            }
+                            let v0 = p.value.get(k).copied().unwrap_or(0.0);
+                            let shown = doc::format_param(v0, p.ty);
+                            let comp = match (p.value.len(), k) {
+                                (1, _) => String::new(),
+                                (_, k) => format!("{} ", ["x", "y", "z", "w"][k.min(3)]),
+                            };
+                            ui.colored_label(TEXT, format!("{comp:>2}{shown:>8}"));
+                            let (lo, hi) = ranges[i];
+                            let mut v = v0;
+                            let ty = match p.ty {
+                                Type::Int => "int",
+                                Type::Float => "f32",
+                                t => t.name(),
+                            };
+                            let slider_w =
+                                (ui.available_width() - theme::char_width(ui) * 5.0).max(40.0);
+                            ui.spacing_mut().slider_width = slider_w;
+                            let mut s = egui::Slider::new(&mut v, lo..=hi)
+                                .show_value(false)
+                                .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 });
+                            if p.ty == Type::Int {
+                                s = s.integer();
+                            }
+                            let r = ui.add(s);
+                            if r.changed() {
+                                change = Some((i, k, v));
+                            }
+                            if r.clicked() || r.drag_started() {
+                                select = Some((i, k));
+                            }
+                            ui.colored_label(DIM, if k == 0 { ty } else { "" });
+                        });
+                    }
                 }
             });
-        if let Some(i) = select {
+        if let Some((i, k)) = select {
             self.param = i;
+            self.param_comp = k;
         }
-        // One press-drag-release on a slider is one undo step, recorded when
-        // it first changes the value.
+        // The colour param's picker, under its swatch (#50).
+        if let Some((i, mut rgba, alpha, at)) = picker_at {
+            let fresh = self
+                .param_picker
+                .as_mut()
+                .is_some_and(|(_, f)| std::mem::take(f));
+            let name = self.doc.compiled.params[i].name.clone();
+            let pop = colorpick::popup(
+                ui.ctx(),
+                at + vec2(0.0, 4.0),
+                &name,
+                &mut rgba,
+                alpha,
+                &colorpick::palette(&self.doc.text),
+                fresh,
+            );
+            if pop.changed {
+                pick = Some((i, rgba));
+            }
+            if pop.close {
+                self.param_picker = None;
+            }
+        } else {
+            self.param_picker = None;
+        }
+        // One press-drag-release on a slider or in the picker is one undo
+        // step, recorded when it first changes the value.
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-        if let Some((i, v)) = change {
+        let edit = change
+            .map(|(i, k, v)| (i, k, Some(v), None))
+            .or(pick.map(|(i, c)| (i, 0, None, Some(c))));
+        if let Some((i, k, v, c)) = edit {
             self.flush();
             self.param = i;
+            self.param_comp = k;
             let before = self.snapshot();
             let name = self.doc.compiled.params[i].name.clone();
-            if self.doc.set_param(i, v) {
-                if self.slider_run != Some(i) {
+            let changed = match (v, c) {
+                (Some(v), _) => self.doc.set_param_component(i, k, v),
+                (_, Some(c)) => self.doc.set_param_color(i, c),
+                _ => false,
+            };
+            if changed {
+                if self.slider_run != Some((i, k)) {
                     self.history.record(before, Some(format!("set {name}")));
                 }
-                self.slider_run = pointer_down.then_some(i);
+                self.slider_run = pointer_down.then_some((i, k));
                 self.after_compile();
             }
         }
@@ -2526,7 +2863,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click empty",
-                "menu: fit view, add param int / param float / out",
+                "menu: fit view, add a param (int, float, vec2/3/4, color) or an out",
             ),
             (
                 "click + on a port",
@@ -2561,7 +2898,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "dbl-click red error node",
-                "a statement that doesn't parse: fix it in its editor; it can be moved or deleted, and the other nodes stay editable",
+                "a statement that doesn't parse: fix it in its editor; it can be moved or deleted (references reset); other nodes can be moved, renamed, deleted and edited, widgets and pickers wait for the fix",
             ),
         ],
     ),
@@ -2597,7 +2934,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "dbl-click a value",
                 "type a literal input (Enter sets, Esc cancels)",
             ),
-            ("click a swatch", "pick a literal colour input"),
+            (
+                "click a swatch",
+                "pick a colour: any colour literal, on its node, in the params or in code",
+            ),
         ],
     ),
     (
@@ -2635,7 +2975,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("1–9 / click a tab", "select output"),
             ("t", "cycle tile view 1×1 / 2×2 / 3×3"),
             ("c", "cycle channel rgb / r / g / b / a"),
-            ("j / k / ↑ / ↓", "select param"),
+            ("j / k / ↑ / ↓", "select param (a row per vector component)"),
             ("h / l / ← / →", "decrease / increase param"),
             ("H / L / Shift+← / Shift+→", "the same, ×10"),
             ("gg / G", "first / last param"),
@@ -2751,8 +3091,29 @@ fn paint_diags(
     }
 }
 
-/// Syntax-coloured layout of the code, with diagnostics underlined.
-fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)]) -> LayoutJob {
+/// The text field a code swatch belongs to (#50).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SwatchHost {
+    /// The code pane.
+    Code,
+    /// The code editor open on a node.
+    Node,
+}
+
+/// The room left before each colour literal in a code field for its swatch
+/// (#50): a character and a half.
+fn swatch_space(ui: &Ui) -> f32 {
+    (theme::char_width(ui) * 1.5).round()
+}
+
+/// Syntax-coloured layout of the code, with diagnostics underlined, and
+/// `swatch` points of room before each colour literal for its swatch (0 for
+/// none).
+fn code_layout(
+    text: &str,
+    diags: &[(std::ops::Range<usize>, Severity, String)],
+    swatch: f32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     // Split classified spans further at diagnostic boundaries.
@@ -2770,6 +3131,14 @@ fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)])
             Class::Builtin => Color32::from_rgb(0xe4, 0xe4, 0xe4),
             Class::Punct => Color32::from_rgb(0x9a, 0x9a, 0x9a),
             Class::Text => TEXT,
+        };
+        let lead = if swatch > 0.0
+            && class == Class::Color
+            && widgets::Hex::parse(&text[range.clone()]).is_some()
+        {
+            swatch
+        } else {
+            0.0
         };
         let mut at = range.start;
         let ends = cuts
@@ -2790,7 +3159,8 @@ fn code_layout(text: &str, diags: &[(std::ops::Range<usize>, Severity, String)])
                 };
                 f.underline = Stroke::new(1.0, c);
             }
-            job.append(&text[at..end], 0.0, f);
+            let space = if at == range.start { lead } else { 0.0 };
+            job.append(&text[at..end], space, f);
             at = end;
         }
     }
@@ -2844,8 +3214,7 @@ impl eframe::App for App {
         let h = right.height();
         let auto_preview = right.width().min(h * 0.62) + row * 2.0;
         let preview_h = self.layout.preview.map_or(auto_preview, |f| f * h);
-        let auto_params = ((self.doc.compiled.params.len().max(1) as f32 + 1.5) * (row + 4.0)
-            + 16.0)
+        let auto_params = ((self.param_rows().len().max(1) as f32 + 1.5) * (row + 4.0) + 16.0)
             .min((h - preview_h) * 0.6);
         let rects = self
             .layout
@@ -3060,5 +3429,28 @@ mod help_tests {
                 "palette command `{p}` is not in the help"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod code_layout_tests {
+    use super::*;
+
+    /// Each well-formed colour literal gets room for its swatch (#50); the
+    /// text itself is laid out unchanged.
+    #[test]
+    fn colour_literals_get_swatch_room() {
+        let text = "param t = #fc8\nout o = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #fff]) * t\n";
+        let job = code_layout(text, &[], 12.0);
+        assert_eq!(job.text, text);
+        let spaced: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.leading_space > 0.0)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(spaced, ["#fc8", "#1a1c2c", "#fff"]);
+        let none = code_layout(text, &[], 0.0);
+        assert!(none.sections.iter().all(|s| s.leading_space == 0.0));
     }
 }

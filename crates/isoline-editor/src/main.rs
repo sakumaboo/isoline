@@ -3,6 +3,7 @@
 
 mod app;
 mod canvas;
+mod colorpick;
 mod commands;
 mod doc;
 mod files;

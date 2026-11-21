@@ -80,6 +80,61 @@ fn build_only_exr_and_params() {
 }
 
 #[test]
+fn vector_and_colour_param_overrides() {
+    let dir = scratch("vecparams");
+    let g = dir.join("tint.isoline");
+    std::fs::write(
+        &g,
+        "param offset = vec2(0.0, 0.0) in -1.0..1.0\nparam tint: color = #ffcd75\nout albedo = tint * perlin(uv + offset, freq=4)\n",
+    )
+    .unwrap();
+    let build = |name: &str, args: &[&str]| {
+        let out = dir.join(name);
+        let (code, _, err) = run(bin()
+            .arg("build")
+            .arg(&g)
+            .args(["--size", "8", "--backend", "cpu", "--out"])
+            .arg(&out)
+            .args(args));
+        (code, std::fs::read(out.join("tint_albedo.png")).ok(), err)
+    };
+    let (code, plain, err) = build("plain", &[]);
+    assert_eq!(code, 0, "{err}");
+    let (code, moved, err) = build("moved", &["--param", "offset=0.5,0.25"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, red, err) = build("red", &["--param", "tint=#ff0000"]);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(plain, moved, "the offset override changes the image");
+    assert_ne!(plain, red, "the tint override changes the image");
+    // The wrong number of components is a diagnostic; bad text is a usage error.
+    let (code, _, err) = build("bad", &["--param", "offset=1,2,3"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("error[E0308]"), "{err}");
+    let (code, _, err) = build("bad2", &["--param", "tint=#ffcd7"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("not a colour literal"), "{err}");
+    // The manifest takes arrays and strings.
+    let manifest = |params: &str| {
+        std::fs::write(
+            dir.join("isoline.toml"),
+            format!("[defaults]\nsize = 8\nbackend = \"cpu\"\n\n[[target]]\ngraph = \"tint.isoline\"\nout_dir = \"m\"\nparams = {{ {params} }}\n"),
+        )
+        .unwrap();
+        run(bin().current_dir(&dir).args(["build", "--force"]))
+    };
+    let (code, _, err) = manifest("offset = [0.5, 0.25], tint = \"#ff0000\"");
+    assert_eq!(code, 0, "{err}");
+    let both = std::fs::read(dir.join("m/tint_albedo.png")).unwrap();
+    let (code, _, err) = manifest("offset = \"0.5,0.25\", tint = \"#f00\"");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(dir.join("m/tint_albedo.png")).unwrap(), both);
+    assert_ne!(Some(both), plain);
+    let (code, _, err) = manifest("tint = \"#ff\"");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("manifest param `tint`"), "{err}");
+}
+
+#[test]
 fn check_reports_errors_with_exit_code_1() {
     let dir = scratch("check");
     let f = dir.join("bad.isoline");

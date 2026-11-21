@@ -143,21 +143,70 @@ impl Document {
         }
     }
 
-    /// Rewrite the value of param `index` in the source. Returns the new text span end.
-    pub fn set_param(&mut self, index: usize, value: f64) -> bool {
+    /// Rewrite component `comp` of param `index` (component 0 of a scalar).
+    /// For a vector written `vecN(a, b, …)` only that argument is rewritten;
+    /// any other value (a splat `0.5`, an expression) is replaced by
+    /// `vecN(…)` of the current components. `true` if the text changed.
+    pub fn set_param_component(&mut self, index: usize, comp: usize, value: f64) -> bool {
         let Some(p) = self.compiled.params.get(index) else {
             return false;
         };
+        if comp >= p.value.len() || p.ty == Type::Color {
+            return false;
+        }
         let value = match p.range {
             Some((lo, hi)) => value.clamp(lo.min(hi), hi.max(lo)),
             None => value,
         };
         let new = format_param(value, p.ty);
-        let span = p.value_span.range();
-        if self.text.get(span.clone()) == Some(new.as_str()) {
+        let (span, new) = if p.ty.is_scalar() {
+            (p.value_span, new)
+        } else if let Some(args) = vector_args(&self.compiled.file, p) {
+            (args[comp], new)
+        } else {
+            let mut v = p.value.clone();
+            v[comp] = value;
+            (p.value_span, format_vector(&v, p.ty))
+        };
+        self.replace(span, &new)
+    }
+
+    /// Rewrite colour param `index` as the sRGBA colour `rgba`: a colour
+    /// literal keeps its form ([`crate::widgets::Hex::write`]); any other
+    /// value becomes `#rrggbb` (`#rrggbbaa` if translucent).
+    pub fn set_param_color(&mut self, index: usize, rgba: [u8; 4]) -> bool {
+        let Some(p) = self.compiled.params.get(index) else {
+            return false;
+        };
+        if p.ty != Type::Color {
             return false;
         }
-        self.text.replace_range(span, &new);
+        let old = self.text.get(p.value_span.range()).unwrap_or("");
+        let new = crate::widgets::Hex::parse(old)
+            .unwrap_or_default()
+            .write(rgba);
+        self.replace(p.value_span, &new)
+    }
+
+    /// The sRGBA bytes a colour param shows: its literal's, else its value's.
+    pub fn param_rgba(&self, index: usize) -> Option<[u8; 4]> {
+        let p = self.compiled.params.get(index)?;
+        if p.ty != Type::Color {
+            return None;
+        }
+        let old = self.text.get(p.value_span.range()).unwrap_or("");
+        Some(match crate::widgets::Hex::parse(old) {
+            Some(h) => h.rgba,
+            None => crate::widgets::linear_to_rgba(&p.value),
+        })
+    }
+
+    fn replace(&mut self, span: isoline_lang::Span, new: &str) -> bool {
+        let span = span.range();
+        if self.text.get(span.clone()) == Some(new) {
+            return false;
+        }
+        self.text.replace_range(span, new);
         self.changed();
         true
     }
@@ -200,19 +249,62 @@ pub fn format_param(v: f64, ty: Type) -> String {
     s
 }
 
-/// The slider range for a param: its declared range, or a guess around its value.
+/// A param's value as the panes show it: `0.5`, or `0.1, 0.0` for a vector.
+pub fn format_param_value(p: &isoline_lang::ParamInfo) -> String {
+    if p.ty == Type::Color {
+        return crate::widgets::Hex::default().write(crate::widgets::linear_to_rgba(&p.value));
+    }
+    let v: Vec<String> = p.value.iter().map(|&x| format_param(x, p.ty)).collect();
+    v.join(", ")
+}
+
+/// `vec2(0.1, 0.0)`: a vector value as source text.
+pub fn format_vector(v: &[f64], ty: Type) -> String {
+    let v: Vec<String> = v.iter().map(|&x| format_param(x, Type::Float)).collect();
+    format!("{ty}({})", v.join(", "))
+}
+
+/// The span of each argument when vector param `p` is written as a plain
+/// `vecN(a, b, …)` with one positional argument per component.
+fn vector_args(
+    file: &isoline_lang::ast::File,
+    p: &isoline_lang::ParamInfo,
+) -> Option<Vec<isoline_lang::Span>> {
+    use isoline_lang::ast::{CallStyle, ExprKind, StmtKind};
+    let s = file
+        .stmts
+        .iter()
+        .find(|s| s.kind == StmtKind::Param && s.name.name == p.name)?;
+    let ExprKind::Call {
+        func,
+        args,
+        style: CallStyle::Plain,
+    } = &s.value.kind
+    else {
+        return None;
+    };
+    (func.name == p.ty.to_string()
+        && args.len() == p.value.len()
+        && args.iter().all(|a| a.name.is_none()))
+    .then(|| args.iter().map(|a| a.value.span).collect())
+}
+
+/// The slider range for a param: its declared range, or a guess around its
+/// value (around every component of a vector).
 pub fn param_range(p: &isoline_lang::ParamInfo) -> (f64, f64) {
     if let Some((lo, hi)) = p.range
         && hi > lo
     {
         return (lo, hi);
     }
-    let v = p.default;
-    if (0.0..=1.0).contains(&v) && p.ty != Type::Int {
+    let unit = p.default.iter().all(|v| (0.0..=1.0).contains(v));
+    if unit && p.ty != Type::Int {
         (0.0, 1.0)
     } else {
-        let m = (v.abs() * 2.0).max(1.0);
-        (if v < 0.0 { -m } else { 0.0 }, m)
+        let big = p.default.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let m = (big * 2.0).max(1.0);
+        let neg = p.default.iter().any(|&v| v < 0.0);
+        (if neg { -m } else { 0.0 }, m)
     }
 }
 
@@ -246,15 +338,88 @@ mod tests {
             String::new(),
             64,
         );
-        assert!(d.set_param(0, 0.05));
+        assert!(d.set_param_component(0, 0, 0.05));
         assert!(d.text.starts_with("param gap = 0.05 in 0.0..0.1\n"));
         // Out-of-range values clamp to the declared range.
-        d.set_param(0, 0.7);
+        d.set_param_component(0, 0, 0.7);
         assert!(d.text.starts_with("param gap = 0.1 in"));
-        d.set_param(1, 6.6);
+        d.set_param_component(1, 0, 6.6);
         assert!(d.text.contains("param n: int = 7\n"), "{}", d.text);
-        assert_eq!(d.compiled.params[1].value, 7.0);
+        assert_eq!(d.compiled.params[1].value, [7.0]);
         assert!(d.dirty());
+    }
+
+    /// A document holding `src`, formatted.
+    fn formatted(src: &str) -> Document {
+        let text = isoline_lang::fmt::format(src).unwrap();
+        Document::with_text(None, text, String::new(), 64)
+    }
+
+    /// Compiles without errors and `fmt` leaves it unchanged.
+    fn clean(text: &str) {
+        let c = compile_at(text, 16);
+        assert!(!c.has_errors(), "{text}\n{:?}", c.diagnostics);
+        assert_eq!(isoline_lang::fmt::format(text).unwrap(), text);
+    }
+
+    #[test]
+    fn vector_param_edits_rewrite_one_argument() {
+        let mut d = formatted(
+            "param gap = 0.1\nparam offset = vec2(gap, -0.5) in -1.0..1.0\nparam s: vec3 = 0.5\nout o = uv + offset + s.xy\n",
+        );
+        assert_eq!(d.compiled.params[1].value, [0.1, -0.5]);
+        // Only `y`'s argument changes; `gap` stays a reference.
+        assert!(d.set_param_component(1, 1, 0.25));
+        assert!(d.text.contains("= vec2(gap, 0.25) in"), "{}", d.text);
+        // Clamped per component.
+        d.set_param_component(1, 1, 3.0);
+        assert!(d.text.contains("vec2(gap, 1.0)"), "{}", d.text);
+        // A splat is written out as a constructor.
+        assert!(d.set_param_component(2, 2, 0.75));
+        assert!(
+            d.text.contains("param s: vec3 = vec3(0.5, 0.5, 0.75)\n"),
+            "{}",
+            d.text
+        );
+        assert_eq!(d.compiled.params[2].value, [0.5, 0.5, 0.75]);
+        assert!(!d.set_param_component(2, 3, 1.0), "no fourth component");
+        clean(&d.text);
+    }
+
+    #[test]
+    fn colour_param_edits_keep_the_literal_form() {
+        let mut d = formatted(
+            "param a = #fc8\nparam b: color = #FFCD75\nparam c: color = rgb(1.0, 0.0, 0.0)\nout o = a * b * c\n",
+        );
+        assert_eq!(d.param_rgba(0), Some([0xff, 0xcc, 0x88, 0xff]));
+        assert_eq!(d.param_rgba(2), Some([0xff, 0, 0, 0xff]));
+        assert!(d.set_param_color(0, [0x11, 0x22, 0x33, 0xff]));
+        assert!(d.text.contains("= #123\n"), "{}", d.text);
+        assert!(d.set_param_color(0, [0x12, 0x22, 0x33, 0xff]));
+        assert!(d.text.contains("= #122233\n"), "{}", d.text);
+        assert!(d.set_param_color(1, [0xab, 0xcd, 0xef, 0x80]));
+        assert!(d.text.contains("param b: color = #ABCDEF80\n"));
+        assert!(d.set_param_color(2, [0, 0x80, 0, 0xff]));
+        assert!(d.text.contains("param c: color = #008000\n"));
+        assert!(!d.set_param_color(2, [0, 0x80, 0, 0xff]), "no change");
+        assert!(!d.set_param_component(2, 0, 0.5), "colours are picked");
+        clean(&d.text);
+        assert_eq!(format_param_value(&d.compiled.params[2]), "#008000");
+    }
+
+    #[test]
+    fn vector_ranges_cover_every_component() {
+        let d = Document::with_text(
+            None,
+            "param o = vec2(0.2, -3.0)\nparam u = vec3(0.1, 0.2, 0.9)\nout x = uv + o + u.xy\n"
+                .into(),
+            String::new(),
+            64,
+        );
+        assert_eq!(param_range(&d.compiled.params[0]), (-6.0, 6.0));
+        assert_eq!(param_range(&d.compiled.params[1]), (0.0, 1.0));
+        assert_eq!(format_param_value(&d.compiled.params[0]), "0.2, -3.0");
+        assert_eq!(format_vector(&[0.1, 0.0], Type::Vec2), "vec2(0.1, 0.0)");
     }
 
     #[test]

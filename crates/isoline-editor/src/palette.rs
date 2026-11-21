@@ -11,7 +11,10 @@
 //!   positionally, optional ones by name with their defaults;
 //! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`;
 //! - "param int" / "param float" become `param count: int = 4 in 1..16` /
-//!   `param amount: float = 0.5 in 0.0..1.0`, after the last param (#47);
+//!   `param amount: float = 0.5 in 0.0..1.0`; "param vec2" / "vec3" / "vec4" /
+//!   "color" become `param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0`, …,
+//!   `param tint: color = #ffffff` (#50); all go
+//!   after the last param (#47);
 //! - "out" becomes `out output = uv.x`, or `out output = SOURCE` when opened
 //!   from an output port, at the end of the file (#47).
 //!
@@ -35,10 +38,8 @@ use crate::theme::{ACCENT, BORDER, DIM, PANEL, TEXT};
 pub enum Entry {
     Builtin(&'static Builtin),
     EmptyBlock,
-    /// `param NAME: int` (`int: true`) or `param NAME: float` (#47).
-    Param {
-        int: bool,
-    },
+    /// `param NAME: TYPE`: int or float (#47), vec2, vec3, vec4 or color (#50).
+    Param(Type),
     /// `out NAME = …` (#47).
     Out,
 }
@@ -47,7 +48,7 @@ impl Entry {
     /// Whether the entry can take a wire from an output port: a param
     /// cannot, so it is hidden from a palette opened from a port.
     pub fn takes_wire(self) -> bool {
-        !matches!(self, Entry::Param { .. })
+        !matches!(self, Entry::Param(_))
     }
 }
 
@@ -70,15 +71,42 @@ const BLOCK_BASE: &str = "node";
 /// The names new params and outs derive from.
 const INT_BASE: &str = "count";
 const FLOAT_BASE: &str = "amount";
+
+/// The name a new param of type `t` derives from.
+fn param_base(t: Type) -> &'static str {
+    match t {
+        Type::Int => INT_BASE,
+        Type::Vec2 => "offset",
+        Type::Vec3 | Type::Vec4 => "vector",
+        Type::Color => "tint",
+        _ => FLOAT_BASE,
+    }
+}
+
+/// A new param's type, value and range, after `param NAME: `.
+fn param_value(t: Type) -> &'static str {
+    match t {
+        Type::Int => "int = 4 in 1..16",
+        Type::Vec2 => "vec2 = vec2(0.0, 0.0) in -1.0..1.0",
+        Type::Vec3 => "vec3 = vec3(0.5, 0.5, 0.5) in 0.0..1.0",
+        Type::Vec4 => "vec4 = vec4(0.5, 0.5, 0.5, 1.0) in 0.0..1.0",
+        Type::Color => "color = #ffffff",
+        _ => "float = 0.5 in 0.0..1.0",
+    }
+}
 const OUT_BASE: &str = "output";
 /// The value of an `out` not opened from a port: a float field, so the
 /// output shows a visible ramp.
 const OUT_PLACEHOLDER: &str = "uv.x";
 
 /// The param and out entries, as the empty-canvas menu lists them.
-pub const IO_ENTRIES: [(&str, Entry); 3] = [
-    ("param int", Entry::Param { int: true }),
-    ("param float", Entry::Param { int: false }),
+pub const IO_ENTRIES: [(&str, Entry); 7] = [
+    ("param int", Entry::Param(Type::Int)),
+    ("param float", Entry::Param(Type::Float)),
+    ("param vec2", Entry::Param(Type::Vec2)),
+    ("param vec3", Entry::Param(Type::Vec3)),
+    ("param vec4", Entry::Param(Type::Vec4)),
+    ("param color", Entry::Param(Type::Color)),
     ("out", Entry::Out),
 ];
 
@@ -95,6 +123,10 @@ pub fn items() -> Vec<Item> {
     let docs = [
         "A new integer param with a slider from 1 to 16.",
         "A new float param with a slider from 0 to 1.",
+        "A new vec2 param, a slider per component from -1 to 1.",
+        "A new vec3 param, a slider per component from 0 to 1.",
+        "A new vec4 param, a slider per component from 0 to 1.",
+        "A new colour param with a colour picker.",
         "A new output: wired from the port it was opened from, else uv.x.",
     ];
     for ((name, entry), doc) in IO_ENTRIES.into_iter().zip(docs) {
@@ -369,8 +401,7 @@ pub fn insert(
     let base = match entry {
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => BLOCK_BASE,
-        Entry::Param { int: true } => INT_BASE,
-        Entry::Param { int: false } => FLOAT_BASE,
+        Entry::Param(t) => param_base(t),
         Entry::Out => OUT_BASE,
     };
     let name = unique_name(file, base);
@@ -378,7 +409,7 @@ pub fn insert(
     let from = from.filter(|_| entry.takes_wire());
     let after = match entry {
         // Params stay together, after the last one; outs go at the end.
-        Entry::Param { .. } => file.stmts.iter().rposition(|s| s.kind == StmtKind::Param),
+        Entry::Param(_) => file.stmts.iter().rposition(|s| s.kind == StmtKind::Param),
         Entry::Out => None,
         _ => from.and_then(|f| defining(file, &f.src.name)),
     };
@@ -386,7 +417,7 @@ pub fn insert(
     let kind = match entry {
         Entry::Builtin(_) => StmtKind::Let,
         Entry::EmptyBlock => StmtKind::Block,
-        Entry::Param { .. } => StmtKind::Param,
+        Entry::Param(_) => StmtKind::Param,
         Entry::Out => StmtKind::Out,
     };
     // The candidate statements, in order of preference.
@@ -406,8 +437,7 @@ pub fn insert(
             };
             vec![body]
         }
-        Entry::Param { int: true } => vec![format!("param {name}: int = 4 in 1..16")],
-        Entry::Param { int: false } => vec![format!("param {name}: float = 0.5 in 0.0..1.0")],
+        Entry::Param(t) => vec![format!("param {name}: {}", param_value(t))],
         Entry::Out => vec![format!(
             "out {name} = {}",
             src.as_deref().unwrap_or(OUT_PLACEHOLDER)
@@ -426,7 +456,7 @@ pub fn insert(
     let what = match entry {
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => "an empty block",
-        Entry::Param { .. } => "a param",
+        Entry::Param(_) => "a param",
         Entry::Out => "an out",
     };
     Err(match src {
@@ -934,7 +964,7 @@ mod tests {
     fn params_go_after_the_last_param_with_a_range() {
         let t = example();
         let file = compiled(&t).file;
-        let r = insert(&t, &file, Entry::Param { int: false }, (0, 120), None).unwrap();
+        let r = insert(&t, &file, Entry::Param(Type::Float), (0, 120), None).unwrap();
         assert_eq!(r.name, "amount");
         assert!(
             r.text
@@ -960,7 +990,7 @@ mod tests {
             .expect("a param");
         assert_eq!(p.name, "amount");
         // An int param; a second one gets a fresh name.
-        let r = insert(&t, &file, Entry::Param { int: true }, (0, 0), None).unwrap();
+        let r = insert(&t, &file, Entry::Param(Type::Int), (0, 0), None).unwrap();
         assert!(
             r.text.contains("param count: int = 4 in 1..16"),
             "{}",
@@ -968,20 +998,20 @@ mod tests {
         );
         clean(&r.text);
         let file2 = compiled(&r.text).file;
-        let r2 = insert(&r.text, &file2, Entry::Param { int: true }, (0, 0), None).unwrap();
+        let r2 = insert(&r.text, &file2, Entry::Param(Type::Int), (0, 0), None).unwrap();
         assert_eq!(r2.name, "count2");
         clean(&r2.text);
         // With no param in the file: at the end.
         let t = "out o = uv.x\n";
         let file = compiled(t).file;
-        let r = insert(t, &file, Entry::Param { int: false }, (0, 0), None).unwrap();
+        let r = insert(t, &file, Entry::Param(Type::Float), (0, 0), None).unwrap();
         assert_eq!(
             r.text,
             "out o = uv.x\n\n#[pos(0, 0)]\nparam amount: float = 0.5 in 0.0..1.0\n"
         );
         clean(&r.text);
         // Opened from a port, a param ignores the wire.
-        let r = insert(t, &file, Entry::Param { int: true }, (0, 0), Some(&uv())).unwrap();
+        let r = insert(t, &file, Entry::Param(Type::Int), (0, 0), Some(&uv())).unwrap();
         assert!(r.text.contains("param count: int = 4 in 1..16"));
     }
 
@@ -1027,12 +1057,39 @@ mod tests {
     }
 
     #[test]
+    fn vector_and_colour_params_compile() {
+        let t = "out o = uv.x\n";
+        let file = compiled(t).file;
+        for (ty, want) in [
+            (
+                Type::Vec2,
+                "param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0",
+            ),
+            (
+                Type::Vec3,
+                "param vector: vec3 = vec3(0.5, 0.5, 0.5) in 0.0..1.0",
+            ),
+            (
+                Type::Vec4,
+                "param vector: vec4 = vec4(0.5, 0.5, 0.5, 1.0) in 0.0..1.0",
+            ),
+            (Type::Color, "param tint: color = #ffffff"),
+        ] {
+            let r = insert(t, &file, Entry::Param(ty), (0, 0), None).unwrap();
+            assert!(r.text.contains(want), "{}", r.text);
+            clean(&r.text);
+            let c = compiled(&r.text);
+            assert_eq!(c.params[0].ty, ty);
+        }
+    }
+
+    #[test]
     fn a_palette_opened_from_a_port_hides_params() {
         let items = items();
         let all = visible(&items, "param", false);
         assert!(
             all.iter()
-                .any(|&i| matches!(items[i].entry, Entry::Param { .. }))
+                .any(|&i| matches!(items[i].entry, Entry::Param(_)))
         );
         let wired = visible(&items, "param", true);
         assert!(wired.iter().all(|&i| items[i].entry.takes_wire()));
@@ -1043,7 +1100,18 @@ mod tests {
         );
         // Entries for the empty-canvas menu, by name.
         let names: Vec<&str> = IO_ENTRIES.iter().map(|e| e.0).collect();
-        assert_eq!(names, ["param int", "param float", "out"]);
+        assert_eq!(
+            names,
+            [
+                "param int",
+                "param float",
+                "param vec2",
+                "param vec3",
+                "param vec4",
+                "param color",
+                "out"
+            ]
+        );
         assert_eq!(items[search(&items, "param fl")[0]].name, "param float");
     }
 }

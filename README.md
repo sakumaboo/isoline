@@ -76,20 +76,28 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
 
+Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
+(`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
+`--param` overrides any of them: `--param scale=8`, `--param offset=0.1,0.0`,
+`--param tint=#ffcd75`. In `isoline.toml` a vector is an array
+(`offset = [0.1, 0.0]`) and a colour a string (`tint = "#ffcd75"`).
+
 Every command takes `--message-format json` where it reports results, and exits with
 0 (ok), 1 (diagnostics), 2 (usage) or 3 (I/O / GPU).
 
 ## Editor
 
 `isoline edit FILE` (or `isoline-editor FILE`) opens the editor. It has a node canvas
-on the left, a live preview with tiling and channel views, params with sliders, and
+on the left, a live preview with tiling and channel views, params with sliders (one
+per component of a vector param, a colour picker for a `color` param), and
 diagnostics. A code pane with inline diagnostics opens with `e`. The canvas, params
 and code pane are three views of one `.isoline` file. Every canvas action (moving a
 node, wiring a port, scrubbing a value, renaming) is one text edit and one undo step,
 so it shows up in git like a hand edit. A typo doesn't freeze the canvas: a
 statement that doesn't parse shows as a red error node with its text and error
-(move it, delete it, or double-click it to fix it), and every other node stays
-editable, while the preview and thumbnails keep their last good bake.
+(move it, delete it, or double-click it to fix it), and every other node can still
+be moved, deleted, renamed and edited. Sliders, colour pickers and node widgets
+wait for the fix, and the preview and thumbnails keep their last good bake.
 
 ![The node canvas: bricks_blocks.isoline with the mask block selected and its thumbnail](docs/img/editor-canvas.png)
 
@@ -102,7 +110,7 @@ editable, while the preview and thumbnails keep their last good bake.
 | drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (input reverts to its default) · move it there · cancel |
-| drag / double-click a value, click a swatch | edit a literal input in place |
+| drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |

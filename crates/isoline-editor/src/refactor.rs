@@ -268,6 +268,32 @@ fn same_ir(before: &str, after: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `compiled` with types filled in, when its compile stopped at a parse
+/// error (#49): the recovered statements are checked for their types, and
+/// the checker's diagnostics (cascades of the parse error) are dropped.
+/// `None` when the compile already ran the checker.
+fn typed(text: &str, compiled: &Compiled) -> Option<Compiled> {
+    let parse_error = isoline_lang::parser::parse(text)
+        .diagnostics
+        .iter()
+        .any(|d| d.is_error());
+    if !parse_error {
+        return None;
+    }
+    let (c, _) = isoline_lang::check::check(&compiled.file, &[]);
+    Some(Compiled {
+        file: compiled.file.clone(),
+        program: None,
+        diagnostics: compiled.diagnostics.clone(),
+        params: c.params,
+        outputs: c.outputs.into_iter().map(|o| (o.name, o.ty)).collect(),
+        blocks: c.blocks,
+        let_types: c.let_types,
+        tile: c.tile,
+        seed: c.seed,
+    })
+}
+
 /// Whether `name` may name a block output (E0218).
 fn output_name_ok(name: &str) -> bool {
     !is_swizzle(name)
@@ -641,6 +667,16 @@ pub fn delete(
     stmts: &[usize],
     recorded: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Result<Deleted, String> {
+    // After a parse error the compile stopped before the checker: type the
+    // recovered statements here, so the resets get the right literals (#49).
+    let typed_view;
+    let compiled = match typed(text, compiled) {
+        Some(c) => {
+            typed_view = c;
+            &typed_view
+        }
+        None => compiled,
+    };
     let file = &compiled.file;
     let mut dead: Vec<usize> = stmts.to_vec();
     dead.sort_unstable();
@@ -651,8 +687,7 @@ pub fn delete(
     let mut removals: Vec<std::ops::Range<usize>> = Vec::new();
     let mut names = Vec::new();
     for &i in &dead {
-        // An index past the statements is an error node (#49): its text goes,
-        // and nothing refers to it.
+        // An index past the statements is an error node (#49): its text goes.
         let span = match crate::graph::item(file, i).ok_or("no such statement")? {
             crate::graph::Item::Stmt(s) if s.kind == StmtKind::Set => {
                 return Err("a `set` can't be deleted from the canvas".into());
@@ -688,19 +723,33 @@ pub fn delete(
     }
     let mut reset: Vec<String> = Vec::new();
     for &d in &dead {
-        let Some(s) = file.stmts.get(d) else {
-            continue;
+        // What the deleted item defined: its name, kind and, for a param, its
+        // value. An error node defines the name the parser recovered, if any;
+        // a broken param's value is unusable, so it resets like a `let`.
+        let (x, kind, value) = match crate::graph::item(file, d) {
+            Some(crate::graph::Item::Stmt(s)) => (
+                s.name.name.clone(),
+                s.kind,
+                (s.kind == StmtKind::Param).then(|| text[s.value.span.range()].trim().to_string()),
+            ),
+            Some(crate::graph::Item::Error(e)) => match (&e.name, e.kind) {
+                (Some(n), Some(k @ (StmtKind::Let | StmtKind::Param | StmtKind::Block))) => {
+                    (n.name.clone(), k, None)
+                }
+                _ => continue,
+            },
+            None => continue,
         };
-        if s.kind == StmtKind::Out {
+        if kind == StmtKind::Out {
             continue;
         }
-        let x = &s.name.name;
+        let x = &x;
         for r in refs(file, x) {
             if dead.contains(&r.stmt) {
                 continue;
             }
-            let lit = if s.kind == StmtKind::Param {
-                text[s.value.span.range()].trim().to_string()
+            let lit = if let Some(v) = &value {
+                v.clone()
             } else {
                 let output = r.output.as_ref().map(|o| o.0.as_str());
                 crate::ports::zero(type_of(compiled, x, output))
@@ -1129,7 +1178,7 @@ out o = w
         assert_eq!(d.names, ["a"]);
         assert!(
             d.text
-                .starts_with("#[pos(20, 40)]\nlet b = (2 +\n\nlet c = 0.0\n"),
+                .starts_with("#[pos(20, 40)]\nlet b = (2 +\n\nlet c = 0\n"),
             "{}",
             d.text
         );
@@ -1137,5 +1186,28 @@ out o = w
         let r = rename(src, &c, stmt(&c.file, "c"), "k").unwrap();
         assert!(r.ends_with("let k = a\nout o = k\n"), "{r}");
         assert!(delete(src, &c, &[n + 1], &none).is_err());
+    }
+
+    #[test]
+    fn deleting_an_error_node_resets_what_referred_to_it() {
+        // #49: a broken `let b` whose name was recovered: its references are
+        // reset like a normal delete's, so the result compiles.
+        let src = "let a = 2.0\nlet b = (a +\nblock m(d: float = b) -> m {\n    d * 2.0\n}\nlet c = b * a\nout o = c\nout p = m\n";
+        let c = compile(src);
+        let n = c.file.stmts.len();
+        let none = |_: &str, _: &str| None;
+        let d = delete(src, &c, &[n], &none).unwrap();
+        assert_eq!(d.names, ["b"]);
+        assert!(d.text.contains("block m(d: float = 0.0)"), "{}", d.text);
+        assert!(d.text.contains("let c = 0.0 * a"), "{}", d.text);
+        assert_eq!(d.reset.len(), 2, "{:?}", d.reset);
+        let after = compile(&d.text);
+        assert!(!after.has_errors(), "{}\n{:?}", d.text, after.diagnostics);
+        // No name recovered: nothing to reset.
+        let src = "3 + +\nlet a = 2\nout o = a\n";
+        let c = compile(src);
+        let d = delete(src, &c, &[c.file.stmts.len()], &none).unwrap();
+        assert_eq!(d.text, "let a = 2\nout o = a\n");
+        assert!(d.reset.is_empty());
     }
 }
