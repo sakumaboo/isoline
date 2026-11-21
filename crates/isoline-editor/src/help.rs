@@ -6,6 +6,7 @@
 //! - [`builtin`]: a builtin's signature (parameter names, types and
 //!   defaults; one line per overload), its doc string and its category;
 //! - [`implicit`]: what `uv`, `texel`, `pi` and `tau` mean;
+//! - [`user_fn`]: a `fn` of the file (#68): its signature and `#[doc]`;
 //! - [`node`]: a node on the canvas: a block's header signature (inputs
 //!   with types and bindings, outputs), a param's type, value and range, a
 //!   `let` / `out`'s type and expression (and the builtin it calls), and the
@@ -83,11 +84,27 @@ pub fn builtin(name: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
-/// A palette entry's tip: the builtin's, or the entry's own doc.
+/// A `fn` of `file` (parsed from `src`): its signature (one parameter per
+/// line when long), then its `#[doc]`.
+pub fn user_fn(file: &File, src: &str, name: &str) -> Option<String> {
+    let s = file
+        .stmts
+        .iter()
+        .find(|s| s.kind == StmtKind::Fn && s.name.name == name)?;
+    let f = s.func.as_deref()?;
+    let mut out = wrap_signature(&f.signature(name, src));
+    if let Some(d) = crate::graph::doc_attr(s) {
+        out = format!("{out}\n{d}");
+    }
+    Some(out)
+}
+
+/// A palette entry's tip: the builtin's, or the entry's own doc (a `fn`'s
+/// is its signature and `#[doc]`).
 pub fn palette(item: &crate::palette::Item) -> String {
     match item.entry {
-        crate::palette::Entry::Builtin(b) => builtin(b.name).unwrap_or_else(|| item.doc.into()),
-        _ => item.doc.to_string(),
+        crate::palette::Entry::Builtin(b) => builtin(b.name).unwrap_or_else(|| item.doc.clone()),
+        _ => item.doc.clone(),
     }
 }
 
@@ -193,7 +210,7 @@ pub fn node(g: &Graph, i: usize, file: &File, src: &str) -> Option<String> {
             head += &format!(" in {}..{}", lo.trim(), hi.trim());
         }
         parts.push(head);
-        if let Some(b) = builtin(&n.op) {
+        if let Some(b) = builtin(&n.op).or_else(|| user_fn(file, src, &n.op)) {
             parts.push(b);
         }
     }
@@ -201,6 +218,77 @@ pub fn node(g: &Graph, i: usize, file: &File, src: &str) -> Option<String> {
         parts.push(d.clone());
     }
     Some(parts.join("\n\n"))
+}
+
+/// The statement defining the top-level name at byte `at` of `src` (parsed
+/// as `file`): a `fn`, param, `let` or block, for "go to definition" (`gd`).
+/// `b.out` goes to block `b`. `None` on anything else: a builtin, a local
+/// name inside a block or `fn` body, a named argument, an attribute.
+pub fn definition(file: &File, src: &str, at: usize) -> Option<usize> {
+    let tokens = lex(src).tokens;
+    let k = tokens.iter().position(|t| {
+        (t.span.start as usize) <= at && at <= t.span.end as usize && t.tok == Tok::Ident
+    })?;
+    let t = &tokens[k];
+    let name = src.get(t.span.range())?;
+    let prev = k.checked_sub(1).map(|j| tokens[j].tok);
+    let next = tokens.get(k + 1).map(|t| t.tok);
+    let in_attr = file
+        .stmts
+        .iter()
+        .flat_map(|s| s.attr_groups.iter())
+        .any(|g| g.start <= t.span.start && t.span.end <= g.end);
+    if in_attr || next == Some(Tok::Eq) {
+        return None;
+    }
+    // `b.out`: the block; any other `.name` is a method call.
+    if prev == Some(Tok::Dot) {
+        let base = k.checked_sub(2).map(|j| &tokens[j])?;
+        let base_name = src.get(base.span.range())?;
+        let block = file
+            .stmts
+            .iter()
+            .position(|s| s.kind == StmtKind::Block && s.name.name == base_name);
+        if let Some(b) = block
+            && file.stmts[b]
+                .block
+                .as_ref()
+                .is_some_and(|b| b.output(name).is_some())
+        {
+            return Some(b);
+        }
+    }
+    // Names local to the block or `fn` around it shadow top-level ones.
+    if let Some(s) = file
+        .stmts
+        .iter()
+        .find(|s| s.span.start <= t.span.start && t.span.end <= s.span.end)
+    {
+        let local = match (&s.block, &s.func) {
+            (Some(b), _) => {
+                b.body.start <= t.span.start
+                    && (b.inputs.iter().any(|i| i.name.name == name)
+                        || b.lets.iter().any(|l| l.name.name == name))
+                    || b.inputs.iter().any(|i| i.name.span == t.span)
+                    || b.outputs.iter().any(|o| o.name.span == t.span)
+            }
+            (None, Some(f)) => {
+                f.params.iter().any(|p| p.name.name == name)
+                    || f.lets.iter().any(|l| l.name.name == name)
+            }
+            _ => false,
+        };
+        if local {
+            return None;
+        }
+    }
+    file.stmts.iter().position(|s| {
+        s.name.name == name
+            && matches!(
+                s.kind,
+                StmtKind::Fn | StmtKind::Param | StmtKind::Let | StmtKind::Block
+            )
+    })
 }
 
 /// The node a top-level definition of `name` is drawn as.
@@ -246,6 +334,39 @@ pub fn ident(g: &Graph, file: &File, src: &str, at: usize) -> Option<String> {
         .position(|s| s.span.start <= t.span.start && t.span.end <= s.span.end);
     if let Some(si) = si {
         let s = &file.stmts[si];
+        // A `fn`'s own name, its parameters and its body (a closed scope).
+        if let Some(f) = &s.func {
+            if s.name.span == t.span {
+                return user_fn(file, src, name);
+            }
+            if prev == Some(Tok::Dot) {
+                return builtin(name).or_else(|| user_fn(file, src, name));
+            }
+            let param = f.params.iter().find(|p| p.name.name == name);
+            let declared = param.is_some_and(|p| p.name.span == t.span);
+            // A named argument, or a body `let`'s own name.
+            if next == Some(Tok::Eq) && !declared || f.lets.iter().any(|l| l.name.name == name) {
+                return None;
+            }
+            if let Some(p) = param {
+                let ty =
+                    p.ty.as_ref()
+                        .map_or(String::new(), |t| format!(": {}", t.name));
+                let default = p
+                    .default
+                    .as_ref()
+                    .and_then(|d| src.get(d.span.range()))
+                    .map_or(String::new(), |d| format!(" = {}", squash(d, 40)));
+                return Some(format!(
+                    "{name}{ty}{default}
+parameter of fn {}",
+                    s.name.name
+                ));
+            }
+            return builtin(name)
+                .or_else(|| user_fn(file, src, name))
+                .or_else(|| implicit(name));
+        }
         // The name a statement defines: its own node.
         if s.name.span == t.span {
             return g
@@ -299,14 +420,16 @@ pub fn ident(g: &Graph, file: &File, src: &str, at: usize) -> Option<String> {
                 if b.lets.iter().any(|l| l.name.name == name) {
                     return None;
                 }
-                return builtin(name).or_else(|| implicit(name));
+                return builtin(name)
+                    .or_else(|| user_fn(file, src, name))
+                    .or_else(|| implicit(name));
             }
         }
     }
     // `a.b`: a method call names a builtin; anything else after a dot (a
     // block output, a swizzle) is not a name of its own.
     if prev == Some(Tok::Dot) {
-        return builtin(name);
+        return builtin(name).or_else(|| user_fn(file, src, name));
     }
     // A named argument (`freq=4`) or a binding's input name.
     if next == Some(Tok::Eq) {
@@ -315,7 +438,9 @@ pub fn ident(g: &Graph, file: &File, src: &str, at: usize) -> Option<String> {
     if let Some(i) = node_named(g, name) {
         return node(g, i, file, src);
     }
-    builtin(name).or_else(|| implicit(name))
+    builtin(name)
+        .or_else(|| user_fn(file, src, name))
+        .or_else(|| implicit(name))
 }
 
 #[cfg(test)]
@@ -457,5 +582,64 @@ mod tests {
         assert_eq!(palette(fbm), builtin("fbm").unwrap());
         let block = items.iter().find(|i| i.name == "empty block").unwrap();
         assert_eq!(palette(block), block.doc);
+    }
+
+    // ---- functions (#68) ----
+
+    const FNS: &str = crate::graph::tests::FNS;
+
+    #[test]
+    fn fns_show_their_signature_and_doc() {
+        let c = crate::doc::compile_at(FNS, 16);
+        assert_eq!(
+            user_fn(&c.file, FNS, "ring").unwrap(),
+            "fn ring(p: vec2, r: float, w: float = 0.02) -> sdf\nA ring of radius r"
+        );
+        assert_eq!(user_fn(&c.file, FNS, "nope"), None);
+        // A call, the fn's own name, a parameter inside it.
+        let call = tip(FNS, "ring(tile", 0).unwrap();
+        assert!(call.starts_with("fn ring(p: vec2"), "{call}");
+        assert_eq!(tip(FNS, "ring(p", 0), Some(call.clone()));
+        assert_eq!(
+            tip(FNS, "tile(uv", 0).unwrap(),
+            "fn tile(p: vec2, n: int) -> vec2"
+        );
+        assert_eq!(
+            tip(FNS, " w: float", 0).unwrap(),
+            "w: float = 0.02\nparameter of fn ring"
+        );
+        assert_eq!(tip(FNS, " n)", 0).unwrap(), "n: int\nparameter of fn tile");
+        // A body let, builtins inside a fn.
+        assert_eq!(tip(FNS, " q -", 0), None);
+        assert!(tip(FNS, "fract", 0).unwrap().contains("category"));
+        // The node that calls it shows its signature after the expression.
+        let t = node_tip(FNS, "shape");
+        assert!(
+            t.starts_with("let shape: sdf = ring(tile(uv, 4), 0.3)"),
+            "{t}"
+        );
+        assert!(t.contains("fn ring(p: vec2"), "{t}");
+    }
+
+    #[test]
+    fn definitions() {
+        let def = |src: &str, needle: &str, nth: usize| {
+            let c = crate::doc::compile_at(src, 16);
+            let at = src.match_indices(needle).nth(nth).unwrap().0;
+            definition(&c.file, src, at + 1).map(|i| c.file.stmts[i].name.name.clone())
+        };
+        assert_eq!(def(FNS, "ring(tile", 0).as_deref(), Some("ring"));
+        assert_eq!(def(FNS, "tile(uv", 0).as_deref(), Some("tile"));
+        assert_eq!(def(FNS, "shape |>", 0).as_deref(), Some("shape"));
+        assert_eq!(def(FNS, "m\n", 0).as_deref(), Some("m"));
+        // Local names, builtins and named arguments have none here.
+        assert_eq!(def(FNS, "q - 0.5", 0), None);
+        assert_eq!(def(FNS, "r) |>", 0), None);
+        assert_eq!(def(FNS, "fill", 0), None);
+        let src = "param rows = 4\nblock b(r = rows) -> (h, k) {\n    (h: r, k: r)\n}\nout o = b.k * fbm(uv, octaves=2)";
+        assert_eq!(def(src, "rows)", 0).as_deref(), Some("rows"));
+        assert_eq!(def(src, "k *", 0).as_deref(), Some("b"));
+        assert_eq!(def(src, "r, k", 0), None);
+        assert_eq!(def(src, "octaves", 0), None);
     }
 }

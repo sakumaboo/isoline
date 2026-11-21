@@ -82,38 +82,70 @@ fn defs(file: &File) -> HashMap<&str, usize> {
 }
 
 /// The top-level names a statement reads: a block's input bindings (its
-/// body is a closed scope), otherwise its value and a param's range.
-fn reads(s: &Stmt) -> Vec<String> {
+/// body is a closed scope), otherwise its value and a param's range. Calls
+/// count too, wherever they are (a body or a `fn` included), as `fn`s must
+/// stay above their callers; [`deps`] keeps only those that name a `fn`.
+fn reads(s: &Stmt) -> (Vec<String>, Vec<String>) {
     let mut names = Vec::new();
-    let mut walk = |e: &isoline_lang::ast::Expr| {
-        e.walk(&mut |x| {
-            if let ExprKind::Name(id) = &x.kind {
-                names.push(id.name.clone());
-            }
+    let mut calls = Vec::new();
+    let mut walk = |e: &isoline_lang::ast::Expr, values: bool| {
+        e.walk(&mut |x| match &x.kind {
+            ExprKind::Name(id) if values => names.push(id.name.clone()),
+            ExprKind::Call { func, .. } => calls.push(func.name.clone()),
+            _ => {}
         })
     };
-    match &s.block {
-        Some(b) => b
-            .inputs
-            .iter()
-            .filter_map(|i| i.binding.as_ref())
-            .for_each(&mut walk),
-        None => {
-            walk(&s.value);
+    fn body<'s>(
+        lets: &'s [Stmt],
+        tail: &'s isoline_lang::ast::Tail,
+    ) -> Vec<&'s isoline_lang::ast::Expr> {
+        let mut v: Vec<&isoline_lang::ast::Expr> = lets.iter().map(|l| &l.value).collect();
+        match &tail.kind {
+            isoline_lang::ast::TailKind::Expr(e) => v.push(e),
+            isoline_lang::ast::TailKind::Named(es) => v.extend(es.iter().map(|e| &e.value)),
+            isoline_lang::ast::TailKind::Error => {}
+        }
+        v
+    }
+    match (&s.block, &s.func) {
+        (Some(b), _) => {
+            for e in b.inputs.iter().filter_map(|i| i.binding.as_ref()) {
+                walk(e, true);
+            }
+            for e in body(&b.lets, &b.tail) {
+                walk(e, false);
+            }
+        }
+        (None, Some(f)) => {
+            for e in f.params.iter().filter_map(|p| p.default.as_ref()) {
+                walk(e, false);
+            }
+            for e in body(&f.lets, &f.tail) {
+                walk(e, false);
+            }
+        }
+        (None, None) => {
+            walk(&s.value, true);
             if let Some((lo, hi)) = &s.range {
-                walk(lo);
-                walk(hi);
+                walk(lo, true);
+                walk(hi, true);
             }
         }
     }
-    names
+    (names, calls)
 }
 
 /// The statements statement `i` reads directly.
 fn deps(file: &File, defs: &HashMap<&str, usize>, i: usize) -> Vec<usize> {
-    let mut d: Vec<usize> = reads(&file.stmts[i])
-        .into_iter()
+    let (names, calls) = reads(&file.stmts[i]);
+    let called = calls
+        .iter()
         .filter_map(|n| defs.get(n.as_str()).copied())
+        .filter(|&j| file.stmts[j].kind == StmtKind::Fn);
+    let mut d: Vec<usize> = names
+        .iter()
+        .filter_map(|n| defs.get(n.as_str()).copied())
+        .chain(called)
         .filter(|&j| j != i)
         .collect();
     d.sort_unstable();
@@ -924,5 +956,20 @@ let n = m + 1.0
             r.text.replace("soft: float = gap", "soft: float = 0.004"),
             t
         );
+    }
+
+    #[test]
+    fn deps_include_the_fns_a_statement_calls() {
+        // A hoisted statement must keep the fns it calls above it (#68).
+        let src = "let a = 1\nfn f(x: float) -> float = x\nblock b(v = 1.0) -> o {\n    f(v)\n}\nlet c = f(a) + b\n";
+        let file = isoline_lang::parser::parse(src).file;
+        let d = defs(&file);
+        assert_eq!(deps(&file, &d, 3), vec![0, 1, 2]);
+        assert_eq!(deps(&file, &d, 2), vec![1]);
+        // A block output called like a method is not a fn.
+        let src = "block t() -> (h, k) {\n    (h: 1, k: 2)\n}\nlet h = 3\nlet c = t.h\n";
+        let file = isoline_lang::parser::parse(src).file;
+        let d = defs(&file);
+        assert_eq!(deps(&file, &d, 2), vec![0]);
     }
 }

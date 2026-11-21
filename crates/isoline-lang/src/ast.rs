@@ -18,6 +18,9 @@ pub enum StmtKind {
     Set,
     /// `block NAME(inputs) -> outputs { body }`; the item is in [`Stmt::block`].
     Block,
+    /// `fn NAME(params) -> TYPE = expr` or `{ body }`; the definition is in
+    /// [`Stmt::func`] (docs/DESIGN.md §5.8).
+    Fn,
 }
 
 impl StmtKind {
@@ -28,6 +31,7 @@ impl StmtKind {
             StmtKind::Out => "out",
             StmtKind::Set => "set",
             StmtKind::Block => "block",
+            StmtKind::Fn => "fn",
         }
     }
 }
@@ -36,11 +40,11 @@ impl StmtKind {
 pub struct Stmt {
     pub kind: StmtKind,
     pub name: Ident,
-    /// The `: TYPE` annotation (`None` for `set` and `block`).
+    /// The `: TYPE` annotation (`None` for `set`, `block` and `fn`).
     pub ty: Option<Ident>,
-    /// The value after `=`. For a `block` this is a placeholder
-    /// ([`ExprKind::Error`], with an empty span at the end of the block's name):
-    /// a block's code lives in [`Stmt::block`].
+    /// The value after `=`. For a `block` or a `fn` this is a placeholder
+    /// ([`ExprKind::Error`], with an empty span at the end of the name): their
+    /// code lives in [`Stmt::block`] and [`Stmt::func`].
     pub value: Expr,
     /// `in LO..HI` (params only).
     pub range: Option<(Expr, Expr)>,
@@ -55,6 +59,9 @@ pub struct Stmt {
     /// The header and body of a `block` item (`Some` exactly when
     /// `kind == StmtKind::Block`).
     pub block: Option<Box<Block>>,
+    /// The definition of a `fn` item (`Some` exactly when
+    /// `kind == StmtKind::Fn`).
+    pub func: Option<Box<FnDef>>,
 }
 
 impl Stmt {
@@ -147,6 +154,67 @@ pub struct TailEntry {
     pub name: Ident,
     pub value: Expr,
     /// From the name to the end of the value.
+    pub span: Span,
+}
+
+/// A `fn` item (docs/DESIGN.md §5.8): a reusable function, inlined at each call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnDef {
+    pub params: Vec<FnParam>,
+    /// From `(` to `)` of the parameter list.
+    pub params_span: Span,
+    /// The `->` token.
+    pub arrow: Span,
+    /// The return type after `->`.
+    pub ret: Ident,
+    /// From `fn` to the end of the return type.
+    pub header: Span,
+    /// From `{` to `}` for the block-body form; `None` for `= expr`.
+    pub body: Option<Span>,
+    /// The body's `let`s, in order (always empty for `= expr`).
+    pub lets: Vec<Stmt>,
+    /// The result: the expression after `=`, or the body's last expression.
+    pub tail: Tail,
+}
+
+impl FnDef {
+    /// The parameter called `name`.
+    pub fn param(&self, name: &str) -> Option<&FnParam> {
+        self.params.iter().find(|p| p.name.name == name)
+    }
+
+    /// `fn name(p: vec2, r: float = 0.5) -> sdf`, with each default copied
+    /// from `src` (whitespace collapsed).
+    pub fn signature(&self, name: &str, src: &str) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| {
+                let mut s = p.name.name.clone();
+                if let Some(t) = &p.ty {
+                    s.push_str(": ");
+                    s.push_str(&t.name);
+                }
+                if let Some(d) = &p.default {
+                    let text = src.get(d.span.range()).unwrap_or("");
+                    s.push_str(" = ");
+                    s.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+                s
+            })
+            .collect();
+        format!("fn {name}({}) -> {}", params.join(", "), self.ret.name)
+    }
+}
+
+/// `name: type [= default]` in a `fn`'s parameter list. The type is
+/// optional only so that the checker can report a missing one (E0221).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnParam {
+    pub name: Ident,
+    pub ty: Option<Ident>,
+    pub default: Option<Expr>,
+    /// From the name to the end of the default (or type, or name).
     pub span: Span,
 }
 

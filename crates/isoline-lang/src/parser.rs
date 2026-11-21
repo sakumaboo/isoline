@@ -23,6 +23,7 @@ pub fn parse(src: &str) -> Parsed {
         diags: lexed.diagnostics,
         head: None,
         unrecovered: false,
+        in_fn: false,
     };
     let mut stmts = Vec::new();
     let mut errors = Vec::new();
@@ -52,7 +53,7 @@ pub fn parse(src: &str) -> Parsed {
                 )
                 .at(
                     t.span,
-                    "statements start with `param`, `let`, `out`, `set` or `block`",
+                    "statements start with `param`, `let`, `out`, `set`, `block` or `fn`",
                 ),
             );
             p.pos += 1;
@@ -95,6 +96,8 @@ struct Parser<'a> {
     head: Option<Head>,
     /// See [`File::unrecovered`].
     unrecovered: bool,
+    /// The body being parsed is a `fn`'s, not a block's (for messages).
+    in_fn: bool,
 }
 
 /// The attributes, keyword and name at the start of an item.
@@ -220,7 +223,7 @@ impl<'a> Parser<'a> {
                 .contains('\n')
     }
 
-    /// Does a `block` keyword start here, possibly after `#[...]` groups?
+    /// Does a `block` or `fn` keyword start here, possibly after `#[...]` groups?
     fn block_ahead(&self) -> bool {
         let mut i = self.pos;
         while self.toks[i].tok == Tok::HashBracket {
@@ -232,7 +235,7 @@ impl<'a> Parser<'a> {
             }
             i += 1;
         }
-        self.toks[i].tok == Tok::Block
+        matches!(self.toks[i].tok, Tok::Block | Tok::Fn)
     }
 
     /// The [`ErrorItem`] for tokens `start..self.pos`, which follow the first
@@ -289,6 +292,7 @@ impl<'a> Parser<'a> {
             Tok::Out => Some(StmtKind::Out),
             Tok::Set => Some(StmtKind::Set),
             Tok::Block => Some(StmtKind::Block),
+            Tok::Fn => Some(StmtKind::Fn),
             _ => None,
         };
         let next = self.toks[(self.pos + 1).min(self.toks.len() - 1)];
@@ -313,10 +317,10 @@ impl<'a> Parser<'a> {
             }
             return Err(d);
         }
-        let mut stmt = if self.peek() == Tok::Block {
-            self.block_item()?
-        } else {
-            self.stmt()?
+        let mut stmt = match self.peek() {
+            Tok::Block => self.block_item()?,
+            Tok::Fn => self.fn_item()?,
+            _ => self.stmt()?,
         };
         stmt.attrs = attrs;
         stmt.attr_groups = attr_groups;
@@ -389,6 +393,7 @@ impl<'a> Parser<'a> {
             attrs: Vec::new(),
             attr_groups: Vec::new(),
             block: None,
+            func: None,
         })
     }
 
@@ -438,6 +443,7 @@ impl<'a> Parser<'a> {
                 lets,
                 tail,
             })),
+            func: None,
         })
     }
 
@@ -513,17 +519,144 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `("block", "output")` or `("fn", "result")`, for body messages.
+    fn body_words(&self) -> (&'static str, &'static str) {
+        if self.in_fn {
+            ("fn", "result")
+        } else {
+            ("block", "output")
+        }
+    }
+
+    /// `fn NAME(params) -> TYPE = expr` or `fn NAME(params) -> TYPE { body }`
+    /// (docs/DESIGN.md §5.8). A malformed header skips the body that follows
+    /// it, as for a block.
+    fn fn_item(&mut self) -> PResult<Stmt> {
+        let kw = self.bump();
+        let (name, params, params_span, arrow, ret) = match self.fn_header() {
+            Ok(h) => h,
+            Err(d) => {
+                self.skip_block();
+                return Err(d);
+            }
+        };
+        let header = kw.span.to(ret.span);
+        let (body, lets, tail, end) = if self.eat(Tok::Eq).is_some() {
+            let e = self.expr()?;
+            if !self.peek().starts_item() && self.peek() != Tok::Eof {
+                return Err(self.unexpected("the end of the statement"));
+            }
+            let span = e.span;
+            (
+                None,
+                Vec::new(),
+                Tail {
+                    kind: TailKind::Expr(e),
+                    span,
+                },
+                span,
+            )
+        } else if let Some(open) = self.eat(Tok::LBrace) {
+            self.in_fn = true;
+            let (lets, tail, close) = self.body(&name, open.span);
+            self.in_fn = false;
+            (Some(open.span.to(close)), lets, tail, close)
+        } else {
+            let d = self
+                .unexpected("`=` or `{`")
+                .note("a fn's body is `= EXPR` or `{ … }`");
+            self.skip_block();
+            return Err(d);
+        };
+        let at = name.span.end as usize;
+        Ok(Stmt {
+            kind: StmtKind::Fn,
+            name,
+            ty: None,
+            value: Expr {
+                kind: ExprKind::Error,
+                span: Span::new(at, at),
+            },
+            range: None,
+            span: kw.span.to(end),
+            attrs: Vec::new(),
+            attr_groups: Vec::new(),
+            block: None,
+            func: Some(Box::new(FnDef {
+                params,
+                params_span,
+                arrow,
+                ret,
+                header,
+                body,
+                lets,
+                tail,
+            })),
+        })
+    }
+
+    /// `NAME(params) -> TYPE`, after `fn`.
+    #[allow(clippy::type_complexity)]
+    fn fn_header(&mut self) -> PResult<(Ident, Vec<FnParam>, Span, Span, Ident)> {
+        let name = self.ident("a function name")?;
+        let open = self.expect(Tok::LParen)?;
+        let mut params = Vec::new();
+        while self.peek() != Tok::RParen {
+            let pname = self.ident("a parameter name")?;
+            let ty = if self.eat(Tok::Colon).is_some() {
+                Some(self.ident("a type")?)
+            } else {
+                None
+            };
+            let default = if self.eat(Tok::Eq).is_some() {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            let span = pname.span.to(self.prev_span());
+            params.push(FnParam {
+                name: pname,
+                ty,
+                default,
+                span,
+            });
+            if self.eat(Tok::Comma).is_none() {
+                break;
+            }
+        }
+        if self.peek() != Tok::RParen {
+            return Err(self.unexpected("`,` or `)`"));
+        }
+        let params_span = open.span.to(self.bump().span);
+        let Some(arrow) = self.eat(Tok::Arrow) else {
+            return Err(self
+                .unexpected("`->`")
+                .note("a fn declares its result type: `fn NAME(p: vec2) -> float = …`"));
+        };
+        let ret = self.ident("a type").map_err(|d| {
+            d.note("a fn declares its result type: `fn NAME(p: vec2) -> float = …`")
+        })?;
+        Ok((name, params, params_span, arrow.span, ret))
+    }
+
     /// After a malformed header: skip the block's body if one follows before the
     /// next statement, so its `let`s are not read as top-level statements.
     fn skip_block(&mut self) {
         while !matches!(
             self.peek(),
-            Tok::Eof | Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::HashBracket
+            Tok::Eof
+                | Tok::Param
+                | Tok::Let
+                | Tok::Out
+                | Tok::Set
+                | Tok::Block
+                | Tok::Fn
+                | Tok::HashBracket
         ) {
             if self.bump().tok == Tok::LBrace {
                 while !matches!(
                     self.peek(),
-                    Tok::Eof | Tok::RBrace | Tok::Block | Tok::LBrace
+                    Tok::Eof | Tok::RBrace | Tok::Block | Tok::Fn | Tok::LBrace
                 ) {
                     self.pos += 1;
                 }
@@ -570,13 +703,16 @@ impl<'a> Parser<'a> {
                     self.diags
                         .push(attr_not_allowed(t.span.to(self.prev_span())));
                 }
-                Tok::Param | Tok::Out | Tok::Set | Tok::Block => {
+                Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn => {
+                    let (item, result) = self.body_words();
                     self.diags.push(
-                        self.unexpected("`let` or the block's output expression")
-                            .note("a block body contains only `let`s and its output expression"),
+                        self.unexpected(&format!("`let` or the {item}'s {result} expression"))
+                            .note(format!(
+                                "a {item} body contains only `let`s and its {result} expression"
+                            )),
                     );
                     self.bump();
-                    if t.tok == Tok::Block {
+                    if matches!(t.tok, Tok::Block | Tok::Fn) {
                         // Skip a nested block whole, unless the outer body is
                         // unclosed and this is really the next top-level block.
                         self.skip_block();
@@ -595,16 +731,17 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Tok::RBrace => {
+                    let (item, result) = self.body_words();
                     let mut d = Diagnostic::error(
                         "E0103",
-                        format!("block `{}` has no output expression", name.name),
+                        format!("{item} `{}` has no {result} expression", name.name),
                     )
                     .at(t.span, "expected an expression before `}`");
                     if let Some(l) = lets.last()
                         && self.continued_line(&l.value)
                     {
                         d = d.note(format!(
-                            "the last line was read as part of `let {} = …`; bind the output to a `let` and end the body with its name",
+                            "the last line was read as part of `let {} = …`; bind the {result} to a `let` and end the body with its name",
                             l.name.name
                         ));
                     }
@@ -613,8 +750,9 @@ impl<'a> Parser<'a> {
                     return (lets, error_tail(t.span), t.span);
                 }
                 Tok::Eof => {
+                    let (item, result) = self.body_words();
                     self.diags.push(
-                        self.unexpected("the block's output expression")
+                        self.unexpected(&format!("the {item}'s {result} expression"))
                             .with(open, "this body is never closed"),
                     );
                     self.unclosed_body(&lets);
@@ -648,15 +786,18 @@ impl<'a> Parser<'a> {
         if let Some(close) = self.eat(Tok::RBrace) {
             return (lets, tail, close.span);
         }
+        let (item, result) = self.body_words();
         let d = self
             .unexpected("`}`")
             .with(open, "the body starts here")
-            .note("the output expression is the last thing in a block body");
+            .note(format!(
+                "the {result} expression is the last thing in a {item} body"
+            ));
         self.diags.push(d);
         // A top-level item right after the tail: only the `}` is missing.
         if matches!(
             self.peek(),
-            Tok::Eof | Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::HashBracket
+            Tok::Eof | Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::HashBracket
         ) {
             self.unclosed_body(&lets);
             let end = self.prev_span();
@@ -688,7 +829,10 @@ impl<'a> Parser<'a> {
         self.pos = from;
         // A misplaced `param`/`out`/`set`/`block` is the top-level statement
         // that follows the unclosed body: parse it there.
-        if !matches!(self.peek(), Tok::Param | Tok::Out | Tok::Set | Tok::Block) {
+        if !matches!(
+            self.peek(),
+            Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn
+        ) {
             // Skipping a piece with no indent: most likely a top-level `let`
             // that the unclosed body took in, now lost.
             if self.col0(self.toks[self.pos].span) {
@@ -706,7 +850,7 @@ impl<'a> Parser<'a> {
         self.toks[self.pos..]
             .iter()
             .map(|t| t.tok)
-            .take_while(|t| !matches!(t, Tok::Block | Tok::LBrace | Tok::Eof))
+            .take_while(|t| !matches!(t, Tok::Block | Tok::Fn | Tok::LBrace | Tok::Eof))
             .any(|t| t == Tok::RBrace)
     }
 
@@ -732,6 +876,7 @@ impl<'a> Parser<'a> {
             attrs: Vec::new(),
             attr_groups: Vec::new(),
             block: None,
+            func: None,
         })
     }
 
@@ -1324,7 +1469,8 @@ mod tests {
         // The flat examples predate attributes and blocks: they must parse exactly
         // as before, with every statement found (one per statement keyword) and
         // no attributes. Block-form examples (`*_blocks.isoline`) are laid out
-        // for the editor, so they have both.
+        // for the editor, so they have both; examples with `fn`s (#68) may
+        // have `#[doc]` and body `let`s.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
@@ -1332,6 +1478,9 @@ mod tests {
             let f = clean(&src);
             if f.stmts.iter().any(|s| s.kind == StmtKind::Block) {
                 assert!(path.to_string_lossy().ends_with("_blocks.isoline"));
+                continue;
+            }
+            if f.stmts.iter().any(|s| s.kind == StmtKind::Fn) {
                 continue;
             }
             let keywords = lex(&src)

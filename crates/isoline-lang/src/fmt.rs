@@ -30,10 +30,18 @@
 //!   attribute lines, the header (`block` to `{`), one body `let`, or the tail. A
 //!   comment right after `{` trails the header line.
 //!
+//! - `fn` items (§5.8.7): a one-expression `fn` is one line,
+//!   `fn name(p: T, q: U = d) -> R = expr`, never part of an `=`-alignment run;
+//!   past [`MAX_WIDTH`] its parameters break one per line and `) -> R = expr`
+//!   follows. A block-body `fn` is laid out like a `block` item. A comment
+//!   inside a one-expression `fn` keeps it verbatim.
+//!
 //! Literals (numbers, colours, attribute strings) are copied from the source, never re-printed, so
 //! formatting cannot change a value. The output is idempotent (tested).
 
-use crate::ast::{AttrArg, Block, CallStyle, Expr, ExprKind, File, Stmt, StmtKind, Tail, TailKind};
+use crate::ast::{
+    AttrArg, Block, CallStyle, Expr, ExprKind, File, FnDef, Stmt, StmtKind, Tail, TailKind,
+};
 use crate::diag::{Diagnostic, Severity, Span};
 
 pub const MAX_WIDTH: usize = 90;
@@ -87,13 +95,24 @@ impl Item<'_> {
             Item::Comment(c) => c.end,
         }
     }
+    /// A `block` item or a block-body `fn`: laid out with braces, and set off
+    /// by blank lines.
     fn is_block(&self) -> bool {
-        matches!(self, Item::Stmt { stmt, .. } if stmt.kind == StmtKind::Block)
+        matches!(self, Item::Stmt { stmt, .. } if braced(stmt))
     }
-    /// A statement or tail that can share an `=`-alignment run.
+    /// A statement or tail that can share an `=`-alignment run (not a `fn`).
     fn in_run(&self) -> bool {
-        matches!(self, Item::Stmt { .. } | Item::Tail { .. }) && !self.is_block()
+        match self {
+            Item::Stmt { stmt, .. } => !self.is_block() && stmt.kind != StmtKind::Fn,
+            Item::Tail { .. } => true,
+            Item::Comment(_) => false,
+        }
     }
+}
+
+/// A `block`, or a `fn` with a `{ }` body.
+fn braced(s: &Stmt) -> bool {
+    s.kind == StmtKind::Block || s.func.as_ref().is_some_and(|f| f.body.is_some())
 }
 
 struct Printer<'s> {
@@ -134,7 +153,7 @@ impl Printer<'_> {
             while let Some(&c) = comments.peek()
                 && c.start < stmt.span.end
             {
-                if stmt.kind == StmtKind::Block {
+                if braced(stmt) {
                     inner.push(c);
                 } else {
                     verbatim = true;
@@ -224,12 +243,39 @@ impl Printer<'_> {
                     trailing,
                     inner,
                     ..
-                } if stmt.kind == StmtKind::Block => {
+                } if braced(stmt) => {
                     out.push_str(&self.block_item(stmt, inner));
                     if let Some(c) = trailing {
                         out.push(' ');
                         out.push_str(self.text(*c).trim_end());
                     }
+                    out.push('\n');
+                    i += 1;
+                }
+                Item::Stmt {
+                    stmt,
+                    trailing,
+                    verbatim,
+                    ..
+                } if stmt.kind == StmtKind::Fn => {
+                    let mut line = if *verbatim {
+                        format!("{indent}{}", self.text(stmt.full_span()))
+                    } else {
+                        let mut s = String::new();
+                        for &group in &stmt.attr_groups {
+                            s.push_str(&format!(
+                                "{indent}{}
+",
+                                self.attr_group(stmt, group)
+                            ));
+                        }
+                        s + &self.fn_expr(stmt)
+                    };
+                    if let Some(c) = trailing {
+                        line.push(' ');
+                        line.push_str(self.text(*c).trim_end());
+                    }
+                    out.push_str(&line);
                     out.push('\n');
                     i += 1;
                 }
@@ -342,16 +388,25 @@ impl Printer<'_> {
     /// verbatim, and one right after `{` trails the header line; the body's
     /// comments are placed like top-level ones.
     fn block_item(&self, stmt: &Stmt, inner: &[Span]) -> String {
-        let b = stmt.block.as_deref().expect("a block item has a block");
-        let open_end = b.body.start + 1; // just past `{`
+        let (header, body, lets, tail) = match (&stmt.block, &stmt.func) {
+            (Some(b), _) => (self.header(&stmt.name.name, b), b.body, &b.lets, &b.tail),
+            (None, Some(f)) => (
+                self.fn_header(&stmt.name.name, f, " {"),
+                f.body.expect("a braced fn has a body"),
+                &f.lets,
+                &f.tail,
+            ),
+            _ => unreachable!("a braced item is a block or a fn"),
+        };
+        let open_end = body.start + 1; // just past `{`
         let in_attrs = inner.iter().any(|c| c.start < stmt.span.start);
         let in_header = inner
             .iter()
-            .any(|c| stmt.span.start <= c.start && c.start < b.body.start);
+            .any(|c| stmt.span.start <= c.start && c.start < body.start);
         let mut body_comments: Vec<Span> = inner
             .iter()
             .copied()
-            .filter(|c| c.start > b.body.start)
+            .filter(|c| c.start > body.start)
             .collect();
 
         let mut s = String::new();
@@ -370,9 +425,9 @@ impl Printer<'_> {
         if in_header {
             s.push_str(&self.src[stmt.span.start as usize..open_end as usize]);
         } else {
-            s.push_str(&self.header(&stmt.name.name, b));
+            s.push_str(&header);
         }
-        let first = b.lets.first().map_or(b.tail.span, |l| l.span);
+        let first = lets.first().map_or(tail.span, |l| l.span);
         if let Some(&c) = body_comments.first()
             && c.start < first.start
             && !self.src[open_end as usize..c.start as usize].contains('\n')
@@ -382,7 +437,7 @@ impl Printer<'_> {
             body_comments.remove(0);
         }
         s.push('\n');
-        let items = self.items(&b.lets, Some(&b.tail), &body_comments);
+        let items = self.items(lets, Some(tail), &body_comments);
         self.items_out(&items, INDENT, &mut s);
         s.push('}');
         s
@@ -443,6 +498,69 @@ impl Printer<'_> {
         }
         s.push_str(") {");
         s
+    }
+
+    /// A `fn`'s parameters, `name: type = default`.
+    fn fn_params(&self, f: &FnDef) -> Vec<String> {
+        f.params
+            .iter()
+            .map(|p| {
+                let mut s = p.name.name.clone();
+                if let Some(t) = &p.ty {
+                    s.push_str(": ");
+                    s.push_str(&t.name);
+                }
+                if let Some(d) = &p.default {
+                    s.push_str(" = ");
+                    s.push_str(&self.expr(d));
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// `fn name(params) -> T` + `end`, one parameter per line past
+    /// [`MAX_WIDTH`].
+    fn fn_header(&self, name: &str, f: &FnDef, end: &str) -> String {
+        let params = self.fn_params(f);
+        let flat = format!("fn {name}({}) -> {}{end}", params.join(", "), f.ret.name);
+        if flat.chars().count() <= MAX_WIDTH || params.is_empty() {
+            return flat;
+        }
+        let mut s = format!("fn {name}(\n");
+        for p in &params {
+            s.push_str(&format!("{INDENT}{p},\n"));
+        }
+        s + &format!(") -> {}{end}", f.ret.name)
+    }
+
+    /// A one-expression `fn` (no attributes, no final newline): on one line
+    /// when it fits, else its parameters one per line, then `) -> T = expr`
+    /// with a long `|>` chain broken.
+    fn fn_expr(&self, stmt: &Stmt) -> String {
+        let f = stmt.func.as_deref().expect("a fn item has a definition");
+        let TailKind::Expr(e) = &f.tail.kind else {
+            return self.text(stmt.span).to_string();
+        };
+        let name = &stmt.name.name;
+        let params = self.fn_params(f);
+        let flat = format!(
+            "fn {name}({}) -> {} = {}",
+            params.join(", "),
+            f.ret.name,
+            self.expr(e)
+        );
+        if flat.chars().count() <= MAX_WIDTH {
+            return flat;
+        }
+        if params.is_empty() {
+            return self.chain(&format!("fn {name}() -> {} = ", f.ret.name), e, 0, "");
+        }
+        let mut s = format!("fn {name}(\n");
+        for p in &params {
+            s.push_str(&format!("{INDENT}{p},\n"));
+        }
+        s + &self.chain(&format!(") -> {} = ", f.ret.name), e, 0, "")
     }
 
     /// The body's output expression: a plain one (its `|>` chain broken past

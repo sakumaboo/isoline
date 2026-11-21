@@ -1,6 +1,6 @@
 //! The add-node palette (#13, docs/DESIGN.md §14.3): a fuzzy-search popup
 //! listing every builtin from the catalogue, grouped by its category, plus
-//! "empty block".
+//! "empty block" and the file's own `fn`s under "functions" (#68).
 //!
 //! It opens from the `+` on an output port, or with a double-click or Tab on
 //! empty canvas. Choosing an entry inserts a statement with default inputs at
@@ -10,6 +10,9 @@
 //! - a builtin becomes `let fbm2 = fbm(uv, freq=4, …)`: required inputs
 //!   positionally, optional ones by name with their defaults;
 //! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`;
+//! - a `fn` becomes `let ring2 = ring(uv, 0.5)`: required arguments
+//!   positionally, with a placeholder of their type, after the `fn` itself
+//!   (docs/DESIGN.md §5.8.7);
 //! - "param int" / "param float" become `param count: int = 4 in 1..16` /
 //!   `param amount: float = 0.5 in 0.0..1.0`; "param vec2" / "vec3" / "vec4" /
 //!   "color" become `param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0`, …,
@@ -27,7 +30,7 @@
 
 use egui::{Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use isoline_core::Type;
-use isoline_lang::ast::{File, StmtKind, is_swizzle};
+use isoline_lang::ast::{File, FnDef, StmtKind, is_swizzle};
 use isoline_lang::builtins::{self, Builtin, CATALOGUE, Category, Dflt, Kind};
 
 use crate::ports::{self, Source};
@@ -42,6 +45,8 @@ pub enum Entry {
     Param(Type),
     /// `out NAME = …` (#47).
     Out,
+    /// A call to the `fn` defined by statement `.0` of the file (#68).
+    Fn(usize),
 }
 
 impl Entry {
@@ -55,10 +60,10 @@ impl Entry {
 /// One line of the palette.
 #[derive(Clone, Debug)]
 pub struct Item {
-    pub name: &'static str,
+    pub name: String,
     /// The category heading it is listed under.
     pub group: &'static str,
-    pub doc: &'static str,
+    pub doc: String,
     pub entry: Entry,
 }
 
@@ -66,6 +71,8 @@ pub struct Item {
 pub const BLOCK_GROUP: &str = "block";
 /// The heading of the param and out entries.
 pub const IO_GROUP: &str = "param / out";
+/// The heading of the file's `fn`s.
+pub const FN_GROUP: &str = "functions";
 /// The name "empty block" derives node names from.
 const BLOCK_BASE: &str = "node";
 /// The names new params and outs derive from.
@@ -115,9 +122,9 @@ pub const IO_ENTRIES: [(&str, Entry); 7] = [
 /// order), one per name.
 pub fn items() -> Vec<Item> {
     let mut v = vec![Item {
-        name: "empty block",
+        name: "empty block".into(),
         group: BLOCK_GROUP,
-        doc: "A new block with one input and one output, to fill in.",
+        doc: "A new block with one input and one output, to fill in.".into(),
         entry: Entry::EmptyBlock,
     }];
     let docs = [
@@ -131,9 +138,9 @@ pub fn items() -> Vec<Item> {
     ];
     for ((name, entry), doc) in IO_ENTRIES.into_iter().zip(docs) {
         v.push(Item {
-            name,
+            name: name.into(),
             group: IO_GROUP,
-            doc,
+            doc: doc.into(),
             entry,
         });
     }
@@ -147,13 +154,44 @@ pub fn items() -> Vec<Item> {
             }
             seen.push(b.name);
             v.push(Item {
-                name: b.name,
+                name: b.name.into(),
                 group: cat.name(),
-                doc: b.doc,
+                doc: b.doc.into(),
                 entry: Entry::Builtin(b),
             });
         }
     }
+    v
+}
+
+/// [`items`] with the `fn`s of `file` (parsed from `src`) under
+/// "functions", after the param and out entries. Each one's doc is its
+/// signature, then its `#[doc]`.
+pub fn items_for(file: &File, src: &str) -> Vec<Item> {
+    let mut v = items();
+    let at = v
+        .iter()
+        .rposition(|it| it.group == IO_GROUP)
+        .map_or(0, |i| i + 1);
+    let fns: Vec<Item> = file
+        .stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let f = s.func.as_deref()?;
+            let mut doc = f.signature(&s.name.name, src);
+            if let Some(d) = crate::graph::doc_attr(s) {
+                doc = format!("{doc}\n{d}");
+            }
+            Some(Item {
+                name: s.name.name.clone(),
+                group: FN_GROUP,
+                doc,
+                entry: Entry::Fn(i),
+            })
+        })
+        .collect();
+    v.splice(at..at, fns);
     v
 }
 
@@ -211,7 +249,7 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, it)| {
-            score(query, it.name)
+            score(query, &it.name)
                 .or_else(|| score(query, it.group).map(|s| s - 1000))
                 .map(|s| (s, i))
         })
@@ -229,7 +267,7 @@ pub fn visible(items: &[Item], query: &str, from_port: bool) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) const KEYWORDS: [&str; 6] = ["param", "let", "out", "set", "block", "in"];
+pub(crate) const KEYWORDS: [&str; 7] = ["param", "let", "out", "set", "block", "fn", "in"];
 /// Implicit values and constants, which the checker will not let a
 /// statement redefine.
 pub(crate) const RESERVED: [&str; 6] = ["uv", "texel", "pi", "tau", "true", "false"];
@@ -285,6 +323,46 @@ fn number(v: f64, k: Kind) -> String {
         }
         s
     }
+}
+
+/// A literal standing in for a required `fn` parameter of type `ty` (a
+/// type name; anything unknown gets a float).
+fn fn_placeholder(ty: Option<&str>) -> &'static str {
+    match ty.and_then(Type::from_name) {
+        Some(Type::Int) => "1",
+        Some(Type::Vec2) => "uv",
+        Some(Type::Vec3) => "vec3(0.5, 0.5, 0.5)",
+        Some(Type::Vec4) => "vec4(0.5, 0.5, 0.5, 1.0)",
+        Some(Type::Color) => "#808080",
+        Some(Type::Sdf) => "as_sdf(length(uv - 0.5) - 0.25)",
+        _ => "0.5",
+    }
+}
+
+/// The arguments of a call to `fn` `f`: each required parameter
+/// positionally with a placeholder of its type, except parameter `wire`,
+/// which takes `src` (by name once an optional parameter has been left
+/// out before it).
+pub fn fn_args(f: &FnDef, wire: Option<(usize, &str)>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut named = false;
+    for (j, p) in f.params.iter().enumerate() {
+        let wired = wire.filter(|&(w, _)| w == j).map(|(_, s)| s.to_string());
+        let value = match (wired, &p.default) {
+            (Some(w), _) => w,
+            (None, None) => fn_placeholder(p.ty.as_ref().map(|t| t.name.as_str())).into(),
+            (None, Some(_)) => {
+                named = true;
+                continue;
+            }
+        };
+        out.push(if named {
+            format!("{}={value}", p.name.name)
+        } else {
+            value
+        });
+    }
+    out
 }
 
 /// The call `b(…)` with every input at its default, except input `wire`,
@@ -405,11 +483,28 @@ pub fn insert(
     at: (i64, i64),
     from: Option<&From>,
 ) -> Result<Inserted, String> {
+    // A `fn` entry: the definition it calls, which must still be there.
+    let func = match entry {
+        Entry::Fn(i) => {
+            let s = file
+                .stmts
+                .get(i)
+                .filter(|s| s.kind == StmtKind::Fn)
+                .ok_or("that fn is no longer in the file")?;
+            Some((
+                i,
+                s.name.name.as_str(),
+                s.func.as_deref().ok_or("not a fn")?,
+            ))
+        }
+        _ => None,
+    };
     let base = match entry {
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => BLOCK_BASE,
         Entry::Param(t) => param_base(t),
         Entry::Out => OUT_BASE,
+        Entry::Fn(_) => func.map_or("call", |f| f.1),
     };
     let name = unique_name(file, base);
     // A param takes no wire.
@@ -418,11 +513,16 @@ pub fn insert(
         // Params stay together, after the last one; outs go at the end.
         Entry::Param(_) => file.stmts.iter().rposition(|s| s.kind == StmtKind::Param),
         Entry::Out => None,
+        // After both the source and the `fn` (define-before-use).
+        Entry::Fn(_) => {
+            let i = func.map(|f| f.0);
+            from.and_then(|f| defining(file, &f.src.name)).max(i)
+        }
         _ => from.and_then(|f| defining(file, &f.src.name)),
     };
     let src = from.map(|f| f.src.text());
     let kind = match entry {
-        Entry::Builtin(_) => StmtKind::Let,
+        Entry::Builtin(_) | Entry::Fn(_) => StmtKind::Let,
         Entry::EmptyBlock => StmtKind::Block,
         Entry::Param(_) => StmtKind::Param,
         Entry::Out => StmtKind::Out,
@@ -444,6 +544,14 @@ pub fn insert(
             };
             vec![body]
         }
+        Entry::Fn(_) => {
+            let (_, fname, f) = func.expect("checked above");
+            let call = |wire| format!("let {name} = {fname}({})", fn_args(f, wire).join(", "));
+            match &src {
+                None => vec![call(None)],
+                Some(s) => (0..f.params.len()).map(|j| call(Some((j, s)))).collect(),
+            }
+        }
         Entry::Param(t) => vec![format!("param {name}: {}", param_value(t))],
         Entry::Out => vec![format!(
             "out {name} = {}",
@@ -462,6 +570,7 @@ pub fn insert(
     }
     let what = match entry {
         Entry::Builtin(b) => b.name,
+        Entry::Fn(_) => func.map_or("a fn", |f| f.1),
         Entry::EmptyBlock => "an empty block",
         Entry::Param(_) => "a param",
         Entry::Out => "an out",
@@ -718,7 +827,10 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         });
                     ui.colored_label(BORDER, "─".repeat(46));
                     if let Some(it) = matches.get(state.selected).map(|&i| &items[i]) {
-                        ui.add(egui::Label::new(egui::RichText::new(it.doc).color(DIM)).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(it.doc.as_str()).color(DIM))
+                                .truncate(),
+                        );
                     }
                     ui.colored_label(DIM, "type to filter · ↑↓ · Enter adds · Esc closes");
                 });
@@ -854,7 +966,7 @@ mod tests {
     #[test]
     fn fuzzy_ranking() {
         let items = items();
-        let top = |q: &str| items[search(&items, q)[0]].name;
+        let top = |q: &str| items[search(&items, q)[0]].name.clone();
         assert_eq!(top("fbm"), "fbm");
         assert_eq!(top("worl"), "worley", "shorter wins among prefixes");
         assert_eq!(top("un"), "union", "a prefix beats a later word");
@@ -1171,5 +1283,71 @@ mod tests {
             ]
         );
         assert_eq!(items[search(&items, "param fl")[0]].name, "param float");
+    }
+
+    // ---- functions (#68) ----
+
+    const FNS: &str = crate::graph::tests::FNS;
+
+    #[test]
+    fn fns_are_listed_under_functions() {
+        let c = compiled(FNS);
+        let items = items_for(&c.file, FNS);
+        let fns: Vec<&Item> = items.iter().filter(|it| it.group == FN_GROUP).collect();
+        assert_eq!(fns.len(), 2);
+        assert_eq!(fns[0].name, "ring");
+        assert!(matches!(fns[0].entry, Entry::Fn(0)));
+        assert_eq!(
+            fns[0].doc,
+            "fn ring(p: vec2, r: float, w: float = 0.02) -> sdf\nA ring of radius r"
+        );
+        // After the param and out entries, before the builtins.
+        let pos = |g: &str| items.iter().position(|it| it.group == g).unwrap();
+        assert!(pos(IO_GROUP) < pos(FN_GROUP));
+        assert!(pos(FN_GROUP) < pos(Category::ALL[0].name()));
+        assert_eq!(search(&items, "rin")[0], pos(FN_GROUP));
+        assert_eq!(crate::help::palette(fns[0]), fns[0].doc);
+        // A file without fns lists none.
+        assert_eq!(
+            items_for(&compiled("out o = 1").file, "out o = 1").len(),
+            super::items().len()
+        );
+    }
+
+    #[test]
+    fn a_fn_entry_inserts_a_call_after_the_fn() {
+        let c = compiled(FNS);
+        let r = insert(FNS, &c.file, Entry::Fn(0), (40, 600), None).unwrap();
+        assert_eq!(r.name, "ring2");
+        assert!(
+            r.text
+                .contains("#[pos(40, 600)]\nlet ring2 = ring(uv, 0.5)\n"),
+            "{}",
+            r.text
+        );
+        clean(&r.text);
+        // Required arguments by type; optional ones are left out.
+        let src = "fn f(a: float = 1, n: int, c: color) -> float = a + n + c.r\nout o = 1\n";
+        let c = compiled(src);
+        let r = insert(src, &c.file, Entry::Fn(0), (0, 0), None).unwrap();
+        assert!(r.text.contains("let f2 = f(n=1, c=#808080)"), "{}", r.text);
+        // From a port: the first parameter that takes it, and after the fn
+        // even when the source is defined above it.
+        let src = "let a = uv\nfn g(x: float, p: vec2) -> float = x + p.x\nout o = 1\n";
+        let c = compiled(src);
+        let from = From {
+            src: Source {
+                name: "a".into(),
+                output: None,
+            },
+            ty: Some(Type::Vec2),
+        };
+        let r = insert(src, &c.file, Entry::Fn(1), (0, 0), Some(&from)).unwrap();
+        assert!(r.text.contains("let g2 = g(0.5, a)"), "{}", r.text);
+        let c2 = compiled(&r.text);
+        assert!(!c2.has_errors(), "{}", r.text);
+        assert!(stmt(&r.text, "g2") > stmt(&r.text, "g"));
+        // A stale index is refused.
+        assert!(insert(src, &c.file, Entry::Fn(0), (0, 0), None).is_err());
     }
 }

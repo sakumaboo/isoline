@@ -19,20 +19,23 @@
 //!   and the params, lets, blocks and block outputs (`b.out`) defined
 //!   before the statement (the AST of the current text, typed from the last
 //!   [`Compiled`]); inside a block body only its inputs and lets, builtins
-//!   and implicit values (the closed scope, E0214); keywords at the start of
-//!   a statement; attribute names after `#[`; a call's argument names
-//!   (`freq=`) where an argument starts. [`rank`] filters and orders them.
+//!   and implicit values (the closed scope, E0214); inside a `fn` (#68) its
+//!   parameters and body lets; the `fn`s defined above, wherever builtins
+//!   are listed; keywords at the start of a statement; attribute names after
+//!   `#[`; a call's argument names (`freq=`) where an argument starts.
+//!   [`rank`] filters and orders them.
 //! - [`insert`] is the text an accepted entry writes: a builtin becomes
 //!   `name(` and its required arguments, as the palette writes them
 //!   ([`crate::palette::args`]), with the first one selected.
-//! - [`hint`] is the signature hint; [`tip`] the help tooltip (#40) of the
+//! - [`hint`] is the signature hint (of a builtin or a `fn`); [`tip`] the
+//!   help tooltip (#40) of the
 //!   selected entry; [`next_open`] whether the popup is open after a frame's
 //!   typing.
 
 use std::ops::Range;
 
 use isoline_lang::Compiled;
-use isoline_lang::ast::{File, StmtKind};
+use isoline_lang::ast::{File, FnDef, StmtKind};
 use isoline_lang::builtins::{self, Builtin, Dflt};
 use isoline_lang::lexer::{Tok, Token, lex};
 
@@ -86,8 +89,11 @@ pub struct Site {
     pub receiver: bool,
     /// A `(` follows the word: a builtin is written by its name alone.
     pub paren_after: bool,
-    /// The `{` of the block body the cursor is in.
+    /// The `{` of the block or `fn` body the cursor is in.
     pub body: Option<usize>,
+    /// The `fn` keyword of the `fn` whose scope the cursor is in (its
+    /// defaults or its body, in either form).
+    pub func: Option<usize>,
     pub call: Option<Call>,
 }
 
@@ -145,6 +151,7 @@ pub fn site(text: &str, at: usize) -> Site {
         receiver: false,
         paren_after: text[end..].starts_with('('),
         body: None,
+        func: None,
         call: None,
     };
     // A number (`0.5`, `12`) or a colour (`#ff8800`): nothing to complete,
@@ -170,8 +177,20 @@ pub fn site(text: &str, at: usize) -> Site {
         .iter()
         .filter(|t| t.tok != Tok::Eof && t.span.end as usize <= start)
         .collect();
+    // The `fn`s of the file, by name, for call hints.
+    let fns: Vec<&str> = lexed
+        .tokens
+        .windows(2)
+        .filter(|w| w[0].tok == Tok::Fn && w[1].tok == Tok::Ident)
+        .map(|w| tok_text(text, &w[1]))
+        .collect();
     let mut stack: Vec<Open> = Vec::new();
+    // The last statement keyword at the top level: the item being written.
+    let mut item: Option<usize> = None;
     for (i, t) in prev.iter().enumerate() {
+        if stack.is_empty() && t.tok.is_stmt_keyword() {
+            item = Some(i);
+        }
         match t.tok {
             Tok::LParen | Tok::LBracket | Tok::LBrace | Tok::HashBracket => stack.push(Open {
                 tok: t.tok,
@@ -208,6 +227,9 @@ pub fn site(text: &str, at: usize) -> Site {
         .rev()
         .find(|o| o.tok == Tok::LBrace)
         .map(|o| prev[o.idx].span.start as usize);
+    site.func = item
+        .filter(|&i| prev[i].tok == Tok::Fn)
+        .map(|i| prev[i].span.start as usize);
     // Attribute groups: names after `#[` or `,`; their arguments are not
     // names.
     if stack.iter().any(|o| o.tok == Tok::HashBracket) {
@@ -225,7 +247,7 @@ pub fn site(text: &str, at: usize) -> Site {
         let i = o.idx;
         let before = i.checked_sub(1).and_then(tok_at);
         let before2 = i.checked_sub(2).and_then(tok_at);
-        let header = before == Some(Tok::Ident) && before2 == Some(Tok::Block);
+        let header = before == Some(Tok::Ident) && matches!(before2, Some(Tok::Block | Tok::Fn));
         if before == Some(Tok::Arrow) && directly_in(o) {
             // `-> (height: float, …`: output names and types.
             return site;
@@ -238,7 +260,7 @@ pub fn site(text: &str, at: usize) -> Site {
             }
         } else if before == Some(Tok::Ident) {
             let name = tok_text(text, prev[i - 1]);
-            if !builtins::lookup(name).is_empty() {
+            if !builtins::lookup(name).is_empty() || fns.contains(&name) {
                 let receiver = matches!(before2, Some(Tok::Dot | Tok::Pipe));
                 let named = (tok_at(o.elem) == Some(Tok::Ident)
                     && tok_at(o.elem + 1) == Some(Tok::Eq))
@@ -270,7 +292,9 @@ pub fn site(text: &str, at: usize) -> Site {
                 .map_or("", |t| tok_text(text, t));
             Ctx::Member(base.to_string())
         }
-        Some(Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::Arrow) => Ctx::None,
+        Some(Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::Arrow) => {
+            Ctx::None
+        }
         Some(Tok::Colon) => {
             // A type annotation, except a gradient stop's value or a
             // tuple's entry (`(height: h, coast: c)`).
@@ -319,6 +343,8 @@ pub enum Kind {
     Argument,
     /// A block input, inside its body.
     Input,
+    /// A `fn`'s parameter, inside the `fn`.
+    Parameter,
     Let,
     Param,
     Block,
@@ -326,6 +352,8 @@ pub enum Kind {
     Output,
     /// `uv`, `texel`, `pi`, `tau`.
     Implicit,
+    /// A `fn` of the file (#68).
+    Fn,
     Builtin,
     Keyword,
     Attribute,
@@ -336,11 +364,13 @@ impl Kind {
         match self {
             Kind::Argument => "argument",
             Kind::Input => "input",
+            Kind::Parameter => "parameter",
             Kind::Let => "let",
             Kind::Param => "param",
             Kind::Block => "block",
             Kind::Output => "output",
             Kind::Implicit => "implicit",
+            Kind::Fn => "fn",
             Kind::Builtin => "builtin",
             Kind::Keyword => "keyword",
             Kind::Attribute => "attribute",
@@ -358,6 +388,10 @@ pub struct Cand {
     pub ty: String,
     /// The block of an input or output; the builtin of an argument.
     pub of: Option<String>,
+    /// For a `fn`: the arguments accepting it writes (required ones, as
+    /// placeholders) and whether its first parameter is a required one, which
+    /// a receiver (`x.f(`, `x |> f(`) fills.
+    pub call: Option<(Vec<String>, bool)>,
 }
 
 impl Cand {
@@ -367,6 +401,7 @@ impl Cand {
             kind,
             ty: ty.into(),
             of: None,
+            call: None,
         }
     }
 
@@ -384,7 +419,7 @@ pub const IMPLICIT: [(&str, &str); 4] = [
 ];
 
 /// Statement keywords, at the top level.
-pub const KEYWORDS: [(&str, &str); 5] = [
+pub const KEYWORDS: [(&str, &str); 6] = [
     (
         "param",
         "param NAME[: TYPE] = VALUE [in LO..HI]: a tweakable constant",
@@ -395,6 +430,10 @@ pub const KEYWORDS: [(&str, &str); 5] = [
     (
         "block",
         "block NAME(IN = EXPR, …) -> OUT { BODY }: one node with inputs and outputs",
+    ),
+    (
+        "fn",
+        "fn NAME(P: TYPE, …) -> TYPE = EXPR: a reusable function, called like a builtin",
     ),
 ];
 
@@ -525,7 +564,8 @@ fn top_level(text: &str, file: &File, compiled: &Compiled, before: usize) -> Vec
                 );
                 v
             }
-            StmtKind::Out | StmtKind::Set => continue,
+            // `fn`s are listed wherever builtins are ([`fn_cands`]).
+            StmtKind::Out | StmtKind::Set | StmtKind::Fn => continue,
         };
         items.push((s.span.start as usize, cands));
     }
@@ -546,6 +586,77 @@ fn top_level(text: &str, file: &File, compiled: &Compiled, before: usize) -> Vec
     }
     items.sort_by_key(|(at, _)| *at);
     items.into_iter().flat_map(|(_, c)| c).collect()
+}
+
+/// The `fn`s of `file` defined before byte `before` (ended on an earlier
+/// line), with their result types and the arguments accepting one writes.
+fn fn_cands(text: &str, file: &File, before: usize) -> Vec<Cand> {
+    file.stmts
+        .iter()
+        .filter(|s| {
+            let end = s.span.end as usize;
+            s.kind == StmtKind::Fn
+                && end <= before
+                && text.get(end..before).is_some_and(|t| t.contains('\n'))
+        })
+        .filter_map(|s| {
+            let f = s.func.as_deref()?;
+            let mut c = Cand::new(s.name.name.as_str(), Kind::Fn, f.ret.name.as_str());
+            let first = f.params.first().is_some_and(|p| p.default.is_none());
+            c.call = Some((crate::palette::fn_args(f, None), first));
+            Some(c)
+        })
+        .collect()
+}
+
+/// The names inside the `fn` whose keyword is at byte `kw`, at byte
+/// `before`: its parameters (typed from the header), then, in a `{ }` body
+/// opening at `open`, the body's lets so far. Read from the tokens.
+fn fn_names(text: &str, kw: usize, open: Option<usize>, before: usize) -> Vec<Cand> {
+    let tokens = lex(text).tokens;
+    let Some(k0) = tokens
+        .iter()
+        .position(|t| t.tok == Tok::Fn && t.span.start as usize == kw)
+    else {
+        return Vec::new();
+    };
+    let func = tokens
+        .get(k0 + 1)
+        .filter(|t| t.tok == Tok::Ident)
+        .map_or("", |t| tok_text(text, t));
+    let mut out = Vec::new();
+    let mut depth = 0;
+    for k in k0 + 2..tokens.len() {
+        match tokens[k].tok {
+            Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RParen | Tok::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Tok::Ident if depth == 1 && matches!(tokens[k - 1].tok, Tok::LParen | Tok::Comma) => {
+                let name = tok_text(text, &tokens[k]);
+                let t = match (tokens.get(k + 1), tokens.get(k + 2)) {
+                    (Some(c), Some(t)) if c.tok == Tok::Colon && t.tok == Tok::Ident => {
+                        tok_text(text, t)
+                    }
+                    _ => "",
+                };
+                out.push(Cand::new(name, Kind::Parameter, t).of(func));
+            }
+            Tok::Eof => break,
+            _ => {}
+        }
+    }
+    if let Some(open) = open
+        && let Some(lb) = tokens
+            .iter()
+            .position(|t| t.tok == Tok::LBrace && t.span.start as usize == open)
+    {
+        out.extend(body_lets(text, &tokens, lb, before, func));
+    }
+    out
 }
 
 /// The names a block body sees at byte `before`, for the body whose `{` is
@@ -590,9 +701,16 @@ fn body_names(text: &str, compiled: &Compiled, open: usize, before: usize) -> Ve
             _ => {}
         }
     }
-    // The body's lets, directly inside its braces, before the cursor. A
-    // let is in scope once a line break ends it (outside any brackets): not
-    // in its own value.
+    out.extend(body_lets(text, &tokens, lb, before, block));
+    out
+}
+
+/// The lets of the body whose `{` is token `lb`, directly inside its
+/// braces, before byte `before`. A let is in scope once a line break ends it
+/// (outside any brackets): not in its own value.
+fn body_lets(text: &str, tokens: &[Token], lb: usize, before: usize, owner: &str) -> Vec<Cand> {
+    let mut out = Vec::new();
+    let block = owner;
     let mut depth = 0;
     let mut pending: Option<Cand> = None;
     let mut last_end = tokens[lb].span.end as usize;
@@ -629,11 +747,33 @@ fn body_names(text: &str, compiled: &Compiled, open: usize, before: usize) -> Ve
     out
 }
 
+/// The `fn` called `name` in `file`.
+fn user_fn<'f>(file: &'f File, name: &str) -> Option<&'f FnDef> {
+    file.stmts
+        .iter()
+        .find(|s| s.kind == StmtKind::Fn && s.name.name == name)?
+        .func
+        .as_deref()
+}
+
 /// A call's argument names (`freq=`) not written yet, after the arguments
-/// given positionally.
-fn argument_cands(call: &Call) -> Vec<Cand> {
+/// given positionally: a builtin's, or a `fn`'s of `file`.
+fn argument_cands(call: &Call, file: &File) -> Vec<Cand> {
     let positional = call.arg.saturating_sub(call.given.len());
     let mut out: Vec<Cand> = Vec::new();
+    if builtins::lookup(&call.name).is_empty()
+        && let Some(f) = user_fn(file, &call.name)
+    {
+        for (j, p) in f.params.iter().enumerate() {
+            let n = &p.name.name;
+            if j < positional || call.given.iter().any(|g| g == n) {
+                continue;
+            }
+            let t = p.ty.as_ref().map_or("", |t| t.name.as_str());
+            out.push(Cand::new(format!("{n}="), Kind::Argument, t).of(&call.name));
+        }
+        return out;
+    }
     for b in builtins::lookup(&call.name) {
         for (j, p) in b.params.iter().enumerate() {
             let name = format!("{}=", p.name);
@@ -654,10 +794,12 @@ fn argument_cands(call: &Call) -> Vec<Cand> {
 /// `text`, the current text; `compiled` the last compile, for types.
 pub fn candidates(site: &Site, text: &str, file: &File, compiled: &Compiled) -> Vec<Cand> {
     let before = site.word.start;
-    let names = || match site.body {
-        Some(open) => body_names(text, compiled, open, before),
-        None => top_level(text, file, compiled, before),
+    let names = || match (site.func, site.body) {
+        (Some(kw), body) => fn_names(text, kw, body, before),
+        (None, Some(open)) => body_names(text, compiled, open, before),
+        (None, None) => top_level(text, file, compiled, before),
     };
+    let fns = || fn_cands(text, file, before);
     match &site.ctx {
         Ctx::None => Vec::new(),
         Ctx::Attr => ATTRS
@@ -678,7 +820,9 @@ pub fn candidates(site: &Site, text: &str, file: &File, compiled: &Compiled) -> 
                 Vec::new()
             };
             if outs.is_empty() {
-                builtin_cands()
+                let mut v = fns();
+                v.extend(builtin_cands());
+                v
             } else {
                 outs
             }
@@ -692,17 +836,19 @@ pub fn candidates(site: &Site, text: &str, file: &File, compiled: &Compiled) -> 
                 let mut v = vec![Cand::new("let", Kind::Keyword, "")];
                 v.extend(names());
                 v.extend(implicit_cands());
+                v.extend(fns());
                 v.extend(builtin_cands());
                 v
             }
         },
         Ctx::Expr => {
             let mut v = match &site.call {
-                Some(c) if c.arg_start => argument_cands(c),
+                Some(c) if c.arg_start => argument_cands(c, file),
                 _ => Vec::new(),
             };
             v.extend(names());
             v.extend(implicit_cands());
+            v.extend(fns());
             v.extend(builtin_cands());
             v
         }
@@ -804,6 +950,21 @@ pub fn insert(c: &Cand, site: &Site) -> Insert {
             }
             None => plain(&c.name),
         },
+        Kind::Fn if !site.paren_after => match &c.call {
+            Some((args, first)) => {
+                let skip = usize::from(site.receiver && *first);
+                let args = &args[skip.min(args.len())..];
+                let head = format!("{}(", c.name);
+                let text = format!("{head}{})", args.join(", "));
+                let first = args.first().map_or(0, String::len);
+                Insert {
+                    range,
+                    text,
+                    select: head.len()..head.len() + first,
+                }
+            }
+            None => plain(&c.name),
+        },
         Kind::Keyword => plain(&format!("{} ", c.name)),
         Kind::Attribute => {
             let (_, text, _) = ATTRS
@@ -830,12 +991,27 @@ pub fn insert(c: &Cand, site: &Site) -> Insert {
 
 /// The signature hint for `call`: one line per overload, as segments, each
 /// with whether it is the current parameter (the named one, else the one
-/// at the argument's position).
-pub fn hint(call: &Call) -> Vec<Vec<(String, bool)>> {
-    builtins::lookup(&call.name)
-        .into_iter()
-        .map(|b| {
-            let sig = b.signature();
+/// at the argument's position). A `fn` of `file` (parsed from `src`) has
+/// one line.
+pub fn hint(call: &Call, file: &File, src: &str) -> Vec<Vec<(String, bool)>> {
+    let sigs: Vec<(String, Vec<String>)> = match builtins::lookup(&call.name).as_slice() {
+        [] => user_fn(file, &call.name)
+            .map(|f| {
+                let names = f.params.iter().map(|p| p.name.name.clone()).collect();
+                (f.signature(&call.name, src), names)
+            })
+            .into_iter()
+            .collect(),
+        bs => bs
+            .iter()
+            .map(|b| {
+                let names = b.params.iter().map(|p| p.name.to_string()).collect();
+                (b.signature(), names)
+            })
+            .collect(),
+    };
+    sigs.into_iter()
+        .map(|(sig, names)| {
             let (Some(open), Some(close)) = (sig.find('('), sig.rfind(") -> ")) else {
                 return vec![(sig, false)];
             };
@@ -851,7 +1027,7 @@ pub fn hint(call: &Call) -> Vec<Vec<(String, bool)>> {
                     line.push((", ".into(), false));
                 }
                 let current = match &call.named {
-                    Some(n) => b.params.get(j).is_some_and(|q| q.name == n),
+                    Some(n) => names.get(j).is_some_and(|q| q == n),
                     None => j == call.arg,
                 };
                 line.push((p.to_string(), current));
@@ -884,6 +1060,12 @@ pub fn tip(c: &Cand, g: &Graph, file: &File, src: &str) -> Option<String> {
     };
     match c.kind {
         Kind::Builtin => crate::help::builtin(&c.name),
+        Kind::Fn => crate::help::user_fn(file, src, &c.name),
+        Kind::Parameter => Some(format!(
+            "{}{typed}\nparameter of fn {}",
+            c.name,
+            c.of.as_deref().unwrap_or("")
+        )),
         Kind::Implicit => crate::help::implicit(&c.name),
         Kind::Param | Kind::Let | Kind::Block if c.of.is_none() => {
             node(&c.name).or_else(|| Some(format!("{} {}{typed}", c.kind.label(), c.name)))
@@ -904,6 +1086,21 @@ pub fn tip(c: &Cand, g: &Graph, file: &File, src: &str) -> Option<String> {
                 "{name}{typed}\noutput of block {}",
                 c.of.as_deref().unwrap_or("")
             ))
+        }
+        Kind::Argument if builtins::lookup(c.of.as_deref()?).is_empty() => {
+            let f = c.of.as_deref()?;
+            let name = c.name.trim_end_matches('=');
+            let sig = crate::help::user_fn(file, src, f)?;
+            let param = sig
+                .split_once('(')?
+                .1
+                .rsplit_once(") -> ")?
+                .0
+                .split(',')
+                .map(str::trim)
+                .find(|p| p.split(':').next() == Some(name))?
+                .to_string();
+            Some(format!("{param}\nargument of fn {f}"))
         }
         Kind::Argument => {
             let b = c.of.as_deref()?;
@@ -1302,10 +1499,16 @@ impl Popup {
 /// it, when the list took the room above): each overload on a line, the
 /// current parameter in the accent colour, underlined (the monospace font
 /// has no bold face).
-pub fn show_hint(ctx: &egui::Context, caret: egui::Rect, call: &Call, below: bool) {
+pub fn show_hint(
+    ctx: &egui::Context,
+    caret: egui::Rect,
+    call: &Call,
+    below: bool,
+    (file, src): (&File, &str),
+) {
     use crate::theme::{ACCENT, BORDER, PANEL, TEXT, mono};
     use egui::text::{LayoutJob, TextFormat};
-    let lines = hint(call);
+    let lines = hint(call, file, src);
     if lines.is_empty() {
         return;
     }
@@ -1535,7 +1738,7 @@ mod tests {
     #[test]
     fn keywords_attributes_members_and_arguments() {
         let v = list("param a = 1\n|", "param a = 1\n");
-        assert_eq!(names(&v), ["param", "let", "out", "set", "block"]);
+        assert_eq!(names(&v), ["param", "let", "out", "set", "block", "fn"]);
         assert_eq!(list("param a = 1\nl|", "")[0].name, "let");
         let v = list("#[|", "");
         assert_eq!(names(&v), ["pos", "preview", "collapsed", "color", "doc"]);
@@ -1689,13 +1892,13 @@ mod tests {
     #[test]
     fn signature_hints_mark_the_current_parameter() {
         let current = |src: &str| -> Vec<String> {
-            hint(&at(src).1.call.unwrap())
+            hint(&at(src).1.call.unwrap(), &File::default(), "")
                 .into_iter()
                 .flat_map(|l| l.into_iter().filter(|s| s.1).map(|s| s.0))
                 .collect()
         };
         assert_eq!(current("let a = fbm(uv, |"), ["freq: float = 4"]);
-        let first = hint(&at("let a = fbm(|").1.call.unwrap());
+        let first = hint(&at("let a = fbm(|").1.call.unwrap(), &File::default(), "");
         assert_eq!(first[0][0].0, "fbm(");
         assert!(first[0].last().unwrap().0.starts_with(") -> float"));
         assert!(current("let a = fbm(|")[0].starts_with("p: vec2"));
@@ -1780,5 +1983,126 @@ mod tests {
         assert_eq!(typed(&paste, true, false, true), Typed::Other(' '));
         assert_eq!(typed(&[], false, false, true), Typed::Moved);
         assert_eq!(typed(&[], false, false, false), Typed::Nothing);
+    }
+
+    // ---- functions (#68) ----
+
+    const FNS: &str = crate::graph::tests::FNS;
+
+    #[test]
+    fn fns_are_listed_after_their_definition() {
+        let v = list(
+            "fn half(x: float) -> float = x * 0.5\nlet a = ha|",
+            "out o = 1",
+        );
+        let c = find(&v, "half").unwrap();
+        assert_eq!((c.kind, c.ty.as_str()), (Kind::Fn, "float"));
+        assert_eq!(c.kind.label(), "fn");
+        // Not before it, nor as a top-level name.
+        let v = list(
+            "let a = ha|\nfn half(x: float) -> float = x * 0.5",
+            "out o = 1",
+        );
+        assert!(find(&v, "half").is_none());
+        // In a block body, and as a method.
+        let v = list(
+            "fn half(x: float) -> float = x * 0.5\nblock b(v = 1.0) -> o {\n    v + ha|\n}",
+            "out o = 1",
+        );
+        assert_eq!(find(&v, "half").unwrap().kind, Kind::Fn);
+        let v = list(
+            "fn half(x: float) -> float = x * 0.5\nlet a = uv.x.ha|",
+            "out o = 1",
+        );
+        assert_eq!(find(&v, "half").unwrap().kind, Kind::Fn);
+        // `fn` is a statement keyword.
+        assert!(find(&list("f|", "out o = 1"), "fn").is_some());
+    }
+
+    #[test]
+    fn inside_a_fn_its_parameters_and_lets() {
+        let (_, s) = at("fn f(a: float) -> float = a + |");
+        assert!(s.func.is_some() && s.body.is_none());
+        let v = list(
+            "param top = 1\nfn f(alpha: float, beta: vec2) -> float = al|",
+            "out o = 1",
+        );
+        let c = find(&v, "alpha").unwrap();
+        assert_eq!((c.kind, c.ty.as_str()), (Kind::Parameter, "float"));
+        assert_eq!(c.of.as_deref(), Some("f"));
+        let v = list("fn f(alpha: float, beta: vec2) -> float = be|", "out o = 1");
+        assert_eq!(find(&v, "beta").unwrap().ty, "vec2");
+        // The closed scope: no top-level names.
+        assert!(
+            find(
+                &list("param top = 1\nfn f(a: float) -> float = to|", "out o = 1"),
+                "top"
+            )
+            .is_none()
+        );
+        // A block body: parameters and the lets so far.
+        let v = list(
+            "fn f(alpha: float) -> float {\n    let aa = alpha\n    a|\n}",
+            "out o = 1",
+        );
+        assert!(find(&v, "alpha").is_some() && find(&v, "aa").is_some());
+        // Header names and types are not completed.
+        assert_eq!(ctx("fn f(al|"), Ctx::None);
+        assert_eq!(ctx("fn f(a: fl|"), Ctx::None);
+        assert_eq!(ctx("fn f(a: float) -> fl|"), Ctx::None);
+        assert_eq!(ctx("fn na|"), Ctx::None);
+        // After the fn, the scope is the top level again.
+        let v = list(
+            "param top = 1\nfn f(a: float) -> float = a\nlet b = to|",
+            "param top = 1",
+        );
+        assert!(find(&v, "top").is_some() && find(&v, "a").is_none());
+    }
+
+    #[test]
+    fn fn_calls_get_arguments_hints_and_call_text() {
+        // Argument names where an argument starts.
+        let v = list(&format!("{FNS}let z = ring(uv, |"), FNS);
+        let names = names(&v);
+        assert!(names.contains(&"r=") && names.contains(&"w="), "{names:?}");
+        assert!(!names.contains(&"p="));
+        // The signature hint, current parameter marked.
+        let (text, s) = at(&format!("{FNS}let z = ring(uv, |"));
+        let file = isoline_lang::parser::parse(&text).file;
+        let h = hint(s.call.as_ref().unwrap(), &file, &text);
+        assert_eq!(h.len(), 1);
+        let current: Vec<&str> = h[0]
+            .iter()
+            .filter(|(_, c)| *c)
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(current, ["r: float"]);
+        // Accepting writes the call with its required arguments.
+        let c = find(&list(&format!("{FNS}let z = rin|"), FNS), "ring")
+            .unwrap()
+            .clone();
+        let (text, s) = at(&format!("{FNS}let z = rin|"));
+        let ins = insert(&c, &s);
+        assert_eq!(ins.text, "ring(uv, 0.5)");
+        assert_eq!(&ins.text[ins.select.clone()], "uv");
+        let _ = text;
+        // After a pipe the receiver is the first argument.
+        let (_, s) = at(&format!("{FNS}let z = uv |> rin|"));
+        assert_eq!(insert(&c, &s).text, "ring(0.5)");
+        // The tooltips.
+        let src = FNS;
+        let cc = compiled(src);
+        let g = crate::graph::build(src, &cc);
+        assert!(tip(&c, &g, &cc.file, src).unwrap().starts_with("fn ring("));
+        let arg = Cand::new("w=", Kind::Argument, "float").of("ring");
+        assert_eq!(
+            tip(&arg, &g, &cc.file, src).unwrap(),
+            "w: float = 0.02\nargument of fn ring"
+        );
+        let p = Cand::new("p", Kind::Parameter, "vec2").of("ring");
+        assert_eq!(
+            tip(&p, &g, &cc.file, src).unwrap(),
+            "p: vec2\nparameter of fn ring"
+        );
     }
 }
