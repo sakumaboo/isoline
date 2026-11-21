@@ -20,7 +20,10 @@ mod palette;
 mod placement;
 mod ports;
 mod preview;
+mod profile;
 mod refactor;
+#[cfg(test)]
+mod stress;
 mod theme;
 mod thumbs;
 mod widgets;
