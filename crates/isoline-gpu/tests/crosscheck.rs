@@ -206,3 +206,23 @@ fn bricks_blocks_example_agrees() {
         g.bake(&flat, 96, 80).unwrap()
     );
 }
+
+#[test]
+fn shapes_and_scatter_agree() {
+    let Some(g) = gpu() else { return };
+    // Raw distances (not masks), over points inside, outside and on the
+    // degenerate spots (centres, the bezier's straight case, a full arc).
+    let src = "
+        let p = (uv - 0.5) * 1.4
+        out ellipse = vec4(ellipse(p, 0.3, 0.2), ellipse(p, 0.25, 0.25), ellipse(p, 0.45, 0.04), ellipse(p, 0.03, 0.4))
+        out arc     = vec3(arc(p, 0.3, 2.0, 0.04), arc(p, 0.2, 5.5, 0.02), arc(p, 0.25, tau, 0.03))
+        out bezier  = vec3(bezier(p, vec2(-0.4, 0.2), vec2(0.0, -0.5), vec2(0.4, 0.3), 0.02), bezier(p, vec2(-0.3, -0.1), vec2(0.0, 0.0), vec2(0.3, 0.1), 0.02), bezier(p, vec2(-0.3, -0.3), vec2(0.5, 0.0), vec2(-0.3, 0.3), 0.0))
+        out star    = vec3(star(p, 0.4, 5, 0.5), star(p, 0.3, 6, 0.7), star(p, 0.45, 3, 0.3))
+        out heart   = heart(p, 0.3)
+        out scatter = vec3(star(uv, 0.03) |> scatter(density=7, rotation=3.0), heart(uv, 0.02) |> scatter(density=5, jitter=0.5, seed=4), ellipse(uv, 0.03, 0.01) |> scatter(density=6, rotation=pi))
+    ";
+    let p = program(src, 61, 53);
+    for (name, d) in compare(g, &p, 61, 53) {
+        assert!(d <= 1e-4, "`{name}` differs by {d}");
+    }
+}

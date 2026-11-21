@@ -411,6 +411,278 @@ fn box_sdf(lw: &mut Lowerer, px: Reg, py: Reg, hx: Reg, hy: Reg) -> Reg {
     lw.add(outside, inside)
 }
 
+/// `x * x`
+fn sq(lw: &mut Lowerer, x: Reg) -> Reg {
+    lw.mul(x, x)
+}
+
+/// `select(c > 0 ? a : b)`
+fn select(lw: &mut Lowerer, c: Reg, a: Reg, b: Reg) -> Reg {
+    lw.tern(TernOp::Select, c, a, b)
+}
+
+/// Real cube root, `sign(x) * |x|^(1/3)`. `|x|` is kept above 1e-30 so that
+/// no backend sees `pow(0, y)`; the error that adds is 1e-10.
+fn cbrt(lw: &mut Lowerer, x: Reg) -> Reg {
+    let a = lw.abs(x);
+    let tiny = lw.c(1e-30);
+    let a = lw.max(a, tiny);
+    let third = lw.c(1.0 / 3.0);
+    let r = lw.bin(BinOp::Pow, a, third);
+    let s = lw.un(UnOp::Sign, x);
+    lw.mul(r, s)
+}
+
+/// `acos(x)` for `x` in [-1, 1], as `atan2(sqrt(1 - x²), x)`.
+fn acos(lw: &mut Lowerer, x: Reg) -> Reg {
+    let x2 = sq(lw, x);
+    let s = lw.rsubc(1.0, x2);
+    let z = lw.c(0.0);
+    let s = lw.max(s, z);
+    let s = lw.sqrt(s);
+    lw.bin(BinOp::Atan2, s, x)
+}
+
+/// Rotate `(x, y)` by the angle whose cosine and sine are `(co, si)`.
+fn rot(lw: &mut Lowerer, x: Reg, y: Reg, co: Reg, si: Reg) -> (Reg, Reg) {
+    let xc = lw.mul(x, co);
+    let ys = lw.mul(y, si);
+    let xs = lw.mul(x, si);
+    let yc = lw.mul(y, co);
+    (lw.sub(xc, ys), lw.add(xs, yc))
+}
+
+/// Ellipse with semi-axes `(a, b)`: the nearest point on the outline is found
+/// by a fixed number of trig-free iterations (the "0xfaded" method: each step
+/// moves along the evolute so the radius of curvature matches the distance).
+/// It converges for points inside and outside, for any aspect ratio and for
+/// circles. Six steps are within f32 noise of the exact distance up to an
+/// aspect ratio of about 1:13 (four would leave errors of 1e-4 there).
+fn ellipse_sdf(lw: &mut Lowerer, px: Reg, py: Reg, a: Reg, b: Reg) -> Reg {
+    let px = lw.abs(px);
+    let py = lw.abs(py);
+    let a2 = sq(lw, a);
+    let b2 = sq(lw, b);
+    let d = lw.sub(a2, b2);
+    let ea = lw.div(d, a);
+    let nd = lw.neg(d);
+    let eb = lw.div(nd, b);
+    let tiny = lw.c(1e-12);
+    let mut tx = lw.c(std::f32::consts::FRAC_1_SQRT_2);
+    let mut ty = tx;
+    for _ in 0..6 {
+        let x = lw.mul(a, tx);
+        let y = lw.mul(b, ty);
+        let tx2 = sq(lw, tx);
+        let tx3 = lw.mul(tx2, tx);
+        let ty2 = sq(lw, ty);
+        let ty3 = lw.mul(ty2, ty);
+        let ex = lw.mul(ea, tx3);
+        let ey = lw.mul(eb, ty3);
+        let rx = lw.sub(x, ex);
+        let ry = lw.sub(y, ey);
+        let qx = lw.sub(px, ex);
+        let qy = lw.sub(py, ey);
+        let r = lw.length2(rx, ry);
+        let q = lw.length2(qx, qy);
+        let q = lw.max(q, tiny);
+        let k = lw.div(r, q);
+        let nx = lw.mul(qx, k);
+        let nx = lw.add(nx, ex);
+        let nx = lw.div(nx, a);
+        let nx = lw.clamp01(nx);
+        let ny = lw.mul(qy, k);
+        let ny = lw.add(ny, ey);
+        let ny = lw.div(ny, b);
+        let ny = lw.clamp01(ny);
+        let t = lw.length2(nx, ny);
+        let t = lw.max(t, tiny);
+        let nx = lw.div(nx, t);
+        let ny = lw.div(ny, t);
+        // At the centre of a circle every point is nearest: keep the guess.
+        let ok = lw.min(q, t);
+        let ok = lw.sub(ok, tiny);
+        tx = select(lw, ok, nx, tx);
+        ty = select(lw, ok, ny, ty);
+    }
+    let x = lw.mul(a, tx);
+    let y = lw.mul(b, ty);
+    let dx = lw.sub(px, x);
+    let dy = lw.sub(py, y);
+    let dist = lw.length2(dx, dy);
+    // Inside/outside from the implicit equation, not from the iteration.
+    let ux = lw.div(px, a);
+    let uy = lw.div(py, b);
+    let ux2 = sq(lw, ux);
+    let uy2 = sq(lw, uy);
+    let k = lw.add(ux2, uy2);
+    let k = lw.addc(k, -1.0);
+    let nd = lw.neg(dist);
+    select(lw, k, dist, nd)
+}
+
+/// Squared distance from `d + (c + b t) t` to the origin (a point on a quadratic bezier).
+fn bezier_d2(lw: &mut Lowerer, d: (Reg, Reg), c: (Reg, Reg), b: (Reg, Reg), t: Reg) -> Reg {
+    let bx = lw.mul(b.0, t);
+    let by = lw.mul(b.1, t);
+    let x = lw.add(c.0, bx);
+    let y = lw.add(c.1, by);
+    let x = lw.mul(x, t);
+    let y = lw.mul(y, t);
+    let x = lw.add(d.0, x);
+    let y = lw.add(d.1, y);
+    let xx = sq(lw, x);
+    let yy = sq(lw, y);
+    lw.add(xx, yy)
+}
+
+/// Exact distance to the quadratic bezier `A, B, C` (Inigo Quilez's closed
+/// form: the closest parameter is a root of a cubic). Both branches of the
+/// cubic are computed and one is selected. A control point on the chord's
+/// midpoint makes the cubic degenerate; that curve is the segment `A..C`.
+fn bezier_dist(lw: &mut Lowerer, p: V, pa: V, pb: V, pc: V) -> Reg {
+    let a = (lw.sub(pb.x(), pa.x()), lw.sub(pb.y(), pa.y()));
+    let b2x = lw.mulc(pb.x(), 2.0);
+    let b2y = lw.mulc(pb.y(), 2.0);
+    let bx = lw.sub(pa.x(), b2x);
+    let bx = lw.add(bx, pc.x());
+    let by = lw.sub(pa.y(), b2y);
+    let by = lw.add(by, pc.y());
+    let b = (bx, by);
+    let c = (lw.mulc(a.0, 2.0), lw.mulc(a.1, 2.0));
+    let d = (lw.sub(pa.x(), p.x()), lw.sub(pa.y(), p.y()));
+    let dot = |lw: &mut Lowerer, u: (Reg, Reg), v: (Reg, Reg)| {
+        lw.dot(V::from_slice(&[u.0, u.1]), V::from_slice(&[v.0, v.1]))
+    };
+    let bb = dot(lw, b, b);
+    let floor_ = lw.c(1e-10);
+    let bbs = lw.max(bb, floor_);
+    let one = lw.c(1.0);
+    let kk = lw.div(one, bbs);
+    let ab = dot(lw, a, b);
+    let kx = lw.mul(kk, ab);
+    let aa = dot(lw, a, a);
+    let db = dot(lw, d, b);
+    let ky = lw.mulc(aa, 2.0);
+    let ky = lw.add(ky, db);
+    let ky = lw.mul(kk, ky);
+    let ky = lw.mulc(ky, 1.0 / 3.0);
+    let da = dot(lw, d, a);
+    let kz = lw.mul(kk, da);
+    let kx2 = sq(lw, kx);
+    let pp = lw.sub(ky, kx2);
+    let pp2 = sq(lw, pp);
+    let p3 = lw.mul(pp2, pp);
+    let kx2x2 = lw.mulc(kx2, 2.0);
+    let ky3 = lw.mulc(ky, 3.0);
+    let q = lw.sub(kx2x2, ky3);
+    let q = lw.mul(kx, q);
+    let q = lw.add(q, kz);
+    let q2 = sq(lw, q);
+    let p34 = lw.mulc(p3, 4.0);
+    let h = lw.add(q2, p34);
+    let z0 = lw.c(0.0);
+    // One real root.
+    let hp = lw.max(h, z0);
+    let sh = lw.sqrt(hp);
+    let x1 = lw.sub(sh, q);
+    let x1 = lw.mulc(x1, 0.5);
+    let nsh = lw.neg(sh);
+    let x2 = lw.sub(nsh, q);
+    let x2 = lw.mulc(x2, 0.5);
+    let u1 = cbrt(lw, x1);
+    let u2 = cbrt(lw, x2);
+    let t = lw.add(u1, u2);
+    let t = lw.sub(t, kx);
+    let t = lw.clamp01(t);
+    let one_root = bezier_d2(lw, d, c, b, t);
+    // Three real roots (the third is never the closest).
+    let np = lw.neg(pp);
+    let np = lw.max(np, z0);
+    let z = lw.sqrt(np);
+    let den = lw.mul(pp, z);
+    let den = lw.mulc(den, 2.0);
+    let arg = lw.div(q, den);
+    let lo = lw.c(-1.0);
+    let arg = lw.clamp(arg, lo, one);
+    let v = acos(lw, arg);
+    let v = lw.mulc(v, 1.0 / 3.0);
+    let m = lw.un(UnOp::Cos, v);
+    let n = lw.un(UnOp::Sin, v);
+    let n = lw.mulc(n, 1.732_050_8);
+    let mm = lw.add(m, m);
+    let t1 = lw.mul(mm, z);
+    let t1 = lw.sub(t1, kx);
+    let t1 = lw.clamp01(t1);
+    let nm = lw.neg(n);
+    let nm = lw.sub(nm, m);
+    let t2 = lw.mul(nm, z);
+    let t2 = lw.sub(t2, kx);
+    let t2 = lw.clamp01(t2);
+    let r1 = bezier_d2(lw, d, c, b, t1);
+    let r2 = bezier_d2(lw, d, c, b, t2);
+    let three_roots = lw.min(r1, r2);
+    let cond = lw.bin(BinOp::Step, z0, h);
+    let res = select(lw, cond, one_root, three_roots);
+    let curve = lw.sqrt(res);
+    // Degenerate: a straight segment from A to C.
+    let ca = (lw.sub(pc.x(), pa.x()), lw.sub(pc.y(), pa.y()));
+    let pa_ = (lw.neg(d.0), lw.neg(d.1));
+    let line = seg_dist(lw, pa_, ca);
+    let degen = lw.sub(floor_, bb);
+    select(lw, degen, line, curve)
+}
+
+/// Distance from `pa` (a point relative to the segment's start) to the
+/// segment of direction `ba`.
+fn seg_dist(lw: &mut Lowerer, pa: (Reg, Reg), ba: (Reg, Reg)) -> Reg {
+    let pav = V::from_slice(&[pa.0, pa.1]);
+    let bav = V::from_slice(&[ba.0, ba.1]);
+    let num_ = lw.dot(pav, bav);
+    let den = lw.dot(bav, bav);
+    let tiny = lw.c(1e-20);
+    let den = lw.max(den, tiny);
+    let h = lw.div(num_, den);
+    let h = lw.clamp01(h);
+    let dx = lw.mul(ba.0, h);
+    let dy = lw.mul(ba.1, h);
+    let qx = lw.sub(pa.0, dx);
+    let qy = lw.sub(pa.1, dy);
+    lw.length2(qx, qy)
+}
+
+/// Exact star: fold `p` into one sector, then the signed distance to the edge
+/// from the outer vertex `(r, 0)` to the inner one at angle `pi / n`.
+fn star_sdf(lw: &mut Lowerer, px: Reg, py: Reg, r: Reg, n: f64, inner: Reg) -> Reg {
+    let an = std::f64::consts::PI / n;
+    // Angle from -y (up in image space), so one point is at the top.
+    let npy = lw.neg(py);
+    let at = lw.bin(BinOp::Atan2, px, npy);
+    let at = lw.addc(at, an as f32);
+    let period = lw.c((2.0 * an) as f32);
+    let m = lw.bin(BinOp::Mod, at, period);
+    let bn = lw.addc(m, -an as f32);
+    let len = lw.length2(px, py);
+    let cb = lw.un(UnOp::Cos, bn);
+    let sb = lw.un(UnOp::Sin, bn);
+    let sb = lw.abs(sb);
+    let qx = lw.mul(len, cb);
+    let qy = lw.mul(len, sb);
+    // Edge from A = (r, 0) to B = ri (cos an, sin an).
+    let ri = lw.mul(r, inner);
+    let bx = lw.mulc(ri, an.cos() as f32);
+    let by = lw.mulc(ri, an.sin() as f32);
+    let ex = lw.sub(bx, r);
+    let qax = lw.sub(qx, r);
+    let d = seg_dist(lw, (qax, qy), (ex, by));
+    // cross(B - A, q - A) > 0 on the origin's side: inside.
+    let c1 = lw.mul(ex, qy);
+    let c2 = lw.mul(by, qax);
+    let cross = lw.sub(c1, c2);
+    let nd = lw.neg(d);
+    select(lw, cross, nd, d)
+}
+
 /// Sample a scalar field at `uv + (du, dv)`.
 fn sample_offset(lw: &mut Lowerer, f: &crate::check::TExpr, du: f32, dv: f32) -> Reg {
     let (u, v) = lw.coord();
@@ -887,6 +1159,87 @@ fn catalogue() -> Vec<Builtin> {
                 V::scalar(lw.clamp01(t))
             },
         ),
+        b(
+            "scatter",
+            Pattern,
+            "Copies of `shape` on a jittered grid of `density` cells per axis: `star(uv, 0.03) |> scatter(density=8, jitter=0.8)`. `shape` is a field evaluated with `uv` set to each copy's local coordinates (origin at its centre, uv units), turned by a random angle in ±`rotation` radians. The 3×3 neighbour cells are checked, so the result is exact while a copy reaches no further than `(1 - jitter / 2) / density` from its centre. Tiles when tiling is on (`density` rounds to an integer).",
+            vec![
+                req("shape", K::SdfField),
+                num("density", K::Freq, 8.0),
+                num("jitter", K::Float, 1.0),
+                num("rotation", K::Float, 0.0),
+                num("seed", K::ConstInt, 0.0),
+                puv(),
+            ],
+            sdf,
+            |lw, c| {
+                let shape = lw.arg_expr(c, 0);
+                let f = freq(lw, c, 1, 1.0, false);
+                let jitter = lw.argf(c, 2);
+                let rotation = lw.argf(c, 3);
+                let turn = lw.konst(c, 3) != Some(0.0);
+                let s0 = seed_arg(lw, c, 4, 0);
+                let s1 = seed_arg(lw, c, 4, 7717);
+                let s2 = seed_arg(lw, c, 4, 15_401);
+                let p = lw.arg(c, 5);
+                let (n, wrap) = match f {
+                    Freq::Const(k) => (lw.c(k as f32), lw.tile),
+                    Freq::Dyn(r) => (r, false),
+                };
+                let qx = lw.mul(p.x(), n);
+                let qy = lw.mul(p.y(), n);
+                let cx = lw.floor(qx);
+                let cy = lw.floor(qy);
+                let mut acc: Option<Reg> = None;
+                for dy in [-1.0f32, 0.0, 1.0] {
+                    for dx in [-1.0f32, 0.0, 1.0] {
+                        let ix = lw.addc(cx, dx);
+                        let iy = lw.addc(cy, dy);
+                        // The hashed cell wraps with the period; the position does not.
+                        let (hx, hy) = if wrap {
+                            (lw.bin(BinOp::Mod, ix, n), lw.bin(BinOp::Mod, iy, n))
+                        } else {
+                            (ix, iy)
+                        };
+                        let hx = lw.addc(hx, 0.5);
+                        let hy = lw.addc(hy, 0.5);
+                        let jx = lw.b.intr(Intrinsic::Hash, &[hx, hy, s0]);
+                        let jy = lw.b.intr(Intrinsic::Hash, &[hx, hy, s1]);
+                        let jx = lw.addc(jx, -0.5);
+                        let jy = lw.addc(jy, -0.5);
+                        let jx = lw.mul(jx, jitter);
+                        let jy = lw.mul(jy, jitter);
+                        // Centre of the copy, in cell units, then local uv.
+                        let ox = lw.addc(ix, 0.5);
+                        let oy = lw.addc(iy, 0.5);
+                        let ox = lw.add(ox, jx);
+                        let oy = lw.add(oy, jy);
+                        let lx = lw.sub(qx, ox);
+                        let ly = lw.sub(qy, oy);
+                        let lx = lw.div(lx, n);
+                        let ly = lw.div(ly, n);
+                        let (lx, ly) = if turn {
+                            // The copy turns by +a, so its shape is sampled at -a.
+                            let h = lw.b.intr(Intrinsic::Hash, &[hx, hy, s2]);
+                            let h = signed(lw, h);
+                            let a = lw.mul(h, rotation);
+                            let co = lw.un(UnOp::Cos, a);
+                            let si = lw.un(UnOp::Sin, a);
+                            let nsi = lw.neg(si);
+                            rot(lw, lx, ly, co, nsi)
+                        } else {
+                            (lx, ly)
+                        };
+                        let d = lw.expr_at(shape, lx, ly).x();
+                        acc = Some(match acc {
+                            None => d,
+                            Some(a) => lw.min(a, d),
+                        });
+                    }
+                }
+                V::scalar(acc.unwrap())
+            },
+        ),
         // ---------------------------------------------------------- sdf primitives
         b(
             "circle",
@@ -975,6 +1328,155 @@ fn catalogue() -> Vec<Builtin> {
                 let l = lw.length2(qx, qy);
                 let sg = lw.un(UnOp::Sign, qx);
                 V::scalar(lw.mul(l, sg))
+            },
+        ),
+        b(
+            "ellipse",
+            SdfPrimitive,
+            "Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at the origin of `p`. Exact distance: the nearest point is found by six trig-free iterations.",
+            vec![
+                req("p", K::Vec2),
+                num("rx", K::Float, 0.3),
+                num("ry", K::Float, 0.2),
+            ],
+            sdf,
+            |lw, c| {
+                let p = lw.arg(c, 0);
+                let rx = lw.argf(c, 1);
+                let ry = lw.argf(c, 2);
+                V::scalar(ellipse_sdf(lw, p.x(), p.y(), rx, ry))
+            },
+        ),
+        b(
+            "arc",
+            SdfPrimitive,
+            "Arc of the circle of radius `r` centred at the origin of `p`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.",
+            vec![
+                req("p", K::Vec2),
+                num("r", K::Float, 0.25),
+                num("angle", K::Float, 2.0),
+                num("width", K::Float, 0.02),
+            ],
+            sdf,
+            |lw, c| {
+                let p = lw.arg(c, 0);
+                let r = lw.argf(c, 1);
+                let a = lw.argf(c, 2);
+                let w = lw.argf(c, 3);
+                let h = lw.mulc(a, 0.5);
+                let z = lw.c(0.0);
+                let pi = lw.c(std::f32::consts::PI);
+                let h = lw.clamp(h, z, pi);
+                let co = lw.un(UnOp::Cos, h);
+                // sin(f32 pi) is slightly negative; a full ring must stay whole.
+                let si = lw.un(UnOp::Sin, h);
+                let si = lw.max(si, z);
+                let ay = lw.abs(p.y());
+                // Outside the aperture when the angle of (x, |y|) exceeds h.
+                let c1 = lw.mul(co, ay);
+                let c2 = lw.mul(si, p.x());
+                let outside = lw.sub(c1, c2);
+                let ex = lw.mul(r, co);
+                let ey = lw.mul(r, si);
+                let dx = lw.sub(p.x(), ex);
+                let dy = lw.sub(ay, ey);
+                let cap = lw.length2(dx, dy);
+                let l = lw.length2(p.x(), p.y());
+                let ring = lw.sub(l, r);
+                let ring = lw.abs(ring);
+                let d = select(lw, outside, cap, ring);
+                let hw = lw.mulc(w, 0.5);
+                V::scalar(lw.sub(d, hw))
+            },
+        ),
+        b(
+            "bezier",
+            SdfPrimitive,
+            "Quadratic bezier stroke from `a` to `c` with control point `b`, of full `width`. Exact distance (closed-form cubic).",
+            vec![
+                req("p", K::Vec2),
+                req("a", K::Vec2),
+                req("b", K::Vec2),
+                req("c", K::Vec2),
+                num("width", K::Float, 0.02),
+            ],
+            sdf,
+            |lw, c| {
+                let p = lw.arg(c, 0);
+                let pa = lw.arg(c, 1);
+                let pb = lw.arg(c, 2);
+                let pc = lw.arg(c, 3);
+                let w = lw.argf(c, 4);
+                let d = bezier_dist(lw, p, pa, pb, pc);
+                let hw = lw.mulc(w, 0.5);
+                V::scalar(lw.sub(d, hw))
+            },
+        ),
+        b(
+            "star",
+            SdfPrimitive,
+            "Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at the origin of `p`. Exact distance.",
+            vec![
+                req("p", K::Vec2),
+                num("r", K::Float, 0.25),
+                num("points", K::ConstInt, 5.0),
+                num("inner", K::Float, 0.5),
+            ],
+            sdf,
+            |lw, c| {
+                let p = lw.arg(c, 0);
+                let r = lw.argf(c, 1);
+                let n = lw.konst(c, 2).unwrap_or(5.0).max(2.0);
+                let inner = lw.argf(c, 3);
+                V::scalar(star_sdf(lw, p.x(), p.y(), r, n, inner))
+            },
+        ),
+        b(
+            "heart",
+            SdfPrimitive,
+            "Upright heart about `2r` tall, centred at the origin of `p`. Exact distance (Inigo Quilez's heart).",
+            vec![req("p", K::Vec2), num("r", K::Float, 0.25)],
+            sdf,
+            |lw, c| {
+                let p = lw.arg(c, 0);
+                let r = lw.argf(c, 1);
+                // The unit heart has its tip at the origin, y up, and is
+                // 1.1036 tall: flip y, centre it, scale it to 2r.
+                const H: f32 = 0.551_776_7; // (0.75 + sqrt(2)/4) / 2
+                let s = lw.mulc(r, 1.0 / H);
+                let x = lw.div(p.x(), s);
+                let x = lw.abs(x);
+                let ny = lw.neg(p.y());
+                let y = lw.div(ny, s);
+                let y = lw.addc(y, H);
+                // Upper lobe: a circle.
+                let lx = lw.addc(x, -0.25);
+                let ly = lw.addc(y, -0.75);
+                let lobe = lw.length2(lx, ly);
+                let lobe = lw.addc(lobe, -std::f32::consts::SQRT_2 / 4.0);
+                // Lower part: the tip and the slanted edge.
+                let ty = lw.addc(y, -1.0);
+                let xx = sq(lw, x);
+                let tyy = sq(lw, ty);
+                let d1 = lw.add(xx, tyy);
+                let sxy = lw.add(x, y);
+                let z = lw.c(0.0);
+                let sxy = lw.max(sxy, z);
+                let hs = lw.mulc(sxy, 0.5);
+                let ex = lw.sub(x, hs);
+                let ey = lw.sub(y, hs);
+                let exx = sq(lw, ex);
+                let eyy = sq(lw, ey);
+                let d2 = lw.add(exx, eyy);
+                let dm = lw.min(d1, d2);
+                let dm = lw.sqrt(dm);
+                let dxy = lw.sub(x, y);
+                let sg = lw.un(UnOp::Sign, dxy);
+                let lower = lw.mul(dm, sg);
+                let sum = lw.add(x, y);
+                let cond = lw.addc(sum, -1.0);
+                let d = select(lw, cond, lobe, lower);
+                V::scalar(lw.mul(d, s))
             },
         ),
         // ---------------------------------------------------------- sdf operators
