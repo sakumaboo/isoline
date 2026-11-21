@@ -1931,7 +1931,7 @@ impl Canvas {
             && !popup
             && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
-            draw_tip(ui, &painter, p, tip, "isoline-port-tip");
+            draw_tip(ui, p, tip, "isoline-port-tip");
         }
         // A node's help (#40): after the usual hover delay, with the
         // pointer at rest on its body, never while dragging or pressing.
@@ -1946,7 +1946,7 @@ impl Canvas {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs_f32(delay - still));
             } else if let Some(t) = tip(i) {
-                draw_tip(ui, &painter, p, t, "isoline-node-tip");
+                draw_tip(ui, p, t, "isoline-node-tip");
             }
         }
         self.literal_widgets(
@@ -2488,21 +2488,19 @@ impl Canvas {
             AttrEdit::Doc { buf, fresh, .. } => {
                 let w = r.width().max(320.0);
                 let field = Rect::from_min_size(at, vec2(w, theme::FONT_SIZE + 10.0));
-                let painter = ui.painter().clone().with_layer_id(LayerId::new(
-                    egui::Order::Foreground,
-                    Id::unique("isoline-doc-edit"),
-                ));
-                painter.rect(
-                    field.expand(3.0),
-                    CornerRadius::ZERO,
-                    PANEL,
-                    Stroke::new(1.0, ACCENT),
-                    StrokeKind::Outside,
-                );
                 let resp = egui::Area::new(Id::unique("isoline-doc-edit-area"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(field.min)
                     .show(ui.ctx(), |ui| {
+                        // The frame is drawn in the field's own layer, under
+                        // its text.
+                        ui.painter().rect(
+                            field.expand(3.0),
+                            CornerRadius::ZERO,
+                            PANEL,
+                            Stroke::new(1.0, ACCENT),
+                            StrokeKind::Outside,
+                        );
                         ui.add_sized(
                             field.size(),
                             egui::TextEdit::singleline(buf)
@@ -2847,11 +2845,12 @@ impl Canvas {
 
 /// A hover tip at pointer `p`, on a tooltip layer above the node content and
 /// the literal widgets; long text wraps, and the tip stays on screen.
-fn draw_tip(ui: &Ui, painter: &Painter, p: Pos2, tip: String, layer: &str) {
-    let painter = painter
-        .clone()
-        .with_clip_rect(ui.ctx().content_rect())
-        .with_layer_id(LayerId::new(egui::Order::Tooltip, Id::unique(layer)));
+fn draw_tip(ui: &Ui, p: Pos2, tip: String, layer: &str) {
+    // A fresh layer painter: the canvas painter's clip would cut the tip
+    // off at the canvas edge.
+    let painter = ui
+        .ctx()
+        .layer_painter(LayerId::new(egui::Order::Tooltip, Id::unique(layer)));
     let galley = painter.layout(tip, theme::mono(), TEXT, TIP_WIDTH);
     let size = galley.size() + vec2(12.0, 6.0);
     let screen = ui.ctx().content_rect();
