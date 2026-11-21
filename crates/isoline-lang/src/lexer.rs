@@ -16,6 +16,8 @@ pub enum Tok {
     Out,
     Set,
     Block,
+    /// `fn` (docs/DESIGN.md §5.8).
+    Fn,
     In,
     // punctuation
     Plus,
@@ -54,6 +56,7 @@ impl Tok {
             Tok::Out => "`out`",
             Tok::Set => "`set`",
             Tok::Block => "`block`",
+            Tok::Fn => "`fn`",
             Tok::In => "`in`",
             Tok::Plus => "`+`",
             Tok::Minus => "`-`",
@@ -81,7 +84,7 @@ impl Tok {
     pub fn is_stmt_keyword(self) -> bool {
         matches!(
             self,
-            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block
+            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::Fn
         )
     }
 
@@ -141,6 +144,7 @@ pub fn lex(src: &str) -> Lexed {
                 "out" => Tok::Out,
                 "set" => Tok::Set,
                 "block" => Tok::Block,
+                "fn" => Tok::Fn,
                 "in" => Tok::In,
                 _ => Tok::Ident,
             }
@@ -455,6 +459,14 @@ mod tests {
         assert!(Block.is_stmt_keyword() && Block.starts_item());
         // `blocks` and `block_1` are ordinary names.
         assert_eq!(kinds("blocks block_1"), vec![Ident, Ident, Eof]);
+    }
+
+    #[test]
+    fn fn_keyword() {
+        use Tok::*;
+        assert_eq!(kinds("fn fns fn_1"), vec![Fn, Ident, Ident, Eof]);
+        assert!(Fn.is_stmt_keyword() && Fn.starts_item());
+        assert_eq!(Fn.describe(), "`fn`");
     }
 
     #[test]

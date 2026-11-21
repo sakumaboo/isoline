@@ -557,6 +557,15 @@ impl App {
         }
     }
 
+    /// `gd`: select the definition of the name under the code cursor (a
+    /// `fn`, param, `let` or block).
+    fn goto_definition(&mut self) {
+        match help::definition(&self.doc.compiled.file, &self.doc.text, self.cursor) {
+            Some(s) => self.select_stmt(s),
+            None => self.message = Some(("no definition under the cursor".into(), WARNING)),
+        }
+    }
+
     fn select_stmt(&mut self, stmt: usize) {
         let file = &self.doc.compiled.file;
         if let Some(graph::Item::Error(e)) = graph::item(file, stmt) {
@@ -1157,6 +1166,7 @@ impl App {
             'L' => self.nudge_param(10.0),
             'g' if g => self.select_param_row(0),
             'g' => self.pending_g = true,
+            'd' if g => self.goto_definition(),
             'u' => self.undo(),
             'f' => self.canvas.request_fit(),
             'e' => self.toggle_code(),
@@ -1362,7 +1372,7 @@ impl App {
             .complete
             .show(&ctx, caret, &list, |c| complete::tip(c, g, file, src));
         if let Some(call) = &site.call {
-            complete::show_hint(&ctx, caret, call, above);
+            complete::show_hint(&ctx, caret, call, above, (file, src));
         }
         let open = self.complete.is_open(id);
         ctx.memory_mut(|m| m.set_focus_lock_filter(id, complete::filter(open)));
@@ -1806,7 +1816,7 @@ impl App {
                         let fits = match ne.kind {
                             Kind::Item => s.kind == StmtKind::Block,
                             // Fixed: it becomes the statement it now is.
-                            Kind::Broken => s.kind != StmtKind::Set,
+                            Kind::Broken => !matches!(s.kind, StmtKind::Set | StmtKind::Fn),
                             _ => {
                                 matches!(s.kind, StmtKind::Let | StmtKind::Param | StmtKind::Out)
                             }
@@ -3452,6 +3462,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "edit text (INSERT); Enter on a selected node opens its editor",
             ),
             ("Esc", "back to NORMAL"),
+            (
+                "gd",
+                "go to the definition of the name under the cursor (a fn, param, let or block)",
+            ),
             (
                 "Ctrl+Space",
                 "in INSERT: list completions here (the list also opens as you type a name)",
