@@ -1528,18 +1528,35 @@ impl App {
         // Geometry: wide enough for the code and its inline diagnostics,
         // inside the canvas, never over the node and its ports (#43).
         let ch = theme::char_width(ui);
-        let longest = shown.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        // Each line's width in characters, with the room its colour
+        // swatches take (#50).
+        let swatch_cols = swatch_space(ui) / ch;
+        let cols: Vec<f32> = shown
+            .lines()
+            .map(|l| {
+                l.chars().count() as f32 + widgets::color_literals(l).len() as f32 * swatch_cols
+            })
+            .collect();
+        let longest = cols.iter().copied().fold(0.0, f32::max);
         let note = diags
             .iter()
             .map(|d| d.2.chars().count() + 5)
             .max()
             .unwrap_or(0);
         let max_w = (clip.width() - 24.0).max(ch * 20.0);
-        let width = (((longest + note + 2) as f32) * ch)
+        let width = ((longest + note as f32 + 2.0) * ch)
             .max(ch * 48.0)
             .max(ne.anchor.width())
             .min(max_w);
-        let rows = shown.matches('\n').count() + 1;
+        // Lines too long for the panel wrap, so it never grows past the
+        // canvas into the panes beside it.
+        let per_row = (width / ch - 1.0).max(1.0);
+        let rows: usize = cols
+            .iter()
+            .map(|c| (c / per_row).ceil().max(1.0) as usize)
+            .sum::<usize>()
+            .max(1)
+            + usize::from(shown.ends_with('\n'));
         let row_h = theme::row_height(ui);
         let height = (rows as f32 + 2.0) * (row_h + 2.0) + 16.0;
         let size = vec2(width + 12.0, height);
@@ -1583,8 +1600,9 @@ impl App {
                     });
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
-                let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, _w: f32| {
-                    let job = code_layout(b.as_str(), &diags, swatch_space(ui));
+                let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, w: f32| {
+                    let mut job = code_layout(b.as_str(), &diags, swatch_space(ui));
+                    job.wrap.max_width = w;
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
                 let out = egui::TextEdit::multiline(&mut buf)
@@ -1702,7 +1720,7 @@ impl App {
             })
         });
         let file = &self.doc.compiled.file;
-        let param = matches!(a.entry, palette::Entry::Param { .. });
+        let param = matches!(a.entry, palette::Entry::Param(_));
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
             Ok(r) => {
                 let label = format!("added {}", r.name);
@@ -2252,7 +2270,7 @@ impl App {
                             if let Some((rgba, alpha)) = colors[i] {
                                 // A colour: its literal, and a swatch that opens the picker.
                                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
-                                ui.colored_label(TEXT, format!("{:>9}", text));
+                                ui.colored_label(TEXT, format!("{text:>10}"));
                                 let h = theme::row_height(ui);
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(h * 1.6, h), Sense::click());
@@ -2759,7 +2777,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click empty",
-                "menu: fit view, add param int / param float / out",
+                "menu: fit view, add a param (int, float, vec2/3/4, color) or an out",
             ),
             (
                 "click + on a port",

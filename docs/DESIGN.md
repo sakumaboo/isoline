@@ -1302,11 +1302,15 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
   source's statement.
 - **Params and outs from the palette** (#47): "param int" inserts
   `param count: int = 4 in 1..16` and "param float" inserts
-  `param amount: float = 0.5 in 0.0..1.0`, after the last param (or at the end of
+  `param amount: float = 0.5 in 0.0..1.0`; "param vec2", "param vec3", "param vec4"
+  and "param color" (#50) insert `param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0`,
+  `param vector: vec3 = vec3(0.5, 0.5, 0.5) in 0.0..1.0`,
+  `param vector: vec4 = vec4(0.5, 0.5, 0.5, 1.0) in 0.0..1.0` and
+  `param tint: color = #ffffff`. Each goes after the last param (or at the end of
   the file), with a fresh name and `#[pos]` at the cursor; the rename editor then
   opens on the new param. "out" inserts `out output = SOURCE` when the palette was
   opened from an output port, else `out output = uv.x`, at the end of the file. A
-  palette opened from a port hides the params, which take no wire. The same three
+  palette opened from a port hides the params, which take no wire. The same
   entries are in the empty-canvas right-click menu, placed at the click.
 - **Thumbnails** (#14, #33): blocks with `#[preview]` show a small live thumbnail of
   their first output (or the one named by `#[preview(name)]`), baked as extra
@@ -1320,8 +1324,10 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
   open, and the code pane stays in sync.
 - **Node editor panel** (#43): the panel goes below its node when there is room,
   else above, else beside it (clear of the output ports' `+`), so it never covers
-  the node or its ports. It closes on `Esc`, `Enter` in a one-line editor, a click
-  outside it, or another text field taking the keyboard. Losing the OS window's
+  the node or its ports. It stays inside the canvas: its width counts the room of
+  colour swatches (#50), and a line too long for the canvas wraps. It closes on
+  `Esc`, `Enter` in a one-line editor, a click outside it, or another text field
+  taking the keyboard. Losing the OS window's
   focus (alt-tab) keeps it open, and it takes the keyboard back when the window is
   focused again.
 - **Promote to block / inline block** (#16): wrap a plain `let` in a block whose
