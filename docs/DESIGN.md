@@ -255,9 +255,25 @@ Parsing rules that the EBNF alone does not pin down:
   statement after it, it is error E0102. A body contains only `let`s and the tail:
   `param`, `out`, `set` and nested `block`s are E0101 ("expected `let` or the
   block's output expression").
-- **Recovery.** At top level the parser recovers at statement keywords, `block` and
-  `#[`. Inside a body it recovers at `let` or at the `}` that closes the body
-  (counting nested `{`/`}` is unnecessary because bodies cannot nest).
+- **Recovery** (#49). At top level the parser recovers per statement: after an
+  error it skips to the next statement start, a statement keyword or `#[` that is
+  the first token on its line, outside any `{ }` opened while skipping (a `block`
+  keyword, with any `#[...]` groups before it, always counts, since bodies cannot
+  nest). Inside a body it recovers at `let` or at the `}` that closes the body.
+  The AST keeps every statement that parsed, plus an **error item** for each
+  broken span (`File::errors`): its text from the first `#[` to the last token
+  before the parser resumed, its keyword and name when it got that far, its
+  attributes when they parsed, its diagnostic, and where it sits among the
+  statements. A file without errors has no error items, and its diagnostics are
+  exactly what they were before recovery existed. A broken file reports the same
+  first error; later ones are real errors in later statements, not cascades (a
+  keyword in the middle of a broken line, such as `out` in `fbm(uv, out=3)`, no
+  longer starts a second, bogus statement).
+- **Unrecovered files.** Recovery may misread a file in two ways, and then it
+  marks the file `unrecovered` so that tools do not edit through the AST: a `{`
+  that is never closed hides statements (they are read anyway, as if the braces
+  were not there), or a block body that is never closed takes in a `let` that
+  starts a line with no indent (a top-level `let`, most likely).
 
 ### 5.4 The implicit domain: `uv` and `.at()`
 
@@ -687,8 +703,9 @@ editor autocompletion, and generated docs. Parameter types:
 
 ### 7.1 Passes
 
-1. **Lex/parse** → AST with byte spans on every node. The parser recovers at statement
-   keywords so one typo yields one error, not twenty.
+1. **Lex/parse** → AST with byte spans on every node. The parser recovers per
+   statement (§5.3), so one typo yields one error, not twenty, and every other
+   statement still parses. Checking runs only when there is no parse error.
 2. **Resolve & check** → every expression gets a type; names resolve to params, lets
    or builtins; argument lists are bound against signatures. All diagnostics carry a
    primary span plus optional labelled secondary spans and notes.
@@ -1099,8 +1116,23 @@ stacked on the right, above a full-width status line.
 
 - The code pane is a full editor with syntax colours and inline diagnostics. Every
   edit re-parses (debounced 120 ms) and re-bakes the preview on a worker thread. While
-  the file has errors, the preview, output tabs and params keep their last good state
-  (read-only), and the canvas keeps the last good `#[pos]` positions.
+  the file has errors, the preview, output tabs, params and block thumbnails keep
+  their last good state (read-only) until it compiles again.
+- **Parse errors** (#49). The canvas follows the statements the parser recovered
+  (§5.3): every statement that parsed is a node as usual, typed by a check of the
+  recovered statements whose diagnostics are dropped (they would only cascade), and
+  each broken statement is an **error node**: red stripe and border, its name (or
+  `?`), and under it the first line of its text and its diagnostic. A later
+  statement that references a broken `let`, `param` or `block` by name is wired to
+  it. The healthy nodes can be moved, deleted, renamed and edited (in the node
+  editor, with inline literal widgets, collapse and preview); the error node can be
+  moved (its `#[pos]` is kept when its attributes parsed), deleted, and opened in
+  the node editor to fix it, which then follows it as the statement it becomes.
+  Wiring and adding nodes wait until the parse error is fixed, as do promote,
+  inline, duplicate and rename of the error node. A rename does not reach a
+  reference inside the broken text. When the parser marks the file unrecovered,
+  the canvas keeps the last good graph and positions, read-only, and the status
+  line says so.
 - The canvas is derived from the AST: one node per `param`, `let`, `out` and `block`,
   plus `uv` when it is referenced, with an edge for every name reference in a value.
   A block node has a typed port for each input and output, and a wire for every
@@ -1110,8 +1142,8 @@ stacked on the right, above a full-width status line.
   and recorded in the shared history with a label (`moved mask`, `connected chip →
   mask`, `set rows`). So canvas edits show up in git exactly like hand edits: moving
   a node is a one-line diff (§5.7.1). Node moves are refused while the file has a
-  parse error, so they are never written against stale spans. The block features
-  below follow the same rule.
+  parse error the parser could not recover from, so they are never written against
+  stale spans. The block features below follow the same rule.
 
 #### Modes and keys (built)
 
@@ -1246,8 +1278,8 @@ both run `isoline fmt` (save skips it while the buffer has parse errors).
   plain `let`, `param` or `out`'s whole statement (one line; `Enter` closes it). The
   node's menu has "edit", which opens the whole statement (for a block, its header
   and body). Edits replace only that region, through the shared history: a burst of
-  typing is one undo step, a parse error keeps the last good graph and the editor
-  open, and the code pane stays in sync.
+  typing is one undo step, a parse error keeps the editor open (on the error node
+  if the statement breaks, #49), and the code pane stays in sync.
 - **Node editor panel** (#43): the panel goes below its node when there is room,
   else above, else beside it (clear of the output ports' `+`), so it never covers
   the node or its ports. It closes on `Esc`, `Enter` in a one-line editor, a click

@@ -1,5 +1,7 @@
-//! Recursive-descent parser. Recovers at statement keywords (and `#[`, which
-//! starts a statement's attributes) so that one typo produces one error.
+//! Recursive-descent parser. Recovers per statement, at a statement keyword
+//! (or `#[`, which starts a statement's attributes) that begins a line, so
+//! that one typo produces one error; each broken span becomes an
+//! [`ErrorItem`] (#49).
 //! Inside a block body it recovers at `let` or at the `}` that closes the body
 //! (docs/DESIGN.md §5.3).
 
@@ -19,18 +21,29 @@ pub fn parse(src: &str) -> Parsed {
         toks: lexed.tokens,
         pos: 0,
         diags: lexed.diagnostics,
+        head: None,
+        unrecovered: false,
     };
     let mut stmts = Vec::new();
+    let mut errors = Vec::new();
     while p.peek() != Tok::Eof {
+        let start = p.pos;
+        p.head = None;
+        let diagnostic;
         if p.peek().starts_item() {
             match p.item() {
-                Ok(s) => stmts.push(s),
+                Ok(s) => {
+                    stmts.push(s);
+                    continue;
+                }
                 Err(d) => {
+                    diagnostic = p.diags.len();
                     p.diags.push(d);
                     p.recover();
                 }
             }
         } else {
+            diagnostic = p.diags.len();
             let t = p.toks[p.pos];
             p.diags.push(
                 Diagnostic::error(
@@ -45,11 +58,14 @@ pub fn parse(src: &str) -> Parsed {
             p.pos += 1;
             p.recover();
         }
+        errors.push(p.error_item(start, diagnostic, stmts.len()));
     }
     Parsed {
         file: File {
             stmts,
             comments: lexed.comments,
+            errors,
+            unrecovered: p.unrecovered,
         },
         diagnostics: p.diags,
     }
@@ -74,6 +90,20 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     diags: Vec<Diagnostic>,
+    /// What [`Parser::item`] read before the statement itself, for the
+    /// [`ErrorItem`] made if the statement then fails.
+    head: Option<Head>,
+    /// See [`File::unrecovered`].
+    unrecovered: bool,
+}
+
+/// The attributes, keyword and name at the start of an item.
+#[derive(Default)]
+struct Head {
+    attrs: Vec<Attr>,
+    attr_groups: Vec<Span>,
+    kind: Option<StmtKind>,
+    name: Option<Ident>,
 }
 
 impl<'a> Parser<'a> {
@@ -149,11 +179,91 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Skip to the next statement keyword or `#[`.
+    /// Skip to the next statement start: a statement keyword or `#[` that is
+    /// the first token on its line, outside any `{ }` opened while skipping
+    /// (a `block` keyword, or the `#[` groups of one, always counts: bodies
+    /// cannot nest). If a `{` is never closed the braces are ignored, and the
+    /// file is marked unrecovered when that finds a statement they hid.
     fn recover(&mut self) {
-        while self.peek() != Tok::Eof && !self.peek().starts_item() {
+        let from = self.pos;
+        let mut depth = 0usize;
+        while self.peek() != Tok::Eof {
+            match self.peek() {
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth = depth.saturating_sub(1),
+                t if t.starts_item()
+                    && self.line_start(self.pos)
+                    && (depth == 0 || self.block_ahead()) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
             self.pos += 1;
         }
+        if depth == 0 {
+            return;
+        }
+        self.pos = from;
+        while self.peek() != Tok::Eof && !(self.peek().starts_item() && self.line_start(self.pos)) {
+            self.pos += 1;
+        }
+        if self.peek() != Tok::Eof {
+            self.unrecovered = true;
+        }
+    }
+
+    /// Is token `i` the first on its line?
+    fn line_start(&self, i: usize) -> bool {
+        i == 0
+            || self.src[self.toks[i - 1].span.end as usize..self.toks[i].span.start as usize]
+                .contains('\n')
+    }
+
+    /// Does a `block` keyword start here, possibly after `#[...]` groups?
+    fn block_ahead(&self) -> bool {
+        let mut i = self.pos;
+        while self.toks[i].tok == Tok::HashBracket {
+            while !matches!(self.toks[i].tok, Tok::RBracket | Tok::Eof) {
+                i += 1;
+            }
+            if self.toks[i].tok == Tok::Eof {
+                return false;
+            }
+            i += 1;
+        }
+        self.toks[i].tok == Tok::Block
+    }
+
+    /// The [`ErrorItem`] for tokens `start..self.pos`, which follow the first
+    /// `at` statements; its error is diagnostic `diagnostic`.
+    fn error_item(&mut self, start: usize, diagnostic: usize, at: usize) -> ErrorItem {
+        let last = self.pos.max(start + 1) - 1;
+        let head = self.head.take().unwrap_or_default();
+        ErrorItem {
+            span: self.toks[start].span.to(self.toks[last].span),
+            diagnostic,
+            kind: head.kind,
+            name: head.name,
+            attrs: head.attrs,
+            attr_groups: head.attr_groups,
+            at,
+        }
+    }
+
+    /// A block body was never closed: if it took in a `let` that starts a
+    /// line with no indent (a top-level one, most likely), say that recovery
+    /// may have misread the file.
+    fn unclosed_body(&mut self, lets: &[Stmt]) {
+        if lets.iter().any(|s| self.col0(s.span)) {
+            self.unrecovered = true;
+        }
+    }
+
+    /// Does `span` start a line, with no indent?
+    fn col0(&self, span: Span) -> bool {
+        let at = span.start as usize;
+        at == 0 || self.src[..at].ends_with('\n')
     }
 
     /// `attrs stmt`: zero or more `#[...]` groups, then the statement they belong to.
@@ -173,7 +283,25 @@ impl<'a> Parser<'a> {
             let close = self.bump();
             attr_groups.push(open.span.to(close.span));
         }
-        if !self.peek().is_stmt_keyword() {
+        let kind = match self.peek() {
+            Tok::Param => Some(StmtKind::Param),
+            Tok::Let => Some(StmtKind::Let),
+            Tok::Out => Some(StmtKind::Out),
+            Tok::Set => Some(StmtKind::Set),
+            Tok::Block => Some(StmtKind::Block),
+            _ => None,
+        };
+        let next = self.toks[(self.pos + 1).min(self.toks.len() - 1)];
+        self.head = Some(Head {
+            attrs: attrs.clone(),
+            attr_groups: attr_groups.clone(),
+            kind,
+            name: (kind.is_some() && next.tok == Tok::Ident).then(|| Ident {
+                name: self.text(next).to_string(),
+                span: next.span,
+            }),
+        });
+        if kind.is_none() {
             let groups = attr_groups[0].to(*attr_groups.last().unwrap());
             let mut d = attr_not_allowed(groups);
             let t = self.toks[self.pos];
@@ -423,6 +551,7 @@ impl<'a> Parser<'a> {
                     Err(d) => {
                         self.diags.push(d);
                         if !self.body_recover(at, true) {
+                            self.unclosed_body(&lets);
                             let end = self.prev_span();
                             return (lets, error_tail(end), end);
                         }
@@ -455,10 +584,12 @@ impl<'a> Parser<'a> {
                             continue;
                         }
                         self.pos = at;
+                        self.unclosed_body(&lets);
                         let end = self.prev_span();
                         return (lets, error_tail(end), end);
                     }
                     if !self.body_recover(at, true) {
+                        self.unclosed_body(&lets);
                         let end = self.prev_span();
                         return (lets, error_tail(end), end);
                     }
@@ -486,6 +617,7 @@ impl<'a> Parser<'a> {
                         self.unexpected("the block's output expression")
                             .with(open, "this body is never closed"),
                     );
+                    self.unclosed_body(&lets);
                     let end = self.prev_span();
                     return (lets, error_tail(t.span), end);
                 }
@@ -495,6 +627,7 @@ impl<'a> Parser<'a> {
                         Err(d) => {
                             self.diags.push(d);
                             if !self.body_recover(at, true) {
+                                self.unclosed_body(&lets);
                                 let end = self.prev_span();
                                 return (lets, error_tail(end), end);
                             }
@@ -525,6 +658,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             Tok::Eof | Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::HashBracket
         ) {
+            self.unclosed_body(&lets);
             let end = self.prev_span();
             return (lets, tail, end);
         }
@@ -533,6 +667,7 @@ impl<'a> Parser<'a> {
             let close = self.bump().span;
             return (lets, tail, close);
         }
+        self.unclosed_body(&lets);
         let end = self.prev_span();
         (lets, tail, end)
     }
@@ -554,6 +689,11 @@ impl<'a> Parser<'a> {
         // A misplaced `param`/`out`/`set`/`block` is the top-level statement
         // that follows the unclosed body: parse it there.
         if !matches!(self.peek(), Tok::Param | Tok::Out | Tok::Set | Tok::Block) {
+            // Skipping a piece with no indent: most likely a top-level `let`
+            // that the unclosed body took in, now lost.
+            if self.col0(self.toks[self.pos].span) {
+                self.unrecovered = true;
+            }
             self.pos += 1;
             self.recover();
         }
@@ -1554,5 +1694,147 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&src[args[1].name.as_ref().unwrap().span.range()], "k");
+    }
+
+    // ---- statement-level recovery (#49) -----------------------------------
+
+    /// Every token lies in exactly one statement (attributes included) or
+    /// error item, and the error items are in order.
+    fn covered(src: &str, p: &Parsed) {
+        let pieces: Vec<Span> = {
+            let mut v: Vec<Span> = p.file.stmts.iter().map(|s| s.full_span()).collect();
+            v.extend(p.file.errors.iter().map(|e| e.span));
+            v
+        };
+        for t in lex(src).tokens.iter().filter(|t| t.tok != Tok::Eof) {
+            let n = pieces
+                .iter()
+                .filter(|s| s.start <= t.span.start && t.span.end <= s.end)
+                .count();
+            assert_eq!(n, 1, "{src:?}: `{}` in {n} pieces", &src[t.span.range()]);
+        }
+        for e in &p.file.errors {
+            assert!(p.diagnostics[e.diagnostic].is_error());
+            if e.at > 0 {
+                assert!(p.file.stmts[e.at - 1].span.end <= e.span.start);
+            }
+            if let Some(next) = p.file.stmts.get(e.at) {
+                assert!(e.span.end <= next.full_span().start);
+            }
+        }
+    }
+
+    #[test]
+    fn broken_statements_become_error_items() {
+        let src = "let a = 1\n#[pos(20, -40)]\nlet b = (2 +\nout o = a\n";
+        let p = parse(src);
+        assert_eq!(codes(&p), ["E0101"]);
+        assert_eq!(names(&p.file), ["a", "o"]);
+        let [e] = p.file.errors.as_slice() else {
+            panic!("{:?}", p.file.errors)
+        };
+        assert_eq!(&src[e.span.range()], "#[pos(20, -40)]\nlet b = (2 +");
+        assert_eq!(e.kind, Some(StmtKind::Let));
+        assert_eq!(e.name.as_ref().unwrap().name, "b");
+        assert_eq!(e.attrs[0].name.name, "pos");
+        assert_eq!(&src[e.attr_groups[0].range()], "#[pos(20, -40)]");
+        assert_eq!(e.at, 1);
+        assert_eq!(e.diagnostic, 0);
+        assert!(!p.file.unrecovered);
+        covered(src, &p);
+
+        // No keyword: no kind, no name. Broken attributes are not kept.
+        let p = parse("3 + 4\nlet a = 1");
+        assert_eq!(p.file.errors[0].kind, None);
+        assert_eq!(p.file.errors[0].name, None);
+        assert_eq!(names(&p.file), ["a"]);
+        let p = parse("#[pos(1, ]\nlet a = 1");
+        assert!(p.file.errors[0].attrs.is_empty());
+        assert_eq!(p.file.errors[0].kind, None);
+
+        // A malformed block header: the item covers the block, body included.
+        let src = "block m(d = ) -> m {\n    let a = d\n    a\n}\nout o = 1";
+        let p = parse(src);
+        assert_eq!(p.file.errors[0].kind, Some(StmtKind::Block));
+        assert!(src[p.file.errors[0].span.range()].ends_with('}'));
+        covered(src, &p);
+    }
+
+    #[test]
+    fn recovery_resumes_at_a_keyword_that_starts_a_line() {
+        // `out` inside the broken call does not start a statement: one error,
+        // not a second one for `out=3)`.
+        let p = parse("let a = fbm(uv, out=3)\nout x = a");
+        assert_eq!(codes(&p), ["E0101"], "{:?}", p.diagnostics);
+        assert_eq!(names(&p.file), ["x"]);
+        assert_eq!(p.file.errors.len(), 1);
+        // Braces opened while skipping hide what is inside them.
+        let src = "blok m(d = 1) -> m {\n    let a = d\n    a\n}\nout o = m";
+        let p = parse(src);
+        assert_eq!(codes(&p), ["E0101"], "{:?}", p.diagnostics);
+        assert_eq!(names(&p.file), ["o"]);
+        assert!(!p.file.unrecovered);
+        covered(src, &p);
+        // ... but a `block` always starts a statement.
+        let p = parse("let a = {\nblock b(d = 1) -> b { d }\nout o = b");
+        assert_eq!(names(&p.file), ["b", "o"]);
+        assert!(!p.file.unrecovered);
+    }
+
+    #[test]
+    fn unrecovered_when_something_may_be_misread() {
+        // A `{` never closed: the statements it hid are read anyway.
+        let p = parse("let a = {\nlet b = 1\nout o = b");
+        assert!(p.file.unrecovered);
+        assert_eq!(names(&p.file), ["b", "o"]);
+        assert_eq!(codes(&p), ["E0101"]);
+        // ... at the end of the file nothing was hidden.
+        assert!(!parse("let b = 1\nlet a = {").file.unrecovered);
+        // An unclosed body that takes in a top-level `let`.
+        for src in [
+            "block m(d = 1) -> m {\n    let a = d\nlet z = 1\nout o = m",
+            "block m(d = 1) -> m {\n    let a = d\nlet z = 1",
+            "block m(d = 1) -> m {\n    d\nlet z = 1\nout o = m",
+        ] {
+            let p = parse(src);
+            assert!(p.file.unrecovered, "{src}");
+            assert_eq!(codes(&p)[0], "E0101", "{src}");
+        }
+        // Unclosed, but nothing taken in: recovered.
+        for src in [
+            "block m(d = 1) -> m {\n    d\nout o = m\nlet z = 1",
+            "block m(d = 1) -> m {\n    let a = d\nout o = m",
+            "block m(d = 1) -> m {\n    let a = d\n",
+        ] {
+            assert!(!parse(src).file.unrecovered, "{src}");
+        }
+    }
+
+    #[test]
+    fn valid_files_have_no_error_items() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        for e in std::fs::read_dir(dir).unwrap() {
+            let src = std::fs::read_to_string(e.unwrap().path()).unwrap();
+            let f = clean(&src);
+            assert!(f.errors.is_empty() && !f.unrecovered);
+        }
+    }
+
+    #[test]
+    fn every_token_is_covered_after_recovery() {
+        for src in [
+            "let a = (1 +\nlet b = 2\nout c = b ) )\nout d = b",
+            "#[pos(1, 2)\nlet a = 1\nlet b = 2",
+            "let a = 1\n#[pos(0, 0)]\n",
+            "#[pos(0, 0)] a = 1\nlet b = 2",
+            "} } let\nlet a = 1 2 3\nout o = a",
+            "block m(d = 1) -> m {\n    let = 3\n    let a = d\n    a\n}\nout o = m",
+            "block m(d = 1) -> m {\n    d\nout o = m\nlet z = 1",
+            "blok m(d = 1) -> m {\n    let a = d\n    a\n}\nout o = m",
+        ] {
+            let p = parse(src);
+            assert!(!p.diagnostics.is_empty(), "{src}");
+            covered(src, &p);
+        }
     }
 }

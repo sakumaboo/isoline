@@ -651,13 +651,23 @@ pub fn delete(
     let mut removals: Vec<std::ops::Range<usize>> = Vec::new();
     let mut names = Vec::new();
     for &i in &dead {
-        let s = file.stmts.get(i).ok_or("no such statement")?;
-        if s.kind == StmtKind::Set {
-            return Err("a `set` can't be deleted from the canvas".into());
-        }
-        names.push(s.name.name.clone());
-        let from = crate::ports::line_start(text, s.full_span().start as usize);
-        let mut to = crate::ports::line_end(text, s.span.end as usize);
+        // An index past the statements is an error node (#49): its text goes,
+        // and nothing refers to it.
+        let span = match crate::graph::item(file, i).ok_or("no such statement")? {
+            crate::graph::Item::Stmt(s) if s.kind == StmtKind::Set => {
+                return Err("a `set` can't be deleted from the canvas".into());
+            }
+            crate::graph::Item::Stmt(s) => {
+                names.push(s.name.name.clone());
+                s.full_span()
+            }
+            crate::graph::Item::Error(e) => {
+                names.push(crate::graph::broken_name(e));
+                e.span
+            }
+        };
+        let from = crate::ports::line_start(text, span.start as usize);
+        let mut to = crate::ports::line_end(text, span.end as usize);
         // A blank line after it goes too.
         if to < text.len() {
             let next = crate::ports::line_end(text, to);
@@ -678,7 +688,9 @@ pub fn delete(
     }
     let mut reset: Vec<String> = Vec::new();
     for &d in &dead {
-        let s = &file.stmts[d];
+        let Some(s) = file.stmts.get(d) else {
+            continue;
+        };
         if s.kind == StmtKind::Out {
             continue;
         }
@@ -1098,5 +1110,32 @@ out o = w
         assert!(g.nodes.iter().any(|n| n.name == "mask" && n.collapsed));
         let off = crate::placement::set_flag(&on, &compile(&on).file, m, "collapsed", false);
         assert_eq!(off, BRICKS);
+    }
+
+    #[test]
+    fn delete_works_through_a_parse_error() {
+        // #49: an error node is deleted with its attributes and the blank line
+        // after it; a healthy node is deleted while another is broken.
+        let src = "let a = 1\n\n#[pos(20, 40)]\nlet b = (2 +\n\nlet c = a\nout o = c\n";
+        let c = compile(src);
+        let n = c.file.stmts.len();
+        assert_eq!(c.file.errors.len(), 1);
+        let none = |_: &str, _: &str| None;
+        let d = delete(src, &c, &[n], &none).unwrap();
+        assert_eq!(d.text, "let a = 1\n\nlet c = a\nout o = c\n");
+        assert_eq!(d.names, ["b"]);
+        assert!(!compile(&d.text).has_errors());
+        let d = delete(src, &c, &[stmt(&c.file, "a")], &none).unwrap();
+        assert_eq!(d.names, ["a"]);
+        assert!(
+            d.text
+                .starts_with("#[pos(20, 40)]\nlet b = (2 +\n\nlet c = 0.0\n"),
+            "{}",
+            d.text
+        );
+        // Renaming a healthy node through a parse error.
+        let r = rename(src, &c, stmt(&c.file, "c"), "k").unwrap();
+        assert!(r.ends_with("let k = a\nout o = k\n"), "{r}");
+        assert!(delete(src, &c, &[n + 1], &none).is_err());
     }
 }

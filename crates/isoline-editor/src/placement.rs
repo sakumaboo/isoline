@@ -4,7 +4,8 @@
 //! grid, and rewriting the source so a set of statements carry new
 //! positions, as one edit.
 
-use isoline_lang::ast::{AttrArg, ExprKind, File, Stmt};
+use isoline_lang::ast::{Attr, AttrArg, ExprKind, File, Stmt};
+use isoline_lang::diag::Span;
 use isoline_lang::parser::parse;
 
 /// The canvas grid pitch at 100% zoom, in canvas units. Moved nodes snap to it.
@@ -14,7 +15,12 @@ pub const GRID: f32 = 20.0;
 /// each possibly negated. When `pos` is given twice the last one wins
 /// (W0007); a malformed one is ignored (W0006).
 pub fn read_pos(stmt: &Stmt) -> Option<(f64, f64)> {
-    let attr = stmt.attrs.iter().rev().find(|a| a.name.name == "pos")?;
+    read_pos_attrs(&stmt.attrs)
+}
+
+/// [`read_pos`] on a list of attributes (an error item's, #49).
+pub fn read_pos_attrs(attrs: &[Attr]) -> Option<(f64, f64)> {
+    let attr = attrs.iter().rev().find(|a| a.name.name == "pos")?;
     let [x, y] = attr.args.as_slice() else {
         return None;
     };
@@ -49,22 +55,34 @@ pub fn snap(v: f32) -> i64 {
 ///   front of its first group;
 /// - otherwise a `#[pos(x, y)]` line is inserted above the statement, with the
 ///   same indentation.
+///
+/// An index past the statements is an error item (`file.errors[i - len]`,
+/// #49), placed the same way; one whose attributes did not parse is left
+/// alone.
 pub fn set_positions(text: &str, file: &File, moves: &[(usize, i64, i64)]) -> String {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     for &(i, x, y) in moves {
-        let Some(s) = file.stmts.get(i) else {
-            continue;
+        let (attrs, groups, span): (&[Attr], &[Span], Span) = match file.stmts.get(i) {
+            Some(s) => (&s.attrs, &s.attr_groups, s.span),
+            None => match file.errors.get(i - file.stmts.len()) {
+                // Broken attributes: the `#[` is the error itself.
+                Some(e) if e.attr_groups.is_empty() && text[e.span.range()].starts_with("#[") => {
+                    continue;
+                }
+                Some(e) => (&e.attrs, &e.attr_groups, e.span),
+                None => continue,
+            },
         };
         let pos = format!("pos({x}, {y})");
-        if let Some(a) = s.attrs.iter().rev().find(|a| a.name.name == "pos") {
+        if let Some(a) = attrs.iter().rev().find(|a| a.name.name == "pos") {
             edits.push((a.span.start as usize, a.span.end as usize, pos));
-        } else if let Some(g) = s.attr_groups.first() {
+        } else if let Some(g) = groups.first() {
             // Just after `#[`.
             let at = g.start as usize + 2;
             edits.push((at, at, format!("{pos}, ")));
         } else {
-            let start = s.span.start as usize;
+            let start = span.start as usize;
             let line = text[..start].rfind('\n').map_or(0, |n| n + 1);
             let indent: String = text[line..start]
                 .chars()
@@ -577,5 +595,37 @@ out o = two.lo
         );
         // Already as wanted: unchanged.
         assert_eq!(previewed(&out, 0, on("hi")), out);
+    }
+
+    #[test]
+    fn error_items_are_placed_like_statements() {
+        // #49: an error node's index is past the statements.
+        let src = "let a = 1\nlet b = (2 +\n#[pos(0, 0), preview]\nlet c = 3 3\n#[pos(1, ]\nlet d = 4 4\nout o = a\n";
+        let p = parse(src);
+        assert_eq!(p.file.errors.len(), 4, "{:?}", p.file.errors);
+        let n = p.file.stmts.len();
+        let out = set_positions(
+            src,
+            &p.file,
+            &[(n, 20, 40), (n + 1, -20, 60), (n + 2, 5, 5)],
+        );
+        assert!(out.contains("#[pos(20, 40)]\nlet b = (2 +"), "{out}");
+        assert!(
+            out.contains("#[pos(-20, 60), preview]\nlet c = 3 3"),
+            "{out}"
+        );
+        // Broken attributes are the error: left alone.
+        assert!(out.contains("#[pos(1, ]\n"), "{out}");
+        let after = parse(&out);
+        assert_eq!(
+            read_pos_attrs(&after.file.errors[0].attrs),
+            Some((20.0, 40.0))
+        );
+        assert_eq!(
+            read_pos_attrs(&after.file.errors[1].attrs),
+            Some((-20.0, 60.0))
+        );
+        // Out of range: nothing.
+        assert_eq!(set_positions(src, &p.file, &[(n + 9, 1, 1)]), src);
     }
 }

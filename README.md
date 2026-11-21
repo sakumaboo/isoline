@@ -86,7 +86,10 @@ on the left, a live preview with tiling and channel views, params with sliders, 
 diagnostics. A code pane with inline diagnostics opens with `e`. The canvas, params
 and code pane are three views of one `.isoline` file. Every canvas action (moving a
 node, wiring a port, scrubbing a value, renaming) is one text edit and one undo step,
-so it shows up in git like a hand edit.
+so it shows up in git like a hand edit. A typo doesn't freeze the canvas: a
+statement that doesn't parse shows as a red error node with its text and error
+(move it, delete it, or double-click it to fix it), and every other node stays
+editable, while the preview and thumbnails keep their last good bake.
 
 ![The node canvas: bricks_blocks.isoline with the mask block selected and its thumbnail](docs/img/editor-canvas.png)
 
