@@ -91,7 +91,7 @@ pub struct Target {
     pub format: Format,
     pub bits: Option<u8>,
     pub seed: Option<i64>,
-    pub params: Vec<(String, f64)>,
+    pub params: Vec<(String, Vec<f64>)>,
     pub only: Vec<String>,
     pub outputs: BTreeMap<String, OutputSpec>,
     /// Ignore the stamp file and always bake.
@@ -112,12 +112,34 @@ pub fn find_manifest(explicit: Option<&Path>) -> Result<Option<Manifest>, String
     }
 }
 
+/// A target's `params` as overrides: a number or boolean, an array of numbers
+/// for a vector (`offset = [0.1, 0.0]`), or a string in `--param` syntax
+/// (`tint = "#ffcd75"`, `offset = "0.1,0.0"`).
+fn manifest_params(t: &manifest::Target) -> Result<Vec<(String, Vec<f64>)>, String> {
+    t.params
+        .iter()
+        .map(|(k, v)| {
+            let v = match v {
+                manifest::ParamValue::Text(s) => isoline_lang::parse_param_value(s),
+                v => v
+                    .numbers()
+                    .ok_or_else(|| "an array may only hold numbers".to_string()),
+            };
+            v.map(|v| (k.clone(), v))
+                .map_err(|e| format!("manifest param `{k}` of `{}`: {e}", t.graph))
+        })
+        .collect()
+}
+
 /// Resolve the targets to build: explicit paths (with manifest defaults), or
 /// every manifest target. CLI flags override manifest values.
 pub fn resolve_targets(
     args: &BuildArgs,
     m: Option<&Manifest>,
 ) -> Result<Vec<Target>, (u8, String)> {
+    for t in m.iter().flat_map(|m| &m.targets) {
+        manifest_params(t).map_err(|e| (EXIT_USAGE, e))?;
+    }
     let fmt = |s: &Option<String>| s.as_deref().and_then(Format::from_name);
     let defaults = m.map(|m| m.defaults.clone()).unwrap_or_default();
     let base = |mt: Option<&manifest::Target>, graph: PathBuf| Target {
@@ -145,14 +167,7 @@ pub fn resolve_targets(
             .unwrap_or(Format::Png),
         bits: args.bits.or(mt.and_then(|t| t.bits)).or(defaults.bits),
         seed: args.compile.seed.or(defaults.seed),
-        params: mt
-            .map(|t| {
-                t.params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.as_f64()))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        params: mt.and_then(|t| manifest_params(t).ok()).unwrap_or_default(),
         only: if args.only.is_empty() {
             mt.map(|t| t.only.clone()).unwrap_or_default()
         } else {

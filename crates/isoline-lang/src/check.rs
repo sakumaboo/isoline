@@ -25,6 +25,8 @@ pub struct TExpr {
 pub enum TKind {
     Number(f64),
     Color([f32; 4]),
+    /// A constant vector or colour (a `vec2`/`vec3`/`vec4`/`color` param).
+    Vector(Vec<f64>),
     Uv,
     Texel,
     Let(usize),
@@ -82,16 +84,37 @@ impl TExpr {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamInfo {
     pub name: String,
+    /// `int`, `float`, `vec2`, `vec3`, `vec4` or `color`.
     pub ty: Type,
-    /// Effective value (default or override).
-    pub value: f64,
-    /// Value written in the source.
-    pub default: f64,
+    /// Effective value (default or override): one number per component of
+    /// `ty`. A `color` is linear RGBA, as `rgba(…)` takes it.
+    pub value: Vec<f64>,
+    /// Value written in the source, like `value`.
+    pub default: Vec<f64>,
+    /// The declared range; on a vector param it applies to every component.
     pub range: Option<(f64, f64)>,
     /// Span of the value expression in the source (rewritten by the editor).
     pub value_span: Span,
     pub stmt_span: Span,
 }
+
+impl ParamInfo {
+    /// The value of a scalar (`int` or `float`) param; the first component of
+    /// a vector one.
+    pub fn scalar(&self) -> f64 {
+        self.value.first().copied().unwrap_or(0.0)
+    }
+}
+
+/// The types a `param` may have.
+pub const PARAM_TYPES: [Type; 6] = [
+    Type::Int,
+    Type::Float,
+    Type::Vec2,
+    Type::Vec3,
+    Type::Vec4,
+    Type::Color,
+];
 
 #[derive(Clone, Debug)]
 pub struct CheckedOutput {
@@ -194,7 +217,7 @@ struct BodyCtx {
 #[derive(Clone, Debug)]
 enum Binding {
     Param {
-        value: f64,
+        value: Vec<f64>,
         ty: Type,
     },
     /// A definition that failed to check; uses are silently errors (no cascade).
@@ -224,15 +247,16 @@ struct Checker<'a> {
     current: usize,
     tile: bool,
     out: Checked,
-    overrides: &'a [(String, f64)],
+    overrides: &'a [(String, Vec<f64>)],
     /// Every param/let/block definition in the file: name → (statement index, span).
     all_defs: HashMap<String, (usize, Span)>,
     blocks: Vec<BlockScope>,
     body: Option<BodyCtx>,
 }
 
-/// Check a parsed file. `overrides` replace param values (e.g. from `--param`).
-pub fn check(file: &File, overrides: &[(String, f64)]) -> (Checked, Vec<Diagnostic>) {
+/// Check a parsed file. `overrides` replace param values (e.g. from
+/// `--param`): one number per component, see [`ParamInfo::value`].
+pub fn check(file: &File, overrides: &[(String, Vec<f64>)]) -> (Checked, Vec<Diagnostic>) {
     let mut c = Checker {
         diags: Vec::new(),
         scope: HashMap::new(),
@@ -381,6 +405,98 @@ fn is_integral(v: f64) -> bool {
     v.is_finite() && v == v.round()
 }
 
+/// The constant components of a param value: scalars that fold, colour
+/// literals, other params, `vec2`/`vec3`/`vec4`/`rgb`/`rgba` of constants,
+/// and arithmetic, negation, casts and swizzles of those. `None` if it does
+/// not fold.
+pub fn fold_const(e: &TExpr) -> Option<Vec<f64>> {
+    if let Some(k) = e.konst
+        && e.ty.is_scalar()
+    {
+        return Some(vec![k]);
+    }
+    let n = e.ty.components();
+    Some(match &e.kind {
+        TKind::Number(x) => vec![*x],
+        TKind::Color(c) => c.iter().map(|&x| f64::from(x)).collect(),
+        TKind::Vector(v) => v.clone(),
+        TKind::Cast(inner) => {
+            let v = fold_const(inner)?;
+            match v.len() {
+                1 => vec![v[0]; n],
+                len if len == n => v,
+                _ => return None,
+            }
+        }
+        TKind::Neg(a) => fold_const(a)?.iter().map(|x| -x).collect(),
+        TKind::Arith(op, a, b) => {
+            let (a, b) = (fold_const(a)?, fold_const(b)?);
+            let at = |v: &[f64], i: usize| if v.len() == 1 { v[0] } else { v[i] };
+            (0..a.len().max(b.len()))
+                .map(|i| fold(*op, at(&a, i), at(&b, i)))
+                .collect()
+        }
+        TKind::Swizzle(base, idx) => {
+            let v = fold_const(base)?;
+            idx.iter()
+                .map(|&i| v.get(i as usize).copied())
+                .collect::<Option<_>>()?
+        }
+        TKind::Call(c) if matches!(c.builtin.name, "vec2" | "vec3" | "vec4" | "rgb" | "rgba") => {
+            let mut v = c
+                .args
+                .iter()
+                .map(|a| match a {
+                    TArg::Expr(x) => match fold_const(x)?.as_slice() {
+                        [x] => Some(*x),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Option<Vec<f64>>>()?;
+            if c.builtin.name == "rgb" {
+                v.push(1.0);
+            }
+            v
+        }
+        _ => return None,
+    })
+}
+
+/// An override (`--param`, the manifest) for a param of type `ty`, as `ty`'s
+/// components: one number splats to every component, and a `color` also takes
+/// three (alpha 1). `Err` holds a note on what was expected.
+pub fn override_components(v: &[f64], ty: Type) -> Result<Vec<f64>, String> {
+    let n = ty.components();
+    match v.len() {
+        k if k == n => Ok(v.to_vec()),
+        1 => Ok(vec![v[0]; n]),
+        3 if ty == Type::Color => Ok(vec![v[0], v[1], v[2], 1.0]),
+        _ if ty.is_scalar() => Err("give one number, e.g. `--param NAME=0.5`".into()),
+        _ if ty == Type::Color => {
+            Err("give a colour literal (`--param NAME=#ffcd75`) or 3 or 4 linear components".into())
+        }
+        _ => Err(format!(
+            "give {n} comma-separated numbers (`--param NAME={}`), or one for every component",
+            vec!["0.5"; n].join(",")
+        )),
+    }
+}
+
+/// `0.5`, or `(0.1, 0)` for a vector.
+fn show_components(v: &[f64]) -> String {
+    match v {
+        [x] => format!("{x}"),
+        _ => format!(
+            "({})",
+            v.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 impl<'a> Checker<'a> {
     fn err(&mut self, d: Diagnostic) {
         self.diags.push(d);
@@ -502,43 +618,92 @@ impl<'a> Checker<'a> {
     }
 
     fn param_inner(&mut self, s: &Stmt) {
-        let Some((default, inferred)) = self.const_value(&s.value, "a param value") else {
-            return;
+        let unsupported = |other: Type| {
+            Diagnostic::error(
+                "E0301",
+                format!(
+                    "params must be `int`, `float`, `vec2`, `vec3`, `vec4` or `color`, not `{other}`"
+                ),
+            )
         };
-        let mut ty = inferred;
-        if let Some(t) = &s.ty {
-            match self.resolve_type(t) {
-                Some(Type::Int) => {
-                    if !is_integral(default) {
-                        self.err(
-                            Diagnostic::error(
-                                "E0304",
-                                format!(
-                                    "param `{}` is `int` but its value is not an integer",
-                                    s.name.name
-                                ),
-                            )
-                            .at(s.value.span, format!("this is {default}")),
-                        );
-                        return;
-                    }
-                    ty = Type::Int;
-                }
-                Some(Type::Float) => ty = Type::Float,
+        let ann = match &s.ty {
+            Some(t) => match self.resolve_type(t) {
+                Some(ty) if PARAM_TYPES.contains(&ty) => Some((ty, t)),
                 Some(other) => {
-                    self.err(
-                        Diagnostic::error(
-                            "E0301",
-                            format!("params must be `int` or `float`, not `{other}`"),
-                        )
-                        .at(t.span, "unsupported param type"),
-                    );
+                    self.err(unsupported(other).at(t.span, "unsupported param type"));
                     return;
                 }
                 None => return,
+            },
+            None => None,
+        };
+        let mut e = self.expr(&s.value);
+        if e.is_error() {
+            return;
+        }
+        let ty = match ann {
+            Some((ty, t)) if !ty.is_scalar() || !e.ty.is_scalar() => {
+                // A vector param, or a vector value for a scalar param (E0301).
+                e = self.coerce(e, ty, t);
+                if e.is_error() {
+                    return;
+                }
+                ty
             }
+            Some((ty, _)) => ty,
+            None => match e.ty {
+                Type::Int => Type::Int,
+                t if t.is_scalar() => Type::Float,
+                t if PARAM_TYPES.contains(&t) => t,
+                other => {
+                    self.err(unsupported(other).at(s.value.span, format!("this is `{other}`")));
+                    return;
+                }
+            },
+        };
+        let Some(default) = fold_const(&e) else {
+            let note = if ty.is_scalar() {
+                "only numbers, other params and arithmetic on them are allowed here"
+            } else {
+                "use a constructor of constants like `vec2(0.1, 0.0)`, or a colour literal like `#ffcd75`"
+            };
+            self.err(
+                Diagnostic::error("E0303", "a param value must be a compile-time constant")
+                    .at(s.value.span, "this depends on `uv`")
+                    .note(note),
+            );
+            return;
+        };
+        let n = ty.components();
+        let default = match default.len() {
+            1 if n > 1 => vec![default[0]; n],
+            _ => default,
+        };
+        if ty == Type::Int && !is_integral(default[0]) {
+            self.err(
+                Diagnostic::error(
+                    "E0304",
+                    format!(
+                        "param `{}` is `int` but its value is not an integer",
+                        s.name.name
+                    ),
+                )
+                .at(s.value.span, format!("this is {}", default[0])),
+            );
+            return;
         }
         let range = match &s.range {
+            Some((lo, hi)) if ty == Type::Color => {
+                self.err(
+                    Diagnostic::error(
+                        "E0307",
+                        format!("`color` param `{}` cannot have a range", s.name.name),
+                    )
+                    .at(lo.span.to(hi.span), "remove this range")
+                    .note("a colour is picked, not slid; ranges apply to `int`, `float` and vector params"),
+                );
+                return;
+            }
             Some((lo, hi)) => {
                 let lo = self.const_value(lo, "a range bound").map(|v| v.0);
                 let hi = self.const_value(hi, "a range bound").map(|v| v.0);
@@ -549,38 +714,55 @@ impl<'a> Checker<'a> {
             }
             None => None,
         };
-        let mut value = default;
-        if let Some((_, v)) = self.overrides.iter().rev().find(|(n, _)| *n == s.name.name) {
-            if ty == Type::Int && !is_integral(*v) {
-                self.err(
+        let mut value = default.clone();
+        if let Some((_, v)) = self.overrides.iter().rev().find(|(o, _)| *o == s.name.name) {
+            match override_components(v, ty) {
+                Err(expected) => self.err(
+                    Diagnostic::error(
+                        "E0308",
+                        format!(
+                            "param `{}` is `{ty}` but the override has {} value{}",
+                            s.name.name,
+                            v.len(),
+                            if v.len() == 1 { "" } else { "s" }
+                        ),
+                    )
+                    .at(s.name.span, format!("declared as `{ty}` here"))
+                    .note(expected),
+                ),
+                Ok(v) if ty == Type::Int && !is_integral(v[0]) => self.err(
                     Diagnostic::error(
                         "E0304",
                         format!(
-                            "param `{}` is `int` but the override `{v}` is not an integer",
-                            s.name.name
+                            "param `{}` is `int` but the override `{}` is not an integer",
+                            s.name.name, v[0]
                         ),
                     )
                     .at(s.name.span, "declared as int here"),
-                );
-            } else {
-                value = *v;
+                ),
+                Ok(v) => value = v,
             }
         }
         if let Some((lo, hi)) = range
-            && (value < lo || value > hi)
+            && value.iter().any(|&v| v < lo || v > hi)
         {
             self.diags.push(
                 Diagnostic::warning(
                     "W0002",
                     format!(
-                        "param `{}` = {value} is outside its range {lo}..{hi}",
-                        s.name.name
+                        "param `{}` = {} is outside its range {lo}..{hi}",
+                        s.name.name,
+                        show_components(&value)
                     ),
                 )
                 .at(s.name.span, "range declared here"),
             );
         }
-        if self.define(&s.name, Binding::Param { value, ty }) {
+        let binding = Binding::Param {
+            value: value.clone(),
+            ty,
+        };
+        if self.define(&s.name, binding) {
             self.out.params.push(ParamInfo {
                 name: s.name.name.clone(),
                 ty,
@@ -1172,7 +1354,13 @@ impl<'a> Checker<'a> {
     fn use_binding(&mut self, b: Binding, span: Span) -> TExpr {
         match b {
             Binding::Poisoned => TExpr::error(span),
-            Binding::Param { value, ty } => TExpr::number(value, ty, span),
+            Binding::Param { value, ty } if ty.is_scalar() => TExpr::number(value[0], ty, span),
+            Binding::Param { value, ty } => TExpr {
+                ty,
+                kind: TKind::Vector(value),
+                span,
+                konst: None,
+            },
             Binding::Let { idx, ty, konst } => TExpr {
                 ty,
                 kind: TKind::Let(idx),

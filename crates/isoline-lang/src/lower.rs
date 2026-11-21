@@ -322,6 +322,10 @@ impl<'a> Lowerer<'a> {
                 let r = [self.c(c[0]), self.c(c[1]), self.c(c[2]), self.c(c[3])];
                 V::from_slice(&r)
             }
+            TKind::Vector(v) => {
+                let r: Vec<Reg> = v.iter().map(|&x| self.c(x as f32)).collect();
+                V::from_slice(&r)
+            }
             TKind::Uv => V::from_slice(&[self.coord.0, self.coord.1]),
             TKind::Texel => {
                 let (x, y) = self.texel;

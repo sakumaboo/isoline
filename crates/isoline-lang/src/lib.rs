@@ -28,8 +28,9 @@ pub use diag::{Diagnostic, Severity, Span, render};
 pub struct Options {
     pub width: u32,
     pub height: u32,
-    /// Param overrides (`--param NAME=VALUE`).
-    pub params: Vec<(String, f64)>,
+    /// Param overrides (`--param NAME=VALUE`), one number per component (see
+    /// [`ParamInfo::value`] and [`parse_param_value`]).
+    pub params: Vec<(String, Vec<f64>)>,
     /// Global seed (`--seed`).
     pub seed: i64,
 }
@@ -43,6 +44,39 @@ impl Default for Options {
             seed: 0,
         }
     }
+}
+
+/// Parse a param override's text (`--param NAME=VALUE`, a manifest string)
+/// into components: a number (`0.5`), `true`/`false`, comma-separated numbers
+/// for a vector (`0.1,0.0`), or a colour literal (`#ffcd75`, sRGB, converted
+/// to linear like a colour literal in the source). Which of these a param
+/// accepts is checked against its type when compiling.
+pub fn parse_param_value(text: &str) -> Result<Vec<f64>, String> {
+    let t = text.trim();
+    if t.starts_with('#') {
+        let c = lexer::parse_color(t).ok_or_else(|| {
+            format!("`{t}` is not a colour literal (use #rgb, #rgba, #rrggbb or #rrggbbaa)")
+        })?;
+        let mut v: Vec<f64> = c[..3]
+            .iter()
+            .map(|&x| f64::from(lexer::srgb_to_linear(x)))
+            .collect();
+        v.push(f64::from(c[3]));
+        return Ok(v);
+    }
+    t.split(',')
+        .map(|p| match p.trim() {
+            "true" => Ok(1.0),
+            "false" => Ok(0.0),
+            p => p.parse::<f64>().map_err(|_| {
+                if t.contains(',') {
+                    format!("`{p}` in `{t}` is not a number")
+                } else {
+                    format!("`{p}` is not a number, numbers or a colour literal")
+                }
+            }),
+        })
+        .collect()
 }
 
 /// The result of compiling a graph.

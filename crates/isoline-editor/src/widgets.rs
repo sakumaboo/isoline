@@ -22,6 +22,89 @@ use isoline_lang::ast::{File, StmtKind};
 
 use crate::history::{History, Snapshot};
 
+/// A colour literal as written: its sRGBA bytes, how many hex digits it has
+/// (3, 4, 6 or 8) and whether they are upper case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hex {
+    pub rgba: [u8; 4],
+    pub digits: u8,
+    pub upper: bool,
+}
+
+impl Default for Hex {
+    /// Opaque black written `#rrggbb`: the form for a colour with no literal.
+    fn default() -> Hex {
+        Hex {
+            rgba: [0, 0, 0, 255],
+            digits: 6,
+            upper: false,
+        }
+    }
+}
+
+impl Hex {
+    /// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+    pub fn parse(text: &str) -> Option<Hex> {
+        let hex = text.trim().strip_prefix('#')?;
+        let digits = hex.len();
+        if !matches!(digits, 3 | 4 | 6 | 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut rgba = [0, 0, 0, 255];
+        let short = digits <= 4;
+        let width = if short { 1 } else { 2 };
+        for (k, c) in rgba.iter_mut().enumerate().take(digits / width) {
+            let v = u8::from_str_radix(&hex[k * width..(k + 1) * width], 16).ok()?;
+            *c = if short { v * 17 } else { v };
+        }
+        Some(Hex {
+            rgba,
+            digits: digits as u8,
+            upper: hex.chars().any(|c| c.is_ascii_uppercase()),
+        })
+    }
+
+    /// The colour `rgba` written in this literal's form: the short form only
+    /// if the colour fits it (every byte `0xNN` with equal nibbles), else the
+    /// long one; alpha digits if the literal had them or `rgba` is
+    /// translucent; the same letter case.
+    pub fn write(self, rgba: [u8; 4]) -> String {
+        let alpha = self.digits == 4 || self.digits == 8 || rgba[3] != 255;
+        let used = if alpha { &rgba[..] } else { &rgba[..3] };
+        let short = self.digits <= 4 && used.iter().all(|b| b % 17 == 0);
+        let mut s = String::from("#");
+        for b in used {
+            if short {
+                s.push_str(&format!("{:x}", b / 17));
+            } else {
+                s.push_str(&format!("{b:02x}"));
+            }
+        }
+        if self.upper { s.to_uppercase() } else { s }
+    }
+}
+
+/// Linear RGBA components (a `color` value, 3 or 4 of them) as sRGBA bytes,
+/// the inverse of how a colour literal is read.
+pub fn linear_to_rgba(v: &[f64]) -> [u8; 4] {
+    let byte = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let srgb = |c: f64| {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let at = |i: usize, d: f64| v.get(i).copied().unwrap_or(d);
+    [
+        byte(srgb(at(0, 0.0))),
+        byte(srgb(at(1, 0.0))),
+        byte(srgb(at(2, 0.0))),
+        byte(at(3, 1.0)),
+    ]
+}
+
 /// Below this zoom widgets are drawn as plain text and take no input.
 pub const MIN_ZOOM: f32 = 0.6;
 
@@ -254,6 +337,44 @@ mod tests {
         assert_eq!(parse("#8a4b2f", Some(Float)), None);
         assert_eq!(parse("0.5", Some(Vec2)), None);
         assert_eq!(parse("as_sdf(1.0)", Some(Sdf)), None);
+    }
+
+    #[test]
+    fn hex_literals_keep_their_form() {
+        let h = |t: &str| Hex::parse(t).unwrap();
+        assert_eq!(h("#fc8").rgba, [0xff, 0xcc, 0x88, 0xff]);
+        assert_eq!(h("#fc88").rgba, [0xff, 0xcc, 0x88, 0x88]);
+        assert_eq!(h(" #FFCD75 ").rgba, [0xff, 0xcd, 0x75, 0xff]);
+        assert_eq!(h("#00000080").rgba, [0, 0, 0, 0x80]);
+        assert!(h("#ABC").upper && !h("#abc").upper && !h("#123").upper);
+        for no in ["#ff", "#fffff", "#ggg", "fff", "#", "#ffcd7"] {
+            assert_eq!(Hex::parse(no), None, "{no}");
+        }
+        // Short stays short only when the colour fits it.
+        assert_eq!(h("#fc8").write([0x11, 0x22, 0x33, 0xff]), "#123");
+        assert_eq!(h("#fc8").write([0x12, 0x22, 0x33, 0xff]), "#122233");
+        assert_eq!(h("#FC8").write([0xaa, 0xbb, 0xcc, 0xff]), "#ABC");
+        // Alpha digits are kept when written, and added when needed.
+        assert_eq!(h("#fc88").write([0xff, 0, 0, 0xff]), "#f00f");
+        assert_eq!(h("#fc8").write([0xff, 0, 0, 0x88]), "#f008");
+        assert_eq!(h("#ffcd75").write([1, 2, 3, 0x80]), "#01020380");
+        assert_eq!(h("#ffcd7580").write([1, 2, 3, 0xff]), "#010203ff");
+        assert_eq!(h("#ffcd75").write([0x11, 0x22, 0x33, 0xff]), "#112233");
+        assert_eq!(Hex::default().write([0xff, 0xcd, 0x75, 0xff]), "#ffcd75");
+        // Every written literal reads back as the same colour.
+        for (lit, c) in [("#fc8", [7, 200, 13, 255]), ("#abcd", [0, 0, 0, 9])] {
+            assert_eq!(h(&h(lit).write(c)).rgba, c);
+        }
+    }
+
+    #[test]
+    fn linear_values_round_trip_to_bytes() {
+        let lin = |b: u8| f64::from(isoline_lang::lexer::srgb_to_linear(f32::from(b) / 255.0));
+        for b in [0u8, 1, 10, 117, 128, 200, 254, 255] {
+            assert_eq!(linear_to_rgba(&[lin(b), lin(b), lin(b), 1.0])[..3], [b; 3]);
+        }
+        assert_eq!(linear_to_rgba(&[2.0, -1.0, 0.0]), [255, 0, 0, 255]);
+        assert_eq!(linear_to_rgba(&[0.0, 0.0, 0.0, 0.5])[3], 128);
     }
 
     #[test]

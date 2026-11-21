@@ -11,26 +11,21 @@ pub const EXIT_IO: u8 = 3;
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct CompileArgs {
-    /// Override a param (repeatable): --param scale=8
+    /// Override a param (repeatable): --param scale=8, --param offset=0.1,0.0,
+    /// --param tint=#ffcd75
     #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
-    pub params: Vec<(String, f64)>,
+    pub params: Vec<(String, Vec<f64>)>,
     /// Global seed mixed into every node
     #[arg(long)]
     pub seed: Option<i64>,
 }
 
-pub fn parse_param(s: &str) -> Result<(String, f64), String> {
+/// `NAME=VALUE`, the value as [`isoline_lang::parse_param_value`] reads it.
+pub fn parse_param(s: &str) -> Result<(String, Vec<f64>), String> {
     let (k, v) = s
         .split_once('=')
         .ok_or_else(|| format!("expected NAME=VALUE, got `{s}`"))?;
-    let v = match v.trim() {
-        "true" => 1.0,
-        "false" => 0.0,
-        t => t
-            .parse::<f64>()
-            .map_err(|_| format!("`{t}` is not a number"))?,
-    };
-    Ok((k.trim().to_string(), v))
+    Ok((k.trim().to_string(), isoline_lang::parse_param_value(v)?))
 }
 
 pub fn parse_size(s: &str) -> Result<(u32, u32), String> {

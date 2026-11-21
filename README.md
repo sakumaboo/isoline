@@ -76,13 +76,20 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
 
+Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
+(`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
+`--param` overrides any of them: `--param scale=8`, `--param offset=0.1,0.0`,
+`--param tint=#ffcd75`. In `isoline.toml` a vector is an array
+(`offset = [0.1, 0.0]`) and a colour a string (`tint = "#ffcd75"`).
+
 Every command takes `--message-format json` where it reports results, and exits with
 0 (ok), 1 (diagnostics), 2 (usage) or 3 (I/O / GPU).
 
 ## Editor
 
 `isoline edit FILE` (or `isoline-editor FILE`) opens the editor. It has a node canvas
-on the left, a live preview with tiling and channel views, params with sliders, and
+on the left, a live preview with tiling and channel views, params with sliders (one
+per component of a vector param, a colour picker for a `color` param), and
 diagnostics. A code pane with inline diagnostics opens with `e`. The canvas, params
 and code pane are three views of one `.isoline` file. Every canvas action (moving a
 node, wiring a port, scrubbing a value, renaming) is one text edit and one undo step,

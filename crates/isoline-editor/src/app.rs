@@ -119,6 +119,8 @@ pub struct App {
     tile: u32,
     channel: Channel,
     param: usize,
+    /// The selected component of a vector param (its slider row).
+    param_comp: usize,
     backend: PreviewBackend,
     /// The canvas graph; the last good one while the text has a parse error.
     graph: graph::Graph,
@@ -144,7 +146,7 @@ pub struct App {
     /// Undo / redo for every edit: params, wiring, fmt, canvas and typing.
     history: History,
     /// The param slider whose press-drag-release gesture is one undo step.
-    slider_run: Option<usize>,
+    slider_run: Option<(usize, usize)>,
     /// Node thumbnails on `#[preview]` blocks (#14).
     thumbs: thumbs::Thumbs,
     /// Literals replaced by a wire this session, by `(block, input)`, so
@@ -203,6 +205,7 @@ impl App {
             tile: 1,
             channel: Channel::Rgb,
             param: 0,
+            param_comp: 0,
             backend: PreviewBackend::Cpu,
             cursor: 0,
             jump: None,
@@ -268,6 +271,9 @@ impl App {
         self.track_node_edit(true);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
+        self.param_comp = self
+            .param_comp
+            .min(self.param_comps(self.param).saturating_sub(1));
         self.submit();
     }
 
@@ -416,9 +422,49 @@ impl App {
             .entry(p.name.clone())
             .or_insert_with(|| doc::param_range(p));
         // Grow (never shrink) to keep typed-in values reachable.
-        r.0 = r.0.min(p.value);
-        r.1 = r.1.max(p.value);
+        for &v in &p.value {
+            r.0 = r.0.min(v);
+            r.1 = r.1.max(v);
+        }
         *r
+    }
+
+    /// Slider rows of param `i`: one per component of a vector, one for a
+    /// scalar, and one (the picker) for a colour.
+    fn param_comps(&self, i: usize) -> usize {
+        self.doc.compiled.params.get(i).map_or(1, |p| {
+            if p.ty == Type::Color {
+                1
+            } else {
+                p.value.len().max(1)
+            }
+        })
+    }
+
+    /// Every params-pane row as `(param, component)`.
+    fn param_rows(&self) -> Vec<(usize, usize)> {
+        (0..self.doc.compiled.params.len())
+            .flat_map(|i| (0..self.param_comps(i)).map(move |k| (i, k)))
+            .collect()
+    }
+
+    /// Select row `row` (clamped) of the params pane.
+    fn select_param_row(&mut self, row: usize) {
+        let rows = self.param_rows();
+        if let Some(&(i, k)) = rows.get(row.min(rows.len().saturating_sub(1))) {
+            self.param = i;
+            self.param_comp = k;
+        }
+    }
+
+    /// Move the selection `by` rows (components, then params).
+    fn move_param_row(&mut self, by: isize) {
+        let rows = self.param_rows();
+        let at = rows
+            .iter()
+            .position(|&r| r == (self.param, self.param_comp))
+            .unwrap_or(0);
+        self.select_param_row(at.saturating_add_signed(by));
     }
 
     fn nudge_param(&mut self, steps: f64) {
@@ -428,15 +474,21 @@ impl App {
         }
         let (lo, hi) = self.range_of(self.param);
         let p = &self.doc.compiled.params[self.param];
+        let Some(&cur) = p.value.get(self.param_comp) else {
+            return;
+        };
+        if p.ty == Type::Color {
+            return;
+        }
         let step = if p.ty == Type::Int {
             1.0
         } else {
             (hi - lo) / 100.0
         };
-        let v = p.value + step * steps;
+        let v = cur + step * steps;
         let label = format!("set {}", p.name);
         let before = self.snapshot();
-        if self.doc.set_param(self.param, v) {
+        if self.doc.set_param_component(self.param, self.param_comp, v) {
             self.history.record(before, Some(label));
             self.after_compile();
         }
@@ -456,6 +508,7 @@ impl App {
                     .position(|p| p.name == s.name.name)
             {
                 self.param = i;
+                self.param_comp = 0;
             }
             if s.kind == StmtKind::Out
                 && let Some(i) = self
@@ -565,6 +618,7 @@ impl App {
         self.ranges.clear();
         self.output = 0;
         self.param = 0;
+        self.param_comp = 0;
         self.last = None;
         self.texture = None;
         self.submitted = u64::MAX;
@@ -865,8 +919,8 @@ impl App {
                 ..
             } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
                 Key::Space => self.force_rebake(),
-                Key::ArrowUp => self.param = self.param.saturating_sub(1),
-                Key::ArrowDown => self.next_param(1),
+                Key::ArrowUp => self.move_param_row(-1),
+                Key::ArrowDown => self.move_param_row(1),
                 Key::ArrowLeft => self.nudge_param(if modifiers.shift { -10.0 } else { -1.0 }),
                 Key::ArrowRight => self.nudge_param(if modifiers.shift { 10.0 } else { 1.0 }),
                 Key::Enter => match self.picked_node() {
@@ -916,13 +970,6 @@ impl App {
             .position(|n| canvas::key(n) == *k && n.stmt.is_some())
     }
 
-    fn next_param(&mut self, by: usize) {
-        let n = self.doc.compiled.params.len();
-        if n > 0 {
-            self.param = (self.param + by).min(n - 1);
-        }
-    }
-
     fn insert_mode(&mut self) {
         self.insert = true;
         self.code_open = true;
@@ -949,18 +996,18 @@ impl App {
                 self.channel = self.channel.next();
                 self.texture_dirty = true;
             }
-            'j' => self.next_param(1),
-            'k' => self.param = self.param.saturating_sub(1),
+            'j' => self.move_param_row(1),
+            'k' => self.move_param_row(-1),
             'h' => self.nudge_param(-1.0),
             'l' => self.nudge_param(1.0),
             'H' => self.nudge_param(-10.0),
             'L' => self.nudge_param(10.0),
-            'g' if g => self.param = 0,
+            'g' if g => self.select_param_row(0),
             'g' => self.pending_g = true,
             'u' => self.undo(),
             'f' => self.canvas.request_fit(),
             'e' => self.toggle_code(),
-            'G' => self.param = self.doc.compiled.params.len().saturating_sub(1),
+            'G' => self.select_param_row(usize::MAX),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
             _ => {}
         }
@@ -1970,10 +2017,7 @@ impl App {
             } else {
                 ui.colored_label(DIM, "fix the parse error to edit params");
                 for p in &self.good_params {
-                    ui.colored_label(
-                        DIM,
-                        format!(" {}  {}", p.name, doc::format_param(p.value, p.ty)),
-                    );
+                    ui.colored_label(DIM, format!(" {}  {}", p.name, doc::format_param_value(p)));
                 }
             }
             return;
@@ -1989,67 +2033,129 @@ impl App {
         let ranges: Vec<(f64, f64)> = (0..self.doc.compiled.params.len())
             .map(|i| self.range_of(i))
             .collect();
-        let mut change: Option<(usize, f64)> = None;
+        let colors: Vec<Option<([u8; 4], bool)>> = (0..self.doc.compiled.params.len())
+            .map(|i| {
+                let p = &self.doc.compiled.params[i];
+                let rgba = self.doc.param_rgba(i)?;
+                let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
+                let alpha = widgets::Hex::parse(text).is_some_and(|h| h.digits % 4 == 0);
+                Some((rgba, alpha))
+            })
+            .collect();
+        let mut change: Option<(usize, usize, f64)> = None;
+        let mut pick: Option<(usize, [u8; 4])> = None;
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, p) in self.doc.compiled.params.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let sel = i == self.param;
-                        let head = format!("{}{:<name_w$}", if sel { "▸" } else { " " }, p.name);
-                        let label = ui.add(
-                            egui::Label::new(egui::RichText::new(head).color(if sel {
-                                ACCENT
-                            } else {
-                                TEXT
-                            }))
-                            .sense(Sense::click()),
-                        );
-                        if label.clicked() {
-                            select = Some(i);
-                        }
-                        ui.colored_label(TEXT, format!("{:>8}", doc::format_param(p.value, p.ty)));
-                        let (lo, hi) = ranges[i];
-                        let mut v = p.value;
-                        let ty = if p.ty == Type::Int { "int" } else { "f32" };
-                        let slider_w =
-                            (ui.available_width() - theme::char_width(ui) * 5.0).max(40.0);
-                        ui.spacing_mut().slider_width = slider_w;
-                        let mut s = egui::Slider::new(&mut v, lo..=hi)
-                            .show_value(false)
-                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 });
-                        if p.ty == Type::Int {
-                            s = s.integer();
-                        }
-                        let r = ui.add(s);
-                        if r.changed() {
-                            change = Some((i, v));
-                        }
-                        if r.clicked() || r.drag_started() {
-                            select = Some(i);
-                        }
-                        ui.colored_label(DIM, ty);
-                    });
+                    let comps = if p.ty == Type::Color {
+                        1
+                    } else {
+                        p.value.len()
+                    };
+                    for k in 0..comps {
+                        ui.horizontal(|ui| {
+                            let sel = i == self.param && k == self.param_comp;
+                            let name = if k == 0 { p.name.as_str() } else { "" };
+                            let head = format!("{}{name:<name_w$}", if sel { "▸" } else { " " });
+                            let label = ui.add(
+                                egui::Label::new(egui::RichText::new(head).color(if sel {
+                                    ACCENT
+                                } else {
+                                    TEXT
+                                }))
+                                .sense(Sense::click()),
+                            );
+                            if label.clicked() {
+                                select = Some((i, k));
+                            }
+                            if let Some((rgba, alpha)) = colors[i] {
+                                // A colour: its literal, and a swatch that opens the picker.
+                                let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
+                                ui.colored_label(TEXT, format!("{:>9}", text));
+                                let mut hsva = egui::ecolor::Hsva::from_srgba_unmultiplied(rgba);
+                                let mode = if alpha {
+                                    egui::color_picker::Alpha::OnlyBlend
+                                } else {
+                                    egui::color_picker::Alpha::Opaque
+                                };
+                                let r = ui.push_id(("param-color", i), |ui| {
+                                    egui::color_picker::color_edit_button_hsva(ui, &mut hsva, mode)
+                                });
+                                let r = r.inner;
+                                if r.changed() {
+                                    pick = Some((i, hsva.to_srgba_unmultiplied()));
+                                }
+                                if r.clicked() {
+                                    select = Some((i, 0));
+                                }
+                                ui.add_space(ui.available_width() - theme::char_width(ui) * 5.0);
+                                ui.colored_label(DIM, "color");
+                                return;
+                            }
+                            let v0 = p.value.get(k).copied().unwrap_or(0.0);
+                            let shown = doc::format_param(v0, p.ty);
+                            let comp = match (p.value.len(), k) {
+                                (1, _) => String::new(),
+                                (_, k) => format!("{} ", ["x", "y", "z", "w"][k.min(3)]),
+                            };
+                            ui.colored_label(TEXT, format!("{comp:>2}{shown:>8}"));
+                            let (lo, hi) = ranges[i];
+                            let mut v = v0;
+                            let ty = match p.ty {
+                                Type::Int => "int",
+                                Type::Float => "f32",
+                                t => t.name(),
+                            };
+                            let slider_w =
+                                (ui.available_width() - theme::char_width(ui) * 5.0).max(40.0);
+                            ui.spacing_mut().slider_width = slider_w;
+                            let mut s = egui::Slider::new(&mut v, lo..=hi)
+                                .show_value(false)
+                                .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 });
+                            if p.ty == Type::Int {
+                                s = s.integer();
+                            }
+                            let r = ui.add(s);
+                            if r.changed() {
+                                change = Some((i, k, v));
+                            }
+                            if r.clicked() || r.drag_started() {
+                                select = Some((i, k));
+                            }
+                            ui.colored_label(DIM, if k == 0 { ty } else { "" });
+                        });
+                    }
                 }
             });
-        if let Some(i) = select {
+        if let Some((i, k)) = select {
             self.param = i;
+            self.param_comp = k;
         }
-        // One press-drag-release on a slider is one undo step, recorded when
-        // it first changes the value.
+        // One press-drag-release on a slider or in the picker is one undo
+        // step, recorded when it first changes the value.
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-        if let Some((i, v)) = change {
+        let edit = change
+            .map(|(i, k, v)| (i, k, Some(v), None))
+            .or(pick.map(|(i, c)| (i, 0, None, Some(c))));
+        if let Some((i, k, v, c)) = edit {
             self.flush();
             self.param = i;
+            self.param_comp = k;
             let before = self.snapshot();
             let name = self.doc.compiled.params[i].name.clone();
-            if self.doc.set_param(i, v) {
-                if self.slider_run != Some(i) {
+            let changed = match (v, c) {
+                (Some(v), _) => self.doc.set_param_component(i, k, v),
+                (_, Some(c)) => self.doc.set_param_color(i, c),
+                _ => false,
+            };
+            if changed {
+                if self.slider_run != Some((i, k)) {
                     self.history.record(before, Some(format!("set {name}")));
                 }
-                self.slider_run = pointer_down.then_some(i);
+                self.slider_run = pointer_down.then_some((i, k));
                 self.after_compile();
             }
         }
@@ -2545,7 +2651,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("1–9 / click a tab", "select output"),
             ("t", "cycle tile view 1×1 / 2×2 / 3×3"),
             ("c", "cycle channel rgb / r / g / b / a"),
-            ("j / k / ↑ / ↓", "select param"),
+            ("j / k / ↑ / ↓", "select param (a row per vector component)"),
             ("h / l / ← / →", "decrease / increase param"),
             ("H / L / Shift+← / Shift+→", "the same, ×10"),
             ("gg / G", "first / last param"),
@@ -2754,8 +2860,7 @@ impl eframe::App for App {
         let h = right.height();
         let auto_preview = right.width().min(h * 0.62) + row * 2.0;
         let preview_h = self.layout.preview.map_or(auto_preview, |f| f * h);
-        let auto_params = ((self.doc.compiled.params.len().max(1) as f32 + 1.5) * (row + 4.0)
-            + 16.0)
+        let auto_params = ((self.param_rows().len().max(1) as f32 + 1.5) * (row + 4.0) + 16.0)
             .min((h - preview_h) * 0.6);
         let rects = self
             .layout
