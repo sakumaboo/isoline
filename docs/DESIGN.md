@@ -303,6 +303,9 @@ Every expression is a **field**: a function of the domain coordinate `uv`
 - domain warping: `fbm(uv, freq=4).at(uv + 0.05 * curl(uv, freq=2))`
 - finite differences: `normal_from_height(h)` samples `h.at(uv ± ε)`
 - wrap-aware SDFs: `wrap(s)` takes `min` over `s.at(uv + k)`, `k ∈ {-1,0,1}²`
+- scatter **[decided, #67]**: `scatter(shape, …)` evaluates the field `shape` with
+  `uv :=` each copy's local coordinate, so a shape is passed as an ordinary
+  expression (`star(uv, 0.03) |> scatter(density=8)`), not as a lambda (§11.3)
 
 The compiler implements `at` by substitution while lowering (re-lowering the
 sub-expression with a different coordinate binding). Hash-consing deduplicates work
@@ -903,12 +906,66 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 
 - 3D: `perlin3`, `worley3`, `simplex3`, tileable 3D noise (all axes wrapped), `field3d`
   slices and volume outputs (v2).
-- Shape library: `ellipse`, `arc`, `bezier`, `star`, `heart`, text glyph SDFs.
-- Scatter: `scatter(shape, density, jitter, rotation)` with neighbour-cell checks.
+- Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
 - Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
 - Image inputs (`image("x.png")`) and texture-to-SDF.
 - Erosion (iterative, multi-pass — needs a pass graph, see open questions).
 - User functions: `fn ring(p: vec2, r: float) -> sdf = abs(circle(p, r)) - 0.01`.
+
+### 11.3 Shapes and scatter **[decided, #67]**
+
+All shapes are exact signed distances in uv units, centred at the origin of `p`
+like the MVP primitives, and lower to IR (no new intrinsic). "Up" is −v, the top of
+the image.
+
+| Builtin | Shape | Method |
+|---|---|---|
+| `ellipse(p, rx, ry)` | axis-aligned ellipse, semi-axes `rx`, `ry` | Nearest point by six fixed, trig-free iterations along the evolute (the "0xfaded" method); converges inside and outside and for circles. Within f32 noise of the exact distance (tested to 2e-5 against a brute-force reference) up to an aspect ratio of about 1:13; four steps left 1e-4 errors there. The sign comes from the implicit equation, not from the iteration. |
+| `arc(p, r, angle, width)` | arc of the circle of radius `r`, spanning `angle` radians centred on +x, stroked with full `width` and round caps | Quilez's arc; `angle ≥ tau` is a full ring. |
+| `bezier(p, a, b, c, width)` | quadratic bezier stroke from `a` to `c`, control point `b`, full `width` | Quilez's closed form (the closest parameter solves a cubic). Both branches of the cubic are computed and one is selected. When `b` is on the chord's midpoint the cubic degenerates and the curve is the segment `a..c`, which is used instead. |
+| `star(p, r, points, inner)` | star with `points` (const int) points of radius `r`, one pointing up, inner vertices at `inner * r` | Fold into one sector, signed distance to its single edge. |
+| `heart(p, r)` | upright heart about `2r` tall | Quilez's heart, flipped, centred and scaled. |
+
+**Scatter.** `scatter(shape, density = 8, jitter = 1, rotation = 0, seed = 0, p = uv) -> sdf`
+places copies of `shape` on a grid of `density` cells per axis over `p`. Each cell's
+copy is moved by `(hash − 0.5) · jitter` cells and turned by a random angle in
+±`rotation` radians (`pi` for any angle). The result is the minimum over the 3×3
+neighbour cells, so it is exact while a copy reaches no further than
+`(1 − jitter / 2) / density` from its centre. It tiles: `density` is a frequency
+(rounded to an integer when tiling, with W0001, like a noise's `freq`), cells are
+wrapped by the period before hashing, and positions are not.
+
+How a shape is passed was the open design question. **Decision: a `field sdf`
+argument**, the mechanism `at`, `wrap` and `normal_from_height` already use (§6.3).
+`scatter` evaluates `shape` with `uv :=` each copy's local coordinate (origin at the
+copy's centre, uv units, already rotated). So any expression is a shape:
+`circle(uv, 0.02)`, a `let`, a block's output, and later a `fn` call
+(`ring(uv, 0.03) |> scatter(density=6)`). `shape` comes first so that a shape pipes
+into `scatter`; `p` comes last because it is rarely needed (a warped domain).
+Rejected alternatives:
+
+- a lambda argument: new syntax and a new kind of value, for what a field already
+  expresses;
+- a `fn` or block reference: needs function-typed values, and user functions are
+  specified separately (§11.2);
+- a fixed shape enum: a closed set, and the shapes' own parameters would have to be
+  repeated as scatter parameters.
+
+Kept minimal: no per-copy scale, colour or random value. Masks and colours come from
+the result as usual (`|> fill`). The cost is nine evaluations of `shape` per pixel.
+
+**Text glyphs (deferred).** `glyph(p, "A", size)` needs two things this change does
+not add. First, string arguments to builtins: strings are only valid in attributes
+today (§5.1), so the checker needs a `string` parameter kind; that is checker work and
+is left to land after user functions. Second, an embedded font. The proposed design
+uses no font-rasterising dependency and no bake. A small public-domain stroke font
+(Hershey's simplex set) is stored as a const table of polyline points, and a glyph
+lowers to the minimum of its segments' distances minus half the stroke width. That
+is pure IR, so it tiles, both backends agree, and `"AB"` lays out at compile time. A
+filled outline font could follow the same way: quadratic outlines from a TTF,
+converted offline into a const table, with the distance from `bezier` and the sign
+from a select-based crossing count. A typical glyph has about 20 curves, so this
+costs more per pixel.
 
 ## 12. Outputs, formats and channel packing
 
