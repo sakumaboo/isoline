@@ -182,17 +182,25 @@ pub struct NodeKey {
     pub kind: &'static str,
 }
 
+/// The [`NodeKey::kind`] of an error node (#49).
+pub const ERROR_KIND: &str = "error";
+
 pub fn key(n: &Node) -> NodeKey {
     NodeKey {
         name: n.name.clone(),
-        kind: n.kind.map_or("uv", StmtKind::keyword),
+        kind: if n.broken.is_some() {
+            ERROR_KIND
+        } else {
+            n.kind.map_or("uv", StmtKind::keyword)
+        },
     }
 }
 
 /// Positions written in the source: every statement with a well-formed
-/// `#[pos(x, y)]`.
+/// `#[pos(x, y)]`, and every error item whose attributes parsed and carry one.
 pub fn pins(file: &File) -> HashMap<NodeKey, Pos2> {
-    file.stmts
+    let stmts = file
+        .stmts
         .iter()
         .filter(|s| s.kind != StmtKind::Set)
         .filter_map(|s| {
@@ -202,12 +210,28 @@ pub fn pins(file: &File) -> HashMap<NodeKey, Pos2> {
                 kind: s.kind.keyword(),
             };
             Some((k, pos2(x as f32, y as f32)))
-        })
-        .collect()
+        });
+    let errors = file.errors.iter().filter_map(|e| {
+        let (x, y) = placement::read_pos_attrs(&e.attrs)?;
+        let k = NodeKey {
+            name: crate::graph::broken_name(e),
+            kind: ERROR_KIND,
+        };
+        Some((k, pos2(x as f32, y as f32)))
+    });
+    stmts.chain(errors).collect()
 }
 
-/// The statement a node key refers to.
+/// The statement a node key refers to: for an error node, its index past
+/// the statements (see [`Node::stmt`]).
 pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
+    if k.kind == ERROR_KIND {
+        return file
+            .errors
+            .iter()
+            .position(|e| crate::graph::broken_name(e) == k.name)
+            .map(|j| file.stmts.len() + j);
+    }
     file.stmts.iter().position(|s| {
         s.kind != StmtKind::Set && s.name.name == k.name && s.kind.keyword() == k.kind
     })
@@ -825,7 +849,7 @@ pub struct Canvas {
     pub view: View,
     /// Session positions: auto-layout results and nodes without a statement.
     positions: HashMap<NodeKey, Pos2>,
-    /// `#[pos]` positions from the last text that parsed.
+    /// `#[pos]` positions from the last text that parsed or recovered.
     pins: HashMap<NodeKey, Pos2>,
     parse_ok: bool,
     selection: HashSet<NodeKey>,
@@ -896,10 +920,11 @@ impl Canvas {
         *self = Canvas::default();
     }
 
-    /// Read node positions from a fresh compile of `text`. While the text has
-    /// a parse error the last good positions are kept.
+    /// Read node positions from a fresh compile of `text`, also after a parse
+    /// error the parser recovered from (#49). Otherwise the last good
+    /// positions are kept.
     pub fn sync(&mut self, text: &str, compiled: &Compiled) {
-        self.parse_ok = crate::graph::parses(text, compiled);
+        self.parse_ok = crate::graph::parses(text, compiled) || crate::graph::recovered(compiled);
         if self.parse_ok {
             self.pins = pins(&compiled.file);
         }
@@ -918,7 +943,8 @@ impl Canvas {
         if it.next().is_some() { None } else { one }
     }
 
-    /// Whether the last synced text parsed (so `#[pos]` edits are safe).
+    /// Whether the last synced text parsed, or the parser recovered from its
+    /// parse error (#49), so the graph matches it and `#[pos]` edits are safe.
     pub fn parse_ok(&self) -> bool {
         self.parse_ok
     }
@@ -1415,7 +1441,9 @@ impl Canvas {
         let radius = (RADIUS * z).round().clamp(1.0, 255.0) as u8;
         let text_ok = z * theme::FONT_SIZE >= 4.0;
         // Inline literal widgets, drawn and handled after the nodes.
-        let live = z >= widgets::MIN_ZOOM && !graph.stale;
+        // Read-only (labels and plain colour chips) while there is a parse
+        // error, like the params pane (#49).
+        let live = z >= widgets::MIN_ZOOM && !graph.stale && !graph.recovered;
         let mut lit_widgets: Vec<(usize, usize, Rect)> = Vec::new();
         // Thumbnails go under every node, so one never hides another node's
         // border, error marks or port highlights.
@@ -1688,7 +1716,9 @@ impl Canvas {
             info += &format!(" · {n_err} with errors");
         }
         if graph.stale {
-            info += " · parse error: showing the last good graph";
+            info += " · parse error: can't recover, showing the last good graph";
+        } else if graph.recovered {
+            info += " · parse error: wiring and adding are off until it is fixed";
         }
         painter.text(
             rect.min + vec2(12.0, 8.0),
@@ -1788,13 +1818,16 @@ impl Canvas {
                         verb.to_string()
                     }
                 };
-                if !many && ui.button("rename           F2").clicked() {
+                // An error node can only be moved, deleted and edited (#49).
+                let whole = n.broken.is_none();
+                if whole && !many && ui.button("rename           F2").clicked() {
                     self.start_rename(n);
                     ui.close();
                 }
-                if ui
-                    .button(format!("{:<17}Ctrl+D", what("duplicate")))
-                    .clicked()
+                if whole
+                    && ui
+                        .button(format!("{:<17}Ctrl+D", what("duplicate")))
+                        .clicked()
                 {
                     out.op = Some(NodeOp::Duplicate(group.clone()));
                     ui.close();
@@ -1990,7 +2023,7 @@ impl Canvas {
     /// Open the inline name editor on node `n` (#17); also on a param just
     /// added from the palette (#47).
     pub fn start_rename(&mut self, n: &Node) {
-        if n.stmt.is_some() {
+        if n.stmt.is_some() && n.broken.is_none() {
             self.renaming = Some(Renaming {
                 key: key(n),
                 buf: n.name.clone(),
@@ -2641,9 +2674,23 @@ mod tests {
         let mut c = Canvas::default();
         c.sync(good, &compile(good));
         assert!(c.parse_ok());
+        // Recovered (#49): the broken `let` is an error node, still pinned.
         let broken = "#[pos(60, 80)]\nlet a = (1\nout a = a";
         c.sync(broken, &compile(broken));
+        assert!(c.parse_ok());
+        let k = NodeKey {
+            name: "a".into(),
+            kind: ERROR_KIND,
+        };
+        assert_eq!(c.pins.get(&k), Some(&pos2(60.0, 80.0)));
+        let file = compile(broken).file;
+        assert_eq!(stmt_of(&file, &k), Some(file.stmts.len()));
+        // Not recovered: the last good pins stay.
+        let lost = "#[pos(90, 90)]\nlet a = {\nlet b = 1\nout a = a";
+        c.sync(lost, &compile(lost));
         assert!(!c.parse_ok());
+        assert_eq!(c.pins.get(&k), Some(&pos2(60.0, 80.0)));
+        c.sync(good, &compile(good));
         assert_eq!(c.pins.values().next(), Some(&pos2(20.0, 40.0)));
         // A name error is not a parse error.
         let unknown = "#[pos(60, 80)]\nlet a = nope\nout a = a";

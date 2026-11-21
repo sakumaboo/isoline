@@ -14,13 +14,18 @@
 //! Edges come from block input bindings that are wires (`d = shape`,
 //! `h = terrain.height`), each to the exact output port it names, and from
 //! name references in plain statements. Nodes are laid out in layers by
-//! dependency depth. While the text has a parse error the last good graph is
-//! kept ([`Graph::sync`]).
+//! dependency depth.
+//!
+//! When the text has a parse error the parser recovers per statement (#49):
+//! every statement that parsed is a node as usual, and each broken one is an
+//! **error node** ([`Broken`]) showing its text and diagnostic, which can be
+//! moved, deleted and opened in the node editor. Only when recovery fails is
+//! the last good graph kept instead ([`Graph::sync`]).
 
 use std::collections::HashMap;
 
 use isoline_core::Type;
-use isoline_lang::ast::{CallStyle, Expr, ExprKind, StmtKind};
+use isoline_lang::ast::{CallStyle, ErrorItem, Expr, ExprKind, File, Stmt, StmtKind};
 use isoline_lang::{BlockInfo, Compiled, Span};
 
 use crate::widgets;
@@ -62,7 +67,8 @@ pub struct Node {
     pub name: String,
     /// `None` for an implicit value (`uv`, `texel`).
     pub kind: Option<StmtKind>,
-    /// Statement index in the file.
+    /// Statement index in the file; for an error node, `file.stmts.len()`
+    /// plus its index in `file.errors` (see [`item`]).
     pub stmt: Option<usize>,
     /// The statement, from its keyword to its end (a block's closing `}`).
     pub span: Span,
@@ -78,6 +84,9 @@ pub struct Node {
     pub error: bool,
     /// The statement has `#[collapsed]`: drawn as its header only (#17).
     pub collapsed: bool,
+    /// An error node: a statement that failed to parse (#49). Its `kind` is
+    /// `None` and it has no input ports, widgets or swatches.
+    pub broken: Option<Broken>,
     /// Colour literals shown in the node's swatch strip (#50).
     pub swatches: Vec<Swatch>,
 }
@@ -95,6 +104,60 @@ impl Node {
     }
 }
 
+/// What an error node shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Broken {
+    /// The statement's keyword, if it starts with one.
+    pub kind: Option<StmtKind>,
+    /// Its source text after any attributes that parsed, trimmed.
+    pub text: String,
+    /// The first error diagnostic inside it.
+    pub message: String,
+}
+
+/// What a node's statement index refers to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item<'a> {
+    Stmt(&'a Stmt),
+    Error(&'a ErrorItem),
+}
+
+/// The statement or error item at node statement index `i` in `file` (see
+/// [`Node::stmt`]).
+pub fn item(file: &File, i: usize) -> Option<Item<'_>> {
+    match file.stmts.get(i) {
+        Some(s) => Some(Item::Stmt(s)),
+        None => file.errors.get(i - file.stmts.len()).map(Item::Error),
+    }
+}
+
+/// What an error node shows under it: the first line of its text and its
+/// diagnostic, each cut to 40 characters.
+pub fn broken_subtitle(b: &Broken) -> String {
+    let cut = |s: &str| {
+        if s.chars().count() <= 40 {
+            s.to_string()
+        } else {
+            format!("{}…", s.chars().take(39).collect::<String>())
+        }
+    };
+    let first = b.text.lines().next().unwrap_or("");
+    let line = if b.text.contains('\n') {
+        cut(&format!("{} …", first.trim_end()))
+    } else {
+        cut(first)
+    };
+    format!("{line}\n✗ {}", cut(&b.message))
+}
+
+/// The name an error node shows: the statement's name, or `?` when the
+/// parser never got that far.
+pub fn broken_name(e: &ErrorItem) -> String {
+    e.name
+        .as_ref()
+        .map_or_else(|| "?".into(), |n| n.name.clone())
+}
+
 /// From output port `out` of node `from` to input port `input` of node `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -108,9 +171,14 @@ pub struct Edge {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// The text has a parse error; this is the last graph that parsed, so its
-    /// statement indices may not match the current file.
+    /// The text has a parse error the parser could not recover from; this is
+    /// the last graph that parsed (or recovered), so its statement indices may
+    /// not match the current file.
     pub stale: bool,
+    /// The text has a parse error and the graph was built from the
+    /// statements recovered around it: nodes can be moved, deleted, renamed
+    /// and edited, but not wired or added.
+    pub recovered: bool,
 }
 
 /// Whether `text` parses. A compile without errors parses; otherwise the
@@ -123,14 +191,76 @@ pub fn parses(text: &str, compiled: &Compiled) -> bool {
             .any(|d| d.is_error())
 }
 
+/// Whether the parser recovered from the parse errors in `compiled` well
+/// enough to edit through: it did not mark the file unrecovered, and every
+/// error is an error item's or lies inside a statement, so each shows on a
+/// node.
+pub fn recovered(compiled: &Compiled) -> bool {
+    let file = &compiled.file;
+    let claimed = claimed(file);
+    !file.unrecovered
+        && compiled
+            .diagnostics
+            .iter()
+            .enumerate()
+            .filter(|(i, d)| d.is_error() && !claimed.contains(i))
+            .all(|(_, d)| {
+                d.primary.as_ref().is_some_and(|l| {
+                    file.stmts
+                        .iter()
+                        .any(|s| s.full_span().start <= l.span.start && l.span.end <= s.span.end)
+                })
+            })
+}
+
+/// The diagnostics that belong to error items (as indices).
+fn claimed(file: &File) -> Vec<usize> {
+    file.errors.iter().map(|e| e.diagnostic).collect()
+}
+
 impl Graph {
-    /// Rebuild from a fresh compile of `text`, or keep the last good graph
-    /// (marked stale) while the text has a parse error.
+    /// Rebuild from a fresh compile of `text`, also after a parse error the
+    /// parser recovered from; otherwise keep the last good graph, marked
+    /// stale.
     pub fn sync(&mut self, text: &str, compiled: &Compiled) {
-        if parses(text, compiled) {
+        if parses(text, compiled) || recovered(compiled) {
             *self = build(text, compiled);
         } else {
             self.stale = true;
+        }
+    }
+}
+
+/// The types the graph shows. A compile with a parse error stops before the
+/// checker, so then the recovered statements are checked here for their
+/// types only: the checker's diagnostics would be cascades of the parse error.
+struct Types {
+    blocks: Vec<BlockInfo>,
+    let_types: Vec<(usize, Type)>,
+    params: Vec<(String, Type)>,
+    outputs: Vec<(String, Type)>,
+}
+
+impl Types {
+    fn of(src: &str, compiled: &Compiled) -> Types {
+        if parses(src, compiled) {
+            return Types {
+                blocks: compiled.blocks.clone(),
+                let_types: compiled.let_types.clone(),
+                params: compiled
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty))
+                    .collect(),
+                outputs: compiled.outputs.clone(),
+            };
+        }
+        let (c, _) = isoline_lang::check::check(&compiled.file, &[]);
+        Types {
+            blocks: c.blocks,
+            let_types: c.let_types,
+            params: c.params.into_iter().map(|p| (p.name, p.ty)).collect(),
+            outputs: c.outputs.into_iter().map(|o| (o.name, o.ty)).collect(),
         }
     }
 }
@@ -216,17 +346,15 @@ fn swatches(
         .collect()
 }
 
-/// Build the graph from a compile of `src`.
+/// Build the graph from a compile of `src`; after a parse error, from the
+/// statements the parser recovered, with an error node per broken one.
 pub fn build(src: &str, compiled: &Compiled) -> Graph {
     let file = &compiled.file;
-    let blocks: HashMap<&str, &BlockInfo> = compiled
-        .blocks
-        .iter()
-        .map(|b| (b.name.as_str(), b))
-        .collect();
-    let block_at: HashMap<usize, &BlockInfo> =
-        compiled.blocks.iter().map(|b| (b.stmt, b)).collect();
-    let lets: HashMap<usize, Type> = compiled.let_types.iter().copied().collect();
+    let types = Types::of(src, compiled);
+    let blocks: HashMap<&str, &BlockInfo> =
+        types.blocks.iter().map(|b| (b.name.as_str(), b)).collect();
+    let block_at: HashMap<usize, &BlockInfo> = types.blocks.iter().map(|b| (b.stmt, b)).collect();
+    let lets: HashMap<usize, Type> = types.let_types.iter().copied().collect();
     let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
     let tokens = isoline_lang::lexer::lex(src).tokens;
 
@@ -255,6 +383,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     row: 0,
                     error: false,
                     collapsed: false,
+                    broken: None,
                     swatches: Vec::new(),
                 });
                 nodes.len() - 1
@@ -269,7 +398,58 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         Some((i, port))
     };
 
-    for (i, s) in file.stmts.iter().enumerate() {
+    let n_stmts = file.stmts.len();
+    let mut errors = file.errors.iter().enumerate().peekable();
+    for i in 0..=n_stmts {
+        // The error nodes before statement `i`, in source order, so a later
+        // statement can wire to a broken one by name.
+        while let Some((j, e)) = errors.next_if(|(_, e)| e.at <= i) {
+            let name = broken_name(e);
+            let message = compiled
+                .diagnostics
+                .get(e.diagnostic)
+                .map_or_else(String::new, |d| d.message.clone());
+            // A broken `let`, `param` or `block` still defines its name.
+            let defines = e.name.is_some()
+                && matches!(
+                    e.kind,
+                    Some(StmtKind::Let | StmtKind::Param | StmtKind::Block)
+                );
+            let me = g.nodes.len();
+            g.nodes.push(Node {
+                name: name.clone(),
+                kind: None,
+                stmt: Some(n_stmts + j),
+                span: e.span,
+                op: String::new(),
+                inputs: Vec::new(),
+                outputs: if defines {
+                    vec![Port::new(&name, None)]
+                } else {
+                    Vec::new()
+                },
+                deps: Vec::new(),
+                layer: 0,
+                row: 0,
+                error: true,
+                collapsed: false,
+                swatches: Vec::new(),
+                broken: Some(Broken {
+                    kind: e.kind,
+                    text: {
+                        let r = crate::nodecode::broken_region(src, e);
+                        src[r.start..r.end].trim().to_string()
+                    },
+                    message,
+                }),
+            });
+            if defines {
+                by_name.entry(name).or_insert(me);
+            }
+        }
+        let Some(s) = file.stmts.get(i) else {
+            break;
+        };
         if s.kind == StmtKind::Set {
             continue;
         }
@@ -286,6 +466,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             row: 0,
             error: false,
             collapsed: s.attr("collapsed").is_some(),
+            broken: None,
             swatches: Vec::new(),
         };
         let mut edges: Vec<Edge> = Vec::new();
@@ -342,12 +523,12 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             }
             kind => {
                 let ty = match kind {
-                    StmtKind::Param => compiled
+                    StmtKind::Param => types
                         .params
                         .iter()
-                        .find(|p| p.name == s.name.name)
-                        .map(|p| p.ty),
-                    StmtKind::Out => compiled
+                        .find(|p| p.0 == s.name.name)
+                        .map(|p| p.1),
+                    StmtKind::Out => types
                         .outputs
                         .iter()
                         .find(|(n, _)| *n == s.name.name)
@@ -407,13 +588,28 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     }
 
     // Error marks: an error diagnostic whose primary span lies in the node.
-    for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
+    // An error item's own error marks its error node only, even when it
+    // points at the token after it.
+    let claimed = claimed(file);
+    for (_, d) in compiled
+        .diagnostics
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| d.is_error() && !claimed.contains(i))
+    {
         let Some(l) = &d.primary else { continue };
         for n in g.nodes.iter_mut().filter(|n| n.stmt.is_some()) {
             if n.span.start <= l.span.start && l.span.end <= n.span.end {
                 n.error = true;
             }
         }
+    }
+
+    // A parse error: built from what the parser recovered. If it did not
+    // recover, this graph is only a best effort.
+    if !parses(src, compiled) {
+        g.recovered = recovered(compiled);
+        g.stale = !g.recovered;
     }
 
     // Outputs go in the last layer so they line up on the right.
@@ -577,22 +773,84 @@ out albedo = shade.c
     }
 
     #[test]
-    fn last_good_graph_is_kept_through_parse_errors() {
+    fn last_good_graph_is_kept_when_recovery_fails() {
         let mut g = Graph::default();
         g.sync(BLOCKS, &compile(BLOCKS));
         let good = g.clone();
-        assert!(!good.stale);
-        let broken = BLOCKS.replace("(height: h,", "(height: h,,");
-        g.sync(&broken, &compile(&broken));
+        assert!(!good.stale && !good.recovered);
+        // `shade` loses its `}`: its body takes in the top-level `let warp`,
+        // so the graph can't follow the text.
+        let broken = BLOCKS.replace("soft * k))\n}", "soft * k))");
+        let c = compile(&broken);
+        assert!(c.file.unrecovered);
+        assert!(!parses(&broken, &c) && !recovered(&c));
+        g.sync(&broken, &c);
         assert!(g.stale);
         assert_eq!(g.nodes, good.nodes);
         assert_eq!(g.edges, good.edges);
+        // A `{` that is never closed hides what follows it.
+        let swallowed = "let a = {\nlet b = 1\nout o = b";
+        let c = compile(swallowed);
+        assert!(c.file.unrecovered && !recovered(&c));
+        g.sync(swallowed, &c);
+        assert!(g.stale);
+        assert_eq!(g.nodes, good.nodes);
         // A name error is not a parse error: the graph follows the text.
         let unknown = BLOCKS.replace("shade.c", "shade.nope");
         g.sync(&unknown, &compile(&unknown));
         assert!(!g.stale);
         assert!(find(&g, "albedo", Some(StmtKind::Out)).1.error);
         assert!(g.nodes.len() == good.nodes.len());
+    }
+
+    #[test]
+    fn recovered_parse_errors_give_error_nodes() {
+        let good = graph(BLOCKS);
+        // A broken plain `let`: every other node stays, typed, and `lit`
+        // still wires to the broken `warp`.
+        let broken = BLOCKS.replace("curl(uv, freq=3) * 0.02", "curl(uv, freq=3) *");
+        let c = compile(&broken);
+        assert!(!parses(&broken, &c) && recovered(&c));
+        assert_eq!(c.error_count(), 1, "{:?}", c.diagnostics);
+        let mut g = Graph::default();
+        g.sync(&broken, &c);
+        assert!(g.recovered && !g.stale);
+        assert_eq!(g.nodes.len(), good.nodes.len());
+        let (w, wn) = find(&g, "warp", None);
+        assert!(wn.error);
+        let b = wn.broken.as_ref().unwrap();
+        assert_eq!(b.kind, Some(StmtKind::Let));
+        assert_eq!(b.text, "let warp = curl(uv, freq=3) *");
+        assert!(b.message.starts_with("expected"), "{}", b.message);
+        assert_eq!(wn.stmt, Some(c.file.stmts.len()));
+        assert!(matches!(
+            item(&c.file, wn.stmt.unwrap()),
+            Some(Item::Error(_))
+        ));
+        assert_eq!(&broken[wn.span.range()], b.text);
+        let (lit, _) = find(&g, "lit", Some(StmtKind::Let));
+        assert!(g.edges.iter().any(|e| e.from == w && e.to == lit));
+        let (_, t) = find(&g, "terrain", Some(StmtKind::Block));
+        assert_eq!(t.outputs[0].ty, Some(Type::Float));
+        assert!(!t.error);
+        assert_eq!(g.nodes.iter().filter(|n| n.error).count(), 1);
+        assert!(broken_subtitle(b).contains("✗ expected"));
+
+        // An error inside a block body keeps the block, marked.
+        let broken = BLOCKS.replace("(height: h,", "(height: h,,");
+        let c = compile(&broken);
+        assert!(recovered(&c) && c.file.errors.is_empty());
+        let g = build(&broken, &c);
+        assert!(g.recovered);
+        assert!(find(&g, "terrain", Some(StmtKind::Block)).1.error);
+        assert_eq!(g.nodes.len(), good.nodes.len());
+
+        // Junk with no keyword: a `?` node with no ports.
+        let junk = "3 + 4\nlet a = 1\nout o = a";
+        let g = graph(junk);
+        let (_, q) = find(&g, "?", None);
+        assert!(q.broken.is_some() && q.outputs.is_empty() && q.inputs.is_empty());
+        assert_eq!(q.broken.as_ref().unwrap().text, "3 + 4");
     }
 
     /// The graph builder before blocks, kept to check that flat files give

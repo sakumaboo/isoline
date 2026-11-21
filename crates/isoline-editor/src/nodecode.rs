@@ -33,6 +33,10 @@ pub enum Kind {
     Statement,
     /// A whole block item, from `block` to `}`.
     Item,
+    /// A statement that failed to parse (#49): its text after any
+    /// attributes that parsed. When it parses again the editor follows it
+    /// as the statement or block it became.
+    Broken,
 }
 
 impl Kind {
@@ -46,6 +50,7 @@ impl Kind {
             Kind::Body => "body",
             Kind::Statement => "statement",
             Kind::Item => "block",
+            Kind::Broken => "broken statement",
         }
     }
 }
@@ -72,6 +77,17 @@ impl Region {
 
 fn is_blank(c: char) -> bool {
     c == ' ' || c == '\t'
+}
+
+/// What the node editor shows of an error item (#49): its text after any
+/// attributes that parsed, as it is.
+pub fn broken_region(text: &str, e: &isoline_lang::ast::ErrorItem) -> Region {
+    let end = e.span.end as usize;
+    let start = e.attr_groups.last().map_or(e.span.start as usize, |g| {
+        let after = g.end as usize;
+        end - text[after..end].trim_start().len()
+    });
+    Region::plain(start, end)
 }
 
 /// The region of a block body whose braces span `body` (`{` to `}`). In the
@@ -623,7 +639,7 @@ mod tests {
     #[test]
     fn whole_statement_editors() {
         assert!(Kind::Statement.one_line());
-        assert!(!Kind::Body.one_line() && !Kind::Item.one_line());
+        assert!(!Kind::Body.one_line() && !Kind::Item.one_line() && !Kind::Broken.one_line());
         // A statement region is shown as it is and written back in place.
         let at = SRC.find("out o").unwrap();
         let r = Region::plain(at, at + "out o = shape".len());
@@ -656,5 +672,22 @@ out oo = shape * 2.0
         );
         let (text, _) = write(SRC, &r, &shown.replace("0.04", "0.05"));
         assert_eq!(text, SRC.replace("0.04", "0.05"));
+    }
+
+    #[test]
+    fn broken_region_skips_attributes_that_parsed() {
+        let src = "#[pos(1, 2)]\n  let b = (2 +\nout o = 1";
+        let f = isoline_lang::parser::parse(src).file;
+        let r = broken_region(src, &f.errors[0]);
+        assert_eq!(&src[r.start..r.end], "let b = (2 +");
+        let src = "let b = (2 +\nout o = 1";
+        let f = isoline_lang::parser::parse(src).file;
+        let r = broken_region(src, &f.errors[0]);
+        assert_eq!(&src[r.start..r.end], "let b = (2 +");
+        // Broken attributes are part of what needs fixing.
+        let src = "#[pos(1, ]\nlet b = 2\nout o = b";
+        let f = isoline_lang::parser::parse(src).file;
+        let r = broken_region(src, &f.errors[0]);
+        assert_eq!(&src[r.start..r.end], "#[pos(1, ]");
     }
 }

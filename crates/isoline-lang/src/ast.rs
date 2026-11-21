@@ -180,6 +180,40 @@ pub struct File {
     pub stmts: Vec<Stmt>,
     /// Spans of `// comments`, in source order.
     pub comments: Vec<Span>,
+    /// One entry per top-level piece of text the parser could not read as a
+    /// statement, in source order (docs/DESIGN.md §5.3). Empty when the file
+    /// has no parse error. Together with `stmts` these cover every token.
+    pub errors: Vec<ErrorItem>,
+    /// Recovery may have read the wrong pieces as statements: a block body
+    /// that is never closed took in a top-level `let`, or a `{` that is never
+    /// closed hid the statements after it. `stmts` and `errors` are a best
+    /// effort; a tool should not edit the file through them.
+    pub unrecovered: bool,
+}
+
+/// A top-level statement that failed to parse: from its first `#[` (or its
+/// first token) to the last token before the parser resumed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErrorItem {
+    /// The broken text, attributes included.
+    pub span: Span,
+    /// Its error, as an index into the parse's diagnostics (and so into
+    /// `Compiled::diagnostics`, which start with them). The error's primary
+    /// span may lie just past [`ErrorItem::span`], on the token that could not
+    /// continue it (often the next statement's keyword).
+    pub diagnostic: usize,
+    /// The statement's keyword, if it starts with one.
+    pub kind: Option<StmtKind>,
+    /// The name after the keyword, if there is one.
+    pub name: Option<Ident>,
+    /// Its attributes, when every `#[...]` group parsed (empty otherwise), so
+    /// `#[pos]` still places it.
+    pub attrs: Vec<Attr>,
+    /// The span of each attribute group, as in [`Stmt::attr_groups`].
+    pub attr_groups: Vec<Span>,
+    /// The number of statements before it: it lies between `stmts[at - 1]`
+    /// and `stmts[at]`.
+    pub at: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

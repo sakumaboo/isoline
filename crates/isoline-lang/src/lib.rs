@@ -82,6 +82,8 @@ pub fn parse_param_value(text: &str) -> Result<Vec<f64>, String> {
 /// The result of compiling a graph.
 #[derive(Debug)]
 pub struct Compiled {
+    /// The AST. After a parse error: every statement that parsed, plus an
+    /// error item per broken one (`file.errors`, docs/DESIGN.md §5.3).
     pub file: ast::File,
     /// `None` if there were errors.
     pub program: Option<Program>,

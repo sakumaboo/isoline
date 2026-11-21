@@ -250,8 +250,14 @@ impl App {
             confirm_key: None,
         };
         app.remember_good();
+        if app.graph.stale {
+            app.note_stale();
+        }
         app.canvas.sync(&app.doc.text, &app.doc.compiled);
-        app.thumbs.sync(app.canvas.parse_ok(), &app.doc.compiled);
+        app.thumbs.sync(
+            graph::parses(&app.doc.text, &app.doc.compiled),
+            &app.doc.compiled,
+        );
         app.submit();
         app
     }
@@ -273,11 +279,29 @@ impl App {
         }
     }
 
+    /// Say in the status line that the parser could not recover (#49).
+    fn note_stale(&mut self) {
+        self.message = Some((
+            "parse error: can't recover the statements around it · the graph shows the last good version"
+                .into(),
+            WARNING,
+        ));
+    }
+
     fn after_compile(&mut self) {
         self.remember_good();
+        let was_stale = self.graph.stale;
         self.graph.sync(&self.doc.text, &self.doc.compiled);
+        if self.graph.stale && !was_stale {
+            self.note_stale();
+        }
         self.canvas.sync(&self.doc.text, &self.doc.compiled);
-        self.thumbs.sync(self.canvas.parse_ok(), &self.doc.compiled);
+        // Thumbnails keep their last bake until the file compiles again; a
+        // recovered parse error has no block types to bake from (#49).
+        self.thumbs.sync(
+            graph::parses(&self.doc.text, &self.doc.compiled),
+            &self.doc.compiled,
+        );
         self.track_node_edit(true);
         let n = self.doc.compiled.params.len();
         self.param = self.param.min(n.saturating_sub(1));
@@ -505,6 +529,13 @@ impl App {
     }
 
     fn select_stmt(&mut self, stmt: usize) {
+        let file = &self.doc.compiled.file;
+        if let Some(graph::Item::Error(e)) = graph::item(file, stmt) {
+            let at = e.name.as_ref().map_or(e.span.start, |n| n.span.start) as usize;
+            self.jump = Some(doc::byte_to_char(&self.doc.text, at));
+            self.cursor = at;
+            return;
+        }
         if let Some(s) = self.doc.compiled.file.stmts.get(stmt) {
             let at = s.name.span.start as usize;
             self.jump = Some(doc::byte_to_char(&self.doc.text, at));
@@ -641,6 +672,9 @@ impl App {
         self.cursor = 0;
         self.jump = Some(0);
         self.after_compile();
+        if self.graph.stale {
+            self.note_stale();
+        }
     }
 
     fn open_path(&mut self, path: &std::path::Path) {
@@ -1242,6 +1276,9 @@ impl App {
     /// good graph.
     fn subtitle(&self, n: &graph::Node) -> String {
         let ty = |p: Option<&graph::Port>| p.and_then(|p| p.ty);
+        if let Some(b) = &n.broken {
+            return graph::broken_subtitle(b);
+        }
         match n.kind {
             None => "input".into(),
             Some(StmtKind::Param) => {
@@ -1258,7 +1295,12 @@ impl App {
 
     fn graph_canvas(&mut self, ui: &mut Ui, rect: Rect) {
         let file = &self.doc.compiled.file;
-        let mut selected = self.doc.statement_at(self.cursor);
+        let mut selected = self.doc.statement_at(self.cursor).or_else(|| {
+            let j = file.errors.iter().position(|e| {
+                (e.span.start as usize..=e.span.end as usize).contains(&self.cursor)
+            })?;
+            Some(file.stmts.len() + j)
+        });
         if self.graph.stale {
             // The graph's statement indices are from the last text that
             // parsed: go through the node's name and kind.
@@ -1276,7 +1318,7 @@ impl App {
         // scratch copy and checked (docs/DESIGN.md §14.3).
         let (doc, g) = (&self.doc, &self.graph);
         let mut check = |from: usize, out: usize, to: usize, input: usize| {
-            if g.stale {
+            if g.stale || g.recovered {
                 return Err("fix the parse error to wire nodes".to_string());
             }
             let Some(stmt) = g.nodes[to].stmt else {
@@ -1366,6 +1408,12 @@ impl App {
                 .stmt
                 .and_then(|s| c.file.stmts.get(s))
                 .map(|s| (Kind::Statement, stmt_region(s))),
+            (None, _) => match n.stmt.and_then(|s| graph::item(&c.file, s)) {
+                Some(graph::Item::Error(e)) => {
+                    Some((Kind::Broken, nodecode::broken_region(text, e)))
+                }
+                _ => None,
+            },
             _ => None,
         };
         let Some((kind, region)) = found else {
@@ -1424,26 +1472,49 @@ impl App {
                         let r = nodecode::body_region(text, b.body_span);
                         (r, b.name.clone(), "block")
                     }),
-                Kind::Statement | Kind::Item => c
+                Kind::Statement | Kind::Item | Kind::Broken => c
                     .file
                     .stmts
                     .iter()
                     .find(|s| {
                         let fits = match ne.kind {
                             Kind::Item => s.kind == StmtKind::Block,
+                            // Fixed: it becomes the statement it now is.
+                            Kind::Broken => s.kind != StmtKind::Set,
                             _ => {
                                 matches!(s.kind, StmtKind::Let | StmtKind::Param | StmtKind::Out)
                             }
                         };
                         fits && s.span.start as usize <= at && at <= s.span.end as usize
                     })
-                    .map(|s| (stmt_region(s), s.name.name.clone(), s.kind.keyword())),
+                    .map(|s| (stmt_region(s), s.name.name.clone(), s.kind.keyword()))
+                    // Still (or newly) broken: follow it as an error node.
+                    .or_else(|| {
+                        let e =
+                            c.file.errors.iter().find(|e| {
+                                e.span.start as usize <= at && at <= e.span.end as usize
+                            })?;
+                        Some((
+                            nodecode::broken_region(text, e),
+                            graph::broken_name(e),
+                            canvas::ERROR_KIND,
+                        ))
+                    }),
             };
             match found {
                 Some((r, name, kind)) => {
                     // Keep the indent the editor shows the body with.
                     ne.region.start = r.start;
                     ne.region.end = r.end;
+                    if ne.kind == Kind::Broken && kind != canvas::ERROR_KIND {
+                        ne.kind = if kind == "block" {
+                            Kind::Item
+                        } else {
+                            Kind::Statement
+                        };
+                    } else if ne.kind != Kind::Body && kind == canvas::ERROR_KIND {
+                        ne.kind = Kind::Broken;
+                    }
                     ne.key = NodeKey { name, kind };
                     lost = false;
                 }
@@ -1708,7 +1779,7 @@ impl App {
     /// labelled "added fbm2". The cursor moves to the new statement.
     fn add_node(&mut self, a: canvas::AddNode) {
         self.flush();
-        if self.graph.stale {
+        if self.graph.stale || self.graph.recovered {
             self.message = Some(("fix the parse error to add nodes".into(), WARNING));
             return;
         }
@@ -1764,13 +1835,28 @@ impl App {
         }
         let text = &self.doc.text;
         let compiled = &self.doc.compiled;
-        let name = |s: usize| {
-            compiled
-                .file
-                .stmts
-                .get(s)
-                .map_or_else(String::new, |s| s.name.name.clone())
+        let name = |s: usize| match graph::item(&compiled.file, s) {
+            Some(graph::Item::Stmt(s)) => s.name.name.clone(),
+            Some(graph::Item::Error(e)) => graph::broken_name(e),
+            None => String::new(),
         };
+        // An error node (#49) can be moved, deleted and edited, nothing else.
+        let broken = |s: usize| s >= compiled.file.stmts.len();
+        let refused = match &op {
+            canvas::NodeOp::Delete(_) => false,
+            canvas::NodeOp::Duplicate(items) => items.iter().any(|&(s, _)| broken(s)),
+            canvas::NodeOp::Promote(s)
+            | canvas::NodeOp::Inline(s)
+            | canvas::NodeOp::Rename { stmt: s, .. }
+            | canvas::NodeOp::Collapse { stmt: s, .. } => broken(*s),
+        };
+        if refused {
+            self.message = Some((
+                "a broken statement can only be moved, deleted or edited".into(),
+                WARNING,
+            ));
+            return;
+        }
         let result: Result<(String, String, String), String> = match op {
             canvas::NodeOp::Promote(s) => refactor::promote(text, compiled, s)
                 .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
@@ -1835,7 +1921,7 @@ impl App {
     /// is one undo step, labelled like "set mask.soft".
     fn set_literal(&mut self, c: canvas::LitChange, down: bool) {
         self.flush();
-        if self.graph.stale {
+        if self.graph.stale || self.graph.recovered {
             return;
         }
         let Some(n) = self.graph.nodes.get(c.node) else {
@@ -1928,7 +2014,7 @@ impl App {
     /// Apply a graph wiring edit as a text edit (undo with `u`).
     fn wire(&mut self, w: Wire) {
         self.flush();
-        if self.graph.stale {
+        if self.graph.stale || self.graph.recovered {
             self.message = Some(("fix the parse error to wire nodes".into(), WARNING));
             return;
         }
@@ -2809,6 +2895,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "right-click node",
                 "menu: go to definition, edit (the whole statement), preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+            ),
+            (
+                "dbl-click red error node",
+                "a statement that doesn't parse: fix it in its editor; it can be moved or deleted (references reset); other nodes can be moved, renamed, deleted and edited, widgets and pickers wait for the fix",
             ),
         ],
     ),
