@@ -89,6 +89,10 @@ pub struct Node {
     pub broken: Option<Broken>,
     /// Colour literals shown in the node's swatch strip (#50).
     pub swatches: Vec<Swatch>,
+    /// The statement's `#[doc("…")]` text (#40).
+    pub doc: Option<String>,
+    /// The statement's `#[color(#…)]`, which tints the node (#40).
+    pub tint: Option<[u8; 4]>,
 }
 
 /// A colour literal in a node's statement, edited by a swatch on the node.
@@ -101,6 +105,40 @@ pub struct Swatch {
 impl Node {
     pub fn is_block(&self) -> bool {
         self.kind == Some(StmtKind::Block)
+    }
+}
+
+/// The text of `s`'s `#[doc("…")]` (the last one, as for every attribute
+/// given twice), if it is well-formed.
+pub fn doc_attr(s: &Stmt) -> Option<String> {
+    match s
+        .attrs
+        .iter()
+        .rev()
+        .find(|a| a.name.name == "doc")?
+        .args
+        .as_slice()
+    {
+        [isoline_lang::ast::AttrArg::Str(t, _)] => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// The colour of `s`'s `#[color(#…)]` (the last one), if it is well-formed;
+/// `src` is the text `s` was parsed from.
+pub fn color_attr(src: &str, s: &Stmt) -> Option<[u8; 4]> {
+    match s
+        .attrs
+        .iter()
+        .rev()
+        .find(|a| a.name.name == "color")?
+        .args
+        .as_slice()
+    {
+        [isoline_lang::ast::AttrArg::Expr(e)] if matches!(e.kind, ExprKind::Color(_)) => {
+            Some(widgets::Hex::parse(src.get(e.span.range())?)?.rgba)
+        }
+        _ => None,
     }
 }
 
@@ -395,6 +433,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     collapsed: false,
                     broken: None,
                     swatches: Vec::new(),
+                    doc: None,
+                    tint: None,
                 });
                 nodes.len() - 1
             });
@@ -444,6 +484,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 error: true,
                 collapsed: false,
                 swatches: Vec::new(),
+                doc: None,
+                tint: None,
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -478,6 +520,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             collapsed: s.attr("collapsed").is_some(),
             broken: None,
             swatches: Vec::new(),
+            doc: doc_attr(s),
+            tint: color_attr(src, s),
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
@@ -764,6 +808,26 @@ out albedo = shade.c
         assert!(!g.edges.iter().any(|e| e.to == sh && e.input >= 3));
         assert!(g.nodes.iter().all(|n| !n.error));
         assert!(g.nodes[o_a].layer > g.nodes[sh].layer);
+    }
+
+    #[test]
+    fn doc_and_color_attributes_reach_the_node() {
+        let src = "#[doc(\"The \\\"base\\\" height\"), color(#5f87af)]\nlet h = fbm(uv)\n\
+                   #[color(#abc), color(#ff000080)]\nparam k = 1.0\n\
+                   #[doc(3), color(red)]\nout o = h * k\n";
+        let g = graph(src);
+        let (_, h) = find(&g, "h", Some(StmtKind::Let));
+        assert_eq!(h.doc.as_deref(), Some("The \"base\" height"));
+        assert_eq!(h.tint, Some([0x5f, 0x87, 0xaf, 0xff]));
+        // The last `color` wins; alpha is kept.
+        let (_, k) = find(&g, "k", Some(StmtKind::Param));
+        assert_eq!(k.tint, Some([0xff, 0, 0, 0x80]));
+        assert_eq!(k.doc, None);
+        // Malformed arguments (W0006) are ignored.
+        let (_, o) = find(&g, "o", Some(StmtKind::Out));
+        assert_eq!((o.doc.as_deref(), o.tint), (None, None));
+        let (_, uv) = find(&g, "uv", None);
+        assert_eq!((uv.doc.as_deref(), uv.tint), (None, None));
     }
 
     #[test]

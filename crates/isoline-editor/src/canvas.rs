@@ -852,6 +852,36 @@ struct Picker {
     fresh: bool,
 }
 
+/// A node attribute edited from the node menu (#40).
+enum AttrEdit {
+    /// "set colour…": a picker under the node, showing `rgba`.
+    Color {
+        key: NodeKey,
+        rgba: [u8; 4],
+        /// Opened this frame: the opening click is not a click elsewhere.
+        fresh: bool,
+    },
+    /// "edit doc": a one-line editor under the node.
+    Doc {
+        key: NodeKey,
+        buf: String,
+        /// Focus the field on the next frame.
+        fresh: bool,
+    },
+}
+
+/// The tint a node gets when "set colour…" opens on a node without one.
+const DEFAULT_TINT: [u8; 4] = [0x5f, 0x87, 0xaf, 0xff];
+
+/// A node attribute to write (#40).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttrChange {
+    /// `#[color(hex)]` on statement `stmt`, or no colour.
+    Color { stmt: usize, hex: Option<String> },
+    /// `#[doc("text")]` on statement `stmt`; a blank text removes it.
+    Doc { stmt: usize, text: String },
+}
+
 /// A literal widget changed: input `input` of block node `node` is now
 /// `text`.
 #[derive(Clone, Debug, PartialEq)]
@@ -909,6 +939,8 @@ pub struct Output {
     pub add: Option<AddNode>,
     /// A node operation (#16, #17).
     pub op: Option<NodeOp>,
+    /// Set a node's colour or doc (#40).
+    pub attr: Option<AttrChange>,
     /// Open the code editor on this node (#15).
     pub expand: Option<(usize, Expand)>,
     /// Each node's box on screen, by graph index.
@@ -948,6 +980,8 @@ pub struct Canvas {
     wire_sel: Option<WireKey>,
     /// The context menu was open last frame: no hover tips over it.
     menu_open: bool,
+    /// The colour picker or doc editor opened from the node menu (#40).
+    attr_edit: Option<AttrEdit>,
     /// Where the context menu was opened (canvas units), for the nodes its
     /// empty-canvas entries add (#47).
     menu_at: Pos2,
@@ -987,6 +1021,7 @@ impl Default for Canvas {
             menu_wire: None,
             wire_sel: None,
             menu_open: false,
+            attr_edit: None,
             menu_at: Pos2::ZERO,
             fit: true,
             lit_drag: None,
@@ -1026,7 +1061,10 @@ impl Canvas {
     /// Whether a canvas text field (a widget being typed into) wants the
     /// keyboard, so NORMAL-mode keys must not see it.
     pub fn wants_keys(&self) -> bool {
-        self.lit_type.is_some() || self.palette.is_some() || self.renaming.is_some()
+        self.lit_type.is_some()
+            || self.palette.is_some()
+            || self.renaming.is_some()
+            || matches!(self.attr_edit, Some(AttrEdit::Doc { .. }))
     }
 
     /// The selected node, when exactly one is selected.
@@ -1046,7 +1084,9 @@ impl Canvas {
     /// under node `i`; `selected` is the statement under the code cursor.
     /// `check(from, out, to, input)` says whether output `out` of node `from`
     /// may be wired into input `input` of block `to`; it is asked once per
-    /// port when a wire drag starts.
+    /// port when a wire drag starts. `tip(i)` is node `i`'s help tooltip
+    /// (#40), asked only while the pointer rests on it.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -1055,6 +1095,7 @@ impl Canvas {
         subtitles: &[String],
         selected: Option<usize>,
         check: &mut dyn FnMut(usize, usize, usize, usize) -> Result<(), String>,
+        tip: &dyn Fn(usize) -> Option<String>,
     ) -> Output {
         let nodes = graph.nodes.as_slice();
         let mut out = Output::default();
@@ -1658,18 +1699,37 @@ impl Canvas {
             // whole box in it, then cover all but the stripe with the fill.
             // A node with errors has an ERROR stripe as well as the dot in
             // its header.
-            let stripe = if n.error { ERROR } else { kind_color(n) };
+            // A `#[color]` (#40) takes the stripe and tints the header (or
+            // a compact node's whole box), muted towards the fill.
+            let stripe = match (n.error, n.tint) {
+                (true, _) => ERROR,
+                (false, Some(t)) => tint_stripe(t),
+                (false, None) => kind_color(n),
+            };
             painter.rect_filled(r, CornerRadius::same(radius), stripe);
-            painter.rect_filled(
-                r.with_min_x(r.left() + (STRIPE * z).max(2.0)),
-                CornerRadius {
-                    nw: 0,
-                    sw: 0,
-                    ne: radius,
-                    se: radius,
-                },
-                NODE_FILL,
-            );
+            let inner = r.with_min_x(r.left() + (STRIPE * z).max(2.0));
+            let right = CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: radius,
+                se: radius,
+            };
+            painter.rect_filled(inner, right, NODE_FILL);
+            if let Some(t) = n.tint {
+                let fill = tint_fill(t);
+                if n.is_block() && !n.collapsed {
+                    let head = inner.with_max_y(r.top() + HEADER_H * z);
+                    let ne = CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: radius,
+                        se: 0,
+                    };
+                    painter.rect_filled(head, ne, fill);
+                } else {
+                    painter.rect_filled(inner, right, fill);
+                }
+            }
             let border = if dropping == Some(false) {
                 Stroke::new(1.5, ERROR)
             } else if picked[i] {
@@ -1871,23 +1931,23 @@ impl Canvas {
             && !popup
             && let Some(tip) = refusal.or_else(|| port_tip(graph, h))
         {
-            // On a tooltip layer, above the node content and the literal
-            // widgets drawn after this.
-            let painter = painter.clone().with_layer_id(LayerId::new(
-                egui::Order::Tooltip,
-                Id::unique("isoline-port-tip"),
-            ));
-            let galley = painter.layout_no_wrap(tip, theme::mono(), TEXT);
-            let at = p + vec2(14.0, 14.0);
-            let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
-            painter.rect(
-                r,
-                CornerRadius::ZERO,
-                PANEL,
-                Stroke::new(1.0, theme::BORDER),
-                StrokeKind::Inside,
-            );
-            painter.galley(at, galley, TEXT);
+            draw_tip(ui, &painter, p, tip, "isoline-port-tip");
+        }
+        // A node's help (#40): after the usual hover delay, with the
+        // pointer at rest on its body, never while dragging or pressing.
+        if let (Some(Hit::Body(i)), Some(p), None) = (hover, pointer, &self.drag)
+            && !popup
+            && self.attr_edit.is_none()
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            let delay = ui.style().interaction.tooltip_delay;
+            let still = ui.input(|i| i.pointer.time_since_last_movement());
+            if still < delay {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f32(delay - still));
+            } else if let Some(t) = tip(i) {
+                draw_tip(ui, &painter, p, t, "isoline-node-tip");
+            }
         }
         self.literal_widgets(
             ui,
@@ -1901,6 +1961,7 @@ impl Canvas {
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
         self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
+        self.attr_ui(ui, nodes, &screen, &name_font, &mut out);
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
         if n_picked > 0 {
@@ -2060,6 +2121,27 @@ impl Canvas {
                 let whole = n.broken.is_none();
                 if whole && !many && ui.button("rename           F2").clicked() {
                     self.start_rename(n);
+                    ui.close();
+                }
+                // The node's `#[color]` and `#[doc]` (#40).
+                if whole && !many && ui.button("set colour…").clicked() {
+                    self.open_attr(AttrEdit::Color {
+                        key: key(n),
+                        rgba: n.tint.unwrap_or(DEFAULT_TINT),
+                        fresh: true,
+                    });
+                    ui.close();
+                }
+                if whole && !many && n.tint.is_some() && ui.button("clear colour").clicked() {
+                    out.attr = Some(AttrChange::Color { stmt: s, hex: None });
+                    ui.close();
+                }
+                if whole && !many && ui.button("edit doc").clicked() {
+                    self.open_attr(AttrEdit::Doc {
+                        key: key(n),
+                        buf: n.doc.clone().unwrap_or_default(),
+                        fresh: true,
+                    });
                     ui.close();
                 }
                 if whole
@@ -2338,6 +2420,117 @@ impl Canvas {
             out.op = Some(NodeOp::Duplicate(group));
         } else if del {
             out.op = Some(NodeOp::Delete(group.into_iter().map(|g| g.0).collect()));
+        }
+    }
+
+    /// Open the colour picker or doc editor on a node, closing the other
+    /// inline editors.
+    fn open_attr(&mut self, e: AttrEdit) {
+        self.attr_edit = Some(e);
+        self.renaming = None;
+        self.lit_type = None;
+        self.picker = None;
+        self.palette = None;
+    }
+
+    /// The colour picker or doc editor opened from the node menu (#40),
+    /// under the node. A pick sets `#[color]` (a drag is coalesced by the
+    /// app); the doc editor sets `#[doc]` on Enter (blank removes it) and
+    /// closes on Esc or when it loses the keyboard.
+    fn attr_ui(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node],
+        screen: &[Rect],
+        font: &FontId,
+        out: &mut Output,
+    ) {
+        let Some(edit) = self.attr_edit.as_mut() else {
+            return;
+        };
+        let k = match edit {
+            AttrEdit::Color { key, .. } | AttrEdit::Doc { key, .. } => key.clone(),
+        };
+        let Some(i) = nodes.iter().position(|n| key(n) == k) else {
+            self.attr_edit = None;
+            return;
+        };
+        let (n, r) = (&nodes[i], screen[i]);
+        let Some(stmt) = n.stmt else {
+            self.attr_edit = None;
+            return;
+        };
+        // Under the node's subtitle.
+        let at = r.left_bottom() + vec2(0.0, 20.0 * self.view.zoom);
+        match edit {
+            AttrEdit::Color { rgba, fresh, .. } => {
+                let was = *rgba;
+                let pop = crate::colorpick::popup(
+                    ui.ctx(),
+                    at,
+                    &format!("{} · colour", n.name),
+                    rgba,
+                    false,
+                    &self.colours,
+                    std::mem::take(fresh),
+                );
+                if pop.changed && *rgba != was {
+                    let hex = crate::colorpick::hex_text(*rgba, false);
+                    out.attr = Some(AttrChange::Color {
+                        stmt,
+                        hex: Some(hex),
+                    });
+                }
+                if pop.close {
+                    self.attr_edit = None;
+                }
+            }
+            AttrEdit::Doc { buf, fresh, .. } => {
+                let w = r.width().max(320.0);
+                let field = Rect::from_min_size(at, vec2(w, theme::FONT_SIZE + 10.0));
+                let painter = ui.painter().clone().with_layer_id(LayerId::new(
+                    egui::Order::Foreground,
+                    Id::unique("isoline-doc-edit"),
+                ));
+                painter.rect(
+                    field.expand(3.0),
+                    CornerRadius::ZERO,
+                    PANEL,
+                    Stroke::new(1.0, ACCENT),
+                    StrokeKind::Outside,
+                );
+                let resp = egui::Area::new(Id::unique("isoline-doc-edit-area"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(field.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.add_sized(
+                            field.size(),
+                            egui::TextEdit::singleline(buf)
+                                .font(font.clone())
+                                .hint_text("doc · Enter sets, Esc cancels")
+                                .frame(egui::Frame::NONE)
+                                .margin(vec2(4.0, 2.0)),
+                        )
+                    })
+                    .inner;
+                if std::mem::take(fresh) {
+                    resp.request_focus();
+                    return;
+                }
+                let (enter, esc) =
+                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                if esc || (!enter && !resp.has_focus()) {
+                    self.attr_edit = None;
+                } else if enter {
+                    if buf.trim() != n.doc.as_deref().unwrap_or("").trim() {
+                        out.attr = Some(AttrChange::Doc {
+                            stmt,
+                            text: buf.trim().to_string(),
+                        });
+                    }
+                    self.attr_edit = None;
+                }
+            }
         }
     }
 
@@ -2650,6 +2843,53 @@ impl Canvas {
         }
         painter.add(Shape::mesh(mesh));
     }
+}
+
+/// A hover tip at pointer `p`, on a tooltip layer above the node content and
+/// the literal widgets; long text wraps, and the tip stays on screen.
+fn draw_tip(ui: &Ui, painter: &Painter, p: Pos2, tip: String, layer: &str) {
+    let painter = painter
+        .clone()
+        .with_clip_rect(ui.ctx().content_rect())
+        .with_layer_id(LayerId::new(egui::Order::Tooltip, Id::unique(layer)));
+    let galley = painter.layout(tip, theme::mono(), TEXT, TIP_WIDTH);
+    let size = galley.size() + vec2(12.0, 6.0);
+    let screen = ui.ctx().content_rect();
+    let mut at = p + vec2(14.0, 14.0);
+    if at.x + size.x > screen.right() {
+        at.x = (screen.right() - size.x).max(screen.left());
+    }
+    if at.y + size.y > screen.bottom() {
+        at.y = (p.y - 8.0 - size.y).max(screen.top());
+    }
+    let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
+    painter.rect(
+        r,
+        CornerRadius::ZERO,
+        PANEL,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    painter.galley(at, galley, TEXT);
+}
+
+/// Widest a hover tip gets before its text wraps (screen pixels).
+const TIP_WIDTH: f32 = 560.0;
+
+/// A `#[color]` tint's stripe: the colour, a little muted (#40).
+pub fn tint_stripe([r, g, b, _]: [u8; 4]) -> Color32 {
+    mix(NODE_FILL, Color32::from_rgb(r, g, b), 0.85)
+}
+
+/// A `#[color]` tint's header fill: the node fill, tinted (#40).
+pub fn tint_fill([r, g, b, _]: [u8; 4]) -> Color32 {
+    mix(NODE_FILL, Color32::from_rgb(r, g, b), 0.18)
+}
+
+/// `a` moved towards `b` by `t` (0..1), per channel.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
 /// The colour stripe on a node's left edge.

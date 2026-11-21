@@ -115,7 +115,8 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
-| right-click a node | edit, preview, collapse, promote to block / inline, … |
+| right-click a node | edit, preview, set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
+| hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |

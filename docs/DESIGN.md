@@ -1117,8 +1117,15 @@ The canvas as built (#8–#17):
   `#[preview]` (or `#[preview(name)]`) show a live thumbnail under the node (#14).
   `#[collapsed]` blocks fold their port rows into the header (#17).
 
-Not built yet: drawing the `color` and `doc` attributes (§5.7.1), which are parsed
-but not drawn (#40).
+- **`#[color]` and `#[doc]`** (#40, §5.7.1). A node with `#[color(#hex)]` takes the
+  colour as its stripe (muted 15% towards `NODE_FILL`) and tints its header (a
+  compact node's whole box) with 18% of it; an error stripe still wins. Its
+  `#[doc("…")]` text ends the node's help tooltip (below). The node menu has
+  "set colour…" (the compact colour picker of #50, under the node; a drag is one
+  undo step), "clear colour" and "edit doc" (a one-line editor under the node:
+  `Enter` sets, a blank text removes the attribute, `Esc` cancels). Each writes the
+  attribute through `placement::set_attr`, in place when it exists, else in the
+  first `#[...]` group or on a new line above, and is one undo step.
 
 ### 14.2 Layout
 
@@ -1245,6 +1252,25 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
   text-selectable, so a clickable label takes clicks only. A port's tooltip (its
   type and what feeds it, or why a dragged wire can't go there) is drawn on a
   tooltip layer, above node text and the inline widgets.
+- **Help tooltips** (#40). Hovering something shows what it is. The text comes from
+  one pure function per item kind in `help.rs`, shared by the canvas, the code
+  pane, the node editor and the palette:
+  - a **builtin** (a node whose operation is one, a call in code, a palette entry):
+    its signature with parameter names, types and defaults (one line per
+    overload, one parameter per line when long), its doc string and category;
+  - a **block**: its header signature, inputs with types and bindings (a wire by
+    its source) and outputs, then its `#[doc]`;
+  - a **param**: `param rows: int = 8 in 1..32`; a **`let` / `out`**: its type and
+    expression, then the builtin it calls; each followed by its `#[doc]`;
+  - **`uv`, `texel`, `pi`, `tau`**: what they mean.
+
+  In the code pane and the node editor, an identifier shows the tooltip of what it
+  names (a block's input inside its body or header shows that port; a body `let`,
+  a named argument, a swizzle or anything in an attribute shows nothing), and a
+  diagnostic's underline shows its message. Node tooltips wait for egui's hover
+  delay with the pointer at rest on the node's body, sit on the tooltip layer, and
+  never show while dragging, while a button is down or while a menu is open; a
+  port's tooltip shows at once, as before.
 - **Placement** (#10). Dragging a node moves it; if it is selected, the whole
   selection moves. On release each moved node snaps to the **20-unit grid**
   **[decided]** and its position is written as `#[pos(x, y)]` (integers, canvas

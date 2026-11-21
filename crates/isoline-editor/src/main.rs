@@ -8,6 +8,7 @@ mod commands;
 mod doc;
 mod files;
 mod graph;
+mod help;
 mod highlight;
 mod history;
 mod keys;
