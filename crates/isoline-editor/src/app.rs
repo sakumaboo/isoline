@@ -31,6 +31,7 @@ use crate::layout::{self, Border, Layout};
 use crate::lines::{self, Clip};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
+use crate::profile::Profile;
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{palette, placement, ports, refactor, thumbs, widgets, wiring};
 
@@ -196,6 +197,8 @@ pub struct App {
     /// The text of the last whole-line copy or cut (#44): pasting exactly
     /// that text puts it above the cursor's line.
     line_clip: Option<String>,
+    /// Frame timing behind `ISOLINE_PROFILE=1` (#41).
+    profile: Profile,
 }
 
 impl App {
@@ -269,6 +272,7 @@ impl App {
             button_focus: false,
             enter: None,
             line_clip: None,
+            profile: Profile::from_env(),
         };
         app.remember_good();
         if app.graph.stale {
@@ -3578,7 +3582,26 @@ fn code_layout(
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let mut profile = std::mem::replace(&mut self.profile, Profile::off());
+        profile.frame(frame.info().cpu_usage, || self.frame(ui));
+        self.profile = profile;
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(layout::STORAGE_KEY, self.layout.encode());
+    }
+
+    /// Only the pane sizes (and eframe's window size) persist, not egui's
+    /// memory: text cursors and scroll offsets belong to the last file.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+}
+
+impl App {
+    /// One frame of the whole editor.
+    fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.doc.dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -3678,16 +3701,6 @@ impl eframe::App for App {
         {
             self.file(&ctx, op);
         }
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(layout::STORAGE_KEY, self.layout.encode());
-    }
-
-    /// Only the pane sizes (and eframe's window size) persist, not egui's
-    /// memory: text cursors and scroll offsets belong to the last file.
-    fn persist_egui_memory(&self) -> bool {
-        false
     }
 }
 
