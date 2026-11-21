@@ -198,20 +198,39 @@ pub enum PreviewAttr {
 /// rewritten in place; one given twice is replaced by a single one, added as
 /// [`set_flag`] adds it. `Off` removes it as [`set_flag`] does.
 pub fn set_preview(text: &str, file: &File, stmt: usize, want: &PreviewAttr) -> String {
-    const NAME: &str = "preview";
-    let PreviewAttr::On(output) = want else {
-        return set_flag(text, file, stmt, NAME, false);
+    let arg = match want {
+        PreviewAttr::Off => return set_flag(text, file, stmt, "preview", false),
+        PreviewAttr::On(arg) => arg.as_deref(),
+    };
+    set_attr(text, file, stmt, "preview", Some(arg))
+}
+
+/// `text` with statement `stmt` of `file` (parsed from `text`) carrying
+/// attribute `name` as `want` says, as one string: `None` removes it (as
+/// [`set_flag`] does), `Some(None)` makes it bare (`preview`) and
+/// `Some(Some(arg))` gives it one argument (`color(#ff0000)`). An existing
+/// one is rewritten in place; one given twice is replaced by a single one,
+/// added as [`set_flag`] adds it.
+pub fn set_attr(
+    text: &str,
+    file: &File,
+    stmt: usize,
+    name: &str,
+    want: Option<Option<&str>>,
+) -> String {
+    let Some(arg) = want else {
+        return set_flag(text, file, stmt, name, false);
     };
     let Some(s) = file.stmts.get(stmt) else {
         return text.to_string();
     };
-    let attr = match output {
-        Some(o) => format!("{NAME}({o})"),
-        None => NAME.to_string(),
+    let attr = match arg {
+        Some(a) => format!("{name}({a})"),
+        None => name.to_string(),
     };
-    let found: Vec<_> = s.attrs.iter().filter(|a| a.name.name == NAME).collect();
+    let found: Vec<_> = s.attrs.iter().filter(|a| a.name.name == name).collect();
     match found.as_slice() {
-        // `set_flag` never finds `preview(o)` by name, so it always adds it.
+        // `set_flag` never finds `name(arg)` by name, so it always adds it.
         [] => set_flag(text, file, stmt, &attr, true),
         [one] => {
             let mut out = text.to_string();
@@ -219,10 +238,35 @@ pub fn set_preview(text: &str, file: &File, stmt: usize, want: &PreviewAttr) -> 
             out
         }
         _ => {
-            let off = set_flag(text, file, stmt, NAME, false);
+            let off = set_flag(text, file, stmt, name, false);
             set_flag(&off, &parse(&off).file, stmt, &attr, true)
         }
     }
+}
+
+/// `text` as a string literal for an attribute argument: quoted, with `"`
+/// and `\` escaped (the only escapes, §5.1); line breaks become spaces.
+pub fn string_literal(text: &str) -> String {
+    let one: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    format!("\"{}\"", one.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// `text` with statement `stmt`'s `#[doc]` set to `doc` (#40), or removed
+/// when `doc` is blank.
+pub fn set_doc(text: &str, file: &File, stmt: usize, doc: &str) -> String {
+    let doc = doc.trim();
+    let lit = string_literal(doc);
+    let want = (!doc.is_empty()).then_some(Some(lit.as_str()));
+    set_attr(text, file, stmt, "doc", want)
+}
+
+/// `text` with statement `stmt`'s `#[color]` set to `hex` (a colour
+/// literal, #40), or removed for `None`.
+pub fn set_color(text: &str, file: &File, stmt: usize, hex: Option<&str>) -> String {
+    set_attr(text, file, stmt, "color", hex.map(Some))
 }
 
 #[cfg(test)]
@@ -627,5 +671,45 @@ out o = two.lo
         );
         // Out of range: nothing.
         assert_eq!(set_positions(src, &p.file, &[(n + 9, 1, 1)]), src);
+    }
+
+    #[test]
+    fn doc_and_color_attributes_are_set_and_cleared() {
+        let src = "#[pos(0, 0)]\nlet a = uv.x\nout o = a\n";
+        let file = parse(src).file;
+        // Added to the first group, then rewritten in place.
+        let out = set_color(src, &file, 0, Some("#5f87af"));
+        assert_eq!(
+            out,
+            "#[pos(0, 0), color(#5f87af)]\nlet a = uv.x\nout o = a\n"
+        );
+        let out = set_color(&out, &parse(&out).file, 0, Some("#fff"));
+        assert_eq!(out, "#[pos(0, 0), color(#fff)]\nlet a = uv.x\nout o = a\n");
+        let out = set_color(&out, &parse(&out).file, 0, None);
+        assert_eq!(out, src);
+        // A doc on a bare statement gets its own line; quotes and
+        // backslashes are escaped, line breaks become spaces.
+        let out = set_doc(src, &file, 1, " Say \"hi\"\nC:\\x ");
+        assert_eq!(
+            out,
+            "#[pos(0, 0)]\nlet a = uv.x\n#[doc(\"Say \\\"hi\\\" C:\\\\x\")]\nout o = a\n"
+        );
+        let p = parse(&out);
+        assert!(!p.diagnostics.iter().any(|d| d.is_error()), "{out}");
+        assert_eq!(
+            crate::graph::doc_attr(&p.file.stmts[1]).as_deref(),
+            Some("Say \"hi\" C:\\x")
+        );
+        // A blank doc removes it, with its line.
+        assert_eq!(set_doc(&out, &p.file, 1, "  "), src);
+        // Both on one statement, and both compile without warnings.
+        let both = set_doc(src, &file, 0, "x");
+        let both = set_color(&both, &parse(&both).file, 0, Some("#ff000080"));
+        assert_eq!(
+            both,
+            "#[pos(0, 0), doc(\"x\"), color(#ff000080)]\nlet a = uv.x\nout o = a\n"
+        );
+        let c = crate::doc::compile_at(&both, 16);
+        assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
     }
 }

@@ -23,6 +23,7 @@ use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
 use crate::graph;
+use crate::help;
 use crate::highlight::{Class, classify};
 use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
@@ -1158,6 +1159,8 @@ impl App {
                     self.code_swatches(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
+                    let text = self.doc.text.clone();
+                    self.code_hover(ui, &out, &text, &|b| b);
                 });
             });
     }
@@ -1248,6 +1251,50 @@ impl App {
         (pick, Some(pop.rect))
     }
 
+    /// The help tooltip for what the pointer rests on in a code field (#40):
+    /// a diagnostic's message on its underline, else the identifier's
+    /// ([`help::ident`]: the node, builtin or implicit value it names).
+    /// `text` is the field's text and `to_file` maps its bytes to the file.
+    /// egui's tooltip delay applies; nothing shows while a button is down.
+    fn code_hover(
+        &self,
+        ui: &Ui,
+        out: &egui::text_edit::TextEditOutput,
+        text: &str,
+        to_file: &dyn Fn(usize) -> usize,
+    ) {
+        let resp = &out.response.response;
+        if !resp.hovered() || ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let Some(p) = ui.ctx().pointer_hover_pos() else {
+            return;
+        };
+        let Some(byte) = char_under(out, text, p) else {
+            return;
+        };
+        let at = to_file(byte);
+        let diag = self
+            .doc
+            .compiled
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d.primary.as_ref().is_some_and(|l| {
+                    let r = l.span.range();
+                    r.contains(&at) || (r.is_empty() && r.start == at)
+                })
+            })
+            .map(|d| d.message.clone());
+        let tip =
+            diag.or_else(|| help::ident(&self.graph, &self.doc.compiled.file, &self.doc.text, at));
+        if let Some(t) = tip {
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.label(egui::RichText::new(t).monospace());
+            });
+        }
+    }
+
     /// The code pane's colour swatches (#50): a pick rewrites only that
     /// literal; one press-drag-release in the picker is one undo step.
     fn code_swatches(&mut self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
@@ -1336,9 +1383,18 @@ impl App {
             && matches!(self.overlay, Overlay::None)
             && !colorpick::has_keyboard(ui.ctx());
         self.canvas.colours = colorpick::palette(&self.doc.text);
-        let mut out = self
-            .canvas
-            .show(ui, rect, &self.graph, &subtitles, selected, &mut check);
+        // A node's help tooltip (#40), from the same function the code pane
+        // uses for the name it defines.
+        let tip = |i: usize| help::node(g, i, &doc.compiled.file, &doc.text);
+        let mut out = self.canvas.show(
+            ui,
+            rect,
+            &self.graph,
+            &subtitles,
+            selected,
+            &mut check,
+            &tip,
+        );
         if self.graph.stale {
             let file = &self.doc.compiled.file;
             out.select = out.select.and_then(|s| {
@@ -1370,6 +1426,9 @@ impl App {
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
             self.set_literal(c, down);
+        }
+        if let Some(a) = out.attr {
+            self.set_node_attr(a, down);
         }
         if !down {
             self.literal_run.end();
@@ -1695,6 +1754,9 @@ impl App {
         let (file, reg) = (self.doc.text.clone(), region.clone());
         let to_file = |b: usize| nodecode::to_file(&file, &reg, b);
         let (pick, picker) = self.text_swatches(ui, &out, &buf, SwatchHost::Node, &title, &to_file);
+        if picker.is_none() {
+            self.code_hover(ui, &out, &buf, &to_file);
+        }
         let mut picked = None;
         if let Some((span, new)) = pick
             && let Ok(b) = widgets::set_span(&buf, span, &new)
@@ -1964,6 +2026,54 @@ impl App {
         }
     }
 
+    /// Set or clear a node's `#[color]` or `#[doc]` from the node menu (#40).
+    /// A drag in the colour picker is one undo step, like a slider drag.
+    fn set_node_attr(&mut self, a: canvas::AttrChange, down: bool) {
+        self.flush();
+        if !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error to change nodes".into(), WARNING));
+            return;
+        }
+        let text = &self.doc.text;
+        let file = &self.doc.compiled.file;
+        let name = |s: usize| file.stmts.get(s).map(|s| s.name.name.clone());
+        let (new, label, shown) = match &a {
+            canvas::AttrChange::Color { stmt, hex } => {
+                let Some(n) = name(*stmt) else { return };
+                let new = placement::set_color(text, file, *stmt, hex.as_deref());
+                match hex {
+                    Some(h) => (new, format!("set colour of {n}"), format!(" = {h}")),
+                    None => (new, format!("cleared colour of {n}"), String::new()),
+                }
+            }
+            canvas::AttrChange::Doc { stmt, text: d } => {
+                let Some(n) = name(*stmt) else { return };
+                let new = placement::set_doc(text, file, *stmt, d);
+                let label = if d.trim().is_empty() {
+                    format!("removed doc of {n}")
+                } else {
+                    format!("set doc of {n}")
+                };
+                (new, label, String::new())
+            }
+        };
+        if new == self.doc.text {
+            return;
+        }
+        if matches!(a, canvas::AttrChange::Color { hex: Some(_), .. }) {
+            let before = self.snapshot();
+            self.literal_run
+                .edit(&mut self.history, before, label.clone(), down);
+            self.doc.text = new;
+            self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
+            self.doc.changed();
+            self.after_compile();
+        } else {
+            self.replace_text_labeled(new, Some(label.clone()));
+        }
+        self.message = Some((format!("{label}{shown} · u to undo"), OK));
+    }
+
     /// Add, remove or retarget `#[preview]` on a block: one undoable edit.
     fn set_preview(&mut self, stmt: usize, want: placement::PreviewAttr) {
         self.flush();
@@ -2084,6 +2194,25 @@ impl App {
                         .map(|t| (t, format!("disconnected {}", port_name(node, input)), note))
                 }
                 None => Err("no such block".into()),
+            },
+            // A plain `let` / `out` input (#56): the reference becomes a
+            // literal, as when its source is deleted (#17).
+            Wire::Unplug { from, out, to } => match nodes[to].stmt {
+                Some(s) => {
+                    let src = ports::source(nodes, from, out);
+                    refactor::unplug(
+                        text,
+                        &self.doc.compiled,
+                        s,
+                        &src.name,
+                        src.output.as_deref(),
+                    )
+                    .map(|u| {
+                        let label = format!("disconnected {} → {}", src.text(), name(to));
+                        (u.text, label, format!(" · = {}", u.literal))
+                    })
+                }
+                None => Err(format!("`{}` has no inputs", name(to))),
             },
             Wire::Move {
                 node,
@@ -2850,6 +2979,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Shift+click", "add / remove a node from the selection"),
             (
+                "hover",
+                "help: a node, port, builtin, palette entry or a name in code shows what it is",
+            ),
+            (
                 "drag empty",
                 "box-select nodes (Shift+drag adds, Ctrl+drag removes)",
             ),
@@ -2894,7 +3027,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), preview, rename, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), preview, rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
             ),
             (
                 "dbl-click red error node",
@@ -2919,7 +3052,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to empty",
-                "unplug a block input (reverts it to its default)",
+                "unplug it: a block input reverts to its default, a let / out reference to a literal",
+            ),
+            (
+                "click a wire",
+                "select it (dashed wires come from params and uv)",
+            ),
+            ("Del / Backspace", "remove the selected wire"),
+            (
+                "right-click a wire or input",
+                "menu: disconnect (and go to source, on a wire)",
             ),
             (
                 "drag wired input to input",
@@ -3048,6 +3190,27 @@ fn fmt_ms(d: Duration) -> String {
 /// Each diagnostic's message at the end of its line, in a laid-out text field
 /// showing `text` (once per line).
 /// The region of a whole statement, from its keyword (attributes left out).
+/// The byte of `text` (a code field's text) whose glyph is under screen
+/// point `p`, if any: not past the end of a line or below the text.
+fn char_under(out: &egui::text_edit::TextEditOutput, text: &str, p: egui::Pos2) -> Option<usize> {
+    let local = p - out.galley_pos;
+    let c = out.galley.cursor_from_pos(local);
+    let at = |i: usize| out.galley.pos_from_cursor(CCursor::new(i));
+    // The nearest boundary may be after the glyph under the pointer.
+    let mut i: usize = c.index.into();
+    if i > 0 && local.x < at(i).left() {
+        i -= 1;
+    }
+    let (start, end) = (at(i), at(i + 1));
+    let inside = local.y >= start.top()
+        && local.y <= start.bottom()
+        && local.x >= start.left()
+        && local.x < end.left()
+        && (end.top() - start.top()).abs() < 1.0;
+    let byte = doc::char_to_byte(text, i);
+    (inside && byte < text.len()).then_some(byte)
+}
+
 fn stmt_region(s: &isoline_lang::ast::Stmt) -> Region {
     Region::plain(s.span.start as usize, s.span.end as usize)
 }
@@ -3303,7 +3466,7 @@ mod help_tests {
         include_str!("refactor.rs"),
     ];
 
-    const MOUSE: &[&str] = &["click", "drag", "wheel", "pinch"];
+    const MOUSE: &[&str] = &["click", "drag", "wheel", "pinch", "hover"];
 
     /// A source file without its tests.
     fn code(src: &str) -> &str {
@@ -3375,6 +3538,7 @@ mod help_tests {
                     let named = match key {
                         "Esc" => Some("Escape"),
                         "Del" => Some("Delete"),
+                        "Backspace" => Some("Backspace"),
                         "↑" => Some("ArrowUp"),
                         "↓" => Some("ArrowDown"),
                         "←" => Some("ArrowLeft"),
