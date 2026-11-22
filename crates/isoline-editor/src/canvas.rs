@@ -2675,6 +2675,11 @@ impl Canvas {
             return;
         }
         let mut group = self.targets(nodes, rects, None);
+        // Only `uv` nodes selected (#94): the keys act on them, not on the
+        // node under the code cursor.
+        if group.is_empty() && self.implicit_keys(ui, graph, rects, out) {
+            return;
+        }
         if group.is_empty()
             && let Some(i) = nodes
                 .iter()
@@ -2683,7 +2688,6 @@ impl Canvas {
             group = self.targets(nodes, rects, Some(i));
         }
         if group.is_empty() {
-            self.implicit_keys(ui, graph, rects, out);
             return;
         }
         let (f2, dup, del) = ui.input_mut(|i| {
@@ -2709,8 +2713,15 @@ impl Canvas {
     }
 
     /// Ctrl+D and Del on selected implicit-value nodes (#94): a duplicate
-    /// gives a reader its own node; deleting an instance removes it.
-    fn implicit_keys(&mut self, ui: &mut Ui, graph: &Graph, rects: &[Rect], out: &mut Output) {
+    /// gives a reader its own node; deleting an instance removes it. Whether
+    /// any such node is selected (the keys are theirs then).
+    fn implicit_keys(
+        &mut self,
+        ui: &mut Ui,
+        graph: &Graph,
+        rects: &[Rect],
+        out: &mut Output,
+    ) -> bool {
         let nodes = graph.nodes.as_slice();
         let picked: Vec<usize> = (0..nodes.len())
             .filter(|&i| {
@@ -2719,7 +2730,7 @@ impl Canvas {
             })
             .collect();
         if picked.is_empty() {
-            return;
+            return false;
         }
         let (dup, del) = ui.input_mut(|i| {
             (
@@ -2738,7 +2749,7 @@ impl Canvas {
                 .map(|&i| crate::instances::delete(graph, i))
                 .collect()
         } else {
-            return;
+            return true;
         };
         for r in made {
             match r {
@@ -2747,6 +2758,7 @@ impl Canvas {
                 Err(e) => out.refused = Some(e),
             }
         }
+        true
     }
 
     /// Open the colour picker or doc editor on a node, closing the other
