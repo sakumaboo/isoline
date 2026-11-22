@@ -18,6 +18,7 @@ pub mod fmt;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+pub mod paths;
 
 use std::path::PathBuf;
 use std::sync::Arc;

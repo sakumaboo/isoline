@@ -63,6 +63,9 @@ impl Category {
     ];
 }
 
+/// The files `image` reads (#99).
+pub const IMAGE_EXTS: &[&str] = &["png", "exr"];
+
 /// Parameter kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -89,8 +92,10 @@ pub enum Kind {
     SdfField,
     Enum(&'static [&'static str]),
     Stops,
-    /// A string literal: a file path, relative to the graph (`image`).
-    Path,
+    /// A string literal: a file path, relative to the graph or absolute
+    /// (`image`), and the file extensions it takes (#99, the editor's file
+    /// filter).
+    Path(&'static [&'static str]),
     /// A string literal holding a colour literal, `"#ff8800"` (`hex`, #98).
     HexStr,
 }
@@ -2201,7 +2206,7 @@ fn catalogue() -> Vec<Builtin> {
             Image,
             "An image file as a colour field (PNG 8/16-bit or OpenEXR), sampled bilinearly at `p`. `path` is relative to the graph. `space`: `srgb` decodes colour, `linear` keeps data as stored, `auto` is linear for EXR and greyscale PNG, else sRGB. `addr`: `wrap` (the image is assumed to tile) or `clamp`; `auto` wraps when the graph tiles. Alpha is the 4th channel (`.a`).",
             vec![
-                req("path", K::Path),
+                req("path", K::Path(IMAGE_EXTS)),
                 puv(),
                 p("space", K::Enum(SPACES), Dflt::Enum("auto")),
                 p("addr", K::Enum(ADDRS), Dflt::Enum("auto")),

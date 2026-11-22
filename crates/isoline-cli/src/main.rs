@@ -42,6 +42,11 @@ enum Command {
         /// Don't write; exit 1 if any file is not formatted
         #[arg(long)]
         check: bool,
+        /// Also rewrite every path argument (`image("…")`) relative to the
+        /// graph's folder or absolute (#99). A file on another drive stays
+        /// absolute.
+        #[arg(long = "paths", value_enum)]
+        path_mode: Option<cmd::fmt::PathMode>,
         #[arg(long, value_enum, default_value_t)]
         message_format: MessageFormat,
     },
@@ -112,8 +117,9 @@ fn main() -> ExitCode {
         Command::Fmt {
             paths,
             check,
+            path_mode,
             message_format,
-        } => cmd::fmt::run(&paths, check, message_format),
+        } => cmd::fmt::run(&paths, check, path_mode, message_format),
         Command::Watch(args) => cmd::watch::run(&args),
         Command::Ir {
             file,

@@ -69,7 +69,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 |---|---|
 | `isoline build [PATHS]` | bake graphs (or every target in `isoline.toml`); skips up-to-date targets |
 | `isoline check [--seams]` | type-check; `--seams` measures tiling seams numerically |
-| `isoline fmt [--check]` | canonical formatting (idempotent, keeps comments) |
+| `isoline fmt [--check] [--paths relative\|absolute]` | canonical formatting (idempotent, keeps comments); `--paths` also writes every path argument relative to the graph or absolute |
 | `isoline watch` | rebuild on change |
 | `isoline init` | create `isoline.toml` and an example graph |
 | `isoline nodes [NAME]` | builtin reference ([`docs/nodes.md`](docs/nodes.md) is generated from it) |
@@ -140,7 +140,10 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | `a` · `A` · `I` · `o` / `O` | INSERT after the cursor · at the line's end · at its first non-blank · on a new line below / above |
 | ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
 | `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
-| `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
+| `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes); Save As into another folder rebases relative image paths |
+| path row: name · `…` · right-click | type the path · choose the file (relative to a saved graph, absolute for an unsaved one or another drive) · make relative / absolute |
+| drop `png` / `exr` files | on the canvas: new `image` nodes where they fall; on a path row: replace its file |
+| `Ctrl+Shift+O` · `:path` · `:paths` | in the code pane, choose the file of the path string under the cursor · convert that string · convert every path (also File → Make paths relative / absolute) |
 | `Ctrl+Shift+E` · `:export` | File → Export…: pick a folder, size, outputs, PNG / EXR and bit depth per output, and backend; bakes through `isoline build`'s code, so the files are the same bytes. "Remember settings" writes them as a `[[target]]` in `isoline.toml`, so `isoline build` reproduces the export |
 | `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |

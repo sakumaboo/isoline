@@ -259,6 +259,38 @@ fn fmt_rewrites_and_checks() {
 }
 
 #[test]
+fn fmt_rewrites_paths() {
+    let dir = scratch("fmt-paths");
+    let f = dir.join("a.isoline");
+    std::fs::write(
+        &f,
+        "let a = image(\"art/rock.png\")
+out o = a
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().args(["fmt", "--paths", "absolute"]).arg(&f));
+    assert_eq!(code, 0, "{err}");
+    let abs = isoline_lang::paths::normalise(&dir.join("art/rock.png").to_string_lossy());
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        format!(
+            "let a = image(\"{abs}\")
+out o = a
+"
+        )
+    );
+    let (code, _, err) = run(bin().args(["fmt", "--paths", "relative"]).arg(&f));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "let a = image(\"art/rock.png\")
+out o = a
+"
+    );
+}
+
+#[test]
 fn examples_are_formatted() {
     let (code, _, err) = run(bin().args(["fmt", "--check"]).arg(root().join("examples")));
     assert_eq!(code, 0, "run `isoline fmt examples`: {err}");

@@ -46,6 +46,11 @@ pub enum Command {
     Fmt,
     /// `:help`
     Help,
+    /// `:paths relative|absolute`: every path argument (#99).
+    Paths(isoline_lang::paths::Mode),
+    /// `:path relative|absolute|browse`: the path string under the cursor
+    /// (#99); `None` browses.
+    Path(Option<isoline_lang::paths::Mode>),
 }
 
 /// Palette entries: (command text, description).
@@ -109,6 +114,18 @@ pub fn parse(input: &str) -> Result<Command, String> {
         },
         "fmt" => Command::Fmt,
         "help" | "h" => Command::Help,
+        "paths" => match arg.and_then(isoline_lang::paths::Mode::parse) {
+            Some(m) => Command::Paths(m),
+            None => return Err("usage: :paths relative|absolute".into()),
+        },
+        "path" => match arg {
+            Some("browse") => Command::Path(None),
+            Some(a) => match isoline_lang::paths::Mode::parse(a) {
+                Some(m) => Command::Path(Some(m)),
+                None => return Err("usage: :path relative|absolute|browse".into()),
+            },
+            None => return Err("usage: :path relative|absolute|browse".into()),
+        },
         "" => return Err(String::new()),
         other => return Err(format!("unknown command `:{other}` (try :help)")),
     })
@@ -120,6 +137,18 @@ mod tests {
 
     #[test]
     fn parses() {
+        use isoline_lang::paths::Mode;
+        assert_eq!(
+            parse(":paths relative").unwrap(),
+            Command::Paths(Mode::Relative)
+        );
+        assert_eq!(parse(":paths abs").unwrap(), Command::Paths(Mode::Absolute));
+        assert_eq!(parse(":path browse").unwrap(), Command::Path(None));
+        assert_eq!(
+            parse(":path absolute").unwrap(),
+            Command::Path(Some(Mode::Absolute))
+        );
+        assert!(parse(":paths sideways").is_err() && parse(":path").is_err());
         assert_eq!(parse(":w").unwrap(), Command::Write(None));
         assert_eq!(
             parse("w out/x.isoline").unwrap(),

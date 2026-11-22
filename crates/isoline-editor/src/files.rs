@@ -141,6 +141,24 @@ pub fn dialog_dir(path: Option<&Path>) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The native dialog for a path argument (#99), filtered to `exts`,
+/// starting in `dir`. `None` if cancelled.
+pub fn pick_file(dir: Option<&Path>, exts: &[&str]) -> Option<PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("Choose a file");
+    if !exts.is_empty() {
+        d = d.add_filter(exts.join(", "), exts);
+    }
+    d = d.add_filter("all files", &["*"]);
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        // The Windows dialog wants `\`; paths in a graph use `/`.
+        let native = dir
+            .to_string_lossy()
+            .replace('/', std::path::MAIN_SEPARATOR_STR);
+        d = d.set_directory(native);
+    }
+    d.pick_file()
+}
+
 /// The native Open dialog, filtered to `*.isoline`. `None` if cancelled.
 pub fn pick_open(current: Option<&Path>) -> Option<PathBuf> {
     let mut d = rfd::FileDialog::new()

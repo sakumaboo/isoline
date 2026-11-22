@@ -21,6 +21,7 @@ mod layout;
 mod lines;
 mod nodecode;
 mod palette;
+mod pathops;
 mod placement;
 mod ports;
 mod preview;

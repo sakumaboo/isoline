@@ -65,6 +65,10 @@ pub struct Port {
     pub binding: Binding,
     /// An enum parameter's choices, shown as a dropdown (#85).
     pub options: &'static [&'static str],
+    /// A path parameter's file extensions (#99): the row is a path row.
+    pub path: Option<&'static [&'static str]>,
+    /// A path row whose file can't be read (#99).
+    pub missing: bool,
 }
 
 impl Port {
@@ -74,8 +78,36 @@ impl Port {
             ty,
             binding: Binding::None,
             options: &[],
+            path: None,
+            missing: false,
         }
     }
+
+    /// A path row's path, unquoted (#99); `None` for another row or when it
+    /// is not a string literal.
+    pub fn path_value(&self) -> Option<String> {
+        self.path?;
+        match &self.binding {
+            Binding::Expr(t) => unquote(t),
+            _ => None,
+        }
+    }
+}
+
+/// The text of the string literal `t` (`"a\"b"` → `a"b`).
+pub fn unquote(t: &str) -> Option<String> {
+    let inner = t.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut s = String::new();
+    let mut esc = false;
+    for c in inner.chars() {
+        if esc || c != '\\' {
+            s.push(c);
+            esc = false;
+        } else {
+            esc = true;
+        }
+    }
+    Some(s)
 }
 
 /// How a node shows its inputs.
@@ -556,6 +588,7 @@ fn call_rows(
         .map(|p| {
             let mut port = Port::new(&p.name, p.ty);
             port.options = p.options;
+            port.path = p.exts;
             port.binding = p.default.clone().map_or(Binding::None, Binding::Default);
             port
         })
@@ -586,6 +619,7 @@ fn call_rows(
             Binding::Wire
         } else if crate::ports::is_literal(v)
             || (matches!(v.kind, ExprKind::Name(_)) && rows[k].options.contains(&vt.as_str()))
+            || (matches!(v.kind, ExprKind::Str(_)) && rows[k].path.is_some())
         {
             Binding::Expr(vt)
         } else {
@@ -1017,6 +1051,18 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         }
     }
 
+    // Path rows whose file could not be read (#99).
+    for n in &mut g.nodes {
+        for p in &mut n.inputs {
+            if let Some(t) = p.path_value() {
+                p.missing = compiled
+                    .images
+                    .iter()
+                    .any(|im| im.text == t && im.data.is_none());
+            }
+        }
+    }
+
     // A parse error: built from what the parser recovered. If it did not
     // recover, this graph is only a best effort.
     if !parses(src, compiled) {
@@ -1051,6 +1097,34 @@ pub(crate) mod tests {
 
     fn graph(src: &str) -> Graph {
         build(src, &compile(src))
+    }
+
+    #[test]
+    fn path_rows() {
+        let src = "let a = image(\"art/rock.png\")
+out o = a
+";
+        let c = crate::refactor::compile(src);
+        let g = build(src, &c);
+        let row = |g: &Graph| g.nodes.iter().find(|n| n.name == "a").unwrap().inputs[0].clone();
+        let p = row(&g);
+        assert_eq!(p.path, Some(isoline_lang::builtins::IMAGE_EXTS));
+        assert_eq!(p.binding, Binding::Expr("\"art/rock.png\"".into()));
+        assert_eq!(p.path_value().as_deref(), Some("art/rock.png"));
+        assert!(!p.missing);
+        // Without the file (no image reader here): red.
+        assert!(row(&graph(src)).missing);
+        // A new path: one edit that compiles and stays formatted.
+        let new = isoline_lang::paths::literal("C:/x/y.exr");
+        let t = crate::args::set_value(src, &c.file, 0, 0, &new).unwrap();
+        assert_eq!(
+            t,
+            "let a = image(\"C:/x/y.exr\")
+out o = a
+"
+        );
+        assert!(!crate::refactor::compile(&t).has_errors());
+        assert_eq!(unquote(r#""a\"b\\c""#).as_deref(), Some(r#"a"b\c"#));
     }
 
     /// The `uv` node of consumer `owner` (#108: each has its own).

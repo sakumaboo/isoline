@@ -2697,7 +2697,7 @@ impl<'a> Checker<'a> {
 
     fn arg(&mut self, b: &'static Builtin, p: &builtins::Param, e: &Expr) -> Option<TArg> {
         match (p.kind, &e.kind) {
-            (Kind::Path, ExprKind::Str(s)) => return Some(TArg::Path(s.clone(), e.span)),
+            (Kind::Path(_), ExprKind::Str(s)) => return Some(TArg::Path(s.clone(), e.span)),
             (Kind::HexStr, ExprKind::Str(s)) => {
                 return match crate::lexer::parse_color(s.trim()) {
                     Some(c) => {
@@ -2734,7 +2734,7 @@ impl<'a> Checker<'a> {
                 );
                 return None;
             }
-            (Kind::Path, _) => {
+            (Kind::Path(_), _) => {
                 self.err(
                     Diagnostic::error(
                         "E0311",
@@ -2997,7 +2997,7 @@ fn kind_accepts(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops | Kind::Path | Kind::HexStr => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path(_) | Kind::HexStr => false,
     }
 }
 
@@ -3013,6 +3013,6 @@ pub fn kind_name(k: Kind) -> &'static str {
         Kind::Generic | Kind::Field => "T",
         Kind::Enum(_) => "enum",
         Kind::Stops => "stops",
-        Kind::Path | Kind::HexStr => "string",
+        Kind::Path(_) | Kind::HexStr => "string",
     }
 }
