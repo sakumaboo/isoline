@@ -102,6 +102,7 @@ pub fn load(
         height: size.1,
         params,
         seed: args.seed.unwrap_or(0),
+        images: crate::images_for(Some(path)),
     };
     let compiled = compile(&src, &opts);
     for d in &compiled.diagnostics {

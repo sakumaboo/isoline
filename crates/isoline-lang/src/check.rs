@@ -7,8 +7,10 @@
 //! against their signatures (positional + named arguments, defaults filled in).
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use isoline_core::{Addr, Res, Type};
+use isoline_core::{Addr, ColorSpace, ImageData, Res, Type};
 
 use crate::ast::*;
 use crate::builtins::{self, Builtin, Dflt, Kind, Ret};
@@ -63,6 +65,35 @@ pub enum TArg {
     Expr(TExpr),
     Enum(&'static str, Span),
     Stops(Vec<(TExpr, TExpr)>),
+    /// A string argument (`image`'s path) before it is resolved.
+    Path(String, Span),
+    /// An image input: an index into [`Checked::images`].
+    Image(usize),
+}
+
+/// An image input read by `image()` (docs/DESIGN.md §11.4).
+#[derive(Clone, Debug)]
+pub struct CheckedImage {
+    /// The path as written.
+    pub text: String,
+    /// The file it names: relative to the graph's folder (or as written
+    /// when absolute, or when the graph has no folder).
+    pub path: PathBuf,
+    /// The colour space asked for (`None`: the file's own).
+    pub space: Option<ColorSpace>,
+    /// The string literal.
+    pub span: Span,
+    /// The decoded image; `None` when it could not be read (an error) or
+    /// when checking without reading images ([`check`]).
+    pub data: Option<Arc<ImageData>>,
+}
+
+/// How the checker reads image inputs: the folder that relative paths start
+/// from and the loader. See [`crate::Images`].
+#[derive(Clone, Copy)]
+pub struct ImageEnv<'a> {
+    pub dir: Option<&'a Path>,
+    pub loader: Option<&'a dyn isoline_core::ImageLoader>,
 }
 
 impl TExpr {
@@ -232,6 +263,9 @@ pub struct Checked {
     /// The type of each top-level `let`, as `(statement index, type)` in
     /// source order. A `let` whose value has an error is left out.
     pub let_types: Vec<(usize, Type)>,
+    /// Every distinct image input (by file and colour space), in the order
+    /// first read, including the ones that could not be read.
+    pub images: Vec<CheckedImage>,
     pub tile: bool,
     pub seed: i64,
 }
@@ -273,7 +307,7 @@ pub fn param_refs(
                             param_refs(v, lets, memo, out);
                         }
                     }
-                    TArg::Enum(..) => {}
+                    TArg::Enum(..) | TArg::Path(..) | TArg::Image(_) => {}
                 }
             }
         }
@@ -370,15 +404,40 @@ struct Checker<'a> {
     all_defs: HashMap<String, (usize, Span)>,
     blocks: Vec<BlockScope>,
     body: Option<BodyCtx>,
+    /// How to read image inputs; `None` to leave them unread.
+    images: Option<ImageEnv<'a>>,
 }
 
 /// Check a parsed file. `overrides` replace param values (e.g. from
-/// `--param`): one number per component, see [`ParamInfo::value`].
+/// `--param`): one number per component, see [`ParamInfo::value`]. Image
+/// inputs are not read (for tools that only need names and types): their
+/// [`CheckedImage::data`] is `None` and a missing file is not an error. Use
+/// [`check_with_images`] to read them.
 pub fn check<'a>(
     file: &'a File,
     overrides: &'a [(String, Vec<f64>)],
 ) -> (Checked, Vec<Diagnostic>) {
+    check_inner(file, overrides, None)
+}
+
+/// [`check`], reading every image input through `images`: a file that
+/// cannot be read is E0227 on its path (and so is any image when `images`
+/// has no loader).
+pub fn check_with_images<'a>(
+    file: &'a File,
+    overrides: &'a [(String, Vec<f64>)],
+    images: ImageEnv<'a>,
+) -> (Checked, Vec<Diagnostic>) {
+    check_inner(file, overrides, Some(images))
+}
+
+fn check_inner<'a>(
+    file: &'a File,
+    overrides: &'a [(String, Vec<f64>)],
+    images: Option<ImageEnv<'a>>,
+) -> (Checked, Vec<Diagnostic>) {
     let mut c = Checker {
+        images,
         diags: Vec::new(),
         fns: Vec::new(),
         fn_names: HashMap::new(),
@@ -2159,7 +2218,79 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Call { func, args, .. } => self.call(func, args, span),
+            ExprKind::Str(_) => {
+                self.err(
+                    Diagnostic::error("E0311", "a string is not a value")
+                        .at(span, "expected a number, a vector or a colour")
+                        .note("strings are only file paths, as in `image(\"rock.png\")`"),
+                );
+                TExpr::error(span)
+            }
             ExprKind::Error => TExpr::error(span),
+        }
+    }
+
+    /// Resolve and read the image of a `image()` call (docs/DESIGN.md §11.4):
+    /// its index into [`Checked::images`], or `None` after an error.
+    fn image(&mut self, text: &str, span: Span, space: Option<ColorSpace>) -> Option<usize> {
+        let env = self.images;
+        let written = Path::new(text);
+        let path = match env.and_then(|e| e.dir) {
+            Some(dir) if written.is_relative() => dir.join(written),
+            _ => written.to_path_buf(),
+        };
+        if let Some(i) = self
+            .out
+            .images
+            .iter()
+            .position(|im| im.path == path && im.space == space)
+        {
+            // A file that failed was reported at its first read; later reads
+            // are errors without a second message.
+            let read = env.is_none() || self.out.images[i].data.is_some();
+            return read.then_some(i);
+        }
+        let i = self.out.images.len();
+        let mut image = CheckedImage {
+            text: text.to_string(),
+            path,
+            space,
+            span,
+            data: None,
+        };
+        let Some(env) = env else {
+            self.out.images.push(image);
+            return Some(i);
+        };
+        let result = match env.loader {
+            Some(_) if text.is_empty() => Err("an empty path".to_string()),
+            Some(l) => l.load(&image.path, space),
+            None => Err("image inputs are not available here".to_string()),
+        };
+        match result {
+            Ok(data) => {
+                // Named as written, for `isoline ir` and messages.
+                let mut d = (*data).clone();
+                d.name = text.to_string();
+                image.data = Some(Arc::new(d));
+                self.out.images.push(image);
+                Some(i)
+            }
+            Err(msg) => {
+                let mut d =
+                    Diagnostic::error("E0227", format!("cannot read image `{text}`")).at(span, msg);
+                if written.is_relative()
+                    && let Some(dir) = env.dir
+                {
+                    d = d.note(format!(
+                        "relative paths start at the graph's folder, {}",
+                        dir.display()
+                    ));
+                }
+                self.err(d.note("image() reads PNG (8 or 16 bits) and OpenEXR files"));
+                self.out.images.push(image);
+                None
+            }
         }
     }
 
@@ -2498,7 +2629,27 @@ impl<'a> Checker<'a> {
             return TExpr::error(span);
         }
         let t = t.unwrap_or(Type::Float);
-        let args: Vec<TArg> = targs.into_iter().map(|a| a.unwrap()).collect();
+        let mut args: Vec<TArg> = targs.into_iter().map(|a| a.unwrap()).collect();
+        // A path argument names an image input: read it now, so a missing
+        // file is reported on its string.
+        if let Some(k) = args.iter().position(|a| matches!(a, TArg::Path(..))) {
+            let space = b
+                .params
+                .iter()
+                .position(|p| p.name == "space")
+                .and_then(|s| match args[s] {
+                    TArg::Enum("srgb", _) => Some(ColorSpace::Srgb),
+                    TArg::Enum("linear", _) => Some(ColorSpace::Linear),
+                    _ => None,
+                });
+            let TArg::Path(text, pspan) = &args[k] else {
+                unreachable!()
+            };
+            match self.image(&text.clone(), *pspan, space) {
+                Some(i) => args[k] = TArg::Image(i),
+                None => return TExpr::error(span),
+            }
+        }
         let ty = match b.ret {
             Ret::Fixed(ty) => ty,
             Ret::Generic => {
@@ -2541,6 +2692,35 @@ impl<'a> Checker<'a> {
     }
 
     fn arg(&mut self, b: &'static Builtin, p: &builtins::Param, e: &Expr) -> Option<TArg> {
+        match (p.kind, &e.kind) {
+            (Kind::Path, ExprKind::Str(s)) => return Some(TArg::Path(s.clone(), e.span)),
+            (Kind::Path, _) => {
+                self.err(
+                    Diagnostic::error(
+                        "E0311",
+                        format!("`{}` of `{}` must be a string", p.name, b.name),
+                    )
+                    .at(e.span, "expected a file path, such as \"rock.png\""),
+                );
+                return None;
+            }
+            (_, ExprKind::Str(_)) => {
+                self.err(
+                    Diagnostic::error(
+                        "E0311",
+                        format!(
+                            "expected `{}` for `{}` of `{}`, found a string",
+                            kind_name(p.kind),
+                            p.name,
+                            b.name
+                        ),
+                    )
+                    .at(e.span, "a string is not a value"),
+                );
+                return None;
+            }
+            _ => {}
+        }
         match p.kind {
             Kind::Enum(options) => {
                 if let ExprKind::Name(id) = &e.kind
@@ -2777,7 +2957,7 @@ fn kind_accepts(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path => false,
     }
 }
 
@@ -2793,5 +2973,6 @@ pub fn kind_name(k: Kind) -> &'static str {
         Kind::Generic | Kind::Field => "T",
         Kind::Enum(_) => "enum",
         Kind::Stops => "stops",
+        Kind::Path => "string",
     }
 }

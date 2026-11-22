@@ -22,6 +22,7 @@ pub enum Category {
     Derived,
     Output,
     Math,
+    Input,
 }
 
 impl Category {
@@ -37,10 +38,11 @@ impl Category {
             Category::Derived => "derived",
             Category::Output => "output",
             Category::Math => "math",
+            Category::Input => "input",
         }
     }
 
-    pub const ALL: [Category; 10] = [
+    pub const ALL: [Category; 11] = [
         Category::Domain,
         Category::Noise,
         Category::Pattern,
@@ -51,6 +53,7 @@ impl Category {
         Category::Derived,
         Category::Output,
         Category::Math,
+        Category::Input,
     ];
 }
 
@@ -80,6 +83,8 @@ pub enum Kind {
     SdfField,
     Enum(&'static [&'static str]),
     Stops,
+    /// A string literal: a file path, relative to the graph (`image`).
+    Path,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,6 +184,8 @@ fn puv() -> Param {
 }
 
 const BASIS: &[&str] = &["perlin", "value", "simplex", "worley"];
+const SPACES: &[&str] = &["auto", "srgb", "linear"];
+const ADDRS: &[&str] = &["auto", "wrap", "clamp"];
 const BLEND_MODES: &[&str] = &[
     "normal",
     "multiply",
@@ -2023,6 +2030,20 @@ fn catalogue() -> Vec<Builtin> {
                 let r: Vec<Reg> = (0..4).map(|i| lw.argf(c, i)).collect();
                 V::from_slice(&r)
             },
+        ),
+        // ---------------------------------------------------------- input
+        b(
+            "image",
+            Input,
+            "An image file as a colour field (PNG 8/16-bit or OpenEXR), sampled bilinearly at `p`. `path` is relative to the graph. `space`: `srgb` decodes colour, `linear` keeps data as stored, `auto` is linear for EXR and greyscale PNG, else sRGB. `addr`: `wrap` (the image is assumed to tile) or `clamp`; `auto` wraps when the graph tiles. Alpha is the 4th channel (`.a`).",
+            vec![
+                req("path", K::Path),
+                puv(),
+                p("space", K::Enum(SPACES), Dflt::Enum("auto")),
+                p("addr", K::Enum(ADDRS), Dflt::Enum("auto")),
+            ],
+            Ret::Fixed(Type::Color),
+            |lw, c| lw.image(c),
         ),
     ]);
     // ---------------------------------------------------------- math

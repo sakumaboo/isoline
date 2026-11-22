@@ -18,6 +18,9 @@
 //! Coordinates beyond about `±2^24` texels lose precision and are not
 //! meaningful.
 
+use std::fmt;
+use std::sync::Arc;
+
 use crate::ir::TernOp;
 use crate::scalar;
 
@@ -63,8 +66,9 @@ pub struct Texture {
     pub height: u32,
     pub channels: usize,
     pub addr: Addr,
-    /// `channels * width * height` floats.
-    pub data: Vec<f32>,
+    /// `channels * width * height` floats, shared: an image input's
+    /// texture is a view of its decoded planes, not a copy.
+    pub data: Arc<Vec<f32>>,
 }
 
 impl Texture {
@@ -73,6 +77,20 @@ impl Texture {
     /// # Panics
     /// If the size is zero or `data` has the wrong length.
     pub fn new(width: u32, height: u32, channels: usize, addr: Addr, data: Vec<f32>) -> Texture {
+        Texture::shared(width, height, channels, addr, Arc::new(data))
+    }
+
+    /// [`Texture::new`] over planes that are shared with other textures.
+    ///
+    /// # Panics
+    /// If the size is zero or `data` has the wrong length.
+    pub fn shared(
+        width: u32,
+        height: u32,
+        channels: usize,
+        addr: Addr,
+        data: Arc<Vec<f32>>,
+    ) -> Texture {
         assert!(width > 0 && height > 0, "a texture cannot be empty");
         assert_eq!(
             data.len(),
@@ -146,6 +164,111 @@ impl Texture {
         let top = mix(self.texel(c, i, j), self.texel(c, i + 1, j), fx);
         let bot = mix(self.texel(c, i, j + 1), self.texel(c, i + 1, j + 1), fx);
         mix(top, bot, fy)
+    }
+}
+
+/// A decoded image input (`image("x.png")`, docs/DESIGN.md §11.4): four
+/// planes of linear `f32` (R, G, B, A, channel-major like [`Texture`]),
+/// already converted from the file's colour space on the host, so every
+/// backend reads exactly the same values.
+///
+/// Two images are the same input when their size and [`ImageData::hash`]
+/// agree: the hash covers the file's bytes and the colour space it was
+/// decoded with, and it is what build stamps see (§13.1).
+#[derive(Clone)]
+pub struct ImageData {
+    /// The path as written in the graph (for `isoline ir` and messages).
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// `4 · width · height` floats.
+    pub data: Arc<Vec<f32>>,
+    /// FNV-1a 64 of the file's bytes and the colour space.
+    pub hash: u64,
+}
+
+impl ImageData {
+    /// Channels per image: always RGBA.
+    pub const CHANNELS: usize = 4;
+
+    /// An image over `data` (RGBA planes).
+    ///
+    /// # Panics
+    /// If the size is zero or `data` has the wrong length.
+    pub fn new(name: &str, width: u32, height: u32, data: Vec<f32>, hash: u64) -> ImageData {
+        assert!(width > 0 && height > 0, "an image cannot be empty");
+        assert_eq!(
+            data.len(),
+            Self::CHANNELS * width as usize * height as usize,
+            "image data has the wrong length"
+        );
+        ImageData {
+            name: name.to_string(),
+            width,
+            height,
+            data: Arc::new(data),
+            hash,
+        }
+    }
+
+    /// The image as a texture with `addr` addressing (no copy).
+    pub fn texture(&self, addr: Addr) -> Texture {
+        Texture::shared(
+            self.width,
+            self.height,
+            Self::CHANNELS,
+            addr,
+            self.data.clone(),
+        )
+    }
+}
+
+/// How an image file's colour values are turned into linear values
+/// (docs/DESIGN.md §11.4). Alpha is always linear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorSpace {
+    /// Decode RGB with the sRGB transfer function (colour textures).
+    Srgb,
+    /// Use the values as stored (data: heights, masks, normals).
+    Linear,
+}
+
+impl ColorSpace {
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorSpace::Srgb => "srgb",
+            ColorSpace::Linear => "linear",
+        }
+    }
+}
+
+/// Reads image inputs for the compiler. The CLI and the editor use the file
+/// loader in `isoline-io`; tests can supply images from memory.
+pub trait ImageLoader: Send + Sync {
+    /// Decode the image at `path` into linear RGBA. `space` is the colour
+    /// space asked for, or `None` for the file's own (sRGB for PNG, linear
+    /// for EXR). `Err` is a short message for a diagnostic, such as
+    /// "no such file" or "not a PNG or EXR file".
+    fn load(
+        &self,
+        path: &std::path::Path,
+        space: Option<ColorSpace>,
+    ) -> Result<Arc<ImageData>, String>;
+}
+
+impl PartialEq for ImageData {
+    fn eq(&self, other: &ImageData) -> bool {
+        (self.width, self.height, self.hash) == (other.width, other.height, other.hash)
+    }
+}
+
+impl fmt::Debug for ImageData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ImageData({:?}, {}×{}, {:016x})",
+            self.name, self.width, self.height, self.hash
+        )
     }
 }
 

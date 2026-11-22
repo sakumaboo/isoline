@@ -240,6 +240,8 @@ fn scratch_options() -> Options {
     Options {
         width: 16,
         height: 16,
+        // Refactors compare IR: an image path need not be read for that.
+        images: isoline_lang::Images::stub(),
         ..Options::default()
     }
 }
@@ -292,6 +294,7 @@ fn typed(text: &str, compiled: &Compiled) -> Option<Compiled> {
         outputs: c.outputs.into_iter().map(|o| (o.name, o.ty)).collect(),
         blocks: c.blocks,
         let_types: c.let_types,
+        images: c.images,
         tile: c.tile,
         seed: c.seed,
     })

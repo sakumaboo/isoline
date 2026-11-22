@@ -28,6 +28,31 @@ pub fn parse_param(s: &str) -> Result<(String, Vec<f64>), String> {
     Ok((k.trim().to_string(), isoline_lang::parse_param_value(v)?))
 }
 
+/// The image loader of this process (docs/DESIGN.md §11.4): one cache of
+/// decoded image inputs, shared by every compile, so `watch` and the editor
+/// decode a file again only after it changes.
+pub fn image_loader() -> std::sync::Arc<isoline_io::FileLoader> {
+    static LOADER: std::sync::OnceLock<std::sync::Arc<isoline_io::FileLoader>> =
+        std::sync::OnceLock::new();
+    LOADER.get_or_init(Default::default).clone()
+}
+
+/// How a graph at `graph` reads its image inputs: relative to its folder,
+/// through [`image_loader`].
+pub fn images_for(graph: Option<&std::path::Path>) -> isoline_lang::Images {
+    let dir = graph
+        .and_then(std::path::Path::parent)
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                d
+            }
+        })
+        .map(std::path::Path::to_path_buf);
+    isoline_lang::Images::new(dir, image_loader())
+}
+
 pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     isoline_io::manifest::parse_size(s)
 }

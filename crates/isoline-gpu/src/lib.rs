@@ -16,7 +16,9 @@
 //! row bands as above. Pass reads are hand-written bilinear from
 //! `textureLoad`, mirroring [`isoline_core::sample`]. Each pass texture is
 //! dropped after the last stage that reads it. A program without passes bakes
-//! exactly as [`Gpu::bake`] does.
+//! exactly as [`Gpu::bake`] does. An image input (`image()`, docs/DESIGN.md
+//! §11.4) is a pass whose texture is uploaded from its decoded `f32`
+//! texels instead of computed.
 
 pub mod wgsl;
 
@@ -26,7 +28,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use isoline_core::{Baked, Pass, PassKind, Program, Staged};
+use isoline_core::{Baked, ImageData, Pass, PassKind, Program, Staged};
 
 use wgsl::Target;
 
@@ -427,7 +429,10 @@ impl Gpu {
         textures: &[Option<wgpu::Texture>],
     ) -> Result<wgpu::Texture, GpuError> {
         let pass: &Pass = &staged.passes[k];
-        let PassKind::Eval(program) = &pass.kind;
+        let program = match &pass.kind {
+            PassKind::Eval(program) => program,
+            PassKind::Image(image) => return Ok(self.upload_image(&pass.name, image)),
+        };
         let (w, h) = pass.res.size(width, height);
         let target = Target::Texture {
             channels: pass.channels,
@@ -481,6 +486,52 @@ impl Gpu {
             return Err(err(format!("GPU bake of pass `{}` failed: {e}", pass.name)));
         }
         Ok(tex)
+    }
+
+    /// Upload an image input (docs/DESIGN.md §11.4) as an `rgba32float`
+    /// texture, its texels exactly the decoded `f32` values, so a stage
+    /// reads the same numbers as the CPU (with the same manual bilinear).
+    fn upload_image(&self, name: &str, image: &ImageData) -> wgpu::Texture {
+        let (w, h) = (image.width, image.height);
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: texture_format(ImageData::CHANNELS as u8),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        // Planar RGBA to interleaved texels.
+        let n = w as usize * h as usize;
+        let mut bytes = Vec::with_capacity(n * 16);
+        for i in 0..n {
+            for c in 0..ImageData::CHANNELS {
+                bytes.extend_from_slice(&image.data[c * n + i].to_le_bytes());
+            }
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16 * w),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        tex
     }
 
     /// Bake the main stage in row bands, sampling the pass `textures`.

@@ -63,7 +63,9 @@ fn kind_type(k: Kind) -> Option<Type> {
         Kind::Color => Type::Color,
         Kind::Sdf | Kind::SdfField => Type::Sdf,
         Kind::ConstInt => Type::Int,
-        Kind::Generic | Kind::Field | Kind::Enum(_) | Kind::Stops => return None,
+        Kind::Generic | Kind::Field | Kind::Enum(_) | Kind::Stops | Kind::Path => {
+            return None;
+        }
     })
 }
 

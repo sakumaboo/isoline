@@ -18,9 +18,12 @@ pub mod lexer;
 pub mod lower;
 pub mod parser;
 
-use isoline_core::{Program, Staged, Type};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-pub use check::{BlockInfo, BlockInputInfo, BlockOutputInfo, ParamInfo, Wire};
+use isoline_core::{ImageLoader, Program, Staged, Type};
+
+pub use check::{BlockInfo, BlockInputInfo, BlockOutputInfo, CheckedImage, ParamInfo, Wire};
 pub use diag::{Diagnostic, Severity, Span, render};
 
 /// Compile options: everything that is not in the source.
@@ -33,6 +36,72 @@ pub struct Options {
     pub params: Vec<(String, Vec<f64>)>,
     /// Global seed (`--seed`).
     pub seed: i64,
+    /// Where `image()` reads files from (docs/DESIGN.md §11.4).
+    pub images: Images,
+}
+
+/// How a compile reads image inputs: relative paths start at `dir` (the
+/// graph's folder; the current directory when `None`), and `loader` decodes
+/// the files (`isoline_io::FileLoader` in the CLI and the editor). Without a
+/// loader every `image()` call is an error (E0227).
+#[derive(Clone, Default)]
+pub struct Images {
+    pub dir: Option<PathBuf>,
+    pub loader: Option<Arc<dyn ImageLoader>>,
+}
+
+impl Images {
+    /// Read images with `loader`, relative to `dir`.
+    pub fn new(dir: Option<PathBuf>, loader: Arc<dyn ImageLoader>) -> Images {
+        Images {
+            dir,
+            loader: Some(loader),
+        }
+    }
+}
+
+impl Images {
+    /// Images that are never read: each path stands for a 1×1 image whose
+    /// hash is that of its path and colour space. For tools that compare or
+    /// inspect programs without baking them (the editor's refactors), so an
+    /// `image()` call neither fails nor touches the disk.
+    pub fn stub() -> Images {
+        Images {
+            dir: None,
+            loader: Some(Arc::new(StubLoader)),
+        }
+    }
+}
+
+struct StubLoader;
+
+impl ImageLoader for StubLoader {
+    fn load(
+        &self,
+        path: &std::path::Path,
+        space: Option<isoline_core::ColorSpace>,
+    ) -> Result<Arc<isoline_core::ImageData>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (path, space.map(|s| s.name())).hash(&mut h);
+        let name = path.to_string_lossy();
+        Ok(Arc::new(isoline_core::ImageData::new(
+            &name,
+            1,
+            1,
+            vec![0.0; 4],
+            h.finish(),
+        )))
+    }
+}
+
+impl std::fmt::Debug for Images {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Images")
+            .field("dir", &self.dir)
+            .field("loader", &self.loader.is_some())
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -42,6 +111,7 @@ impl Default for Options {
             height: 1024,
             params: Vec::new(),
             seed: 0,
+            images: Images::default(),
         }
     }
 }
@@ -115,6 +185,10 @@ pub struct Compiled {
     /// source order, so the editor can type a plain `let` node. A `let` whose
     /// value has an error is left out.
     pub let_types: Vec<(usize, Type)>,
+    /// Every image input the graph reads (docs/DESIGN.md §11.4), also when
+    /// one could not be read: the files to watch for changes (`isoline
+    /// watch`, the editor's preview). Empty after a parse error.
+    pub images: Vec<CheckedImage>,
     pub tile: bool,
     pub seed: i64,
 }
@@ -148,10 +222,12 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
 
 /// The extra program of [`compile_with_extra_outputs`], in both forms (see
 /// [`Compiled::program`] and [`Compiled::gpu_program`]).
+/// Each is staged: it reads the image inputs it shows (never a computed
+/// pass, see [`lower::lower_lets`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Extra {
-    pub program: Program,
-    pub gpu_program: Program,
+    pub program: Staged,
+    pub gpu_program: Staged,
 }
 
 /// Parse, check and lower `src` like [`compile`], and also lower the block
@@ -179,6 +255,7 @@ pub fn compile_with_extra_outputs(
         outputs: Vec::new(),
         blocks: Vec::new(),
         let_types: Vec::new(),
+        images: Vec::new(),
         tile: true,
         seed: 0,
     };
@@ -187,7 +264,12 @@ pub fn compile_with_extra_outputs(
         out.diagnostics = diagnostics;
         return (out, extra);
     }
-    let (checked, check_diags) = check::check(&out.file, &opts.params);
+    let env = check::ImageEnv {
+        dir: opts.images.dir.as_deref(),
+        loader: opts.images.loader.as_deref(),
+    };
+    let (checked, check_diags) = check::check_with_images(&out.file, &opts.params, env);
+    out.images = checked.images.clone();
     diagnostics.extend(check_diags);
     out.params = checked.params.clone();
     out.blocks = checked.blocks.clone();

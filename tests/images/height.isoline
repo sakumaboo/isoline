@@ -1,0 +1,3 @@
+// Generator for tests/images/height.exr (24×16): a tileable float field
+// with values outside [0, 1], which EXR keeps.
+out height = fbm(uv, freq=2, octaves=3) * 3.0 - 1.0

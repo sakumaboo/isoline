@@ -18,6 +18,7 @@ argument can be piped (`h |> invert`) or used as a method receiver (`f.at(q)`).
 - **derived**: [`normal_from_height`](#normal_from_height) · [`curvature`](#curvature) · [`ao_from_height`](#ao_from_height)
 - **output**: [`pack`](#pack) · [`rgb`](#rgb) · [`rgba`](#rgba)
 - **math**: [`round`](#round-1) · [`abs`](#abs) · [`floor`](#floor) · [`ceil`](#ceil) · [`fract`](#fract) · [`sqrt`](#sqrt) · [`sin`](#sin) · [`cos`](#cos) · [`tan`](#tan) · [`exp`](#exp) · [`log`](#log) · [`sign`](#sign) · [`min`](#min) · [`max`](#max) · [`clamp`](#clamp) · [`mix`](#mix) · [`smoothstep`](#smoothstep) · [`step`](#step) · [`pow`](#pow) · [`atan2`](#atan2) · [`mod`](#mod) · [`length`](#length) · [`distance`](#distance) · [`dot`](#dot) · [`normalize`](#normalize) · [`vec2`](#vec2) · [`vec3`](#vec3) · [`vec4`](#vec4)
+- **input**: [`image`](#image)
 
 ## domain
 
@@ -719,4 +720,15 @@ vec4(x: float, y: float, z: float, w: float) -> vec4
 ```
 
 Build a vec4.
+
+
+## input
+
+### `image`
+
+```text
+image(path: string, p: vec2 = uv, space: auto|srgb|linear = auto, addr: auto|wrap|clamp = auto) -> color
+```
+
+An image file as a colour field (PNG 8/16-bit or OpenEXR), sampled bilinearly at `p`. `path` is relative to the graph. `space`: `srgb` decodes colour, `linear` keeps data as stored, `auto` is linear for EXR and greyscale PNG, else sRGB. `addr`: `wrap` (the image is assumed to tile) or `clamp`; `auto` wraps when the graph tiles. Alpha is the 4th channel (`.a`).
 

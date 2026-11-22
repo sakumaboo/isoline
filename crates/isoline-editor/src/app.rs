@@ -4090,6 +4090,15 @@ impl App {
         } else if let Some(t) = self.pending {
             ctx.request_repaint_after(DEBOUNCE.saturating_sub(t.elapsed()));
         }
+        // An image file the graph reads changed on disk (#70): recompile,
+        // which reloads it, so the preview and the thumbnails follow.
+        if self.doc.images_changed() {
+            self.doc.changed();
+            self.after_compile();
+        }
+        if self.doc.reads_images() {
+            ctx.request_repaint_after(crate::doc::IMAGE_POLL);
+        }
         self.update_texture(&ctx);
         self.thumbs.upload(&ctx);
         if self.bake_job.is_some() {

@@ -51,7 +51,9 @@ fn one(src: &str) -> (&'static str, String) {
 }
 
 fn program(p: &isoline_core::Pass) -> &Program {
-    let PassKind::Eval(prog) = &p.kind;
+    let PassKind::Eval(prog) = &p.kind else {
+        panic!("an eval pass")
+    };
     prog
 }
 
@@ -524,12 +526,15 @@ fn thumbnails_leave_out_block_outputs_that_read_a_pass() {
     let extra = extra.unwrap();
     let names: Vec<&str> = extra
         .program
+        .main
         .outputs
         .iter()
         .map(|o| o.name.as_str())
         .collect();
     assert_eq!(names, ["b"]);
-    assert_eq!(extra.gpu_program.outputs.len(), 1);
+    assert_eq!(extra.gpu_program.main.outputs.len(), 1);
+    // Thumbnails never compute a pass.
+    assert!(extra.program.is_single() && extra.gpu_program.is_single());
 }
 
 #[test]
