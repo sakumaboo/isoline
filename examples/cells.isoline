@@ -1,7 +1,7 @@
 // examples/cells.isoline — cellular height with a curl-warped fbm overlay
 param scale: int = 6 in 1..32
 
-let cells  = worley(uv, freq=scale, jitter=0.9)
+let cells = worley(uv, freq=scale, jitter=0.9)
 let height = cells |> smoothstep(0.0, 0.6) |> invert
 let warped = fbm(uv, freq=4, octaves=5).at(uv + curl(uv, freq=3) * 0.02)
 

@@ -202,12 +202,12 @@ out o = h
         assert_eq!(
             out,
             "\
-param k   = 3
+param k = 3
 let cells = worley(uv, freq=4)
-let h     = cells |> smoothstep(0.0, 0.6) |> invert
-let n     = fbm(h, freq=k)
-let m     = (h * 2.0).x
-out o     = h
+let h = cells |> smoothstep(0.0, 0.6) |> invert
+let n = fbm(h, freq=k)
+let m = (h * 2.0).x
+out o = h
 "
         );
         let file = isoline_lang::parser::parse(&out).file;

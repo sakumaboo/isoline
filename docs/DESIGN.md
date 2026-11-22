@@ -29,7 +29,7 @@ game build.
 // examples/cells.isoline
 param scale: int = 6 in 1..32
 
-let cells  = worley(uv, freq=scale, jitter=0.9)
+let cells = worley(uv, freq=scale, jitter=0.9)
 let height = cells |> smoothstep(0.0, 0.6) |> invert
 let warped = fbm(uv, freq=4, octaves=5).at(uv + curl(uv, freq=3) * 0.02)
 
@@ -368,22 +368,23 @@ param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5)       // sdf, per-brick local
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
-let shape  = (b + chip) |> round(0.01)
-let mask   = shape |> fill(soft=0.004)
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5) // sdf, per-brick local
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
+let shape = (b + chip) |> round(0.01)
+let mask = shape |> fill(soft=0.004)
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 ```
 
 ### 5.6 Formatting
 
 `isoline fmt` (M2 stretch / M3) produces canonical text: one statement per line,
-aligned `=` within a block of consecutive statements, `|>` chains broken one per line
+exactly one space on each side of a statement's `=` (never aligned across statements,
+#94: a renamed or added `let` changes one line, not its neighbours), `|>` chains broken one per line
 when the line exceeds 90 columns, named args with no spaces around `=`. The editor
 applies the formatter on save. The formatter must be idempotent and preserve
 comments; this is a hard requirement because graph files are reviewed in PRs.
@@ -402,7 +403,7 @@ calls a block of consecutive statements, to avoid confusion with `block` items.
   before `]`, `, ` between attributes and between arguments, arguments copied from
   the source (like all literals). Groups are not merged and attributes are never
   sorted. An attribute line does *not* end a run: the statement below it stays in the
-  `=`-alignment run of the statements around it.
+  run of the statements around it (for trailing-comment alignment).
 - **Header** on one line when it fits in 90 columns:
   `block mask(d: sdf = shape, soft: float = 0.004) -> m: float {`. Inputs print as
   `name: type = binding` (`name = binding`, `name: type` when parts are absent).
@@ -412,8 +413,8 @@ calls a block of consecutive statements, to avoid confusion with `block` items.
   should change one line, not the whole header).
 - **Outputs** keep the form they were written in (`-> m` or `-> (m)`; a plain or a
   one-entry named tail); fmt does not convert between them.
-- **Body** indented 4 spaces. Body `let`s follow the top-level rules: `=` aligned
-  within a run, trailing comments aligned, `|>` chains broken past 90 columns
+- **Body** indented 4 spaces. Body `let`s follow the top-level rules: one space
+  around `=`, trailing comments aligned within a run, `|>` chains broken past 90 columns
   (measured including the indent, continuation lines indented 4 more). The tail is on
   its own line. A named tail is printed on one line when it fits,
   `(height: h, mask: m)`, otherwise one `name: expr` per line with a trailing comma.
@@ -648,13 +649,13 @@ widget for `soft`.
 // bricks, block form
 param rows: int = 8
 param cols: int = 4
-param gap       = 0.03 in 0.0..0.1
+param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
 #[pos(40, 80), doc("Chipped brick distance field")]
 block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
-    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+    let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
     let chip = fbm(uv, freq=16, octaves=4) * 0.04
     (b + chip) |> round(0.01)
 }
@@ -669,7 +670,7 @@ let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 ```
 
 The equivalent flat form is the current example: inline each block, substituting
@@ -677,10 +678,10 @@ inputs by their bindings (`rows` → the param `rows`, `d` → `shape`, `soft` �
 `0.004`). Both lower to identical IR (§5.7.6).
 
 ```text
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
-let shape  = (b + chip) |> round(0.01)
-let mask   = shape |> fill(soft=0.004)
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
+let shape = (b + chip) |> round(0.01)
+let mask = shape |> fill(soft=0.004)
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 ```
 
@@ -696,11 +697,11 @@ block terrain(freq: int = scale, sea: float = 0.45) -> (height: float, coast: fl
     (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
 }
 
-let warp   = curl(uv, freq=3) * 0.02
+let warp = curl(uv, freq=3) * 0.02
 let warped = terrain.height.at(uv + warp)      // re-evaluates terrain at uv + warp
 
 out height = warped
-out coast  = terrain.coast
+out coast = terrain.coast
 out normal = normal_from_height(warped, strength=2.0)
 ```
 
@@ -708,10 +709,10 @@ out normal = normal_from_height(warped, strength=2.0)
 E0215 ("did you mean `height`?"). Flat equivalent:
 
 ```text
-let terrain_h     = ridged(uv, freq=scale, octaves=5)
+let terrain_h = ridged(uv, freq=scale, octaves=5)
 let terrain_coast = terrain_h |> smoothstep(0.45 - 0.02, 0.45 + 0.02)
-let warp          = curl(uv, freq=3) * 0.02
-let warped        = terrain_h.at(uv + warp)
+let warp = curl(uv, freq=3) * 0.02
+let warped = terrain_h.at(uv + warp)
 ```
 
 **`at()` through a wire.** `mask.at(q)` re-evaluates `mask` *and* the `shape` it is
@@ -930,8 +931,8 @@ Existing codes extended to functions:
 
 - **One-expression form.** It is printed on one line:
   `fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = EXPR`.
-  - It is never part of an `=`-alignment run: it does not pad the `let`s around it,
-    and they do not pad it.
+  - It is never part of a run: its trailing comment does not align with those of
+    the `let`s around it.
   - Consecutive one-line `fn`s are not separated by blank lines.
   - Past 90 columns, the parameters break one per line (indented 4, with a
     trailing comma), and `) -> TYPE = EXPR` goes on its own line. A long `|>` chain
@@ -2233,7 +2234,7 @@ pass sharp = h + 0.5 * (h - blur(h, 0.004))       // unsharp mask, at the bake s
 
 out height = mix(h, eroded, strength)
 out normal = normal_from_height(eroded, strength=3.0)
-out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§19.2)
+out flow = erosion_flow(h, steps=120, seed=3) // same simulation, shared (§19.2)
 ```
 
 - **`res`**: a constant `int` (params allowed; it is structural under #66) in
@@ -2262,7 +2263,7 @@ out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§
 - **`fmt`**: `with` stays on the statement's line, and settings print as
   `res=512, addr=clamp` in source order (like named arguments). A line over 90
   columns breaks before `with`, indented 4. A `pass` item shares the
-  `=`-alignment run of the items around it, like a `let`.
+  run of the items around it, like a `let`.
 
 Diagnostics (#75):
 

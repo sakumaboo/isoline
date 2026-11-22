@@ -1115,7 +1115,7 @@ out o = w
             .position(|s| s.kind == StmtKind::Out && s.name.name == "height")
             .unwrap();
         let out = rename(BRICKS, &c, o, "hh").unwrap();
-        assert!(out.contains("out hh     = height\n"), "{out}");
+        assert!(out.contains("out hh = height\n"), "{out}");
         assert!(out.contains("let height = mask"), "{out}");
     }
 

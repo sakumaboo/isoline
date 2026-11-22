@@ -315,20 +315,20 @@ const BRICKS_WITH_ATTRIBUTES: &str = r#"// bricks, as laid out on the node canva
 param rows: int = 8
 #[pos(40, 120)] param cols: int = 4
 #[pos(40, 200), doc("mortar width")]
-param gap       = 0.03 in 0.0..0.1
+param gap = 0.03 in 0.0..0.1
 
 #[collapsed]
 set seed = 7
 
 #[pos(320, 40), preview]
 #[color(#ffb000)]
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
 #[pos(320, 160)]
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
 #[pos(560, 80),]
-let shape  = (b + chip) |> round(0.01)
+let shape = (b + chip) |> round(0.01)
 #[pos(800, 80)]
-let mask   = shape |> fill(soft=0.004)
+let mask = shape |> fill(soft=0.004)
 #[pos(-40, -8), doc("the \"final\" height")]
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 
@@ -339,7 +339,7 @@ out normal = normal_from_height(height, strength=3.0)
 #[pos(1040, 160)]
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
 #[pos(1040, 240)]
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 "#;
 
 #[test]

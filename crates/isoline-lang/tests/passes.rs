@@ -560,7 +560,7 @@ fn fmt_keeps_with_on_the_line_in_source_order() {
     let out = fmt(src);
     assert_eq!(
         out,
-        "pass p: float = fbm(uv) with addr=clamp, res=512\nlet q         = p\n"
+        "pass p: float = fbm(uv) with addr=clamp, res=512\nlet q = p\n"
     );
     assert_eq!(fmt(&out), out);
     // Settings keep their literal text, and `auto` is a word.
@@ -594,12 +594,12 @@ fn fmt_breaks_before_with_past_90_columns() {
 }
 
 #[test]
-fn fmt_aligns_passes_with_lets_and_keeps_the_program() {
+fn fmt_runs_passes_with_lets_and_keeps_the_program() {
     let src = "#[preview]\npass mask=fbm(uv) with res=64\nlet soft=mask*2 // two\nout o=soft\n";
     let out = fmt(src);
     assert_eq!(
         out,
-        "#[preview]\npass mask = fbm(uv) with res=64\nlet soft  = mask * 2 // two\nout o     = soft\n"
+        "#[preview]\npass mask = fbm(uv) with res=64\nlet soft = mask * 2 // two\nout o = soft\n"
     );
     assert_eq!(fmt(&out), out);
     assert_eq!(staged(src).to_string(), staged(&out).to_string());

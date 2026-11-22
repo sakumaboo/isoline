@@ -996,10 +996,10 @@ block shade(h: float = terrain.height, m: float = terrain.coast, p = uv, soft: f
 }
 
 let warp = curl(uv, freq=3) * 0.02
-let lit  = terrain.height.at(uv + warp)
+let lit = terrain.height.at(uv + warp)
 
 out height = lit
-out coast  = terrain.coast
+out coast = terrain.coast
 out albedo = shade.c
 ";
 
@@ -1416,8 +1416,8 @@ fn tile(p: vec2, n: int) -> vec2 {
 }
 
 let shape = ring(tile(uv, 4), 0.3)
-let m     = shape |> fill
-out o     = m
+let m = shape |> fill
+out o = m
 ";
 
     #[test]

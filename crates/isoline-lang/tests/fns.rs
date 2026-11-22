@@ -207,14 +207,14 @@ fn the_rings_example_matches_its_inlined_form() {
     let inlined = "param count: int = 4 in 1..8
 param radius = 0.32 in 0.1..0.45
 
-let cell   = fract(uv * count) - 0.5
-let outer  = onion(circle(cell, radius), 0.07)
-let inner  = onion(circle(cell, radius * 0.55), 0.04)
-let shape  = smooth_union(outer, inner, k=0.02)
+let cell = fract(uv * count) - 0.5
+let outer = onion(circle(cell, radius), 0.07)
+let inner = onion(circle(cell, radius * 0.55), 0.04)
+let shape = smooth_union(outer, inner, k=0.02)
 let ripple = (fbm(uv, freq=8, octaves=3) - 0.5) * 0.03
 
-out mask   = shape + ripple |> fill(soft=0.004)
-out sdf    = shape
+out mask = shape + ripple |> fill(soft=0.004)
+out sdf = shape
 out albedo = mix(#1d2b53, #ffa300, shape + ripple |> fill(soft=0.004))
 ";
     assert_eq!(ir(&src), ir(inlined));
@@ -489,7 +489,7 @@ fn fmt_layout() {
         fmt(
             "fn  ring( p:vec2,r:float ,w:float=0.01 )->sdf=circle(p,r)|>onion(w)\nlet a=1\nlet bb=2\n"
         ),
-        "fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = circle(p, r) |> onion(w)\nlet a  = 1\nlet bb = 2\n"
+        "fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = circle(p, r) |> onion(w)\nlet a = 1\nlet bb = 2\n"
     );
     // Consecutive one-line fns stay together; a braced one is set off.
     assert_eq!(

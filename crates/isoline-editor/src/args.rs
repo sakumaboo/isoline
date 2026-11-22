@@ -790,16 +790,16 @@ mod tests {
     }
 
     const SRC: &str = "\
-param k    = 3
-let cells  = worley(uv, freq=4)
-let add    = fbm(uv)
+param k = 3
+let cells = worley(uv, freq=4)
+let add = fbm(uv)
 let height = mix(cells, 1.0, add)
-let soft   = cells |> smoothstep(0.0, 0.6)
-let ring   = circle(uv - 0.5, 0.3)
-let edge   = ring |> fill
-let chain  = cells |> smoothstep(0.0, 0.6) |> invert
-let n      = fbm(uv, freq=k, octaves=3)
-out o      = height + soft + edge + chain + n
+let soft = cells |> smoothstep(0.0, 0.6)
+let ring = circle(uv - 0.5, 0.3)
+let edge = ring |> fill
+let chain = cells |> smoothstep(0.0, 0.6) |> invert
+let n = fbm(uv, freq=k, octaves=3)
+out o = height + soft + edge + chain + n
 ";
 
     #[test]
@@ -846,7 +846,7 @@ out o      = height + soft + edge + chain + n
         sound(&t);
         // An omitted one is added by name.
         let t = set(SRC, "add", 1, Some("8"));
-        assert!(t.contains("let add    = fbm(uv, freq=8)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, freq=8)"), "{t}");
         sound(&t);
         // Under a pipe the receiver is argument 0; the rest shift by one.
         let t = set(SRC, "soft", 2, Some("0.9"));
@@ -871,7 +871,7 @@ out o      = height + soft + edge + chain + n
     fn removing_arguments_keeps_the_others_bound() {
         // A named argument goes with its comma.
         let t = set(SRC, "n", 2, None);
-        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        assert!(t.contains("let n = fbm(uv, freq=k)\n"), "{t}");
         sound(&t);
         // A positional one in the middle: the ones after it get names.
         let src = "let a = fbm(uv, 8, 3)\nout o = a\n";
@@ -900,20 +900,20 @@ out o      = height + soft + edge + chain + n
         let i = stmt(&c.file, "n");
         // `freq` defaults to 4: setting it to 4.0 removes it.
         let t = set_value(SRC, &c.file, i, 1, "4.0").unwrap();
-        assert!(t.contains("let n      = fbm(uv, octaves=3)"), "{t}");
+        assert!(t.contains("let n = fbm(uv, octaves=3)"), "{t}");
         sound(&t);
         // Anything else writes it; an omitted one is added by name.
         let t = set_value(SRC, &c.file, i, 1, "6").unwrap();
         assert!(t.contains("fbm(uv, freq=6, octaves=3)"), "{t}");
         let j = stmt(&c.file, "add");
         let t = set_value(SRC, &c.file, j, 1, "6").unwrap();
-        assert!(t.contains("let add    = fbm(uv, freq=6)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, freq=6)"), "{t}");
         sound(&t);
         // An enum: the default removes it, another choice is written.
         let ps = params(&c.file, SRC, "fbm", &[]).unwrap();
         let basis = ps.iter().position(|p| p.name == "basis").unwrap();
         let t = set_value(SRC, &c.file, j, basis, "simplex").unwrap();
-        assert!(t.contains("let add    = fbm(uv, basis=simplex)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, basis=simplex)"), "{t}");
         sound(&t);
         let c2 = compile(&t);
         let back = set_value(&t, &c2.file, j, basis, "perlin").unwrap();
@@ -946,7 +946,7 @@ out o      = height + soft + edge + chain + n
         let rv = revert(SRC, &c.file, n, 2, None, None).unwrap();
         assert_eq!(rv, Revert::Default);
         let t = disconnect(SRC, &c.file, n, 2, &rv).unwrap();
-        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        assert!(t.contains("let n = fbm(uv, freq=k)\n"), "{t}");
         let rv = revert(SRC, &c.file, h, 0, Some(Type::Float), None).unwrap();
         assert_eq!(rv, Revert::Literal("0.0".into()));
         let t = disconnect(SRC, &c.file, h, 0, &rv).unwrap();
@@ -955,11 +955,7 @@ out o      = height + soft + edge + chain + n
         // Wiring into an omitted argument adds it by name.
         let a = stmt(&c.file, "add");
         let r = try_connect(SRC, &c, &src, a, 1, (None, None)).unwrap();
-        assert!(
-            r.text.contains("let add    = fbm(uv, freq=k)"),
-            "{}",
-            r.text
-        );
+        assert!(r.text.contains("let add = fbm(uv, freq=k)"), "{}", r.text);
         sound(&r.text);
         // A source defined after the node moves above it.
         let late = Source {
