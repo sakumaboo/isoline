@@ -11,7 +11,10 @@ use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
 use serde_json::json;
 
-use super::{collect_graphs, display_path, load, stamp};
+use isoline_lang::ast::{self, StmtKind};
+use isoline_lang::{BlockInfo, ExtraOutput, ExtraTarget};
+
+use super::{collect_graphs, display_path, load_with_extra, stamp};
 use crate::term::{MessageFormat, Term, fmt_ms};
 use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
@@ -64,7 +67,8 @@ pub struct BuildArgs {
     /// Bits per channel: 8|16 for PNG, 16|32 for EXR (default depends on output type)
     #[arg(long)]
     pub bits: Option<u8>,
-    /// Bake only these outputs (comma-separated)
+    /// Bake only these (comma-separated): outputs, or any top-level `let`,
+    /// param or block output (`terrain.height`)
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
     /// Use this manifest instead of searching for isoline.toml
@@ -377,11 +381,97 @@ struct Stats {
 
 /// One file a target produces.
 struct Planned {
+    /// Index of the program (in `build_one`'s bakes) that makes it.
+    bake: usize,
     output: String,
     ty: isoline_core::Type,
     path: PathBuf,
     format: Format,
     bits: Option<u8>,
+}
+
+/// What a `--only` name bakes (#100).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// An `out` of the graph: an output of its program.
+    Out,
+    /// A `let`, a param or a block output: an output of the extra program
+    /// ([`isoline_lang::compile_with_extra_outputs`]).
+    Value(ExtraTarget),
+}
+
+/// What `name` in `--only` names in a graph: an `out` first, then a block
+/// output (`terrain.height`, or a block with one output by its own name), a
+/// top-level `let`, a param. `None` when it names none of these.
+pub fn pick(name: &str, file: &ast::File, blocks: &[BlockInfo]) -> Option<Pick> {
+    let has = |k: StmtKind| {
+        file.stmts
+            .iter()
+            .any(|s| s.kind == k && s.name.name == name)
+    };
+    let block_output = |block: &str, output: &str| {
+        Pick::Value(ExtraTarget::BlockOutput {
+            block: block.to_string(),
+            output: output.to_string(),
+        })
+    };
+    if has(StmtKind::Out) {
+        return Some(Pick::Out);
+    }
+    if let Some((block, output)) = name.split_once('.') {
+        let b = blocks.iter().find(|b| b.name == block)?;
+        return b
+            .outputs
+            .iter()
+            .any(|o| o.name == output)
+            .then(|| block_output(block, output));
+    }
+    if let Some(b) = blocks.iter().find(|b| b.name == name) {
+        return match b.outputs.as_slice() {
+            [o] => Some(block_output(name, &o.name)),
+            _ => None,
+        };
+    }
+    if has(StmtKind::Let) {
+        return Some(Pick::Value(ExtraTarget::Let(name.to_string())));
+    }
+    if has(StmtKind::Param) {
+        return Some(Pick::Value(ExtraTarget::Param(name.to_string())));
+    }
+    None
+}
+
+/// Every name `--only` accepts in a graph, grouped:
+/// `outputs: a, b; lets: c; params: d; block outputs: e.f`.
+pub fn only_names(file: &ast::File, blocks: &[BlockInfo]) -> String {
+    let of = |k: StmtKind| {
+        let mut v: Vec<String> = Vec::new();
+        for s in file.stmts.iter().filter(|s| s.kind == k) {
+            if !v.contains(&s.name.name) {
+                v.push(s.name.name.clone());
+            }
+        }
+        v
+    };
+    let block_outputs: Vec<String> = blocks
+        .iter()
+        .flat_map(|b| {
+            b.outputs
+                .iter()
+                .map(move |o| format!("{}.{}", b.name, o.name))
+        })
+        .collect();
+    [
+        ("outputs", of(StmtKind::Out)),
+        ("lets", of(StmtKind::Let)),
+        ("params", of(StmtKind::Param)),
+        ("block outputs", block_outputs),
+    ]
+    .into_iter()
+    .filter(|(_, v)| !v.is_empty())
+    .map(|(what, v)| format!("{what}: {}", v.join(", ")))
+    .collect::<Vec<_>>()
+    .join("; ")
 }
 
 fn build_one(
@@ -396,7 +486,29 @@ fn build_one(
         params: compile.params.clone(),
         seed: t.seed,
     };
-    let l = match load(term, &t.graph, &args, t.size, &t.params) {
+    let mut only: Vec<&str> = Vec::new();
+    for n in &t.only {
+        if !only.contains(&n.as_str()) {
+            only.push(n);
+        }
+    }
+    // Names that are not `out`s are lowered as a second program (#100).
+    let loaded = load_with_extra(term, &t.graph, &args, t.size, &t.params, |src, blocks| {
+        if only.is_empty() {
+            return Vec::new();
+        }
+        let file = isoline_lang::parser::parse(src).file;
+        only.iter()
+            .filter_map(|n| match pick(n, &file, blocks)? {
+                Pick::Out => None,
+                Pick::Value(target) => Some(ExtraOutput {
+                    name: n.to_string(),
+                    target,
+                }),
+            })
+            .collect()
+    });
+    let (l, extra) = match loaded {
         Ok(l) => l,
         Err(e) => {
             term.verb("error", e);
@@ -415,36 +527,66 @@ fn build_one(
         );
         return EXIT_DIAGNOSTICS;
     };
-    for name in &t.only {
-        if !program.main.outputs.iter().any(|o| &o.name == name) {
-            let names: Vec<&str> = program
-                .main
-                .outputs
-                .iter()
-                .map(|o| o.name.as_str())
-                .collect();
-            term.verb(
-                "error",
-                format!(
-                    "{}: no output named `{name}` (outputs: {})",
-                    l.display,
-                    names.join(", ")
-                ),
-            );
-            return EXIT_USAGE;
+    let (mut outs, mut values) = (Vec::new(), Vec::new());
+    for &name in &only {
+        match pick(name, &l.compiled.file, &l.compiled.blocks) {
+            Some(Pick::Out) => outs.push(name),
+            Some(Pick::Value(_)) => {
+                let lowered = extra
+                    .as_ref()
+                    .is_some_and(|x| x.program.main.outputs.iter().any(|o| o.name == name));
+                if !lowered {
+                    term.verb(
+                        "error",
+                        format!(
+                            "{}: `{name}` reads a pass, so it cannot be baked on its own; bake an `out` that uses it",
+                            l.display
+                        ),
+                    );
+                    return EXIT_USAGE;
+                }
+                values.push(name);
+            }
+            None => {
+                term.verb(
+                    "error",
+                    format!(
+                        "{}: no output, let, param or block output named `{name}` ({})",
+                        l.display,
+                        only_names(&l.compiled.file, &l.compiled.blocks)
+                    ),
+                );
+                return EXIT_USAGE;
+            }
         }
     }
-    let (program, gpu_program) = if t.only.is_empty() {
-        (program.clone(), gpu_program.clone())
+    // The programs to bake: the graph's outs (all, or those asked for), then
+    // the other values asked for.
+    let mut bakes: Vec<(Staged, Staged)> = Vec::new();
+    if only.is_empty() {
+        bakes.push((program.clone(), gpu_program.clone()));
     } else {
-        let names: Vec<&str> = t.only.iter().map(String::as_str).collect();
-        (
-            program.select_outputs(&names),
-            gpu_program.select_outputs(&names),
-        )
+        if !outs.is_empty() {
+            bakes.push((
+                program.select_outputs(&outs),
+                gpu_program.select_outputs(&outs),
+            ));
+        }
+        if let Some(x) = extra.as_ref().filter(|_| !values.is_empty()) {
+            bakes.push((
+                x.program.select_outputs(&values),
+                x.gpu_program.select_outputs(&values),
+            ));
+        }
+    }
+    let outputs = || {
+        bakes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (p, _))| p.main.outputs.iter().map(move |o| (i, o)))
     };
     // Validate encodings before spending time baking.
-    for o in &program.main.outputs {
+    for (_, o) in outputs() {
         let (format, bits) = encoding_for(t, &o.name);
         if let Some(b) = bits
             && let Err(e) = validate_bits(format, b)
@@ -458,8 +600,12 @@ fn build_one(
         format!(
             "{}   {} outputs · {}  {}",
             l.display,
-            program.main.outputs.len(),
-            ops_summary(&program),
+            outputs().count(),
+            bakes
+                .iter()
+                .map(|(p, _)| ops_summary(p))
+                .collect::<Vec<_>>()
+                .join(" + "),
             term.dim(&format!("({})", fmt_ms(tc.elapsed())))
         ),
     );
@@ -468,11 +614,8 @@ fn build_one(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
-    let plan: Vec<Planned> = program
-        .main
-        .outputs
-        .iter()
-        .map(|o| {
+    let plan: Vec<Planned> = outputs()
+        .map(|(bake, o)| {
             let (format, bits) = encoding_for(t, &o.name);
             let file = t
                 .outputs
@@ -480,6 +623,7 @@ fn build_one(
                 .and_then(|s| s.file.clone())
                 .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
             Planned {
+                bake,
                 output: o.name.clone(),
                 ty: o.ty,
                 path: t.out_dir.join(file),
@@ -491,9 +635,11 @@ fn build_one(
     // Incremental build: skip if the stamp matches and every file exists.
     let key = {
         let mut h = stamp::Fnv::new();
-        h.write(env!("CARGO_PKG_VERSION").as_bytes())
-            .write(program.to_string().as_bytes())
-            .write(&t.size.0.to_le_bytes())
+        h.write(env!("CARGO_PKG_VERSION").as_bytes());
+        for (p, _) in &bakes {
+            h.write(p.to_string().as_bytes());
+        }
+        h.write(&t.size.0.to_le_bytes())
             .write(&t.size.1.to_le_bytes())
             .write(format!("{:?}", t.backend).as_bytes());
         for p in &plan {
@@ -520,19 +666,26 @@ fn build_one(
             "fresh",
             format!(
                 "{graph_name}   up to date ({} file(s); --force to rebake)",
-                plan.len()
+                files.len()
             ),
         );
         return 0;
     }
     let tb = Instant::now();
-    let (baked, backend_name) = match baker.bake(term, &program, &gpu_program, t.size, t.backend) {
-        Ok(b) => b,
-        Err(e) => {
-            term.verb("error", format!("{}: {e}", l.display));
-            return EXIT_IO;
+    let mut baked = Vec::new();
+    let mut backend_name = "cpu";
+    for (program, gpu_program) in &bakes {
+        match baker.bake(term, program, gpu_program, t.size, t.backend) {
+            Ok((b, name)) => {
+                baked.push(b);
+                backend_name = name;
+            }
+            Err(e) => {
+                term.verb("error", format!("{}: {e}", l.display));
+                return EXIT_IO;
+            }
         }
-    };
+    }
     term.verb(
         "baked",
         format!(
@@ -547,14 +700,17 @@ fn build_one(
         return EXIT_IO;
     }
     let mut paths = Vec::new();
-    for (o, p) in baked.outputs.iter().zip(&plan) {
-        debug_assert_eq!(o.name, p.output);
+    for p in &plan {
+        let baked = &baked[p.bake];
         let fail = |e: String| {
             term.verb("error", format!("{}: {e}", display_path(&p.path)));
             stamp::remove(&stamp_path);
             EXIT_IO
         };
-        let bytes = match encode(&baked, o, p.format, p.bits) {
+        let Some(o) = baked.outputs.iter().find(|o| o.name == p.output) else {
+            return fail(format!("output `{}` was not baked", p.output));
+        };
+        let bytes = match encode(baked, o, p.format, p.bits) {
             Ok(b) => b,
             Err(e) => return fail(e.to_string()),
         };

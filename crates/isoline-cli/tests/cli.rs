@@ -549,3 +549,78 @@ fn image_inputs_build_and_rebuild_when_the_file_changes() {
     );
     assert!(err.contains("no such file"), "{err}");
 }
+
+/// #100: `--only` bakes any top-level `let`, param or block output, named
+/// like an output; a second run is fresh; an unknown name lists the valid
+/// ones; a value that reads a pass is refused.
+#[test]
+fn build_only_bakes_lets_params_and_block_outputs() {
+    let out = scratch("only-values");
+    let build = |only: &str| {
+        run(bin()
+            .arg("build")
+            .arg(root().join("examples/bricks_blocks.isoline"))
+            .args(["--size", "16", "--backend", "cpu", "--only", only])
+            .args(["--message-format", "json", "--out"])
+            .arg(&out))
+    };
+    let (code, stdout, err) = build("mask.m,shape,gap,albedo");
+    assert_eq!(code, 0, "{err}");
+    for f in ["mask.m", "shape", "gap", "albedo"] {
+        assert!(
+            out.join(format!("bricks_blocks_{f}.png")).is_file(),
+            "missing {f}"
+        );
+    }
+    assert!(!out.join("bricks_blocks_height.png").exists());
+    let artifacts = |s: &str| s.lines().filter(|l| l.contains("\"artifact\"")).count();
+    assert_eq!(artifacts(&stdout), 4, "{stdout}");
+    let (code, stdout, err) = build("mask.m,shape,gap,albedo");
+    assert_eq!(code, 0, "{err}");
+    assert!(stdout.contains("\"fresh_graphs\":1"), "{stdout}");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/bricks_blocks.isoline"))
+        .args(["--size", "16", "--only", "mask.x", "--out"])
+        .arg(&out));
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("outputs: height, normal, albedo, orm; lets: height; params: rows, cols, gap; block outputs: shape.s, mask.m"),
+        "{err}"
+    );
+    let graph = out.join("pass.isoline");
+    std::fs::write(
+        &graph,
+        "pass h = fbm(uv, freq=4)\nlet b = h * 0.5\nout o = b\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu", "--only", "b", "--out"])
+        .arg(&out));
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("`b` reads a pass"), "{err}");
+}
+
+/// A baked `let` is the same pixels as an `out` of the same value.
+#[test]
+fn baked_let_matches_an_out_of_it() {
+    let out = scratch("only-let-eq");
+    let graph = out.join("g.isoline");
+    std::fs::write(
+        &graph,
+        "let n = fbm(uv, freq=4)\nout a = n\nout b = n * 2.0\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu", "--only", "n,a", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read(out.join("g_n.png")).unwrap(),
+        std::fs::read(out.join("g_a.png")).unwrap()
+    );
+}

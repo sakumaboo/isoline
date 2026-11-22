@@ -1430,7 +1430,8 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --out DIR              (default: ./out or manifest out_dir)
         --backend auto|cpu|gpu
         --format png|exr       --bits 8|16|32
-        --only OUTPUT[,..]     bake a subset of outputs
+        --only NAME[,..]       bake a subset of outputs, or any top-level `let`,
+                               param or block output (`terrain.height`)
         --param NAME=VALUE     override a param (repeatable): scale=8, offset=0.1,0.0,
                                tint=#ffcd75
         --seed N               global seed mixed into every node
@@ -1448,6 +1449,19 @@ isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
 ```
+
+`--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
+value of the graph (#100): a top-level `let`, a param, or a block output written
+`block.output` (a block with one output also by its own name). A name is an `out` first,
+then a block output, a `let`, a param. The values that are not `out`s are lowered as a
+second program (`isoline_lang::compile_with_extra_outputs`, the same lowering as the
+editor's thumbnails, #86) at the target's size, seed and params, baked on the same
+backend, and written like outputs: `<graph>_<name>.<ext>` (`bricks_mask.m.png`), with
+`[target.outputs.NAME]` overrides, artefact lines and stamps as for an `out`; a baked
+`let` is the same pixels as an `out` of the same value. An unknown name is a usage error
+listing every valid one (`outputs: …; lets: …; params: …; block outputs: …`). A value
+that reads a computed pass cannot be baked on its own yet (usage error); bake an `out`
+that uses it.
 
 A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
 for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like

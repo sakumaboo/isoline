@@ -67,7 +67,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 
 | Command | |
 |---|---|
-| `isoline build [PATHS]` | bake graphs (or every target in `isoline.toml`); skips up-to-date targets |
+| `isoline build [PATHS]` | bake graphs (or every target in `isoline.toml`); skips up-to-date targets. `--only` picks outputs, or bakes any `let`, param or block output (`--only terrain.height`) |
 | `isoline check [--seams]` | type-check; `--seams` measures tiling seams numerically |
 | `isoline fmt [--check] [--paths relative\|absolute]` | canonical formatting (idempotent, keeps comments); `--paths` also writes every path argument relative to the graph or absolute |
 | `isoline watch` | rebuild on change |
