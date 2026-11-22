@@ -1089,6 +1089,28 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     g
 }
 
+/// What a node computes, shown under it on the canvas. Types come from
+/// the graph's ports, so they stay while a parse error keeps the last
+/// good graph.
+pub fn subtitle(n: &Node) -> String {
+    let ty = |p: Option<&Port>| p.and_then(|p| p.ty);
+    if let Some(b) = &n.broken {
+        return broken_subtitle(b);
+    }
+    match n.kind {
+        // Placed from the palette, not in the text yet (#97).
+        None if n.transient.is_some() => crate::instances::TRANSIENT_HINT.into(),
+        None => "input".into(),
+        Some(StmtKind::Param) => {
+            ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
+        }
+        Some(StmtKind::Out) => ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}")),
+        Some(StmtKind::Block) => String::new(),
+        _ if n.op.is_empty() => "let".into(),
+        _ => n.op.clone(),
+    }
+}
+
 /// Identifies a node across recompiles: its name plus its kind, since a `let`
 /// and an `out` may share a name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

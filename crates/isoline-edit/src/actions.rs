@@ -85,6 +85,27 @@ pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
     }
 }
 
+/// Whether a wire from node `from` may be dropped on the body of node `to`.
+/// Expression and `out` nodes take it as their source input (the M5 rule);
+/// a block or call node takes wires only on its input rows, which are
+/// checked one by one ([`crate::ports`], [`crate::args`]).
+pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
+    let t = &nodes[to];
+    if t.per_port() {
+        return Err(format!(
+            "drop the wire on one of `{}`'s input ports",
+            t.name
+        ));
+    }
+    if t.stmt.is_none() {
+        return Err(format!("`{}` has no inputs", t.name));
+    }
+    if from == to {
+        return Err(format!("can't connect `{}` to itself", t.name));
+    }
+    Ok(())
+}
+
 /// What an edit did: the new text, its undo label ("connected a → b"), and
 /// a note for the status line (" · moved a above b").
 #[derive(Clone, Debug, PartialEq)]

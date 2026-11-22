@@ -1952,30 +1952,6 @@ Ctrl+Shift+O (NORMAL): choose a file
         }
     }
 
-    /// What a node computes, shown under it on the canvas. Types come from
-    /// the graph's ports, so they stay while a parse error keeps the last
-    /// good graph.
-    fn subtitle(&self, n: &graph::Node) -> String {
-        let ty = |p: Option<&graph::Port>| p.and_then(|p| p.ty);
-        if let Some(b) = &n.broken {
-            return graph::broken_subtitle(b);
-        }
-        match n.kind {
-            // Placed from the palette, not in the text yet (#97).
-            None if n.transient.is_some() => instances::TRANSIENT_HINT.into(),
-            None => "input".into(),
-            Some(StmtKind::Param) => {
-                ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
-            }
-            Some(StmtKind::Out) => {
-                ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}"))
-            }
-            Some(StmtKind::Block) => String::new(),
-            _ if n.op.is_empty() => "let".into(),
-            _ => n.op.clone(),
-        }
-    }
-
     fn graph_canvas(&mut self, ui: &mut Ui, rect: Rect) {
         let file = &self.doc.compiled.file;
         let mut selected = self.doc.statement_at(self.cursor).or_else(|| {
@@ -1996,7 +1972,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                     .stmt
             });
         }
-        let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
+        let subtitles: Vec<String> = self.graph.nodes.iter().map(graph::subtitle).collect();
         // Whether a wire may go into an input row (a block input, a call
         // argument or an expression's name, #85): the edit is made on a
         // scratch copy and checked (docs/DESIGN.md §14.3).

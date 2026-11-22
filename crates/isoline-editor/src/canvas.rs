@@ -64,7 +64,7 @@ use crate::theme::{
     WARNING,
 };
 use crate::widgets::{self, Lit};
-pub use isoline_edit::actions::{Wire, remove_wire};
+pub use isoline_edit::actions::{Wire, can_connect, remove_wire};
 pub use isoline_edit::graph::{ERROR_KIND, NodeKey, key, source_label, transient_key};
 pub use isoline_edit::instances::takes_implicit;
 
@@ -689,27 +689,6 @@ pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32, pch: f32) ->
         }
         h => h,
     }
-}
-
-/// Whether a wire from node `from` may be dropped on the body of node `to`.
-/// Expression and `out` nodes take it as their source input (the M5 rule);
-/// a block or call node takes wires only on its input rows, which are
-/// checked one by one ([`crate::ports`], [`crate::args`]).
-pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
-    let t = &nodes[to];
-    if t.per_port() {
-        return Err(format!(
-            "drop the wire on one of `{}`'s input ports",
-            t.name
-        ));
-    }
-    if t.stmt.is_none() {
-        return Err(format!("`{}` has no inputs", t.name));
-    }
-    if from == to {
-        return Err(format!("can't connect `{}` to itself", t.name));
-    }
-    Ok(())
 }
 
 /// The output a wire pulled from an input would be dropped on at `h`: an
