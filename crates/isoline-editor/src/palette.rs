@@ -389,7 +389,7 @@ pub fn unique_name(file: &File, base: &str) -> String {
 }
 
 /// A literal standing in for a required input of kind `k`.
-fn placeholder(k: Kind) -> String {
+pub(crate) fn placeholder(k: Kind) -> String {
     match k {
         Kind::Float | Kind::Generic | Kind::FloatField | Kind::ConstFloat => "0.5".into(),
         Kind::ConstInt => "1".into(),

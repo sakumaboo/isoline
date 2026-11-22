@@ -18,6 +18,7 @@ use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
+use crate::clip;
 use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::complete;
@@ -217,6 +218,8 @@ pub struct App {
     /// The text of the last whole-line copy or cut (#44): pasting exactly
     /// that text puts it above the cursor's line.
     line_clip: Option<String>,
+    /// Text a canvas copy or cut puts on the clipboard this frame (#105).
+    clipboard_out: Option<String>,
     /// The completion popup of the field INSERT types into (#57).
     complete: complete::Popup,
     /// Frame timing behind `ISOLINE_PROFILE=1` (#41).
@@ -308,6 +311,7 @@ impl App {
             button_focus: false,
             enter: None,
             line_clip: None,
+            clipboard_out: None,
             complete: complete::Popup::default(),
             profile: Profile::from_env(),
             export: None,
@@ -1827,6 +1831,9 @@ impl App {
         if let Some(op) = out.op {
             self.node_op(op);
         }
+        if let Some(t) = self.clipboard_out.take() {
+            ui.ctx().copy_text(t);
+        }
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
             self.set_literal(c, down);
@@ -2462,8 +2469,10 @@ impl App {
         // An error node (#49) can be moved, deleted and edited, nothing else.
         let broken = |s: usize| s >= compiled.file.stmts.len();
         let refused = match &op {
-            canvas::NodeOp::Delete(_) => false,
-            canvas::NodeOp::Duplicate(items) => items.iter().any(|&(s, _)| broken(s)),
+            canvas::NodeOp::Delete(_) | canvas::NodeOp::Paste { .. } => false,
+            canvas::NodeOp::Duplicate(items)
+            | canvas::NodeOp::Copy(items)
+            | canvas::NodeOp::Cut { items, .. } => items.iter().any(|&(s, _)| broken(s)),
             canvas::NodeOp::Promote(s)
             | canvas::NodeOp::Inline(s)
             | canvas::NodeOp::Rename { stmt: s, .. }
@@ -2476,7 +2485,82 @@ impl App {
             ));
             return;
         }
+        let mut select_after: Option<Vec<canvas::NodeKey>> = None;
+        let what = |n: usize, one: String| match n {
+            1 => one,
+            n => format!("{n} nodes"),
+        };
         let result: Result<(String, String, String), String> = match op {
+            // As isoline text on the clipboard (#105); the file is unchanged.
+            canvas::NodeOp::Copy(items) => {
+                match clip::serialise(text, &compiled.file, &items) {
+                    Some(t) => {
+                        let label = format!("copied {}", what(items.len(), name(items[0].0)));
+                        self.clipboard_out = Some(t);
+                        self.message = Some((label, OK));
+                    }
+                    None => self.message = Some(("nothing to copy".into(), WARNING)),
+                }
+                return;
+            }
+            // Copy, then delete: `uv` nodes by #108's rules first (the
+            // statements stay put), then the items by #17's.
+            canvas::NodeOp::Cut { items, implicit } => {
+                let copied = clip::serialise(text, &compiled.file, &items);
+                let stmts: Vec<usize> = items.iter().map(|i| i.0).collect();
+                let implicit: Vec<(usize, String)> = implicit
+                    .into_iter()
+                    .filter(|(s, _)| !stmts.contains(s))
+                    .collect();
+                let label = match (items.first(), implicit.len()) {
+                    (Some(&(s, _)), _) => format!("cut {}", what(items.len(), name(s))),
+                    (None, n) => format!("cut {n} input nodes"),
+                };
+                let replaced = &self.replaced;
+                let recorded = |b: &str, i: &str| -> Option<String> {
+                    replaced.get(&(b.to_string(), i.to_string())).cloned()
+                };
+                let after = instances::delete(text, &implicit).and_then(|t| {
+                    if stmts.is_empty() {
+                        return Ok(t);
+                    }
+                    let c = doc::compile_at(&t, 16);
+                    refactor::delete(&t, &c, &stmts, &recorded).map(|d| d.text)
+                });
+                if after.is_ok()
+                    && let Some(c) = copied
+                {
+                    self.clipboard_out = Some(c);
+                }
+                after.map(|t| (t, label, String::new()))
+            }
+            // Clipboard text at the cursor (#105): the pasted nodes become
+            // the selection.
+            canvas::NodeOp::Paste { text: clip, at } => {
+                clip::paste(text, &clip, (at.0 as f32, at.1 as f32)).map(|p| {
+                    let label = match p.nodes.as_slice() {
+                        [(one, _)] => format!("pasted {one}"),
+                        many => format!("pasted {} nodes", many.len()),
+                    };
+                    let note = match p.unwired.as_slice() {
+                        [] => String::new(),
+                        [one] => format!(" \u{b7} 1 input unwired: {one}"),
+                        many => {
+                            format!(" \u{b7} {} inputs unwired: {}", many.len(), many.join(", "))
+                        }
+                    };
+                    select_after = Some(
+                        p.nodes
+                            .iter()
+                            .map(|(n, k)| canvas::NodeKey {
+                                name: n.clone(),
+                                kind: k.keyword(),
+                            })
+                            .collect(),
+                    );
+                    (p.text, label, note)
+                })
+            }
             canvas::NodeOp::Promote(s) => refactor::promote(text, compiled, s)
                 .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
             canvas::NodeOp::Inline(s) => refactor::inline(text, compiled, s)
@@ -2531,6 +2615,9 @@ impl App {
             Ok((new, label, note)) => {
                 self.replace_text_labeled(new, Some(label.clone()));
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
+                if let Some(keys) = select_after {
+                    self.canvas.select_keys(keys);
+                }
             }
             Err(e) => self.message = Some((e, WARNING)),
         }
@@ -4115,6 +4202,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("F2", "rename the selected node (updates every reference)"),
             ("Ctrl+D", "duplicate the selected nodes"),
+            (
+                "Ctrl+C / Ctrl+X",
+                "on the canvas: copy / cut the selected nodes to the clipboard as isoline text (attributes, uv nodes and called fns included)",
+            ),
+            (
+                "Ctrl+V",
+                "on the canvas: paste isoline text under the mouse, layout kept; clashing names get fresh ones, names the file lacks are unwired",
+            ),
             (
                 "Del",
                 "delete the selected nodes (inputs wired to them reset)",
