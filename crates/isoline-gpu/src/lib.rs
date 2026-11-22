@@ -8,6 +8,15 @@
 //! depends only on a program's structure: its uniform slots (params, docs/
 //! DESIGN.md §5.2) are written to the uniform buffer on every bake, so a
 //! program that differs only in them reuses the pipeline.
+//!
+//! **Stages** (docs/DESIGN.md §19.7). [`Gpu::bake_staged`] runs a [`Staged`]
+//! program's passes in order, one compute dispatch and one submission each,
+//! into intermediate `r32float` / `rgba32float` textures on their own grids;
+//! the main stage then samples those textures while it writes the output in
+//! row bands as above. Pass reads are hand-written bilinear from
+//! `textureLoad`, mirroring [`isoline_core::sample`]. Each pass texture is
+//! dropped after the last stage that reads it. A program without passes bakes
+//! exactly as [`Gpu::bake`] does.
 
 pub mod wgsl;
 
@@ -17,7 +26,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use isoline_core::{Baked, Program};
+use isoline_core::{Baked, Pass, PassKind, Program, Staged};
+
+use wgsl::Target;
 
 #[derive(Debug, Clone)]
 pub struct GpuError(pub String);
@@ -34,17 +45,92 @@ fn err(msg: impl Into<String>) -> GpuError {
     GpuError(msg.into())
 }
 
+/// The bindings of one stage: where it writes, and how many pass textures
+/// it samples. It is a function of the stage's WGSL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    target: Target,
+    textures: u32,
+}
+
+struct Layout {
+    bind: wgpu::BindGroupLayout,
+    pipeline: wgpu::PipelineLayout,
+}
+
 /// A headless GPU device plus a pipeline cache.
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
-    layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
+    limits: wgpu::Limits,
+    layouts: Mutex<HashMap<LayoutKey, Arc<Layout>>>,
     cache: Mutex<HashMap<u64, Arc<wgpu::ComputePipeline>>>,
     /// Pipelines created so far (cache misses).
     created: AtomicUsize,
     max_binding: u64,
+}
+
+/// The layout entry of a texture read with `textureLoad` (never through a
+/// sampler, §19.4) at `binding`. Pass textures use it, and so can any other
+/// grid read as a field (image inputs).
+pub fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            // `r32float` / `rgba32float` are not filterable in core WebGPU.
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// The texture format of a grid of `channels` (1–4) `f32` planes: `r32float`
+/// for one, else `rgba32float` (§19.7). Both allow storage writes and
+/// unfiltered loads in core WebGPU.
+pub fn texture_format(channels: u8) -> wgpu::TextureFormat {
+    if channels == 1 {
+        wgpu::TextureFormat::R32Float
+    } else {
+        wgpu::TextureFormat::Rgba32Float
+    }
+}
+
+fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn target_entry(target: Target) -> wgpu::BindGroupLayoutEntry {
+    let ty = match target {
+        Target::Buffer => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        Target::Texture { channels } => wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: texture_format(channels),
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+    };
+    wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    }
 }
 
 impl fmt::Debug for Gpu {
@@ -88,44 +174,14 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
             eprintln!("isoline-gpu: uncaptured wgpu error: {e}");
         }));
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("isoline"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("isoline"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
         let max_binding =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
         Ok(Gpu {
             device,
             queue,
             info,
-            layout,
-            pipeline_layout,
+            limits,
+            layouts: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             created: AtomicUsize::new(0),
             max_binding,
@@ -148,9 +204,41 @@ impl Gpu {
         self.created.load(Ordering::Relaxed)
     }
 
-    fn pipeline(&self, source: &str) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
+    fn layout(&self, key: LayoutKey) -> Arc<Layout> {
+        let mut layouts = self.layouts.lock().unwrap();
+        layouts
+            .entry(key)
+            .or_insert_with(|| {
+                let mut entries = vec![uniform_entry(), target_entry(key.target)];
+                entries.extend(
+                    (0..key.textures).map(|k| sampled_texture_entry(wgsl::FIRST_TEXTURE + k)),
+                );
+                let bind = self
+                    .device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("isoline"),
+                        entries: &entries,
+                    });
+                let pipeline =
+                    self.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("isoline"),
+                            bind_group_layouts: &[Some(&bind)],
+                            immediate_size: 0,
+                        });
+                Arc::new(Layout { bind, pipeline })
+            })
+            .clone()
+    }
+
+    fn pipeline(
+        &self,
+        source: &str,
+        layout: LayoutKey,
+    ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut h);
+        layout.hash(&mut h);
         let key = h.finish();
         if let Some(p) = self.cache.lock().unwrap().get(&key) {
             return Ok(p.clone());
@@ -166,7 +254,7 @@ impl Gpu {
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("isoline"),
-                layout: Some(&self.pipeline_layout),
+                layout: Some(&self.layout(layout).pipeline),
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
@@ -183,19 +271,241 @@ impl Gpu {
 
     /// Bake `program` at `width × height`. The pipeline comes from the cache
     /// when a program of the same structure was baked before (see
-    /// [`Self::pipelines_created`]).
+    /// [`Self::pipelines_created`]). A program that reads passes is part of
+    /// a [`Staged`] one: bake that with [`Self::bake_staged`].
     pub fn bake(&self, program: &Program, width: u32, height: u32) -> Result<Baked, GpuError> {
+        if program.ops.iter().any(|op| op.pass().is_some()) {
+            return Err(err(
+                "this program reads passes; bake the staged program (Gpu::bake_staged)",
+            ));
+        }
+        self.bake_main(program, width, height, &[], &[])
+    }
+
+    /// Bake a staged program at `width × height` (the size of the main stage
+    /// and of every `auto` pass), §19.7. Each pass is one dispatch into its
+    /// own texture, submitted on its own; then the main stage samples them
+    /// and writes the output in bands. A program without passes bakes exactly
+    /// as [`Self::bake`]. Pipelines are cached per stage, so a param change
+    /// creates none.
+    ///
+    /// Fails, naming the pass, when a pass grid exceeds the device's
+    /// `max_texture_dimension_2d`, or when one stage samples more passes than
+    /// `max_sampled_textures_per_shader_stage`.
+    pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
+        if staged.is_single() {
+            return self.bake(&staged.main, width, height);
+        }
+        staged
+            .validate()
+            .map_err(|e| err(format!("invalid staged program: {e}")))?;
+        if width == 0 || height == 0 || staged.main.channel_count() == 0 {
+            return Ok(Baked::new(&staged.main, width, height));
+        }
+        self.check_limits(staged, width, height)?;
+        let uniform = self.uniform_buffer(&staged.main);
+        // Pass stages see the whole bake as one band.
+        self.queue.write_buffer(
+            &uniform,
+            0,
+            &wgsl::params_bytes(&staged.main, width, height, 0, height),
+        );
+        let last = staged.last_use();
+        let mut textures: Vec<Option<wgpu::Texture>> = vec![None; staged.passes.len()];
+        for k in 0..staged.passes.len() {
+            let tex = self.bake_pass(staged, k, width, height, &uniform, &textures)?;
+            textures[k] = Some(tex);
+            // Freed once its last reader is submitted (wgpu keeps it alive
+            // until that work finishes).
+            for (t, &l) in textures.iter_mut().zip(&last) {
+                if l == k {
+                    *t = None;
+                }
+            }
+        }
+        self.bake_main(&staged.main, width, height, &staged.passes, &textures)
+    }
+
+    fn check_limits(&self, staged: &Staged, width: u32, height: u32) -> Result<(), GpuError> {
+        let max_dim = self.limits.max_texture_dimension_2d;
+        for p in &staged.passes {
+            let (w, h) = p.res.size(width, height);
+            if w > max_dim || h > max_dim {
+                return Err(err(format!(
+                    "pass `{}` is {w}×{h}, larger than this GPU allows ({max_dim}×{max_dim}); \
+                     use --backend cpu or a smaller res",
+                    p.name
+                )));
+            }
+        }
+        let max_tex = self.limits.max_sampled_textures_per_shader_stage as usize;
+        for stage in 0..=staged.passes.len() {
+            let n = staged.stage_reads(stage).len();
+            if n > max_tex {
+                let name = staged
+                    .passes
+                    .get(stage)
+                    .map_or("the outputs".to_string(), |p| format!("pass `{}`", p.name));
+                return Err(err(format!(
+                    "{name} reads {n} passes; this GPU binds at most {max_tex} per stage"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn uniform_buffer(&self, program: &Program) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("isoline params"),
+            size: wgsl::params_size(program),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The bind group of a stage: the uniforms, its target, then the textures
+    /// of the passes it reads, in pass order.
+    fn bind_group(
+        &self,
+        layout: LayoutKey,
+        uniform: &wgpu::Buffer,
+        target: wgpu::BindingResource<'_>,
+        reads: &[&wgpu::Texture],
+    ) -> wgpu::BindGroup {
+        let views: Vec<wgpu::TextureView> = reads
+            .iter()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: target,
+            },
+        ];
+        for (k, v) in views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: wgsl::FIRST_TEXTURE + k as u32,
+                resource: wgpu::BindingResource::TextureView(v),
+            });
+        }
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("isoline"),
+            layout: &self.layout(layout).bind,
+            entries: &entries,
+        })
+    }
+
+    /// The textures of the passes `program` reads, in pass order.
+    fn reads<'a>(
+        program: &Program,
+        textures: &'a [Option<wgpu::Texture>],
+    ) -> Vec<&'a wgpu::Texture> {
+        program
+            .passes_read()
+            .into_iter()
+            .map(|p| {
+                textures[p as usize]
+                    .as_ref()
+                    .expect("a pass is read after its texture was freed")
+            })
+            .collect()
+    }
+
+    /// Run pass `k` into a new texture on its grid: one dispatch, one
+    /// submission.
+    fn bake_pass(
+        &self,
+        staged: &Staged,
+        k: usize,
+        width: u32,
+        height: u32,
+        uniform: &wgpu::Buffer,
+        textures: &[Option<wgpu::Texture>],
+    ) -> Result<wgpu::Texture, GpuError> {
+        let pass: &Pass = &staged.passes[k];
+        let PassKind::Eval(program) = &pass.kind;
+        let (w, h) = pass.res.size(width, height);
+        let target = Target::Texture {
+            channels: pass.channels,
+        };
+        let layout = LayoutKey {
+            target,
+            textures: program.passes_read().len() as u32,
+        };
+        let pipeline = self.pipeline(
+            &wgsl::generate_stage(program, target, &staged.passes),
+            layout,
+        )?;
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&pass.name),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: texture_format(pass.channels),
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = self.bind_group(
+            layout,
+            uniform,
+            wgpu::BindingResource::TextureView(&view),
+            &Self::reads(program, textures),
+        );
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("isoline pass"),
+            });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("isoline pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&pipeline);
+            cpass.set_bind_group(0, &bind, &[]);
+            cpass.dispatch_workgroups(w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP), 1);
+        }
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.queue.submit([enc.finish()]);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(err(format!("GPU bake of pass `{}` failed: {e}", pass.name)));
+        }
+        Ok(tex)
+    }
+
+    /// Bake the main stage in row bands, sampling the pass `textures`.
+    fn bake_main(
+        &self,
+        program: &Program,
+        width: u32,
+        height: u32,
+        passes: &[Pass],
+        textures: &[Option<wgpu::Texture>],
+    ) -> Result<Baked, GpuError> {
         let mut out = Baked::new(program, width, height);
         let nc = program.channel_count();
         if nc == 0 || width == 0 || height == 0 {
             return Ok(out);
         }
-        if program.ops.iter().any(|op| op.pass().is_some()) {
-            return Err(err(
-                "this graph reads passes, which the GPU backend cannot bake yet; use --backend cpu",
-            ));
-        }
-        let pipeline = self.pipeline(&wgsl::generate(program))?;
+        let reads = Self::reads(program, textures);
+        let layout = LayoutKey {
+            target: Target::Buffer,
+            textures: reads.len() as u32,
+        };
+        let pipeline = self.pipeline(
+            &wgsl::generate_stage(program, Target::Buffer, passes),
+            layout,
+        )?;
         let row_bytes = nc as u64 * width as u64 * 4;
         if row_bytes > self.max_binding {
             return Err(err(format!(
@@ -216,26 +526,8 @@ impl Gpu {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("isoline params"),
-            size: wgsl::params_size(program),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("isoline"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: storage.as_entire_binding(),
-                },
-            ],
-        });
+        let uniform = self.uniform_buffer(program);
+        let bind = self.bind_group(layout, &uniform, storage.as_entire_binding(), &reads);
         let plane = width as usize * height as usize;
         let mut y0 = 0u32;
         while y0 < height {

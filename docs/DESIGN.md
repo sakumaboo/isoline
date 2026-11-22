@@ -2009,9 +2009,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
 Status: **specified, being implemented** (the staged IR and the CPU runner landed in
-#74). The owner accepted every default proposed in this spec (2026-11-21); they are
-marked **[decided]** and listed in §19.12. Implementation issues follow §19.11. This
-section answers open question 9.
+#74, GPU stages in #76). The owner accepted every default proposed in this spec
+(2026-11-21); they are marked **[decided]** and listed in §19.12. Implementation
+issues follow §19.11. This section answers open question 9.
 
 ### 19.1 Problem
 
@@ -2286,6 +2286,33 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - Pipelines are cached per stage by WGSL hash, as today. Under #66 all stages share
   the one params uniform buffer, and the Gaussian weights are a small storage buffer
   written by the host (§19.8).
+- **As implemented (#76).** `Gpu::bake_staged` runs each pass as one dispatch and one
+  submission into a texture on its own grid, then bakes the main stage in bands as
+  before; a graph without passes goes through `Gpu::bake` unchanged (same WGSL, byte for
+  byte). `wgsl::generate_stage` emits a stage's shader: a pass stage writes
+  `texture_storage_2d<r32float|rgba32float, write>` (binding 1) at every texel, its
+  `uv` computed from `textureDimensions` of that texture; every stage binds the passes
+  it reads as `texture_2d<f32>` (unfilterable, binding 2 onwards in pass order, through
+  the reusable `sampled_texture_entry`). The helpers in `sample.wgsl` mirror
+  `isoline_core::sample`: `floor`, then a saturating conversion to `i32` written out
+  (`≥ 2³¹` gives `i32::MAX`, `≤ −2³¹` gives `i32::MIN`, NaN, detected from its bits,
+  gives `0`), Euclidean modulo or clamp, and the neighbour index `i + 1` computed from
+  the addressed index so it cannot overflow `i32` (the CPU uses `i64`). Bind group and
+  pipeline layouts are cached by (target, texture count), pipelines by WGSL hash, so a
+  param change on a pass graph creates no pipeline. A pass larger than
+  `max_texture_dimension_2d`, or a stage that reads more than
+  `max_sampled_textures_per_shader_stage` passes, fails the bake with a message naming
+  it (the compiler's splitting of wide stages is not implemented yet).
+  **Differences from the CPU.** Texel addressing is exact. The arithmetic is the same
+  `f32` sequence, but WGSL division is not correctly rounded (it enters through `uv`)
+  and GPU compilers may fuse `u·W − 0.5` and the `mix` steps into FMAs, so weights can
+  differ by a few ulps; the hand-built cross-check graphs agree within `1e-4`, and
+  reads at extreme coordinates (`±1e30`, `±∞`, NaN) within `1e-3` on texels that differ
+  by at least 1. A coordinate exactly on a texel boundary may floor to the other side
+  on the other backend; bilinear sampling is continuous there, so the difference stays
+  within the same bound. Aligned `Load`s are robust to it (the coordinate sits half a
+  texel from any boundary). Not yet done: the memory estimate before a bake, and the
+  16-steps-per-submission split, which only iterative kernels need.
 
 ### 19.8 Keeping the backends in agreement
 
