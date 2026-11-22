@@ -190,6 +190,11 @@ impl Gpu {
         if nc == 0 || width == 0 || height == 0 {
             return Ok(out);
         }
+        if program.ops.iter().any(|op| op.pass().is_some()) {
+            return Err(err(
+                "this graph reads passes, which the GPU backend cannot bake yet; use --backend cpu",
+            ));
+        }
         let pipeline = self.pipeline(&wgsl::generate(program))?;
         let row_bytes = nc as u64 * width as u64 * 4;
         if row_bytes > self.max_binding {
