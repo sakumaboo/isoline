@@ -1538,7 +1538,12 @@ let color = #ffffff
         let c = compiled(&r.text);
         let g = crate::graph::build(&r.text, &c);
         let f = g.nodes.iter().position(|n| n.name == "fbm2").unwrap();
-        let u = g.nodes.iter().position(|n| n.name == "uv").unwrap();
+        // Its own uv node (#108).
+        let u = g
+            .nodes
+            .iter()
+            .position(|n| n.name == "uv" && n.instance.as_ref().is_some_and(|i| i.owner == f))
+            .unwrap();
         assert!(g.edges.iter().any(|e| e.from == u && e.to == f));
         // mix from `height` (a float): its first input `a`.
         let h = From {

@@ -633,12 +633,24 @@ pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
 pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
     let layers = nodes.iter().map(|n| n.layer + 1).max().unwrap_or(0);
     let mut width = vec![0.0f32; layers];
+    // How far a layer's nodes' own `uv` nodes (#108) reach left of them:
+    // the column leaves room for them.
+    let mut lead = vec![0.0f32; layers];
     for n in nodes {
-        width[n.layer] = width[n.layer].max(node_size(n, ch).x);
+        match &n.instance {
+            Some(inst) => {
+                let l = nodes.get(inst.owner).map_or(0, |o| o.layer);
+                lead[l] = lead[l].max(-inst.offset.x);
+            }
+            None if n.transient.is_none() => {
+                width[n.layer] = width[n.layer].max(node_size(n, ch).x);
+            }
+            None => {}
+        }
     }
     let mut x = vec![0.0f32; layers];
     for l in 1..layers {
-        x[l] = x[l - 1] + width[l - 1] + COL_GAP;
+        x[l] = x[l - 1] + width[l - 1] + COL_GAP + lead[l];
     }
     let mut y = vec![0.0f32; layers];
     nodes
@@ -1106,9 +1118,13 @@ pub struct Output {
     /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
     /// in one edit.
     pub place: Vec<(NodeKey, i64, i64)>,
-    /// Edits of implicit-value instances (#94): moved, duplicated or
-    /// deleted `uv` nodes; with `place`, one edit.
+    /// Edits of implicit-value instances (#94): moved `uv` nodes; with
+    /// `place`, one edit.
     pub instances: Vec<crate::instances::Change>,
+    /// Deleted `uv` / `texel` nodes (#108), as [`crate::instances::target`]s:
+    /// their references are disconnected and their attributes removed, as
+    /// one edit.
+    pub delete_implicit: Vec<(usize, String)>,
     /// With `wire`: save the wired implicit node as the consumer's own
     /// instance (#97), in the same edit; a transient node goes once it is.
     pub adopt: Option<Adopt>,
@@ -2554,10 +2570,9 @@ impl Canvas {
                 }
                 ui.separator();
             }
-            // An implicit value's node (#94): duplicating gives a reader its
-            // own; an instance can be deleted.
-            // A transient one (#97) is the canvas's own: duplicated and
-            // deleted here.
+            // An implicit value's node: duplicating places a transient one
+            // beside it (#97, #108); deleting a transient one is the
+            // canvas's own, deleting a consumer's disconnects it (#108).
             if let Some(id) = n.transient {
                 if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
                     let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
@@ -2572,17 +2587,14 @@ impl Canvas {
                 }
             } else if n.kind.is_none() && n.broken.is_none() {
                 if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
-                    match crate::instances::duplicate(graph, &rects, i) {
-                        Ok(c) => out.instances = vec![c],
-                        Err(e) => out.refused = Some(e),
-                    }
+                    let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
+                    self.add_transient(&n.name, at);
+                    out.transients = true;
                     ui.close();
                 }
-                if n.instance.is_some() && ui.button(format!("{:<17}Del", "delete")).clicked() {
-                    match crate::instances::delete(graph, i) {
-                        Ok(c) => out.instances = vec![c],
-                        Err(e) => out.refused = Some(e),
-                    }
+                if ui.button(format!("{:<17}Del", "delete")).clicked() {
+                    out.delete_implicit
+                        .extend(crate::instances::target(graph, i));
                     ui.close();
                 }
             }
@@ -2997,9 +3009,10 @@ impl Canvas {
         }
     }
 
-    /// Ctrl+D and Del on selected implicit-value nodes (#94): a duplicate
-    /// gives a reader its own node; deleting an instance removes it. Whether
-    /// any such node is selected (the keys are theirs then).
+    /// Ctrl+D and Del on selected implicit-value nodes (#94, #108): a
+    /// duplicate is a transient node below each; deleting one disconnects
+    /// it from its consumer. Whether any such node is selected (the keys are
+    /// theirs then).
     fn implicit_keys(
         &mut self,
         ui: &mut Ui,
@@ -3023,40 +3036,24 @@ impl Canvas {
                 i.consume_key(Modifiers::NONE, Key::Delete),
             )
         });
-        // Transient nodes (#97) are the canvas's own.
-        let (transient, picked): (Vec<usize>, Vec<usize>) = picked
-            .into_iter()
-            .partition(|&i| nodes[i].transient.is_some());
-        if (dup || del) && !transient.is_empty() {
-            for &i in &transient {
-                let n = &nodes[i];
-                if dup {
-                    let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
-                    self.add_transient(&n.name, at);
-                } else if let Some(id) = n.transient {
-                    self.remove_transient(id);
-                }
+        if dup {
+            for &i in &picked {
+                let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
+                self.add_transient(&nodes[i].name, at);
             }
             out.transients = true;
-        }
-        let made: Vec<Result<crate::instances::Change, String>> = if dup {
-            picked
-                .iter()
-                .map(|&i| crate::instances::duplicate(graph, rects, i))
-                .collect()
         } else if del {
-            picked
-                .iter()
-                .map(|&i| crate::instances::delete(graph, i))
-                .collect()
-        } else {
-            return true;
-        };
-        for r in made {
-            match r {
-                Ok(c) if !out.instances.contains(&c) => out.instances.push(c),
-                Ok(_) => {}
-                Err(e) => out.refused = Some(e),
+            for &i in &picked {
+                match nodes[i].transient {
+                    // Transient nodes (#97) are the canvas's own.
+                    Some(id) => {
+                        self.remove_transient(id);
+                        out.transients = true;
+                    }
+                    None => out
+                        .delete_implicit
+                        .extend(crate::instances::target(graph, i)),
+                }
             }
         }
         true
@@ -3683,8 +3680,8 @@ impl Canvas {
         }
     }
 
-    /// A finished move of `keys` by `delta`: snap each node to the grid. The
-    /// shared `uv` node keeps the new place for the session; an instance
+    /// A finished move of `keys` by `delta`: snap each node to the grid. A
+    /// transient `uv` node keeps the new place for the session; an instance
     /// (#94) gets a new offset from its owner, unless it moved with it; the
     /// rest are returned for the app to write as `#[pos]`, unless they did
     /// not move.
@@ -3980,7 +3977,9 @@ mod tests {
         let nodes = sample();
         let mut pos = HashMap::new();
         let rects = layout(&nodes, &HashMap::new(), &mut pos, 8.0);
-        assert_eq!(pos.len(), nodes.len(), "a let and an out may share a name");
+        // Instances (#108) sit by their owners and keep no position.
+        let placed = nodes.iter().filter(|n| n.instance.is_none()).count();
+        assert_eq!(pos.len(), placed, "a let and an out may share a name");
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
                 assert!(!a.intersects(*b), "auto-layout overlaps: {a:?} {b:?}");
@@ -4110,20 +4109,15 @@ mod tests {
         let a = nodes.iter().position(|n| n.name == "a").unwrap();
         let uv = nodes.iter().position(|n| n.kind.is_none()).unwrap();
         // `a` snaps back onto its own grid point, so nothing is written for
-        // it; `uv` is session-only; the others move to grid points.
+        // it; `uv` is `a`'s own (#108) and keeps its offset, so nothing is
+        // written for it either; the others move to grid points.
+        assert!(nodes[uv].instance.as_ref().is_some_and(|i| i.auto));
         let (place, inst) = c.release_move(&g, &base, &keys, vec2(-6.0, 9.0));
         assert!(inst.is_empty());
         assert!(place.iter().all(|(k, ..)| k != &keys[a] && k.kind != "uv"));
         assert!(place.iter().all(|(_, x, y)| x % 20 == 0 && y % 20 == 0));
         assert_eq!(place.len(), nodes.len() - 2);
-        let want = base[uv].min + vec2(-6.0, 9.0);
-        assert_eq!(
-            c.positions[&keys[uv]],
-            pos2(
-                placement::snap(want.x) as f32,
-                placement::snap(want.y) as f32
-            )
-        );
+        assert!(!c.positions.contains_key(&keys[uv]));
         let (place, _) = c.release_move(&g, &base, &keys[a..=a], vec2(31.0, 0.0));
         assert_eq!(place, [(keys[a].clone(), 80, 60)]);
     }
