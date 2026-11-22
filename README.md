@@ -141,6 +141,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
 | `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes); Save As into another folder rebases relative image paths |
+| another program changes the open file | the editor reloads it in place, keeping the view, selection, node editors and cursor, as one undo step ("external edit"); unsaved edits are merged with the disk's changes, and where both changed the same lines it asks: keep mine · take disk · show diff. A file deleted on disk keeps its buffer (marked in the title) and saving recreates it; saving over newer text on disk asks first |
 | path row: name · `…` · right-click | type the path · choose the file (relative to a saved graph, absolute for an unsaved one or another drive) · make relative / absolute |
 | drop `png` / `exr` files | on the canvas: new `image` nodes where they fall; on a path row: replace its file |
 | `Ctrl+Shift+O` · `:path` · `:paths` | in the code pane, choose the file of the path string under the cursor · convert that string · convert every path (also File → Make paths relative / absolute) |

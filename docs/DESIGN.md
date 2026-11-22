@@ -1813,6 +1813,35 @@ stacked on the right, above a full-width status line.
   bake to disk via the same code path as the CLI), `:export` (File → Export…, below),
   `:size N`, `:backend cpu|gpu|auto`, `:tile N`, `:fmt`, `:help`.
 
+**The open file changed on disk (#103) [built]** (`reload.rs`). An agent using the
+CLI, another editor or `git checkout` can rewrite the open `.isoline` file. The
+editor polls its stamp (mtime and length) every 500 ms, like the image reload
+(#70), and reads it once the stamp has held still for one more poll, so a write in
+progress is not read half done. It then compares a content hash with the text it
+last loaded or saved: its own saves, and writes of the same text, are no change.
+
+- **No unsaved edits:** the buffer is replaced in place as one undo step labelled
+  "external edit" (Ctrl+Z goes back to the previous text), and the status line
+  says "reloaded: changed on disk". The canvas is keyed by node name, so the view,
+  the selection and collapsed nodes stay; the code cursor and an open node editor
+  are carried to the same line of the new text (`reload::map_offset`), and the
+  node editor then follows its node by name where it still exists.
+- **Unsaved edits:** a line-based three-way merge (`reload::merge`, diff3: base =
+  the text last loaded or saved, ours = the buffer, theirs = the disk). Changes
+  that don't touch the same lines merge as one "external edit" step and the
+  buffer stays dirty against the disk's text. Where both sides changed the same
+  (or adjacent) lines, a dialog asks: **keep mine** (the disk's text becomes the
+  base; saving overwrites it), **take disk** (one undo step, so Ctrl+Z gets the
+  buffer back) or **show diff** (buffer against disk, with context). It has no
+  default: Esc only hides the diff, so neither side is lost silently.
+- **Deleted or renamed away:** the buffer is kept, the title says
+  `[deleted on disk]` and the status line says so; saving recreates the file. A
+  file that comes back unchanged clears the mark.
+- **Saving onto newer text:** a save to the open file first reads it; text other
+  than last loaded or saved (a change the poll has not acted on yet) asks
+  **overwrite / merge / cancel**. Merge runs the steps above and leaves the save
+  to the user.
+
 **File → Export… (#64).** `Ctrl+Shift+E`, the File menu or `:export` opens a dialog:
 the folder (typed, or a native picker; empty means the graph's folder, and a relative
 path is relative to it), the size (256–4096 or a typed `N` / `WxH`; default the
