@@ -13,6 +13,8 @@
 //! stage. Each texture is freed after the last stage that reads it. Sampling
 //! is [`Texture::sample`] / [`Texture::load`], so it is as deterministic as
 //! every other op. A program without passes bakes exactly as [`bake`].
+//! An image input (`image()`, docs/DESIGN.md §11.4) is a pass whose texture
+//! is the decoded image itself, so it is sampled by the same code.
 
 use isoline_core::ir::{MAX_INTRINSIC_ARGS, pass_texture};
 use isoline_core::{Baked, Op, PassKind, Program, Staged, Texture, pixel_center, scalar};
@@ -208,6 +210,8 @@ fn bake_pass(
             let baked = bake_with(program, w, h, passes);
             Texture::new(w, h, pass.channels as usize, pass.addr, baked.data)
         }
+        // An image input is its decoded planes, shared, not copied.
+        PassKind::Image(image) => image.texture(pass.addr),
     }
 }
 
@@ -470,7 +474,9 @@ mod tests {
 
         // Reference: bake the pass's program alone, wrap it in a texture,
         // and evaluate the outputs point by point.
-        let PassKind::Eval(pp) = &staged.passes[0].kind;
+        let PassKind::Eval(pp) = &staged.passes[0].kind else {
+            panic!("an eval pass")
+        };
         let pass = bake(pp, 32, 32);
         let tex = Texture::new(32, 32, 1, Addr::Wrap, pass.data.clone());
         assert_eq!(bake_passes(&staged, w, h), vec![tex.clone()]);
@@ -507,7 +513,9 @@ mod tests {
         let l = b.read(p, 0, u, v, Res::Auto);
         let staged = b.finish_staged(vec![out("l", Type::Float, vec![l])]);
         assert!(staged.main.ops.contains(&Op::Load { pass: 0, chan: 0 }));
-        let PassKind::Eval(pp) = &staged.passes[0].kind;
+        let PassKind::Eval(pp) = &staged.passes[0].kind else {
+            panic!("an eval pass")
+        };
         for (w, h) in [(37, 19), (64, 64), (100, 3), (1, 1)] {
             assert_eq!(
                 bits(&bake_staged(&staged, w, h)),

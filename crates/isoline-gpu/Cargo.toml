@@ -13,6 +13,7 @@ pollster = "0.4"
 
 [dev-dependencies]
 isoline-lang.workspace = true
+isoline-io.workspace = true
 isoline-cpu.workspace = true
 
 [lints]

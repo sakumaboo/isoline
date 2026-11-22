@@ -472,3 +472,48 @@ fn ir_and_check_show_passes() {
         .arg(root().join("tests/passes")));
     assert_eq!(code, 0, "run `isoline fmt tests/passes`: {err}");
 }
+
+/// Image inputs (#70): a graph next to its texture builds; the stamp holds
+/// the image's content hash, so changing only the image rebuilds; a
+/// missing image is a diagnostic on its path (exit 1).
+#[test]
+fn image_inputs_build_and_rebuild_when_the_file_changes() {
+    let dir = scratch("image");
+    std::fs::copy(root().join("tests/images/tile.png"), dir.join("rock.png")).unwrap();
+    let graph = dir.join("g.isoline");
+    std::fs::write(&graph, "out albedo = image(\"rock.png\")\n").unwrap();
+    let out = dir.join("out");
+    let build = || {
+        run(bin()
+            .arg("build")
+            .arg(&graph)
+            .args(["--size", "16", "--backend", "cpu", "--out"])
+            .arg(&out))
+    };
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("1 image"), "{err}");
+    let first = std::fs::read(out.join("g_albedo.png")).unwrap();
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("fresh"), "{err}");
+    // A different image under the same name: not fresh, a new result.
+    std::fs::copy(
+        root().join("tests/golden/rings_albedo.png"),
+        dir.join("rock.png"),
+    )
+    .unwrap();
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("baked") && !err.contains("fresh"), "{err}");
+    assert_ne!(std::fs::read(out.join("g_albedo.png")).unwrap(), first);
+    // Gone: an error on the string.
+    std::fs::remove_file(dir.join("rock.png")).unwrap();
+    let (code, _, err) = build();
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("E0227") && err.contains("cannot read image `rock.png`"),
+        "{err}"
+    );
+    assert!(err.contains("no such file"), "{err}");
+}

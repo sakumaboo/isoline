@@ -731,6 +731,7 @@ fn bricks_block_form_lowers_to_identical_ir() {
         height: 21,
         params: vec![("rows".into(), vec![5.0]), ("gap".into(), vec![0.05])],
         seed: 3,
+        ..Options::default()
     };
     let a = compile(BRICKS_BLOCKS, &o).program.unwrap().to_string();
     let b = compile(&bricks_flat(), &o).program.unwrap().to_string();
@@ -864,7 +865,7 @@ fn extra_outputs_leave_the_main_program_unchanged() {
     // The GPU's thumbnail program loads `gap` and `soft` from uniform slots
     // instead of folding them, so its structure differs; it has the same
     // outputs and computes the same values, bit for bit.
-    let (p, g) = (&extra.program, &extra.gpu_program);
+    let (p, g) = (&extra.program.main, &extra.gpu_program.main);
     let sig = |p: &isoline_core::Program| -> Vec<(String, Type)> {
         p.outputs.iter().map(|o| (o.name.clone(), o.ty)).collect()
     };
@@ -887,6 +888,7 @@ fn extra_outputs_leave_the_main_program_unchanged() {
     );
     let got: Vec<_> = extra
         .program
+        .main
         .outputs
         .iter()
         .map(|o| (o.name.as_str(), o.ty))
@@ -933,7 +935,7 @@ fn extra_outputs_of_lets_params_and_outs() {
     assert_eq!(c.program, main.program);
     assert_eq!(c.gpu_program, main.gpu_program);
     let extra = extra.expect("an extra program");
-    for p in [&extra.program, &extra.gpu_program] {
+    for p in [&extra.program.main, &extra.gpu_program.main] {
         let sig: Vec<_> = p.outputs.iter().map(|o| (o.name.as_str(), o.ty)).collect();
         assert_eq!(
             sig,
@@ -953,7 +955,7 @@ fn extra_outputs_of_lets_params_and_outs() {
     let mp = main.program.as_ref().unwrap();
     let idx = |name: &str| mp.outputs.iter().position(|o| o.name == name).unwrap();
     for (u, v) in [(0.1, 0.2), (0.75, 0.4)] {
-        for p in [&extra.program, &extra.gpu_program] {
+        for p in [&extra.program.main, &extra.gpu_program.main] {
             let e = at(p, u, v);
             let m = at(mp, u, v);
             assert!((e[0][0] - (u * 0.25 + 0.5)).abs() < 1e-6, "wave");

@@ -15,5 +15,5 @@ pub use ir::{
     BinOp, Builder, Intrinsic, Op, Output, Pass, PassId, PassKind, Program, Reg, Res, Staged,
     TernOp, UnOp,
 };
-pub use sample::{Addr, Texture};
+pub use sample::{Addr, ColorSpace, ImageData, ImageLoader, Texture};
 pub use types::Type;

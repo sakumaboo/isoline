@@ -184,12 +184,12 @@ fn worker(
             continue;
         }
         let t = Instant::now();
-        // Thumbnails never read a pass: each is a single stage.
+        // Thumbnails never read a computed pass, only image inputs (#70).
         let (baked, _, _) = bake(
             &mut gpu,
             job.backend,
-            &extra.program.clone().into(),
-            &extra.gpu_program.clone().into(),
+            &extra.program,
+            &extra.gpu_program,
             thumbs::SIZE,
         );
         last_thumbs = Some(Instant::now());

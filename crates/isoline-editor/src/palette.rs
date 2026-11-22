@@ -96,7 +96,7 @@ fn kind_takes(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path => false,
     }
 }
 
@@ -366,6 +366,8 @@ fn placeholder(k: Kind) -> String {
         Kind::Sdf | Kind::SdfField => "as_sdf(length(uv - 0.5) - 0.25)".into(),
         Kind::Stops => "[0.0: #000000, 1.0: #ffffff]".into(),
         Kind::Enum(opts) => opts.first().copied().unwrap_or("0").into(),
+        // A file next to the graph; a missing one is a diagnostic on it.
+        Kind::Path => "\"texture.png\"".into(),
     }
 }
 
@@ -1058,7 +1060,16 @@ mod tests {
     }
 
     fn compiled(src: &str) -> isoline_lang::Compiled {
-        crate::doc::compile_at(src, 16)
+        // `image()` inserts a placeholder path, which no file backs here.
+        isoline_lang::compile(
+            src,
+            &isoline_lang::Options {
+                width: 16,
+                height: 16,
+                images: isoline_lang::Images::stub(),
+                ..Default::default()
+            },
+        )
     }
 
     fn example() -> String {

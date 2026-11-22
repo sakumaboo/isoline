@@ -241,9 +241,24 @@ pub fn run(args: &BuildArgs) -> u8 {
 pub struct Baker {
     gpu: OnceCell<Result<Gpu, String>>,
     warned: std::cell::Cell<bool>,
+    /// The image files each graph read when it was last compiled, for
+    /// `watch` (docs/DESIGN.md §11.4).
+    images: std::cell::RefCell<BTreeMap<PathBuf, Vec<PathBuf>>>,
 }
 
 impl Baker {
+    /// The image files (also missing ones) each graph built so far reads,
+    /// by graph path as the target names it.
+    pub fn image_deps(&self) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+        self.images.borrow().clone()
+    }
+
+    fn record_images(&self, graph: &Path, images: &[isoline_lang::CheckedImage]) {
+        let mut paths: Vec<PathBuf> = images.iter().map(|i| i.path.clone()).collect();
+        paths.dedup();
+        self.images.borrow_mut().insert(graph.to_path_buf(), paths);
+    }
+
     fn gpu(&self, term: &Term) -> Result<&Gpu, &str> {
         self.gpu
             .get_or_init(|| {
@@ -378,6 +393,7 @@ fn build_one(
             return EXIT_IO;
         }
     };
+    baker.record_images(&t.graph, &l.compiled.images);
     let (Some(program), Some(gpu_program)) = (&l.compiled.staged, &l.compiled.gpu_staged) else {
         term.verb(
             "error",
@@ -554,21 +570,33 @@ fn build_one(
     0
 }
 
-/// `N ops`, or `P passes · N ops` (over every stage) for a graph with passes.
+/// `N ops`, or `P passes · I images · N ops` (over every stage) for a graph
+/// with passes or image inputs.
 pub fn ops_summary(s: &Staged) -> String {
     let ops: usize = s
         .passes
         .iter()
-        .map(|p| match &p.kind {
-            PassKind::Eval(prog) => prog.ops.len(),
-        })
+        .filter_map(|p| p.program().map(|prog| prog.ops.len()))
         .sum::<usize>()
         + s.main.ops.len();
-    match s.passes.len() {
-        0 => format!("{ops} ops"),
-        1 => format!("1 pass · {ops} ops"),
-        n => format!("{n} passes · {ops} ops"),
+    let images = s
+        .passes
+        .iter()
+        .filter(|p| matches!(p.kind, PassKind::Image(_)))
+        .count();
+    let mut parts = Vec::new();
+    match s.passes.len() - images {
+        0 => {}
+        1 => parts.push("1 pass".to_string()),
+        n => parts.push(format!("{n} passes")),
     }
+    match images {
+        0 => {}
+        1 => parts.push("1 image".to_string()),
+        n => parts.push(format!("{n} images")),
+    }
+    parts.push(format!("{ops} ops"));
+    parts.join(" · ")
 }
 
 fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {

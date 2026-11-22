@@ -36,12 +36,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use isoline_core::{
-    BinOp, Builder, Op, Output, PassId, Program, Reg, Res, Staged, TernOp, Type, UnOp,
+    Addr, BinOp, Builder, Op, Output, PassId, Reg, Res, Staged, TernOp, Type, UnOp,
 };
 
 use crate::ast::BinaryOp;
 use crate::builtins::{Kind, Param};
-use crate::check::{Checked, CheckedPass, TArg, TCall, TExpr, TKind, param_refs};
+use crate::check::{Checked, CheckedImage, CheckedPass, TArg, TCall, TExpr, TKind, param_refs};
 use crate::diag::{Diagnostic, Span};
 
 /// How params lower; see the module docs.
@@ -130,6 +130,7 @@ pub struct Lowerer<'a> {
     memo: HashMap<(usize, Reg, Reg, StageKey), V>,
     lets: &'a [TExpr],
     passes: &'a [CheckedPass],
+    images: &'a [CheckedImage],
     pass_memo: HashMap<usize, PassRef>,
     /// The grid of the stage being lowered: `Auto` for the outputs.
     stage: Res,
@@ -202,7 +203,7 @@ pub fn lower_uniform(
     height: u32,
     cli_seed: i64,
     extra: Option<ExtraLets>,
-) -> (Staged, Option<Program>, Vec<bool>) {
+) -> (Staged, Option<Staged>, Vec<bool>) {
     let n = checked.params.len();
     // Lowering needs the value of the params in `structural`; lower again
     // until it asks for no other (each round adds one at least, so this ends).
@@ -250,15 +251,17 @@ pub fn lower_uniform(
 /// named by its pair's string; used for the editor's node thumbnails (#14,
 /// #86). The main program from [`lower`] is
 /// untouched: this is a second, independent lowering of the same tree.
-/// A let that reads a pass is left out (thumbnails are one stage; the editor
-/// shows passes in a later issue, docs/DESIGN.md §19.9).
+/// A let that reads a computed pass is left out (the editor shows passes in a
+/// later issue, docs/DESIGN.md §19.9); image inputs (§11.4) cost nothing to
+/// bind, so a let that reads only those is kept, and the result is staged
+/// with the image passes it reads.
 pub fn lower_lets(
     checked: &Checked,
     lets: &[(String, TExpr)],
     width: u32,
     height: u32,
     cli_seed: i64,
-) -> Program {
+) -> Staged {
     lower_lets_mode(checked, lets, width, height, cli_seed, Mode::Folded).0
 }
 
@@ -269,7 +272,7 @@ fn lower_lets_mode(
     height: u32,
     cli_seed: i64,
     mode: Mode,
-) -> (Program, BTreeSet<usize>) {
+) -> (Staged, BTreeSet<usize>) {
     let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for (name, e) in lets {
@@ -280,7 +283,7 @@ fn lower_lets_mode(
         let ty = if e.ty == Type::Int { Type::Float } else { e.ty };
         let val = lw.expr(e);
         let val = lw.convert(val, ty.components());
-        if lw.reads_pass(val.regs()) {
+        if lw.reads_computed_pass(val.regs()) {
             continue;
         }
         outputs.push(Output {
@@ -290,7 +293,7 @@ fn lower_lets_mode(
         });
     }
     let consumed = lw.consumed.take();
-    (lw.b.finish(outputs), consumed)
+    (lw.b.finish_staged(outputs), consumed)
 }
 
 impl<'a> Lowerer<'a> {
@@ -311,6 +314,7 @@ impl<'a> Lowerer<'a> {
             memo: HashMap::new(),
             lets: &checked.lets,
             passes: &checked.passes,
+            images: &checked.images,
             pass_memo: HashMap::new(),
             stage: Res::Auto,
             bake_texel: texel,
@@ -650,10 +654,7 @@ impl<'a> Lowerer<'a> {
         let saved = (self.coord, self.stage, self.texel);
         self.coord = (self.b.coord_u(), self.b.coord_v());
         self.stage = cp.res;
-        self.texel = match cp.res {
-            Res::Fixed(r) => (1.0 / r as f32, 1.0 / r as f32),
-            Res::Auto => self.bake_texel,
-        };
+        self.texel = cp.res.texel(self.bake_texel);
         let v = self.expr(&cp.value);
         let v = self.convert(v, cp.ty.components());
         (self.coord, self.stage, self.texel) = saved;
@@ -699,9 +700,37 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// Does a value read a pass?
-    fn reads_pass(&self, regs: &[Reg]) -> bool {
-        self.depends(regs, |op| op.pass().is_some())
+    /// Does a value read a computed pass (not only image inputs)?
+    fn reads_computed_pass(&self, regs: &[Reg]) -> bool {
+        self.depends(regs, |op| {
+            op.pass().is_some_and(|p| !self.b.is_image_pass(p))
+        })
+    }
+
+    /// Lower a call of `image()` (docs/DESIGN.md §11.4): register the image
+    /// as a pass with its addressing and read its four channels at `p`.
+    pub fn image(&mut self, call: &TCall) -> V {
+        let TArg::Image(i) = call.args[0] else {
+            panic!("the path of `image` was not resolved");
+        };
+        let p = self.arg(call, 1);
+        let addr = match self.enum_arg(call, 3) {
+            "wrap" => Addr::Wrap,
+            "clamp" => Addr::Clamp,
+            _ if self.tile => Addr::Wrap,
+            _ => Addr::Clamp,
+        };
+        let Some(data) = self.images[i].data.clone() else {
+            // Not read: only when checking without images, which reports
+            // nothing to bake; keep lowering total.
+            let z = self.c(0.0);
+            return V::from_slice(&[z; 4]);
+        };
+        let id = self.b.image_pass(&data, addr);
+        let regs: Vec<Reg> = (0..4)
+            .map(|c| self.b.read(id, c, p.x(), p.y(), self.stage))
+            .collect();
+        V::from_slice(&regs)
     }
 
     /// The step for finite differences of the field `e`: `texel`, but at
@@ -718,10 +747,7 @@ impl<'a> Lowerer<'a> {
     fn pass_texels(&self, e: &TExpr, seen: &mut HashSet<usize>, step: &mut (f32, f32)) {
         match &e.kind {
             TKind::Pass(i) => {
-                let t = match self.passes[*i].res {
-                    Res::Fixed(r) => (1.0 / r as f32, 1.0 / r as f32),
-                    Res::Auto => self.bake_texel,
-                };
+                let t = self.passes[*i].res.texel(self.bake_texel);
                 *step = (step.0.max(t.0), step.1.max(t.1));
             }
             TKind::Let(i) => {
@@ -748,7 +774,15 @@ impl<'a> Lowerer<'a> {
                                 self.pass_texels(v, seen, step);
                             }
                         }
-                        TArg::Enum(..) => {}
+                        TArg::Image(i) => {
+                            // An image is bilinear too: step at least one
+                            // of its texels.
+                            if let Some(d) = &self.images[*i].data {
+                                let t = (1.0 / d.width as f32, 1.0 / d.height as f32);
+                                *step = (step.0.max(t.0), step.1.max(t.1));
+                            }
+                        }
+                        TArg::Enum(..) | TArg::Path(..) => {}
                     }
                 }
             }

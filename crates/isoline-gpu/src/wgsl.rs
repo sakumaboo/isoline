@@ -48,16 +48,23 @@ pub fn format_name(channels: u8) -> &'static str {
 }
 
 /// One shader per stage of `staged`: pass `k` at index `k`, then `main`.
+/// An image input has no shader (its texture is uploaded); its entry is a
+/// one-line comment saying so.
 pub fn generate_staged(staged: &Staged) -> Vec<String> {
     let mut v: Vec<String> = staged
         .passes
         .iter()
-        .map(|p| {
-            let PassKind::Eval(prog) = &p.kind;
-            let target = Target::Texture {
-                channels: p.channels,
-            };
-            generate_stage(prog, target, &staged.passes)
+        .map(|p| match &p.kind {
+            PassKind::Eval(prog) => {
+                let target = Target::Texture {
+                    channels: p.channels,
+                };
+                generate_stage(prog, target, &staged.passes)
+            }
+            PassKind::Image(img) => format!(
+                "// image {:?} ({}×{}): uploaded as rgba32float, no shader\n",
+                img.name, img.width, img.height
+            ),
         })
         .collect();
     v.push(generate_stage(&staged.main, Target::Buffer, &staged.passes));

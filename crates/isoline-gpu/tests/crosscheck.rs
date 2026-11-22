@@ -395,3 +395,70 @@ fn pass_example_agrees() {
         assert_eq!(fresh.pipelines_created(), 4, "radius = {radius}");
     }
 }
+
+// ---- image inputs (#70, docs/DESIGN.md §11.4) -----------------------------
+
+/// Compile `src` reading images from `tests/images/` (or `dir`).
+fn compiled_images(src: &str, w: u32, h: u32, dir: &str) -> isoline_lang::Compiled {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir);
+    let c = compile(
+        src,
+        &Options {
+            width: w,
+            height: h,
+            images: isoline_lang::Images::new(
+                Some(dir),
+                std::sync::Arc::new(isoline_io::FileLoader::new()),
+            ),
+            ..Options::default()
+        },
+    );
+    assert!(!c.has_errors(), "{src}: {:?}", c.diagnostics);
+    c
+}
+
+#[test]
+fn image_example_agrees() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    let src = std::fs::read_to_string(dir.join("image.isoline")).unwrap();
+    for (w, h) in [(128, 128), (96, 80), (37, 53), (32, 32)] {
+        let c = compiled_images(&src, w, h, "tests/passes");
+        assert_eq!(c.gpu_staged.as_ref().unwrap().passes.len(), 2);
+        for (name, d) in compare_compiled(g, &c, w, h) {
+            assert!(d <= 1e-4, "image {w}×{h}: output `{name}` differs by {d}");
+        }
+    }
+}
+
+#[test]
+fn image_reads_agree_with_either_addressing_and_any_coordinate() {
+    let Some(g) = gpu() else { return };
+    // Wrap and clamp, a non-square image, scaled and offset reads, and
+    // coordinates far outside the image.
+    let src = "
+        set tile = false
+        let t = image(\"tile.png\", p=uv * 3.7 - vec2(1.2, 0.4))
+        let c = image(\"tile.png\", p=uv * 3.7 - vec2(1.2, 0.4), addr=clamp)
+        let w = image(\"tile.png\", p=uv * 3.7 - vec2(1.2, 0.4), addr=wrap)
+        let h = image(\"height.exr\", p=uv + vec2(1000.0, -2000.0), space=linear, addr=wrap).r
+        out wrap  = w
+        out clamp = c
+        out same  = t - c
+        out far   = h
+        out lin   = image(\"tile.png\", space=linear)
+    ";
+    for (w, h) in [(64, 64), (45, 71)] {
+        let c = compiled_images(src, w, h, "tests/images");
+        for (name, d) in compare_compiled(g, &c, w, h) {
+            // Far reads (a thousand periods away) round `u + 1000` the
+            // same way on both backends but keep fewer bits of `uv`, which
+            // the GPU computes with a division that is not correctly
+            // rounded (§19.7): within the extreme-coordinate bound.
+            let tol = if name == "far" { 1e-3 } else { 1e-4 };
+            assert!(d <= tol, "{w}×{h}: output `{name}` differs by {d}");
+        }
+    }
+}

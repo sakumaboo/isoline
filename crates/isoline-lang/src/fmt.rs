@@ -680,7 +680,7 @@ impl Printer<'_> {
 
     fn expr(&self, e: &Expr) -> String {
         match &e.kind {
-            ExprKind::Number { .. } | ExprKind::Color(_) | ExprKind::Error => {
+            ExprKind::Number { .. } | ExprKind::Color(_) | ExprKind::Str(_) | ExprKind::Error => {
                 self.text(e.span).to_string()
             }
             ExprKind::Name(id) => id.name.clone(),

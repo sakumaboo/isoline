@@ -3,6 +3,7 @@
 //! text edit to a precise span, so it shows up in git exactly like a hand edit.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use isoline_core::Type;
 use isoline_lang::{Compiled, Options, compile};
@@ -47,6 +48,23 @@ pub struct Document {
     pub thumbs: Option<isoline_lang::Extra>,
     /// Every thumbnail hidden (#86): no thumbnail program is built.
     pub thumbs_hidden: bool,
+    /// The image files the graph reads (#70), as they were at the last
+    /// compile: a change to one recompiles, which reloads it.
+    image_stamps: Vec<(PathBuf, Option<isoline_io::FileStamp>)>,
+    /// When the image files were last looked at.
+    images_checked: Instant,
+}
+
+/// How often the editor looks for changed image files.
+pub const IMAGE_POLL: Duration = Duration::from_millis(500);
+
+/// The current stamp of every image file `compiled` reads.
+fn image_stamps(compiled: &Compiled) -> Vec<(PathBuf, Option<isoline_io::FileStamp>)> {
+    compiled
+        .images
+        .iter()
+        .map(|i| (i.path.clone(), isoline_io::FileStamp::of(&i.path)))
+        .collect()
 }
 
 impl Document {
@@ -76,8 +94,11 @@ impl Document {
     }
 
     fn with_text(path: Option<PathBuf>, text: String, saved: String, size: u32) -> Document {
-        let (compiled, thumbs) = crate::thumbs::compile(&text, size, true);
+        let images = isoline_cli::images_for(path.as_deref());
+        let (compiled, thumbs) = crate::thumbs::compile(&text, size, true, images);
         Document {
+            image_stamps: image_stamps(&compiled),
+            images_checked: Instant::now(),
             thumbs,
             thumbs_hidden: false,
             path,
@@ -103,9 +124,36 @@ impl Document {
 
     /// Recompile after the text (or size) changed.
     pub fn changed(&mut self) {
+        let images = isoline_cli::images_for(self.path.as_deref());
         (self.compiled, self.thumbs) =
-            crate::thumbs::compile(&self.text, self.size, !self.thumbs_hidden);
+            crate::thumbs::compile(&self.text, self.size, !self.thumbs_hidden, images);
+        self.image_stamps = image_stamps(&self.compiled);
+        self.images_checked = Instant::now();
         self.generation += 1;
+    }
+
+    /// Does the graph read image files (so they are worth polling)?
+    pub fn reads_images(&self) -> bool {
+        !self.image_stamps.is_empty()
+    }
+
+    /// Has an image file the graph reads changed (been written, created or
+    /// removed) since the last compile? Looks at most every [`IMAGE_POLL`];
+    /// the caller recompiles ([`Self::changed`]), which reloads the file
+    /// and so the preview and the thumbnails (#70).
+    pub fn images_changed(&mut self) -> bool {
+        if !self.reads_images() || self.images_checked.elapsed() < IMAGE_POLL {
+            return false;
+        }
+        self.images_checked = Instant::now();
+        self.images_stale()
+    }
+
+    /// Has an image file changed since the last compile (no rate limit)?
+    fn images_stale(&self) -> bool {
+        self.image_stamps
+            .iter()
+            .any(|(p, s)| isoline_io::FileStamp::of(p) != *s)
     }
 
     pub fn set_size(&mut self, size: u32) {
@@ -126,8 +174,14 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<PathBuf> {
+        let moved = self.path.as_deref().and_then(Path::parent) != path.parent();
         self.path = Some(path);
-        self.save()
+        let r = self.save();
+        if moved && self.reads_images() {
+            // Image paths are relative to the graph's folder.
+            self.changed();
+        }
+        r
     }
 
     /// Apply `isoline fmt` to the buffer. `Ok(true)` if the text changed;
@@ -345,6 +399,59 @@ pub fn line_col(text: &str, byte: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The preview and thumbnail reload path (#70): a graph that reads an
+    /// image notices when the file changes, and recompiling reads the new
+    /// file into both the preview program and the thumbnail program.
+    #[test]
+    fn a_changed_image_is_reloaded() {
+        let dir = std::env::temp_dir().join(format!("isoline-doc-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests");
+        let img = dir.join("rock.png");
+        std::fs::copy(format!("{tests}/images/tile.png"), &img).unwrap();
+        let graph = dir.join("g.isoline");
+        std::fs::write(
+            &graph,
+            "#[preview]
+let t = image(\"rock.png\")
+out o = t
+",
+        )
+        .unwrap();
+        let mut d = Document::open(&graph, 16).unwrap();
+        assert!(!d.compiled.has_errors(), "{:?}", d.compiled.diagnostics);
+        assert!(d.reads_images() && !d.images_stale());
+        let hash = |d: &Document| d.compiled.staged.as_ref().unwrap().to_string();
+        let thumb = |d: &Document| d.thumbs.as_ref().unwrap().program.to_string();
+        let (before, thumb_before) = (hash(&d), thumb(&d));
+        // Thumbnails of image reads are kept, with the image pass.
+        assert!(thumb_before.contains("image "), "{thumb_before}");
+        // Rate-limited: just compiled, so not looked at yet.
+        assert!(!d.images_changed());
+
+        std::fs::copy(format!("{tests}/golden/rings_albedo.png"), &img).unwrap();
+        assert!(d.images_stale());
+        let generation = d.generation;
+        d.changed();
+        assert!(d.generation > generation && !d.images_stale());
+        assert_ne!(hash(&d), before);
+        assert_ne!(thumb(&d), thumb_before);
+
+        // Removed: an error on the path, and still watched, so putting it
+        // back is noticed.
+        std::fs::remove_file(&img).unwrap();
+        assert!(d.images_stale());
+        d.changed();
+        assert_eq!(d.compiled.diagnostics[0].code, "E0227");
+        std::fs::copy(format!("{tests}/images/tile.png"), &img).unwrap();
+        assert!(d.images_stale());
+        d.changed();
+        assert!(!d.compiled.has_errors());
+        assert_eq!(hash(&d), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn param_edits_are_text_edits() {

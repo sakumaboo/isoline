@@ -1846,6 +1846,7 @@ name = "isoline-cpu"
 version = "0.1.0"
 dependencies = [
  "isoline-core",
+ "isoline-io",
  "isoline-lang",
  "rayon",
 ]
@@ -1871,6 +1872,7 @@ version = "0.1.0"
 dependencies = [
  "isoline-core",
  "isoline-cpu",
+ "isoline-io",
  "isoline-lang",
  "pollster 0.4.0",
  "wgpu",

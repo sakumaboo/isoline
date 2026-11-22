@@ -125,9 +125,12 @@ IR, so they are automatically identical in structure on both backends.
   linear at compile time.
 - Attributes: `#[` (the two characters with nothing between them) opens an attribute
   list (§5.7.1). Any other `#` starts a colour literal.
-- Strings: `"…"`, with the escapes `\"` and `\\` only and no newlines. Strings
-  are only valid as attribute arguments (`#[doc("…")]`); anywhere else the parser
-  reports `expected an expression, found string`.
+- Strings: `"…"`, with the escapes `\"` and `\\` only and no newlines. A string
+  is only valid as a whole attribute argument (`#[doc("…")]`) or a whole call
+  argument (`image("rock.png")`, §11.4); anywhere else the parser reports E0101
+  ("string literals are only allowed as call and attribute arguments"). The
+  checker accepts a call argument only for a builtin's `string` parameter
+  (E0311 otherwise). Write paths with `/`: `\` is only an escape.
 - Keywords: `param let out set in block fn pass with`.
 - Operators: `+ - * / %  |>  .  ,  :  =  ..  ->  ( ) [ ] { }  #[`.
 
@@ -1209,7 +1212,11 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
   slices and volume outputs (v2).
 - Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
 - Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
-- Image inputs (`image("x.png")`) and texture-to-SDF.
+- Image inputs: built (`image("x.png")`, §11.4, #70). **Texture-to-SDF** (a
+  signed distance field from a mask image) is deferred to `distance_transform`
+  (#77): it is `distance_transform(image("mask.png").a)`, an exact EDT over the
+  image read as a field, so it needs no builtin of its own and is built there on
+  top of `image()`.
 - Erosion (iterative, multi-pass — needs a pass graph, see open questions).
 - User functions: built (§5.8, #68).
 
@@ -1267,6 +1274,81 @@ filled outline font could follow the same way: quadratic outlines from a TTF,
 converted offline into a const table, with the distance from `bezier` and the sign
 from a select-based crossing count. A typical glyph has about 20 curves, so this
 costs more per pixel.
+
+### 11.4 Image inputs **[built, #70]**
+
+```text
+image(path: string, p: vec2 = uv, space: auto|srgb|linear = auto,
+      addr: auto|wrap|clamp = auto) -> color
+```
+
+`image("rock.png")` reads an image file as a colour field: linear RGBA, sampled at
+`p` (so `image("rock.png", p=uv * 4)` repeats it four times, and `.at(q)` works as
+for any field). `image("h.exr").r` is a float field; alpha is `.a`.
+
+- **Paths** are string literals, relative to the graph's folder (absolute paths are
+  used as written; the editor's untitled buffer resolves them against the current
+  directory). Use `/` on every platform.
+- **Formats**: PNG at 8 or 16 bits per channel, any colour type (palettes and low bit
+  depths are expanded, `tRNS` becomes alpha), and OpenEXR (half or float, the first
+  layer; channels `R G B A`, or `Y`, or a single channel of any name). The file is
+  recognised by its signature, not its extension. Greyscale fills R, G and B; a
+  missing alpha is 1. PNG values are normalised to [0, 1]; EXR values are kept as
+  they are, so a height outside [0, 1] survives.
+- **Colour space** (`space`): `srgb` decodes R, G and B with the sRGB transfer
+  function, `linear` keeps them; alpha is always linear. `auto` is `linear` for EXR
+  and for a greyscale PNG without an `sRGB` or `iCCP` chunk, and `srgb` for every
+  other PNG. This is how isoline writes its own outputs (colour PNGs are sRGB with
+  an `sRGB` chunk, float PNGs are linear greyscale, §12), so a baked output reads
+  back as written. The conversion runs once on the host, in `f32`, so every backend
+  reads the same numbers.
+- **Addressing** (`addr`): `wrap` treats the image as tileable (texel indices wrap
+  with an integer modulo, so a wrapped image is exactly periodic and a graph that
+  reads it at `uv` still tiles); `clamp` holds the edge texels. `auto` is `wrap` when
+  the graph tiles (`set tile = true`, the default) and `clamp` otherwise, as for a
+  pass (§19.3). An image that does not tile shows its seam under `wrap`; that is the
+  image, not the sampler.
+- **Filtering**: bilinear on the four nearest texel centres, exactly as a pass is
+  read (§19.4), on its own `W×H` grid (texel `(i, j)` at `((i + 0.5)/W,
+  (j + 0.5)/H)`). A bake at the image's size reads its texels exactly when the size
+  is a power of two. The finite-difference builtins (`normal_from_height`,
+  `curvature`) step at least one image texel, as for a pass.
+- **IR.** An image is a pass of a new kind, `PassKind::Image`, whose texels are the
+  decoded image instead of a computed program: `Res::Size(W, H)`, four channels, the
+  chosen addressing. Reads are the ordinary `Op::Sample` / `Op::Load`, so the CPU
+  samples it through `isoline_core::sample` (bit-identical across machines and
+  thread counts) and the GPU uploads it once per bake as an `rgba32float` texture,
+  bound and read like any pass texture (manual bilinear from `textureLoad`; within
+  `1e-4` of the CPU on the cross-check graphs). The same file, colour space and
+  addressing is one pass however often it is read; a graph without `image()` has
+  exactly the IR it had before. `isoline ir` prints an image pass as
+  `pass 0 · "rock.png" · 32×32 wrap · image 10b9e663556e90f2`, the last field being
+  the content hash: FNV-1a 64 of the file's bytes and the colour space.
+- **Loading.** The checker reads each image when it binds the call, through an
+  `ImageLoader` given in `Options::images` (`isoline_io::FileLoader` in the CLI and
+  the editor, which caches decoded files by path until their modification time or
+  length changes). `Compiled::images` lists every file the graph reads, also the ones
+  that failed, for the watchers.
+- **Builds and watch** (§13). The build key hashes the IR text, which holds every
+  image's content hash, so a changed image rebuilds its graph and an untouched one
+  stays fresh. `isoline watch` also watches the folder of every image a graph reads
+  (also one that does not exist yet) and rebuilds the graphs that read a file that
+  changed, appeared or disappeared.
+- **Editor.** The preview and the node thumbnails reload a changed image: while the
+  graph reads images, the editor compares their files' modification time and length
+  every 500 ms and recompiles when one changed (the loader then reads the new file).
+  A thumbnail of a value that reads an image shows it (thumbnails still leave out
+  values that read a computed pass, §19.9).
+- **Diagnostics**:
+
+| Code | When | Message | Labels and notes |
+|---|---|---|---|
+| E0227 | the file is missing, unreadable, not PNG/EXR, or corrupt; or images cannot be read here (no loader) | `` cannot read image `PATH` `` | label on the string: "no such file" / the decoder's message / "image inputs are not available here"; notes: "relative paths start at the graph's folder, DIR", "image() reads PNG (8 or 16 bits) and OpenEXR files" |
+| E0311 | a string where a value is expected, or a non-string `path` | `` `path` of `image` must be a string `` · `` expected `T` for `P` of `F`, found a string `` · "a string is not a value" | label: "expected a file path, such as \"rock.png\"" / "a string is not a value" |
+
+  A file that fails is reported once, at its first read.
+- **Texture-to-SDF** is not a builtin of its own: `distance_transform` (#77) over a
+  mask read with `image()` gives it (§11.2).
 
 ## 12. Outputs, formats and channel packing
 
@@ -1388,14 +1470,17 @@ build key matches a stamp file and whose output files all exist; `--force` bakes
 anyway. As built, the key is FNV-1a 64 over the isoline version, the *optimised IR*
 (which already reflects the source, params, seed and size, so edits that do not change
 the program, such as reformatting or comments, do not trigger a rebake), the
-requested backend, and each output's path, format and bit depth. Stamps live in
+requested backend, and each output's path, format and bit depth. The IR names each
+image input by its content hash (§11.4), so a changed image rebakes the graphs that
+read it. Stamps live in
 `<out_dir>/.isoline/<graph>.stamp`; a failed write removes the stamp.
 
 ### 13.2 Watch mode
 
 `isoline watch` watches graph files and the manifest, debounces 100 ms, rebuilds only
 the affected targets, prints a one-line result per rebuild, and never exits on graph
-errors.
+errors. It also watches the image files each graph reads (§11.4), by their folders,
+and rebuilds a graph when one of its images changes, appears or disappears.
 
 ## 14. Editor
 

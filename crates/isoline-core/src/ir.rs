@@ -24,8 +24,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use crate::sample::{Addr, Texture};
+use crate::sample::{Addr, ImageData, Texture};
 use crate::types::Type;
 use crate::{noise, scalar};
 
@@ -422,6 +423,8 @@ struct PassDef {
     name: String,
     ty: Type,
     key: PassKey,
+    /// The decoded image of an image pass.
+    image: Option<Arc<ImageData>>,
 }
 
 /// What identifies a pass (§19.2, "Identity"): the IR of its input, its
@@ -437,6 +440,8 @@ struct PassKey {
 enum DefKind {
     /// Evaluate these registers at the pass's texel centres.
     Eval(Vec<Reg>),
+    /// An image input, by its content hash (its size is the pass's `res`).
+    Image(u64),
 }
 
 impl Builder {
@@ -529,9 +534,39 @@ impl Builder {
             name: name.to_string(),
             ty,
             key: key.clone(),
+            image: None,
         });
         self.pass_memo.insert(key, p);
         p
+    }
+
+    /// Register an image input as a pass (docs/DESIGN.md §11.4): its texels
+    /// are the decoded image (RGBA, so four channels) on a
+    /// `width × height` grid, read with `addr`. The same image with the same
+    /// addressing is one pass.
+    pub fn image_pass(&mut self, image: &Arc<ImageData>, addr: Addr) -> PassId {
+        let key = PassKey {
+            kind: DefKind::Image(image.hash),
+            res: Res::Size(image.width, image.height),
+            addr,
+        };
+        if let Some(&p) = self.pass_memo.get(&key) {
+            return p;
+        }
+        let p = self.passes.len() as PassId;
+        self.passes.push(PassDef {
+            name: image.name.clone(),
+            ty: Type::Color,
+            key: key.clone(),
+            image: Some(image.clone()),
+        });
+        self.pass_memo.insert(key, p);
+        p
+    }
+
+    /// Is pass `p` an image input (rather than a computed pass)?
+    pub fn is_image_pass(&self, p: PassId) -> bool {
+        self.passes[p as usize].image.is_some()
     }
 
     /// The resolution of pass `p`.
@@ -702,7 +737,9 @@ impl Builder {
                 continue;
             }
             let def = &self.passes[p];
-            let DefKind::Eval(regs) = &def.key.kind;
+            let DefKind::Eval(regs) = &def.key.kind else {
+                continue;
+            };
             let prog = dce(
                 &self.ops,
                 vec![Output {
@@ -721,16 +758,22 @@ impl Builder {
         let mut remap = vec![PassId::MAX; n];
         let mut passes = Vec::new();
         for (p, prog) in programs.into_iter().enumerate() {
-            let Some(mut prog) = prog else { continue };
-            remap[p] = passes.len() as PassId;
-            prog.map_passes(|q| remap[q as usize]);
             let def = &self.passes[p];
+            let kind = match (prog, &def.image) {
+                (Some(mut prog), _) => {
+                    prog.map_passes(|q| remap[q as usize]);
+                    PassKind::Eval(prog)
+                }
+                (None, Some(image)) if live[p] => PassKind::Image(image.clone()),
+                _ => continue,
+            };
+            remap[p] = passes.len() as PassId;
             passes.push(Pass {
                 name: def.name.clone(),
                 res: def.key.res,
                 addr: def.key.addr,
                 channels: def.ty.components() as u8,
-                kind: PassKind::Eval(prog),
+                kind,
             });
         }
         main.map_passes(|q| remap[q as usize]);
@@ -743,6 +786,8 @@ impl Builder {
 pub enum Res {
     /// A square `R×R` grid.
     Fixed(u32),
+    /// A `W×H` grid: an image input's own size.
+    Size(u32, u32),
     /// The bake size, resolved when baking.
     Auto,
 }
@@ -752,7 +797,17 @@ impl Res {
     pub fn size(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Res::Fixed(r) => (r, r),
+            Res::Size(w, h) => (w, h),
             Res::Auto => (width, height),
+        }
+    }
+
+    /// The texel size in uv, with `bake` the bake's texel (for `auto`).
+    pub fn texel(self, bake: (f32, f32)) -> (f32, f32) {
+        match self {
+            Res::Fixed(r) => (1.0 / r as f32, 1.0 / r as f32),
+            Res::Size(w, h) => (1.0 / w as f32, 1.0 / h as f32),
+            Res::Auto => bake,
         }
     }
 }
@@ -761,6 +816,7 @@ impl fmt::Display for Res {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Res::Fixed(r) => write!(f, "{r}²"),
+            Res::Size(w, h) => write!(f, "{w}×{h}"),
             Res::Auto => f.write_str("auto"),
         }
     }
@@ -788,6 +844,9 @@ pub enum PassKind {
     /// pass's grid (with `uv` bound to that centre), and its single output
     /// has `channels` components.
     Eval(Program),
+    /// An image input (docs/DESIGN.md §11.4): the texels are the decoded
+    /// image, used as they are; `res` is its size and `channels` is 4.
+    Image(Arc<ImageData>),
 }
 
 impl Pass {
@@ -795,12 +854,22 @@ impl Pass {
     pub fn passes_read(&self) -> Vec<PassId> {
         match &self.kind {
             PassKind::Eval(p) => p.passes_read(),
+            PassKind::Image(_) => Vec::new(),
         }
     }
 
-    fn program_mut(&mut self) -> &mut Program {
+    /// The program of a computed pass (`None` for an image input).
+    pub fn program(&self) -> Option<&Program> {
+        match &self.kind {
+            PassKind::Eval(p) => Some(p),
+            PassKind::Image(_) => None,
+        }
+    }
+
+    fn program_mut(&mut self) -> Option<&mut Program> {
         match &mut self.kind {
-            PassKind::Eval(p) => p,
+            PassKind::Eval(p) => Some(p),
+            PassKind::Image(_) => None,
         }
     }
 }
@@ -859,10 +928,10 @@ impl Staged {
         let n = self.passes.len();
         for stage in 0..=n {
             let (name, prog) = match self.passes.get(stage) {
-                Some(p) => {
-                    let PassKind::Eval(prog) = &p.kind;
-                    (format!("pass {stage} (`{}`)", p.name), prog)
-                }
+                Some(p) => match &p.kind {
+                    PassKind::Eval(prog) => (format!("pass {stage} (`{}`)", p.name), prog),
+                    PassKind::Image(_) => continue,
+                },
                 None => ("main".to_string(), &self.main),
             };
             for op in &prog.ops {
@@ -884,10 +953,20 @@ impl Staged {
             if !(1..=4).contains(&p.channels) {
                 return Err(format!("pass {k} has {} channels", p.channels));
             }
-            if p.res == Res::Fixed(0) {
+            if matches!(p.res, Res::Fixed(0) | Res::Size(0, _) | Res::Size(_, 0)) {
                 return Err(format!("pass {k} has an empty grid"));
             }
-            let PassKind::Eval(prog) = &p.kind;
+            let prog = match &p.kind {
+                PassKind::Eval(prog) => prog,
+                PassKind::Image(img) => {
+                    if p.channels as usize != ImageData::CHANNELS
+                        || p.res != Res::Size(img.width, img.height)
+                    {
+                        return Err(format!("image pass {k} does not match its image"));
+                    }
+                    continue;
+                }
+            };
             if prog.outputs.len() != 1 || prog.channel_count() != p.channels as usize {
                 return Err(format!(
                     "pass {k} must have one output of {} channels",
@@ -927,7 +1006,9 @@ impl Staged {
         for (k, mut pass) in std::mem::take(&mut self.passes).into_iter().enumerate() {
             if live[k] {
                 remap[k] = passes.len() as PassId;
-                pass.program_mut().map_passes(|q| remap[q as usize]);
+                if let Some(prog) = pass.program_mut() {
+                    prog.map_passes(|q| remap[q as usize]);
+                }
                 passes.push(pass);
             }
         }
@@ -939,7 +1020,9 @@ impl Staged {
     /// Set every stage's uniform slots to `values`.
     pub fn set_uniforms(&mut self, values: &[f32]) {
         for p in &mut self.passes {
-            p.program_mut().uniforms = values.to_vec();
+            if let Some(prog) = p.program_mut() {
+                prog.uniforms = values.to_vec();
+            }
         }
         self.main.uniforms = values.to_vec();
     }
@@ -953,7 +1036,23 @@ impl fmt::Display for Staged {
             return self.main.fmt(f);
         }
         for (k, p) in self.passes.iter().enumerate() {
-            let PassKind::Eval(prog) = &p.kind;
+            let prog = match &p.kind {
+                PassKind::Eval(prog) => prog,
+                PassKind::Image(img) => {
+                    // The content hash brings the image's bytes into build
+                    // stamps (§13.1), which hash this text.
+                    writeln!(
+                        f,
+                        "pass {k} · {:?} · {} {} · image {:016x}",
+                        img.name,
+                        p.res,
+                        p.addr.name(),
+                        img.hash
+                    )?;
+                    writeln!(f)?;
+                    continue;
+                }
+            };
             write!(
                 f,
                 "pass {k} · {} · {} {} · eval",
@@ -1302,7 +1401,9 @@ mod tests {
         assert_eq!(s.stage_reads(1), vec![0]);
         assert_eq!(s.stage_reads(2), vec![0, 1]);
         assert_eq!(s.last_use(), vec![2, 2]);
-        let PassKind::Eval(prog) = &s.passes[1].kind;
+        let PassKind::Eval(prog) = &s.passes[1].kind else {
+            panic!("an eval pass")
+        };
         assert_eq!(prog.outputs[0].regs.len(), 2);
         // Each stage keeps only its own ops: `h`'s sine is not in `main`.
         assert!(
@@ -1354,7 +1455,9 @@ mod tests {
         let l = b.load(p, 0);
         let o = b.bin(BinOp::Add, l, j);
         let mut s = b.finish_staged(vec![out("o", Type::Float, vec![o])]);
-        let PassKind::Eval(prog) = &s.passes[0].kind;
+        let PassKind::Eval(prog) = &s.passes[0].kind else {
+            panic!("an eval pass")
+        };
         assert_eq!(prog.uniforms, vec![3.0, 0.5]);
         assert_eq!(s.main.uniforms, vec![3.0, 0.5]);
         s.set_uniforms(&[4.0, 1.0]);
@@ -1371,7 +1474,9 @@ mod tests {
         assert_eq!(good.validate(), Ok(()));
         // A pass reading itself.
         let mut bad = good.clone();
-        let PassKind::Eval(prog) = &mut bad.passes[0].kind;
+        let PassKind::Eval(prog) = &mut bad.passes[0].kind else {
+            panic!("an eval pass")
+        };
         prog.ops.push(Op::Load { pass: 0, chan: 0 });
         assert!(bad.validate().unwrap_err().contains("not earlier"));
         // A channel the pass does not have.
@@ -1382,6 +1487,41 @@ mod tests {
         let mut bad = good;
         bad.passes[0].res = Res::Fixed(0);
         assert!(bad.validate().unwrap_err().contains("empty grid"));
+    }
+
+    #[test]
+    fn image_passes_are_shared_pruned_and_printed() {
+        let img = Arc::new(ImageData::new("a.png", 3, 2, vec![0.5; 24], 0xabc));
+        let other = Arc::new(ImageData::new("b.png", 1, 1, vec![1.0; 4], 0xdef));
+        let mut b = Builder::new();
+        let (u, v) = (b.coord_u(), b.coord_v());
+        let p = b.image_pass(&img, Addr::Wrap);
+        // The same image and addressing is one pass; another addressing is not.
+        assert_eq!(b.image_pass(&img, Addr::Wrap), p);
+        let q = b.image_pass(&img, Addr::Clamp);
+        assert_ne!(q, p);
+        let unused = b.image_pass(&other, Addr::Wrap);
+        assert!(b.is_image_pass(p) && b.is_image_pass(unused));
+        assert_eq!(b.pass_res(p), Res::Size(3, 2));
+        let s0 = b.sample(p, 3, u, v);
+        let s1 = b.read(q, 0, u, v, Res::Auto);
+        let s = b.finish_staged(vec![out("o", Type::Vec2, vec![s0, s1])]);
+        // The unread image is dropped.
+        assert_eq!(s.passes.len(), 2);
+        assert_eq!(s.validate(), Ok(()));
+        assert!(matches!(&s.passes[0].kind, PassKind::Image(d) if d.hash == 0xabc));
+        assert_eq!(s.passes[0].program(), None);
+        let text = s.to_string();
+        assert!(
+            text.contains("pass 0 · \"a.png\" · 3×2 wrap · image 0000000000000abc"),
+            "{text}"
+        );
+        assert!(text.contains("pass 1 · \"a.png\" · 3×2 clamp"), "{text}");
+        // An image pass whose size disagrees with its image is invalid.
+        let mut bad = s.clone();
+        bad.passes[0].res = Res::Size(2, 3);
+        assert!(bad.validate().is_err());
+        assert_eq!(Res::Size(3, 2).texel((0.1, 0.1)), (1.0 / 3.0, 0.5));
     }
 
     #[test]

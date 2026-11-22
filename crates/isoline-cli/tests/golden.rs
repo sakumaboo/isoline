@@ -17,7 +17,8 @@
 //! assume single-stage graphs accept staged ones (the GPU bakes them since
 //! #76). Every graph is
 //! baked by the CPU stage runner; one without passes is a single stage,
-//! baked exactly as before.
+//! baked exactly as before. Image inputs (`image()`, #70) are passes too:
+//! `tests/passes/image.isoline` reads the tiny textures in `tests/images/`.
 
 use std::path::{Path, PathBuf};
 
@@ -59,6 +60,7 @@ fn program(path: &Path) -> isoline_core::Staged {
         &Options {
             width: SIZE,
             height: SIZE,
+            images: isoline_cli::images_for(Some(path)),
             ..Options::default()
         },
     );

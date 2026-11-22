@@ -1179,10 +1179,12 @@ impl<'a> Parser<'a> {
             }
             Tok::Str => Err(Diagnostic::error(
                 "E0101",
-                "string literals are only allowed as attribute arguments",
+                "string literals are only allowed as call and attribute arguments",
             )
             .at(t.span, "a string is not an expression")
-            .note("attributes look like `#[doc(\"...\")]`, on the line above a statement")),
+            .note(
+                "a string is a whole argument, as in `image(\"rock.png\")` or `#[doc(\"...\")]`",
+            )),
             _ => Err(self.unexpected("an expression")),
         }
     }
@@ -1199,7 +1201,19 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let value = self.expr()?;
+            // A string is a whole argument (`image("rock.png")`), never part
+            // of an expression; the checker says where one is accepted.
+            let t = self.toks[self.pos];
+            let value = if t.tok == Tok::Str && matches!(self.peek_at(1), Tok::Comma | Tok::RParen)
+            {
+                self.bump();
+                Expr {
+                    kind: ExprKind::Str(unescape(self.text(t))),
+                    span: t.span,
+                }
+            } else {
+                self.expr()?
+            };
             args.push(Arg { name, value });
             if self.eat(Tok::Comma).is_none() {
                 break;
@@ -1499,17 +1513,25 @@ mod tests {
     }
 
     #[test]
-    fn strings_only_in_attributes() {
-        let p = parse("let a = \"hello\"\nlet b = f(\"x\")\n#[doc(\"ok\")]\nlet c = 1");
+    fn strings_only_as_arguments() {
+        let p = parse(
+            "let a = \"hello\"\nlet b = f(\"x\" + 1)\nlet d = f(\"x\", p=\"y\")\n#[doc(\"ok\")]\nlet c = 1",
+        );
         assert_eq!(codes(&p), ["E0101", "E0101"]);
         for d in &p.diagnostics {
             assert_eq!(
                 d.message,
-                "string literals are only allowed as attribute arguments"
+                "string literals are only allowed as call and attribute arguments"
             );
         }
-        assert_eq!(p.file.stmts.len(), 1);
-        assert_eq!(p.file.stmts[0].name.name, "c");
+        assert_eq!(p.file.stmts.len(), 2);
+        assert_eq!(p.file.stmts[0].name.name, "d");
+        let ExprKind::Call { args, .. } = &p.file.stmts[0].value.kind else {
+            panic!("a call");
+        };
+        assert!(matches!(&args[0].value.kind, ExprKind::Str(s) if s == "x"));
+        assert!(matches!(&args[1].value.kind, ExprKind::Str(s) if s == "y"));
+        assert_eq!(p.file.stmts[1].name.name, "c");
         // A string as an attribute *name* is also rejected.
         assert_eq!(codes(&parse("#[\"x\"]\nlet a = 1")), ["E0101"]);
     }

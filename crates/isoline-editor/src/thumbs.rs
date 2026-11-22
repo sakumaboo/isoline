@@ -136,11 +136,18 @@ pub fn marked(file: &File) -> Vec<(String, ExtraTarget)> {
 /// Compile `text` for a `size`² preview, plus the thumbnail program of
 /// every item marked `#[preview]` ([`select`], [`marked`]); with `on` false
 /// (thumbnails hidden, #86) there is no thumbnail program, so nothing is
-/// baked.
-pub fn compile(text: &str, size: u32, on: bool) -> (Compiled, Option<Extra>) {
+/// baked. `images` says where `image()` reads files from (the graph's
+/// folder); thumbnails of values that read an image show it (#70).
+pub fn compile(
+    text: &str,
+    size: u32,
+    on: bool,
+    images: isoline_lang::Images,
+) -> (Compiled, Option<Extra>) {
     let opts = Options {
         width: size,
         height: size,
+        images,
         ..Options::default()
     };
     // Only a text that mentions the attribute needs the extra parse.
@@ -406,7 +413,7 @@ mod tests {
 
     #[test]
     fn selects_the_first_output_of_preview_blocks_only() {
-        let (c, extra) = compile(SRC, 64, true);
+        let (c, extra) = compile(SRC, 64, true, Default::default());
         assert!(!c.has_errors());
         assert_eq!(
             select(&c.blocks),
@@ -419,9 +426,9 @@ mod tests {
             }]
         );
         let extra = extra.expect("a thumbnail program");
-        assert_eq!(extra.program.outputs.len(), 1);
-        assert_eq!(extra.program.outputs[0].name, "mask");
-        assert_eq!(extra.program.outputs[0].ty, Type::Float);
+        assert_eq!(extra.program.main.outputs.len(), 1);
+        assert_eq!(extra.program.main.outputs[0].name, "mask");
+        assert_eq!(extra.program.main.outputs[0].ty, Type::Float);
         // The main program is the plain compile's.
         let plain = isoline_lang::compile(
             SRC,
@@ -435,21 +442,21 @@ mod tests {
 
         // A multi-output block shows its first output.
         let src = "#[preview]\nblock two() -> (lo: float, dir: vec2) {\n    (lo: uv.x, dir: uv)\n}\nout o = two.lo\n";
-        let (c, extra) = compile(src, 16, true);
+        let (c, extra) = compile(src, 16, true, Default::default());
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].target, block_output("two", "lo"));
-        assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Float);
+        assert_eq!(extra.unwrap().program.main.outputs[0].ty, Type::Float);
 
         // `#[preview(dir)]` shows that output instead.
         let named = src.replace("#[preview]", "#[preview(dir)]");
-        let (c, extra) = compile(&named, 16, true);
+        let (c, extra) = compile(&named, 16, true, Default::default());
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].target, block_output("two", "dir"));
-        assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Vec2);
+        assert_eq!(extra.unwrap().program.main.outputs[0].ty, Type::Vec2);
 
         // No `#[preview]`: no thumbnail program.
         let off = SRC.replace(", preview]", "]");
-        let (c, extra) = compile(&off, 16, true);
+        let (c, extra) = compile(&off, 16, true, Default::default());
         assert!(!c.has_errors() && extra.is_none());
     }
 
@@ -483,10 +490,13 @@ mod tests {
             .unwrap();
         text = set_preview(&text, &file, o, &PreviewAttr::On(None));
         assert_eq!(isoline_lang::fmt::format(&text).unwrap(), text);
-        let (c, extra) = compile(&text, 16, true);
+        let (c, extra) = compile(&text, 16, true, Default::default());
         assert!(c.diagnostics.is_empty(), "{text}\n{:?}", c.diagnostics);
         // The main program is the one without attributes.
-        assert_eq!(c.program, compile(&src, 16, true).0.program);
+        assert_eq!(
+            c.program,
+            compile(&src, 16, true, Default::default()).0.program
+        );
         // `wave` the let and `wave` the out are told apart.
         let mut want: Vec<_> = wanted(&c).into_keys().collect();
         want.sort();
@@ -494,6 +504,7 @@ mod tests {
         let extra = extra.expect("a thumbnail program");
         let names: Vec<_> = extra
             .program
+            .main
             .outputs
             .iter()
             .map(|o| (o.name.as_str(), o.ty))
@@ -509,13 +520,13 @@ mod tests {
             ]
         );
         // Hidden: nothing to bake, the same main program.
-        let (h, none) = compile(&text, 16, false);
+        let (h, none) = compile(&text, 16, false, Default::default());
         assert!(none.is_none());
         assert_eq!(h.program, c.program);
         // Turned off again: the attribute goes and the text is as before.
         let file = isoline_lang::parser::parse(&text).file;
         let back = set_preview(&text, &file, 3, &PreviewAttr::Off);
-        assert!(!wanted(&compile(&back, 16, true).0).contains_key("wave"));
+        assert!(!wanted(&compile(&back, 16, true, Default::default()).0).contains_key("wave"));
     }
 
     #[test]
@@ -595,8 +606,8 @@ out o = t.a
 
     #[test]
     fn thumbnail_bakes_match_the_block_output() {
-        let (_, extra) = compile(SRC, 64, true);
-        let thumb = isoline_cpu::bake(&extra.unwrap().program, 16, 16);
+        let (_, extra) = compile(SRC, 64, true, Default::default());
+        let thumb = isoline_cpu::bake_staged(&extra.unwrap().program, 16, 16);
         let flat = format!("{SRC}\nout probe = mask\n");
         let c = isoline_lang::compile(
             &flat,

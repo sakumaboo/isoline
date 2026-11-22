@@ -371,6 +371,9 @@ pub enum ExprKind {
     },
     /// Colour literal, already converted to linear RGBA.
     Color([f32; 4]),
+    /// String literal (unescaped), only as a whole call argument: the path
+    /// of `image("rock.png")` (docs/DESIGN.md §11.4).
+    Str(String),
     Name(Ident),
     Call {
         func: Ident,
