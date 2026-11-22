@@ -128,7 +128,7 @@ IR, so they are automatically identical in structure on both backends.
 - Strings: `"…"`, with the escapes `\"` and `\\` only and no newlines. Strings
   are only valid as attribute arguments (`#[doc("…")]`); anywhere else the parser
   reports `expected an expression, found string`.
-- Keywords: `param let out set in block fn`.
+- Keywords: `param let out set in block fn pass with`.
 - Operators: `+ - * / %  |>  .  ,  :  =  ..  ->  ( ) [ ] { }  #[`.
 
 The M6 additions do not change the meaning of any existing program **[default]**:
@@ -141,7 +141,7 @@ value or example uses the identifier `block`. `]` is the existing `RBracket` tok
 
 Making `fn` a keyword (#68) is safe for the same reason: no builtin, argument
 name, enum value or example uses the identifier `fn`, so no existing program
-changes meaning.
+changes meaning. The same holds for `pass` and `with` (#75, §19.3).
 
 ### 5.2 Statements
 
@@ -150,6 +150,7 @@ param NAME [: TYPE] = EXPR [in LO..HI]    // tweakable constant, overridable fro
 let   NAME [: TYPE] = EXPR                // named sub-expression (a field over uv)
 out   NAME [: TYPE] = EXPR                // an output texture
 set   NAME = EXPR                         // graph setting: tile, seed
+pass  NAME [: TYPE] = EXPR [with res=…, addr=…]   // a materialised field (§19.3)
 block NAME(IN [: TYPE] = EXPR, …) -> OUT [: TYPE] { BODY }         // one node (§5.7)
 block NAME(IN [: TYPE] = EXPR, …) -> (OUT [: TYPE], …) { BODY }    // several outputs
 fn    NAME(P: TYPE [= EXPR], …) -> TYPE = EXPR                      // a reusable function (§5.8)
@@ -264,7 +265,7 @@ item     := attrs stmt
 attrs    := ( "#[" attr ("," attr)* [","] "]" )*
 attr     := IDENT [ "(" [ aarg ("," aarg)* [","] ] ")" ]
 aarg     := expr | STRING
-stmt     := param | let | out | set | block | fn
+stmt     := param | let | out | set | block | fn | pass
 param    := "param" IDENT [ ":" IDENT ] "=" expr [ "in" expr ".." expr ]
 let      := "let" IDENT [ ":" IDENT ] "=" expr
 out      := "out" IDENT [ ":" IDENT ] "=" expr
@@ -278,6 +279,8 @@ tail     := named | expr
 named    := "(" IDENT ":" expr ("," IDENT ":" expr)* [","] ")"
 fn       := "fn" IDENT "(" [ fparam ("," fparam)* [","] ] ")" "->" IDENT ( "=" expr | body )
 fparam   := IDENT [ ":" IDENT ] [ "=" expr ]
+pass     := "pass" IDENT [ ":" IDENT ] "=" expr [ "with" setting ("," setting)* ]
+setting  := IDENT "=" expr
 ```
 
 Parsing rules that the EBNF alone does not pin down:
@@ -310,6 +313,12 @@ Parsing rules that the EBNF alone does not pin down:
 - A `fn` (§5.8) has one of two bodies: `= expr`, read like a `let`'s value, or a
   body read exactly like a block body. For recovery, `fn` is a statement keyword
   like `block`.
+- A `pass` item (§19.3) is read like a `let`; `with` ends its value as `in` ends a
+  param's. A setting's value is an expression, so `auto`, `wrap` and `clamp` parse
+  as names and the checker reads them. `with` after any other statement is E0101
+  with the note "settings (`with res=…`) are only allowed on `pass`". In a block or
+  `fn` body, `pass` is E0101 like `param` and `out`. For recovery, `pass` is a
+  statement keyword.
 - **Recovery** (#49). At top level the parser recovers per statement: after an
   error it skips to the next statement start, a statement keyword or `#[` that is
   the first token on its line, outside any `{ }` opened while skipping (a `block`
@@ -2100,9 +2109,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
 Status: **specified, being implemented** (the staged IR and the CPU runner landed in
-#74, GPU stages in #76). The owner accepted every default proposed in this spec
-(2026-11-21); they are marked **[decided]** and listed in §19.12. Implementation
-issues follow §19.11. This section answers open question 9.
+#74, the `pass` item in #75, GPU stages in #76). The owner accepted every default
+proposed in this spec (2026-11-21); they are marked **[decided]** and listed in
+§19.12. Implementation issues follow §19.11. This section answers open question 9.
 
 ### 19.1 Problem
 
@@ -2212,14 +2221,48 @@ out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§
   final bake should agree.
 - **`fmt`**: `with` stays on the statement's line, and settings print as
   `res=512, addr=clamp` in source order (like named arguments). A line over 90
-  columns breaks before `with`, indented 4.
+  columns breaks before `with`, indented 4. A `pass` item shares the
+  `=`-alignment run of the items around it, like a `let`.
 
-Diagnostics (codes assigned when implemented, after the codes other v2 work takes):
-`res` that is not a constant `int` or `auto`, or is out of range (E03xx); an unknown
-setting, with "did you mean" (E02xx); `pass` in a body (E0101); `clamp` in a tiled
-graph and a constant pass (W00xx). A pass larger than the GPU adapter allows is a
-bake failure (exit 3) that names the pass, its size and the limit, and suggests
-`--backend cpu` or a smaller `res`.
+Diagnostics (#75):
+
+| Code | When | Message | Labels and notes |
+|---|---|---|---|
+| E0101 | `pass` in a block or `fn` body; `with` after another statement | `` expected `let` or the block's output expression, found `pass` `` · `` expected the end of the statement, found `with` `` | note: "a block body contains only `let`s and its output expression" · "settings (`with res=…`) are only allowed on `pass`" |
+| E0225 | unknown setting | `` unknown setting `X` for pass `P` `` | label: "not a pass setting"; note: "did you mean `res`?" when close, else "pass settings are `res` and `addr`" |
+| E0226 | a setting given twice | `` setting `X` is given twice `` | label: "given again here"; secondary: "first given here" |
+| E0309 | `res` is not a constant `int` or `auto`, or is out of range | `` `res` must be a constant `int` or `auto` `` · `` `res` = N is out of range `` | label: "this depends on `uv`" / "this is `float`" / "not in 16..=16384"; note: "for example `res=512` for a 512² grid, or `res=auto` for the bake size" / "a pass grid is 16² to 16384²" |
+| E0310 | `addr` is not `wrap` or `clamp` | `` `addr` must be `wrap` or `clamp` `` | label: "did you mean `clamp`?" when close, else "not an addressing mode" with a note on both modes |
+| W0008 | `addr=clamp` in a tiled graph | `` pass `P` uses clamp addressing in a tiled graph; the output may not tile `` | label: "clamp addressing"; note: "use `addr=wrap`, or `set tile = false` if the graph does not tile" |
+| W0009 | the value does not vary over `uv` | `` pass `P` is constant `` | label: "this does not depend on `uv`"; notes: "it compiles to the constant; …", "use `let P` instead" |
+
+A pass whose value folds in the checker is W0009 there and becomes a plain `let`;
+one that is constant only after lowering (`perlin(vec2(0.3, 0.7))`) is W0009 from
+lowering and also has no stage. `stops` and enum values cannot be passed (E0306, as
+for a `let`). A pass larger than the GPU adapter allows is a bake failure (exit 3)
+that names the pass, its size and the limit, and suggests `--backend cpu` or a
+smaller `res` (with the GPU stages, #76).
+
+**As implemented (#75).** The AST has `StmtKind::Pass`, with its settings in
+`Stmt::pass` (`PassSettings`: the `with` span and each `name=value`). The checker
+resolves the settings into `CheckedPass` (`Checked::passes`) and binds the name to
+`TKind::Pass`, so a pass is read wherever a `let` is: in `let`s, block input
+bindings, `fn` arguments, `at()` and outputs. The params in `res` are structural.
+Lowering registers a pass the first time something reads it (`Builder::eval_pass`,
+with `uv` at the pass's texel centres and `texel` set to its grid), and each read is
+`Builder::read` from the current stage's grid: a `Load` for an `auto` pass read at
+`uv` by an `auto` stage, a `Sample` otherwise. A `let` is lowered once per stage
+grid and `texel`, so a `let` that uses `texel` means each stage's own. `normal_from_height`
+and `curvature` take their step as at least one texel of every pass the field reads
+(§19.4). `Compiled::staged` and `gpu_staged` hold the stage DAG; `program` and
+`gpu_program` stay its `main`, so a graph without passes compiles exactly as before
+(same IR, same text for `isoline ir`, same stamps). `isoline build` and the editor's
+preview bake graphs with passes on the CPU (`isoline_cpu::bake_staged`) until the
+GPU stages land (#76): `--backend auto` notes that once, `--backend gpu` is an
+error, and `isoline ir --emit wgsl` refuses them. Thumbnails leave out a block
+output that reads a pass. Graphs with passes live in `tests/passes/` (with goldens
+in `tests/golden/`) until #76, because the GPU cross-check reads every file in
+`examples/`.
 
 ### 19.4 Semantics
 

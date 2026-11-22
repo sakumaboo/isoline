@@ -21,6 +21,9 @@ pub enum StmtKind {
     /// `fn NAME(params) -> TYPE = expr` or `{ body }`; the definition is in
     /// [`Stmt::func`] (docs/DESIGN.md §5.8).
     Fn,
+    /// `pass NAME [: TYPE] = expr [with settings]`: a materialised field
+    /// (docs/DESIGN.md §19.3); the settings are in [`Stmt::pass`].
+    Pass,
 }
 
 impl StmtKind {
@@ -32,6 +35,7 @@ impl StmtKind {
             StmtKind::Set => "set",
             StmtKind::Block => "block",
             StmtKind::Fn => "fn",
+            StmtKind::Pass => "pass",
         }
     }
 }
@@ -62,6 +66,9 @@ pub struct Stmt {
     /// The definition of a `fn` item (`Some` exactly when
     /// `kind == StmtKind::Fn`).
     pub func: Option<Box<FnDef>>,
+    /// The `with` settings of a `pass` item (`Some` exactly when
+    /// `kind == StmtKind::Pass`).
+    pub pass: Option<Box<PassSettings>>,
 }
 
 impl Stmt {
@@ -215,6 +222,33 @@ pub struct FnParam {
     pub ty: Option<Ident>,
     pub default: Option<Expr>,
     /// From the name to the end of the default (or type, or name).
+    pub span: Span,
+}
+
+/// The settings of a `pass` item (docs/DESIGN.md §19.3):
+/// `with res=512, addr=clamp`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassSettings {
+    /// The `with` keyword, if the item has settings.
+    pub with: Option<Span>,
+    /// Each `name=value`, in source order.
+    pub settings: Vec<PassSetting>,
+}
+
+impl PassSettings {
+    /// The last setting called `name` (a repeated one is an error).
+    pub fn get(&self, name: &str) -> Option<&PassSetting> {
+        self.settings.iter().rev().find(|s| s.name.name == name)
+    }
+}
+
+/// `name=value` after `with`. The value is an expression; the words `auto`,
+/// `wrap` and `clamp` are names ([`ExprKind::Name`]) that the checker reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassSetting {
+    pub name: Ident,
+    pub value: Expr,
+    /// From the name to the end of the value.
     pub span: Span,
 }
 

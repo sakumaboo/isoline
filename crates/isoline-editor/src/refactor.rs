@@ -285,6 +285,8 @@ fn typed(text: &str, compiled: &Compiled) -> Option<Compiled> {
         file: compiled.file.clone(),
         program: None,
         gpu_program: None,
+        staged: None,
+        gpu_staged: None,
         diagnostics: compiled.diagnostics.clone(),
         params: c.params,
         outputs: c.outputs.into_iter().map(|o| (o.name, o.ty)).collect(),

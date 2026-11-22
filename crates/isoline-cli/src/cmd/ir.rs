@@ -21,13 +21,24 @@ pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 
             return EXIT_IO;
         }
     };
-    let (Some(program), Some(gpu_program)) = (&l.compiled.program, &l.compiled.gpu_program) else {
+    let (Some(program), Some(gpu_program)) = (&l.compiled.staged, &l.compiled.gpu_staged) else {
         return EXIT_DIAGNOSTICS;
     };
     match emit {
+        // A graph with passes prints each pass, then `main` (§19.6).
         Emit::Ir => print!("{program}"),
+        Emit::Wgsl if !gpu_program.is_single() => {
+            term.verb(
+                "error",
+                format!(
+                    "{}: this graph has passes, which the GPU backend cannot compile yet; `--emit ir` shows its stages",
+                    l.display
+                ),
+            );
+            return EXIT_DIAGNOSTICS;
+        }
         // What the GPU bakes: non-structural params read from uniform slots.
-        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(gpu_program)),
+        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(&gpu_program.main)),
     }
     0
 }

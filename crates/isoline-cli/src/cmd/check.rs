@@ -29,8 +29,11 @@ pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFo
                 let status = if c.has_errors() {
                     format!("{} error(s)", c.error_count())
                 } else {
-                    let ops = c.program.as_ref().map_or(0, |p| p.ops.len());
-                    format!("{} outputs · {ops} ops", c.outputs.len())
+                    let ops = c
+                        .staged
+                        .as_ref()
+                        .map_or("0 ops".into(), super::build::ops_summary);
+                    format!("{} outputs · {ops}", c.outputs.len())
                 };
                 term.verb(
                     "checked",
@@ -41,8 +44,8 @@ pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFo
                     ),
                 );
                 let mut seam_json = Vec::new();
-                if seams && let Some(p) = &c.program {
-                    for (output, e) in isoline_cpu::seam_error(p, SEAM_SIZE, SEAM_SIZE) {
+                if seams && let Some(p) = &c.staged {
+                    for (output, e) in isoline_cpu::seam_error_staged(p, SEAM_SIZE, SEAM_SIZE) {
                         let ok = e <= SEAM_TOLERANCE;
                         seam_json
                             .push(json!({"output": output, "max_discontinuity": e, "tiles": ok}));
