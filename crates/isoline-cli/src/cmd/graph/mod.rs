@@ -96,7 +96,7 @@ pub enum GraphCmd {
         /// Name the new node (default: one derived from the entry)
         #[arg(long)]
         name: Option<String>,
-        /// Canvas position X,Y (default: right of --from, else of every node)
+        /// Canvas position X,Y (default: free space right of --from, else of the graph)
         #[arg(long, value_parser = xy, allow_hyphen_values = true)]
         at: Option<(i64, i64)>,
         /// Wire the new node from NODE[.OUTPUT], into its first input that takes it

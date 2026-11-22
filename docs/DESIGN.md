@@ -2410,7 +2410,7 @@ json` objects.
 
 | Command | Editor action (`isoline-edit` call) |
 |---|---|
-| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | the palette: a palette entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`), or a quick expression (`'(_ + 7) / 4'`); its own `uv` node (`palette::insert` / `quick::insert`, `instances::with_own`) |
+| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | the palette: a palette entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`), or a quick expression (`'(_ + 7) / 4'`); its own `uv` node (`palette::insert` / `quick::insert`, `instances::with_own`). Without `--at` it goes in free space right of `--from`, else right of the graph (`placement::free_spot`) |
 | `rm FILE NAME…` | delete: readers get a literal default; `uv@C` deletes an implicit node (`refactor::delete`, `instances::delete`) |
 | `rename FILE NAME NEW` | rename, scope-aware (`refactor::rename`) |
 | `mv FILE NAME X,Y` | drag, snapped to the grid (`placement::set_positions`, `instances::apply`) |

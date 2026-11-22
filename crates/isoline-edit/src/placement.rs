@@ -269,6 +269,90 @@ pub fn set_color(text: &str, file: &File, stmt: usize, hex: Option<&str>) -> Str
     set_attr(text, file, stmt, "color", hex.map(Some))
 }
 
+/// The column step of the free-space search: about one node's width plus
+/// the canvas's gap between layers.
+const COLUMN: f64 = 280.0;
+/// The gap kept around every node by [`free_spot`].
+const MARGIN: f64 = 40.0;
+
+/// A node's box on the canvas as `(x, y, w, h)`, estimated without the
+/// editor's font: `#[pos]` where pinned, else the layered auto-layout's
+/// column and stacking (one column per layer, nodes down it). Close enough
+/// to keep a new node clear of the others; the editor moves an unpinned
+/// node down past a pinned one anyway.
+pub fn estimated_boxes(nodes: &[crate::graph::Node], file: &File) -> Vec<(f64, f64, f64, f64)> {
+    let size = |n: &crate::graph::Node| {
+        let w = (n.name.chars().count() as f64 * 8.0 + 120.0).max(160.0);
+        let h = if n.collapsed || !n.has_rows() {
+            32.0
+        } else {
+            30.0 + 20.0 * n.inputs.len().max(n.outputs.len()) as f64 + 6.0
+        };
+        (w, h)
+    };
+    let pin = |n: &crate::graph::Node| match crate::graph::item(file, n.stmt?)? {
+        crate::graph::Item::Stmt(s) => read_pos(s),
+        crate::graph::Item::Error(e) => read_pos_attrs(&e.attrs),
+    };
+    let layers = nodes.iter().map(|n| n.layer + 1).max().unwrap_or(0);
+    let mut width = vec![0.0f64; layers];
+    for n in nodes.iter().filter(|n| n.instance.is_none()) {
+        width[n.layer] = width[n.layer].max(size(n).0);
+    }
+    let mut x = vec![0.0f64; layers];
+    for l in 1..layers {
+        x[l] = x[l - 1] + width[l - 1] + 72.0;
+    }
+    let mut y = vec![0.0f64; layers];
+    nodes
+        .iter()
+        .map(|n| {
+            let (w, h) = size(n);
+            match pin(n) {
+                Some((px, py)) => (px, py, w, h),
+                None => {
+                    let at = (x[n.layer], y[n.layer], w, h);
+                    if n.instance.is_none() && n.transient.is_none() {
+                        y[n.layer] += h + 40.0;
+                    }
+                    at
+                }
+            }
+        })
+        .collect()
+}
+
+/// Where to put a new node no one placed (`isoline graph add` without
+/// `--at`, an agent's live add): right of node `near` (its source), else
+/// right of every node, level with the top of the graph; then down, a grid
+/// row at a time, until it clears every other node's box (#104). Snapped.
+pub fn free_spot(nodes: &[crate::graph::Node], file: &File, near: Option<usize>) -> (i64, i64) {
+    let boxes = estimated_boxes(nodes, file);
+    let new = (200.0, 120.0);
+    let (x, mut y) = match near.and_then(|i| boxes.get(i)) {
+        Some(&(x, y, w, _)) => (x + w.max(COLUMN - MARGIN) + MARGIN, y),
+        None if boxes.is_empty() => (0.0, 0.0),
+        None => (
+            boxes.iter().map(|b| b.0 + b.2).fold(f64::MIN, f64::max) + MARGIN * 2.0,
+            boxes.iter().map(|b| b.1).fold(f64::MAX, f64::min),
+        ),
+    };
+    let clear = |y: f64| {
+        boxes.iter().all(|b| {
+            x + new.0 + MARGIN <= b.0
+                || b.0 + b.2 + MARGIN <= x
+                || y + new.1 + MARGIN <= b.1
+                || b.1 + b.3 + MARGIN <= y
+        })
+    };
+    let mut tries = 0;
+    while !clear(y) && tries < 1000 {
+        y += GRID as f64;
+        tries += 1;
+    }
+    (snap(x as f32), snap(y as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +795,52 @@ out o = two.lo
         );
         let c = crate::doc::compile_at(&both, 16);
         assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
+    }
+    #[test]
+    fn free_spots_clear_every_node() {
+        let g = |src: &str| {
+            let c = isoline_lang::compile(src, &isoline_lang::Options::default());
+            let graph = crate::graph::build(src, &c);
+            (graph, c)
+        };
+        // Nothing placed: right of the auto-laid-out graph, not at the origin.
+        let (gr, c) = g("param k = 2
+let a = k * 2
+out a = a
+");
+        let at = free_spot(&gr.nodes, &c.file, None);
+        assert!(at.0 > 0, "{at:?}");
+        let boxes = estimated_boxes(&gr.nodes, &c.file);
+        for b in &boxes {
+            assert!(
+                (at.0 as f64) >= b.0 + b.2 || (at.1 as f64) >= b.1 + b.3,
+                "{at:?} overlaps {b:?}"
+            );
+        }
+        // Near a source: to its right, moved down past a pinned node there.
+        let src = "#[pos(0, 0)]
+param k = 2
+#[pos(280, 0)]
+let a = k * 2
+out a = a
+";
+        let (gr, c) = g(src);
+        let k = gr.nodes.iter().position(|n| n.name == "k").unwrap();
+        let at = free_spot(&gr.nodes, &c.file, Some(k));
+        assert_eq!(at.0, 280);
+        assert!(at.1 >= 60, "{at:?}");
+        assert_eq!(at.0 % GRID as i64, 0);
+        assert_eq!(at.1 % GRID as i64, 0);
+        // Two adds in a row don't land on the same spot.
+        let t = set_positions(src, &c.file, &[]);
+        let t = format!(
+            "{t}#[pos({}, {})]
+let b = 1
+",
+            at.0, at.1
+        );
+        let (gr2, c2) = g(&t);
+        let k2 = gr2.nodes.iter().position(|n| n.name == "k").unwrap();
+        assert_ne!(free_spot(&gr2.nodes, &c2.file, Some(k2)), at);
     }
 }
