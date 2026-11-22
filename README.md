@@ -122,6 +122,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | while typing a value: `Enter` · `Esc` · `Tab` / `Shift+Tab` · `↑` / `↓` | set it (an invalid value shows in red and is not set) · cancel · set it and type the next / previous value · nudge one step (Shift ×0.1, Ctrl ×10) |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param, out or expression (`add`, `multiply`, `mix`, …) from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
 | drag an output's wire onto empty canvas | add a node there, wired from the output: the list shows only nodes with an input that takes it (`Esc` cancels) |
+| type a formula in the add-node list: `(_ + 7) / 4`, `fbm(_, 5, 7)`, `*3+2` | add it as a `let` (`let expr = (add + 7) / 4`, `let fbm2 = fbm(add, 5, 7)`): `_` is the output the list was opened from, a leading operator puts it first, and on empty canvas `_` is a placeholder of the right type, selected in the node editor; the top entry shows the type (`→ float`) or the error, and `Enter` adds it only once it compiles |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
 | `p`, or right-click empty canvas | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |

@@ -1821,6 +1821,46 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   `let add = 0.0 + 0.0`-style text with `0.0` placeholders, so it compiles (opened
   from a port, the first placeholder is the source), and opens the node editor on
   the new statement.
+- **Quick expressions** (#87, `quick.rs`): a formula typed into the add-node
+  palette is inserted as a `let`. `_` stands for the output the palette was opened
+  from (its `+`, or a wire dropped on empty canvas).
+  - *Mode.* A query with a standalone `_` (not part of a name such as
+    `smooth_union`), an operator (`+ - * / %`) or a parenthesis is an expression:
+    the top entry becomes `expression: <query>`, above any fuzzy matches. Anything
+    else is the normal fuzzy search.
+  - *`_` is the source.* Opened from an output, every `_` is replaced by its
+    reference: `(_ + 7) / 4` from `add` inserts `let expr = (add + 7) / 4`, `_ * _`
+    squares it, and a block output is written `name.out`, as wiring does.
+  - *Omitted `_`.* A query with no `_` that starts with a binary operator (`*3+2`,
+    `/ 4`, `- 0.5`, also `|> fbm(5, 7)`) gets `_` in front: `*3+2` from `add`
+    inserts `let expr = add * 3 + 2`. A leading `-` is binary; negating the source
+    is `-_`.
+  - *Without a source* (opened on empty canvas), each `_` becomes a placeholder
+    literal of the type its position needs: a call argument takes its parameter's
+    type (a builtin's or the file's `fn`'s: `fbm(_, 5, 7)` gives
+    `fbm(vec2(0.0, 0.0), 5, 7)`), anything else `0.0`. When that doesn't compile,
+    the checker picks among `0.0`, `vec2(0.0, 0.0)`, `vec3(0.0, 0.0, 0.0)` and
+    `#808080` (`_.y` gives `vec2(0.0, 0.0).y`). Vectors are written with every
+    component because `vec2` takes two arguments. The node editor then opens with
+    the first placeholder selected, to type over. A call's placeholder is also its
+    argument row on the canvas, ready to wire into. In an expression node, a
+    literal has no row (#85), so it is replaced by typing.
+  - *Calls.* `fbm(_, 5, 7)` from `add` inserts `let fbm2 = fbm(add, 5, 7)`, a call
+    node with `p` wired and `freq` / `octaves` editable; `_ |> fbm(5, 7)` inserts
+    the same call as a pipe.
+  - *Live check.* When the query changes, the palette inserts it into a scratch
+    copy of the text and checks it; the entry shows the result type (`→ float`) or
+    the new statement's first diagnostic, and the line under the list shows the
+    statement. `Enter` (or a click) does nothing while it doesn't compile, so
+    broken text is never inserted.
+  - *Naming.* A single call (plain or one pipe) is named after its function
+    (`fbm2`, by `unique_name`); anything else `expr`, `expr2`, …. F2 renames it.
+  - *Placement and undo.* The `let` gets `#[pos]` at the palette's anchor (the
+    drop point or click). It goes after the source's definition and after every
+    top-level name or `fn` the expression reads, so define-before-use holds. The
+    insert is one undo step.
+  - `_` is palette-only syntax, substituted before insertion: the language never
+    sees it, and a real identifier named `_` is unaffected.
 - **Typing values** (#86). A single click on a number or `vec2` widget focuses it
   for typing with its text selected. A press that moves more than 4 px is a drag
   (a scrub) instead, even if it comes back; a release without moving is a click

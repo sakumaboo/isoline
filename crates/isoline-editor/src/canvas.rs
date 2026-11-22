@@ -1029,6 +1029,9 @@ pub struct AddNode {
     pub at: (i64, i64),
     /// The output port it is wired from: `(node, output)`.
     pub from: Option<(usize, usize)>,
+    /// A quick expression typed into the palette (#87): when set, it is
+    /// inserted instead of `entry`.
+    pub expr: Option<String>,
 }
 
 /// A node operation from the context menu or a key, by statement index.
@@ -1127,6 +1130,9 @@ pub struct Canvas {
     palette: Option<palette::State>,
     /// The palette's entries.
     items: Vec<palette::Item>,
+    /// The text of the last sync that parsed, for the palette's live check
+    /// of a quick expression (#87).
+    text: String,
     /// The output port showing a `+`: it was hovered, and the pointer has
     /// not left the port or the `+` since.
     plus: Option<(NodeKey, usize)>,
@@ -1164,6 +1170,7 @@ impl Default for Canvas {
             choosing: None,
             palette: None,
             items: palette::items(),
+            text: String::new(),
             plus: None,
             renaming: None,
             keys: false,
@@ -1192,6 +1199,13 @@ impl Canvas {
             self.pins = pins(&compiled.file);
             // The palette lists the file's `fn`s (#68).
             self.items = palette::items_for(&compiled.file, text);
+            if self.text != text {
+                self.text = text.to_string();
+                // The live check was against the old text.
+                if let Some(st) = self.palette.as_mut() {
+                    st.quick = None;
+                }
+            }
         }
     }
 
@@ -2221,6 +2235,7 @@ impl Canvas {
                             entry,
                             at: menu_at,
                             from: None,
+                            expr: None,
                         });
                         ui.close();
                     }
@@ -2500,14 +2515,35 @@ impl Canvas {
         let Some(st) = self.palette.as_mut() else {
             return;
         };
+        // The live check of a quick expression, once per query (#87).
+        if palette::quick_row(&st.query) && st.quick.as_ref().is_none_or(|p| p.query != st.query) {
+            let from = st.from.and_then(|(i, k)| {
+                Some(palette::From {
+                    src: crate::ports::source(nodes, i, k),
+                    ty: nodes.get(i)?.outputs.get(k)?.ty,
+                })
+            });
+            st.quick = Some(crate::quick::preview(&self.text, &st.query, from.as_ref()));
+        }
+        let at = (placement::snap(st.at.x), placement::snap(st.at.y));
         match palette::show(ui, st, &self.items, clip) {
             palette::Action::Stay => {}
             palette::Action::Close => self.palette = None,
             palette::Action::Choose(i) => {
                 out.add = Some(AddNode {
                     entry: self.items[i].entry,
-                    at: (placement::snap(st.at.x), placement::snap(st.at.y)),
+                    at,
                     from: st.from,
+                    expr: None,
+                });
+                self.palette = None;
+            }
+            palette::Action::Quick(q) => {
+                out.add = Some(AddNode {
+                    entry: palette::Entry::Expr(0),
+                    at,
+                    from: st.from,
+                    expr: Some(q),
                 });
                 self.palette = None;
             }
