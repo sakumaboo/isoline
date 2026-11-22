@@ -1,0 +1,111 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "isoline",
+  "scopeName": "source.isoline",
+  "fileTypes": ["isoline"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#attribute" },
+    { "include": "#definition" },
+    { "include": "#value" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.double-slash.isoline",
+      "match": "//.*$"
+    },
+    "attribute": {
+      "comment": "`#[pos(40, 60), preview]`: editor metadata, which the editor draws faded (#94).",
+      "name": "meta.attribute.isoline",
+      "begin": "#\\[",
+      "beginCaptures": { "0": { "name": "punctuation.definition.attribute.begin.isoline" } },
+      "end": "\\]",
+      "endCaptures": { "0": { "name": "punctuation.definition.attribute.end.isoline" } },
+      "patterns": [
+        { "include": "#comment" },
+        {
+          "match": "(?<=#\\[|,)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "entity.other.attribute-name.isoline" } }
+        },
+        { "include": "#brackets-in-attribute" },
+        { "include": "#string" },
+        { "include": "#color" },
+        { "include": "#number" }
+      ]
+    },
+    "brackets-in-attribute": {
+      "begin": "[\\[(]",
+      "end": "[\\])]",
+      "patterns": [
+        { "include": "#brackets-in-attribute" },
+        { "include": "#string" },
+        { "include": "#color" },
+        { "include": "#number" }
+      ]
+    },
+    "definition": {
+      "comment": "`param NAME`, `let NAME`, `block NAME`, `fn NAME`, …",
+      "match": "\\b(param|let|out|pass|block|fn|set)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "storage.type.isoline" },
+        "2": { "name": "entity.name.isoline" }
+      }
+    },
+    "value": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#string" },
+        { "include": "#color" },
+        { "include": "#number" },
+        {
+          "name": "storage.type.isoline",
+          "match": "\\b(param|let|out|pass|block|fn|set)\\b"
+        },
+        {
+          "name": "keyword.other.isoline",
+          "match": "\\b(in|with)\\b"
+        },
+        {
+          "name": "support.type.isoline",
+          "match": "\\b(float|int|vec2|vec3|vec4|color|sdf)\\b"
+        },
+        {
+          "name": "constant.language.isoline",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "variable.language.isoline",
+          "match": "\\b(uv|texel|pi|tau)\\b"
+        },
+        {
+          "name": "entity.name.function.isoline",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+        },
+        {
+          "name": "keyword.operator.isoline",
+          "match": "\\|>|->|\\.\\.|[-+*/%=]"
+        },
+        {
+          "name": "variable.other.isoline",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.isoline",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.isoline", "match": "\\\\." }
+      ]
+    },
+    "color": {
+      "name": "constant.other.color.rgb-value.hex.isoline",
+      "match": "#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{3})\\b"
+    },
+    "number": {
+      "name": "constant.numeric.isoline",
+      "match": "\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"
+    }
+  }
+}

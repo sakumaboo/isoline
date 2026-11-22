@@ -1,0 +1,73 @@
+{
+  "name": "isoline",
+  "displayName": "isoline",
+  "description": "isoline graphs: highlighting, plus diagnostics, completion, hover, navigation, rename, formatting and colour swatches from `isoline lsp`",
+  "version": "0.1.0",
+  "publisher": "isoline",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sachinthakac/isoline"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:isoline"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "isoline",
+        "aliases": [
+          "isoline"
+        ],
+        "extensions": [
+          ".isoline"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "isoline",
+        "scopeName": "source.isoline",
+        "path": "./syntaxes/isoline.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "isoline.restartServer",
+        "title": "isoline: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "isoline",
+      "properties": {
+        "isoline.server.path": {
+          "type": "string",
+          "default": "isoline",
+          "description": "The `isoline` binary that runs the language server (`isoline lsp`): a path, or a name on PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.82.0",
+    "typescript": "^5.4.0"
+  }
+}
