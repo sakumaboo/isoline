@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use isoline_core::{Addr, Op, PassKind, Program, Res, Staged};
 use isoline_lang::ast::{ExprKind, StmtKind};
-use isoline_lang::{Compiled, ExtraOutput, Options, compile, compile_with_extra_outputs, render};
+use isoline_lang::{
+    Compiled, ExtraOutput, ExtraTarget, Options, compile, compile_with_extra_outputs, render,
+};
 
 fn opts(size: u32) -> Options {
     Options {
@@ -510,8 +512,10 @@ fn thumbnails_leave_out_block_outputs_that_read_a_pass() {
             .iter()
             .map(|b| ExtraOutput {
                 name: b.to_string(),
-                block: b.to_string(),
-                output: "m".into(),
+                target: ExtraTarget::BlockOutput {
+                    block: b.to_string(),
+                    output: "m".into(),
+                },
             })
             .collect()
     };
