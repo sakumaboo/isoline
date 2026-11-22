@@ -736,7 +736,7 @@ pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bo
         .iter()
         .zip(rects)
         .filter(|&(n, r)| r.is_positive() && previewed(n))
-        .map(|(_, &r)| crate::thumbs::rect_under(r, 1.0));
+        .map(|(n, &r)| crate::thumbs::rect_for(n, r, 1.0));
     rects.iter().copied().chain(thumbs).collect()
 }
 
@@ -2863,6 +2863,7 @@ impl Canvas {
                         });
                     }
                     let mut dragging = false;
+                    let mut types = false;
                     if let Some(d) = self.lit_press.as_mut().filter(|d| mine(&d.key, d.input)) {
                         if down {
                             if let Some(p) = pos
@@ -2877,19 +2878,25 @@ impl Canvas {
                             }
                         } else {
                             // Released: in place it was a click, which types.
-                            let click = !d.press.is_drag();
+                            types = !d.press.is_drag();
                             self.lit_press = None;
-                            if click {
-                                self.picker = None;
-                                self.lit_type = Some(LitType {
-                                    key: nk.clone(),
-                                    input: k,
-                                    buf: t.clone(),
-                                    like: lit,
-                                    fresh: true,
-                                });
-                            }
                         }
+                    } else {
+                        // A press and release within one frame never shows
+                        // the button down: egui's click stands in.
+                        types = resp.clicked();
+                    }
+                    if types {
+                        // Typing starts now: not a widget that went away.
+                        typing_seen = true;
+                        self.picker = None;
+                        self.lit_type = Some(LitType {
+                            key: nk.clone(),
+                            input: k,
+                            buf: t.clone(),
+                            like: lit,
+                            fresh: true,
+                        });
                     }
                     let hot = resp.hovered() || dragging;
                     if hot {

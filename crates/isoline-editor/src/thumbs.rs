@@ -346,6 +346,18 @@ pub fn rect_under(r: Rect, z: f32) -> Rect {
     )
 }
 
+/// Room a compact node's subtitle takes under its box, in canvas units: its
+/// 4-unit gap and one line of the 11-point subtitle font, rounded up.
+const SUBTITLE: f32 = 16.0;
+
+/// Where node `n`'s thumbnail goes when the node is drawn at screen rect `r`,
+/// at zoom `z`: under the box, and for a compact node (#86) under its
+/// subtitle too, so the thumbnail never covers it.
+pub fn rect_for(n: &Node, r: Rect, z: f32) -> Rect {
+    let below = if n.is_block() { 0.0 } else { SUBTITLE * z };
+    rect_under(r.with_max_y(r.bottom() + below), z)
+}
+
 /// Draw node `n`'s thumbnail under its screen rect `r`, if it has one and is
 /// not collapsed (#17) or hidden (#86): the last good bake, or an empty frame
 /// until the first arrives.
@@ -355,7 +367,7 @@ pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     if s.hidden || n.collapsed || !s.previewed.contains_key(&k) {
         return;
     }
-    let t = rect_under(r, z);
+    let t = rect_for(n, r, z);
     if !painter.clip_rect().intersects(t) {
         return;
     }
@@ -659,6 +671,15 @@ out o = t.a
         assert_eq!(t.size(), vec2(SHOWN, SHOWN));
         assert_eq!(t.center().x, r.center().x);
         assert_eq!(t.top(), r.bottom() + GAP);
+        // A compact node's thumbnail clears its subtitle (#86); a block's
+        // sits right under its box.
+        let src = "param k = 0.5\nlet a = uv.x * k\nblock b(v: float = a) -> o: float {\n    v\n}\nout o = b.o\n";
+        let nodes = crate::graph::build(src, &crate::doc::compile_at(src, 16)).nodes;
+        let node = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(rect_for(node("b"), r, 1.0), rect_under(r, 1.0));
+        let t = rect_for(node("a"), r, 2.0);
+        assert_eq!(t.top(), r.bottom() + (SUBTITLE + GAP) * 2.0);
+        assert_eq!(t.center().x, r.center().x);
         let t = rect_under(r, 0.5);
         assert_eq!(t.size(), vec2(SHOWN * 0.5, SHOWN * 0.5));
     }
