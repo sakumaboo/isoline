@@ -111,11 +111,14 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input reverts to its default, a `let` / `out` reference to a literal) · move it there · cancel |
 | click a wire, then `Del` / `Backspace` · right-click a wire or a connected input | remove it · "disconnect" (dashed wires come from params and `uv`) |
-| drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
+| drag / click a value, click a swatch | scrub / type a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
+| while typing a value: `Enter` · `Esc` · `Tab` / `Shift+Tab` · `↑` / `↓` | set it (an invalid value shows in red and is not set) · cancel · set it and type the next / previous value · nudge one step (Shift ×0.1, Ctrl ×10) |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
+| drag an output's wire onto empty canvas | add a node there, wired from the output: the list shows only nodes with an input that takes it (`Esc` cancels) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
-| right-click a node | edit, preview, set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
+| `p`, or right-click empty canvas | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
+| right-click a node | edit, show / hide preview (any block, `let`, `out` or vector / colour `param`), set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
 | hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |

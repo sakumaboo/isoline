@@ -1,12 +1,16 @@
-//! Live preview thumbnails on `#[preview]` blocks (#14, DESIGN §5.7.1).
+//! Live preview thumbnails on `#[preview]` nodes (#14, #86, DESIGN §5.7.1).
 //!
 //! The chosen output (`#[preview(name)]`, else the first, #33) of every
-//! block marked `#[preview]` is lowered as an output
+//! block marked `#[preview]`, and the value of every plain `let`, vector or
+//! colour param and `out` marked `#[preview]` (#86), is lowered as an output
 //! of one extra program, sharing the parse and check of the main compile
 //! ([`isoline_lang::compile_with_extra_outputs`]), at [`SIZE`]². The preview
 //! worker bakes it right after the main preview (throttled while a slider
 //! drags), and the canvas draws each result under its node. The last good
 //! thumbnails stay up through bake and compile errors.
+//!
+//! A global switch hides every thumbnail (#86, a view setting kept with the
+//! pane sizes, not written to the text). While it is off nothing is baked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,7 +21,8 @@ use egui::{
     TextureHandle, TextureId, TextureOptions, pos2, vec2,
 };
 use isoline_core::{Baked, BakedOutput};
-use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, Options};
+use isoline_lang::ast::{File, StmtKind};
+use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, ExtraTarget, Options};
 
 use crate::graph::Node;
 use crate::theme::{NODE_BORDER, NODE_FILL};
@@ -32,6 +37,19 @@ const GAP: f32 = 6.0;
 pub const THROTTLE: Duration = Duration::from_millis(120);
 /// The attribute that turns a thumbnail on.
 pub const ATTR: &str = "preview";
+/// The storage key the "all previews hidden" view setting is kept under,
+/// next to the pane sizes (#48, #86).
+pub const STORAGE_KEY: &str = "isoline-thumbs";
+
+/// The stored text of the "all previews hidden" setting.
+pub fn encode(hidden: bool) -> String {
+    if hidden { "hidden" } else { "shown" }.into()
+}
+
+/// The setting read back: hidden only if stored so; anything else shows.
+pub fn decode(s: &str) -> bool {
+    s.trim() == "hidden"
+}
 
 /// Whether a block carries `#[preview]`.
 pub fn wants(b: &BlockInfo) -> bool {
@@ -59,21 +77,90 @@ pub fn select(blocks: &[BlockInfo]) -> Vec<ExtraOutput> {
         .filter_map(|b| {
             Some(ExtraOutput {
                 name: b.name.clone(),
-                block: b.name.clone(),
-                output: b.outputs[output_index(b)?].name.clone(),
+                target: ExtraTarget::BlockOutput {
+                    block: b.name.clone(),
+                    output: b.outputs[output_index(b)?].name.clone(),
+                },
             })
         })
         .collect()
 }
 
-/// Compile `text` for a `size`² preview, plus the thumbnail program.
-pub fn compile(text: &str, size: u32) -> (Compiled, Option<Extra>) {
+/// The name of the thumbnail of item `name` of kind `kind` in the thumbnail
+/// program and the texture table: the item's name, or `out:NAME` for an out
+/// (outs have names of their own, which may also name a `let`).
+pub fn key(kind: StmtKind, name: &str) -> String {
+    if kind == StmtKind::Out {
+        format!("out:{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The thumbnail name of node `n` ([`key`]), if its kind can have one:
+/// a block, a plain `let`, a param or an out (#86).
+pub fn node_key(n: &Node) -> Option<String> {
+    match n.kind? {
+        k @ (StmtKind::Block | StmtKind::Let | StmtKind::Param | StmtKind::Out) => {
+            Some(key(k, &n.name))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a param of type `ty` can show a thumbnail: a vector or a colour
+/// (a scalar param is one flat value).
+pub fn param_shows(ty: isoline_core::Type) -> bool {
+    !ty.is_scalar()
+}
+
+/// The plain `let`s, params and outs of `file` marked `#[preview]` (#86),
+/// with their thumbnail names.
+pub fn marked(file: &File) -> Vec<(String, ExtraTarget)> {
+    file.stmts
+        .iter()
+        .filter(|s| s.attr(ATTR).is_some())
+        .filter_map(|s| {
+            let name = s.name.name.clone();
+            let target = match s.kind {
+                StmtKind::Let => ExtraTarget::Let(name.clone()),
+                StmtKind::Param => ExtraTarget::Param(name.clone()),
+                StmtKind::Out => ExtraTarget::Out(name.clone()),
+                _ => return None,
+            };
+            Some((key(s.kind, &name), target))
+        })
+        .collect()
+}
+
+/// Compile `text` for a `size`² preview, plus the thumbnail program of
+/// every item marked `#[preview]` ([`select`], [`marked`]); with `on` false
+/// (thumbnails hidden, #86) there is no thumbnail program, so nothing is
+/// baked.
+pub fn compile(text: &str, size: u32, on: bool) -> (Compiled, Option<Extra>) {
     let opts = Options {
         width: size,
         height: size,
         ..Options::default()
     };
-    isoline_lang::compile_with_extra_outputs(text, &opts, (SIZE, SIZE), select)
+    // Only a text that mentions the attribute needs the extra parse.
+    let items = if on && text.contains(ATTR) {
+        marked(&isoline_lang::parser::parse(text).file)
+    } else {
+        Vec::new()
+    };
+    isoline_lang::compile_with_extra_outputs(text, &opts, (SIZE, SIZE), |blocks| {
+        if !on {
+            return Vec::new();
+        }
+        let mut all = select(blocks);
+        all.extend(
+            items
+                .into_iter()
+                .map(|(name, target)| ExtraOutput { name, target }),
+        );
+        all
+    })
 }
 
 /// Display pixels for a thumbnail, mapped exactly as the main preview maps
@@ -91,20 +178,57 @@ pub fn rgba(baked: &Baked, o: &BakedOutput) -> Vec<u8> {
 #[derive(Default)]
 struct Shown {
     textures: HashMap<String, TextureId>,
+    /// Every node marked `#[preview]`, by [`key`], with the index of the
+    /// output it shows (0 for a plain node).
     previewed: HashMap<String, usize>,
+    /// All thumbnails hidden (#86): none is drawn.
+    hidden: bool,
 }
 
 fn id() -> Id {
     Id::unique("isoline-thumbs")
 }
 
+/// The nodes of `compiled` that want a thumbnail, by [`key`], with the
+/// index of the output each shows: the `#[preview]` blocks ([`output_index`])
+/// and the plain `let`s, vector or colour params and outs marked
+/// `#[preview]` (#86).
+pub fn wanted(compiled: &Compiled) -> HashMap<String, usize> {
+    let mut now: HashMap<String, usize> = compiled
+        .blocks
+        .iter()
+        .filter_map(|b| Some((b.name.clone(), output_index(b)?)))
+        .collect();
+    for s in compiled
+        .file
+        .stmts
+        .iter()
+        .filter(|s| s.attr(ATTR).is_some())
+    {
+        let shows = match s.kind {
+            StmtKind::Let | StmtKind::Out => true,
+            StmtKind::Param => compiled
+                .params
+                .iter()
+                .any(|p| p.name == s.name.name && param_shows(p.ty)),
+            _ => false,
+        };
+        if shows {
+            now.insert(key(s.kind, &s.name.name), 0);
+        }
+    }
+    now
+}
+
 /// Thumbnail state kept by the app.
 #[derive(Default)]
 pub struct Thumbs {
     textures: HashMap<String, TextureHandle>,
-    /// Blocks marked `#[preview]` in the last text that parsed, with the
-    /// index of the output each shows.
+    /// The nodes marked `#[preview]` in the last text that parsed
+    /// ([`wanted`]).
     previewed: HashMap<String, usize>,
+    /// All thumbnails hidden (#86).
+    hidden: bool,
     /// A finished bake waiting to be uploaded.
     pending: Option<Baked>,
     /// Time of the last thumbnail bake.
@@ -113,17 +237,13 @@ pub struct Thumbs {
 }
 
 impl Thumbs {
-    /// Track which blocks want a thumbnail. While the text has a parse error
+    /// Track which nodes want a thumbnail. While the text has a parse error
     /// the last good set is kept, like the graph.
     pub fn sync(&mut self, parse_ok: bool, compiled: &Compiled) {
         if !parse_ok {
             return;
         }
-        let now: HashMap<String, usize> = compiled
-            .blocks
-            .iter()
-            .filter_map(|b| Some((b.name.clone(), output_index(b)?)))
-            .collect();
+        let now = wanted(compiled);
         if now != self.previewed {
             if now.is_empty() {
                 self.elapsed = None;
@@ -131,6 +251,22 @@ impl Thumbs {
             self.previewed = now;
             self.dirty = true;
         }
+    }
+
+    /// Show or hide every thumbnail (#86).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            if hidden {
+                self.elapsed = None;
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Whether every thumbnail is hidden.
+    pub fn hidden(&self) -> bool {
+        self.hidden
     }
 
     /// A finished thumbnail bake.
@@ -171,6 +307,7 @@ impl Thumbs {
                     .map(|(k, t)| (k.clone(), t.id()))
                     .collect(),
                 previewed: self.previewed.clone(),
+                hidden: self.hidden,
             };
             ctx.data_mut(|d| d.insert_temp(id(), Arc::new(shown)));
             self.dirty = false;
@@ -182,18 +319,21 @@ fn shown(ctx: &Context) -> Option<Arc<Shown>> {
     ctx.data(|d| d.get_temp::<Arc<Shown>>(id()))
 }
 
-/// Whether node `n` currently shows a thumbnail (for its menu label).
+/// Whether node `n` draws a thumbnail now: marked, not collapsed (#17), and
+/// thumbnails not hidden (#86).
 pub fn is_previewed(ctx: &Context, n: &Node) -> bool {
-    previewed_output(ctx, n).is_some()
+    !n.collapsed && !all_hidden(ctx) && previewed_output(ctx, n).is_some()
 }
 
-/// The index of the output node `n`'s thumbnail shows, if it has one.
+/// Whether every thumbnail is hidden (#86).
+pub fn all_hidden(ctx: &Context) -> bool {
+    shown(ctx).is_some_and(|s| s.hidden)
+}
+
+/// The index of the output node `n`'s `#[preview]` shows, if it has one
+/// (0 for a plain node), whether or not it is drawn now: for its menu.
 pub fn previewed_output(ctx: &Context, n: &Node) -> Option<usize> {
-    // A collapsed node is drawn as its header only (#17).
-    if !n.is_block() || n.collapsed {
-        return None;
-    }
-    shown(ctx)?.previewed.get(&n.name).copied()
+    shown(ctx)?.previewed.get(&node_key(n)?).copied()
 }
 
 /// Where the thumbnail of a node drawn at screen rect `r` goes, at zoom `z`:
@@ -206,21 +346,34 @@ pub fn rect_under(r: Rect, z: f32) -> Rect {
     )
 }
 
+/// Room a compact node's subtitle takes under its box, in canvas units: its
+/// 4-unit gap and one line of the 11-point subtitle font, rounded up.
+const SUBTITLE: f32 = 16.0;
+
+/// Where node `n`'s thumbnail goes when the node is drawn at screen rect `r`,
+/// at zoom `z`: under the box, and for a compact node (#86) under its
+/// subtitle too, so the thumbnail never covers it.
+pub fn rect_for(n: &Node, r: Rect, z: f32) -> Rect {
+    let below = if n.is_block() { 0.0 } else { SUBTITLE * z };
+    rect_under(r.with_max_y(r.bottom() + below), z)
+}
+
 /// Draw node `n`'s thumbnail under its screen rect `r`, if it has one and is
-/// not collapsed (#17): the last good bake, or an empty frame until the
-/// first arrives.
+/// not collapsed (#17) or hidden (#86): the last good bake, or an empty frame
+/// until the first arrives.
 pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     let Some(s) = shown(ctx) else { return };
-    if !n.is_block() || n.collapsed || !s.previewed.contains_key(&n.name) {
+    let Some(k) = node_key(n) else { return };
+    if s.hidden || n.collapsed || !s.previewed.contains_key(&k) {
         return;
     }
-    let t = rect_under(r, z);
+    let t = rect_for(n, r, z);
     if !painter.clip_rect().intersects(t) {
         return;
     }
     let radius = CornerRadius::same((3.0 * z).clamp(1.0, 255.0) as u8);
     painter.rect_filled(t, radius, NODE_FILL);
-    if let Some(&tex) = s.textures.get(&n.name) {
+    if let Some(&tex) = s.textures.get(&k) {
         painter.image(
             tex,
             t,
@@ -243,16 +396,25 @@ mod tests {
 
     const SRC: &str = include_str!("../../../examples/bricks_blocks.isoline");
 
+    fn block_output(block: &str, output: &str) -> ExtraTarget {
+        ExtraTarget::BlockOutput {
+            block: block.into(),
+            output: output.into(),
+        }
+    }
+
     #[test]
     fn selects_the_first_output_of_preview_blocks_only() {
-        let (c, extra) = compile(SRC, 64);
+        let (c, extra) = compile(SRC, 64, true);
         assert!(!c.has_errors());
         assert_eq!(
             select(&c.blocks),
             [ExtraOutput {
                 name: "mask".into(),
-                block: "mask".into(),
-                output: "m".into(),
+                target: ExtraTarget::BlockOutput {
+                    block: "mask".into(),
+                    output: "m".into(),
+                },
             }]
         );
         let extra = extra.expect("a thumbnail program");
@@ -272,22 +434,94 @@ mod tests {
 
         // A multi-output block shows its first output.
         let src = "#[preview]\nblock two() -> (lo: float, dir: vec2) {\n    (lo: uv.x, dir: uv)\n}\nout o = two.lo\n";
-        let (c, extra) = compile(src, 16);
+        let (c, extra) = compile(src, 16, true);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
-        assert_eq!(select(&c.blocks)[0].output, "lo");
+        assert_eq!(select(&c.blocks)[0].target, block_output("two", "lo"));
         assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Float);
 
         // `#[preview(dir)]` shows that output instead.
         let named = src.replace("#[preview]", "#[preview(dir)]");
-        let (c, extra) = compile(&named, 16);
+        let (c, extra) = compile(&named, 16, true);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
-        assert_eq!(select(&c.blocks)[0].output, "dir");
+        assert_eq!(select(&c.blocks)[0].target, block_output("two", "dir"));
         assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Vec2);
 
         // No `#[preview]`: no thumbnail program.
         let off = SRC.replace(", preview]", "]");
-        let (c, extra) = compile(&off, 16);
+        let (c, extra) = compile(&off, 16, true);
         assert!(!c.has_errors() && extra.is_none());
+    }
+
+    /// Every node kind can be previewed (#86): `#[preview]` written on a
+    /// plain `let`, a vector or colour param and an out (as the node menu
+    /// writes it) compiles cleanly, stays fmt-clean and adds that item to the
+    /// thumbnail program; a scalar param is left out; hiding all builds no
+    /// thumbnail program.
+    #[test]
+    fn lets_params_and_outs_get_thumbnails() {
+        use crate::placement::{PreviewAttr, set_preview};
+        let src = isoline_lang::fmt::format(
+            "param k = 0.25 in 0.0..1.0\nparam off: vec2 = vec2(0.5, -0.25) in -1.0..1.0\nparam tint: color = #ff8040\nlet wave = uv.x * k + 0.5\nout wave = wave * tint\n",
+        )
+        .unwrap();
+        let mut text = src.clone();
+        for name in ["k", "off", "tint", "wave"] {
+            let file = isoline_lang::parser::parse(&text).file;
+            let i = file
+                .stmts
+                .iter()
+                .position(|s| s.name.name == name && s.kind != StmtKind::Out)
+                .unwrap();
+            text = set_preview(&text, &file, i, &PreviewAttr::On(None));
+        }
+        let file = isoline_lang::parser::parse(&text).file;
+        let o = file
+            .stmts
+            .iter()
+            .position(|s| s.kind == StmtKind::Out)
+            .unwrap();
+        text = set_preview(&text, &file, o, &PreviewAttr::On(None));
+        assert_eq!(isoline_lang::fmt::format(&text).unwrap(), text);
+        let (c, extra) = compile(&text, 16, true);
+        assert!(c.diagnostics.is_empty(), "{text}\n{:?}", c.diagnostics);
+        // The main program is the one without attributes.
+        assert_eq!(c.program, compile(&src, 16, true).0.program);
+        // `wave` the let and `wave` the out are told apart.
+        let mut want: Vec<_> = wanted(&c).into_keys().collect();
+        want.sort();
+        assert_eq!(want, ["off", "out:wave", "tint", "wave"]);
+        let extra = extra.expect("a thumbnail program");
+        let names: Vec<_> = extra
+            .program
+            .outputs
+            .iter()
+            .map(|o| (o.name.as_str(), o.ty))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("k", Type::Float),
+                ("off", Type::Vec2),
+                ("tint", Type::Color),
+                ("wave", Type::Float),
+                ("out:wave", Type::Color),
+            ]
+        );
+        // Hidden: nothing to bake, the same main program.
+        let (h, none) = compile(&text, 16, false);
+        assert!(none.is_none());
+        assert_eq!(h.program, c.program);
+        // Turned off again: the attribute goes and the text is as before.
+        let file = isoline_lang::parser::parse(&text).file;
+        let back = set_preview(&text, &file, 3, &PreviewAttr::Off);
+        assert!(!wanted(&compile(&back, 16, true).0).contains_key("wave"));
+    }
+
+    #[test]
+    fn the_hidden_setting_round_trips() {
+        assert!(decode(&encode(true)));
+        assert!(!decode(&encode(false)));
+        assert!(!decode("") && !decode("garbage"));
     }
 
     #[test]
@@ -360,7 +594,7 @@ out o = t.a
 
     #[test]
     fn thumbnail_bakes_match_the_block_output() {
-        let (_, extra) = compile(SRC, 64);
+        let (_, extra) = compile(SRC, 64, true);
         let thumb = isoline_cpu::bake(&extra.unwrap().program, 16, 16);
         let flat = format!("{SRC}\nout probe = mask\n");
         let c = isoline_lang::compile(
@@ -437,6 +671,15 @@ out o = t.a
         assert_eq!(t.size(), vec2(SHOWN, SHOWN));
         assert_eq!(t.center().x, r.center().x);
         assert_eq!(t.top(), r.bottom() + GAP);
+        // A compact node's thumbnail clears its subtitle (#86); a block's
+        // sits right under its box.
+        let src = "param k = 0.5\nlet a = uv.x * k\nblock b(v: float = a) -> o: float {\n    v\n}\nout o = b.o\n";
+        let nodes = crate::graph::build(src, &crate::doc::compile_at(src, 16)).nodes;
+        let node = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(rect_for(node("b"), r, 1.0), rect_under(r, 1.0));
+        let t = rect_for(node("a"), r, 2.0);
+        assert_eq!(t.top(), r.bottom() + (SUBTITLE + GAP) * 2.0);
+        assert_eq!(t.center().x, r.center().x);
         let t = rect_under(r, 0.5);
         assert_eq!(t.size(), vec2(SHOWN * 0.5, SHOWN * 0.5));
     }
