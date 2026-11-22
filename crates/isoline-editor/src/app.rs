@@ -2476,6 +2476,16 @@ impl App {
                 format!("set {}.{}", n.name, p.name),
                 args::set_value(&self.doc.text, file, stmt, c.input, &c.text),
             ),
+            // An expression's literal operand (#94): rewritten in place.
+            Some(p) if matches!(n.form, graph::Form::Expr(_)) => (
+                format!("set {}.{}", n.name, p.name),
+                match args::row(n, c.input) {
+                    Some(args::Row::Lit(k)) => {
+                        args::set_operand(&self.doc.text, file, stmt, k, &c.text)
+                    }
+                    _ => Err(format!("{}.{} is not a value", n.name, p.name)),
+                },
+            ),
             Some(p) => (
                 format!("set {}.{}", n.name, p.name),
                 widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
@@ -2652,7 +2662,7 @@ impl App {
                     let target = port_name(to, input);
                     let compiled = &self.doc.compiled;
                     args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
-                        let key = (name(to), nodes[to].inputs[input].name.clone());
+                        let key = (name(to), record_name(&row, &nodes[to].inputs[input], &src));
                         record = r.replaced.map(|lit| (key, lit));
                         let note = r
                             .moved
@@ -2767,7 +2777,8 @@ impl App {
                                 (old_ty, recorded),
                             )
                             .map(|r| {
-                                let key = (name(to), nodes[to].inputs[to_input].name.clone());
+                                let port = &nodes[to].inputs[to_input];
+                                let key = (name(to), record_name(&row, port, &src));
                                 record = r.replaced.map(|lit| (key, lit));
                                 let note = r
                                     .moved
@@ -3995,6 +4006,16 @@ enum SwatchHost {
 /// (#50): a character and a half.
 fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
+}
+
+/// The row name a replaced literal is recorded under, for unwiring to put
+/// it back: the row's own name, or for an expression's operand row (#94),
+/// the source's (the row the wire lands in reads it).
+fn record_name(row: &args::Row, port: &graph::Port, src: &ports::Source) -> String {
+    match row {
+        args::Row::Lit(_) => src.text(),
+        _ => port.name.clone(),
+    }
 }
 
 /// The byte cursor of the text field `id` over `text`, for

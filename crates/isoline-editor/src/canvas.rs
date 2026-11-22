@@ -148,9 +148,10 @@ pub enum Wire {
 }
 
 /// The edit that removes wire `e` (#56): a block input or call row reverts
-/// by the #11 rules; in a call row's expression chip, an expression node or
-/// an `out`, the source's references become a literal by the delete rule
-/// (#17).
+/// by the #11 rules; in a call row's expression chip or an `out`, the
+/// source's references become a literal by the delete rule (#17), and in an
+/// expression node too, unless the wire replaced a literal operand this
+/// session, which comes back (#94).
 pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
     let t = &nodes[e.to];
     let chip = matches!(
@@ -164,7 +165,7 @@ pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
             to: e.to,
             input: e.input,
         },
-        Form::Block | Form::Call { .. } => Wire::Disconnect {
+        Form::Block | Form::Call { .. } | Form::Expr(_) => Wire::Disconnect {
             node: e.to,
             input: e.input,
         },
@@ -3782,9 +3783,13 @@ out o = mix2
         assert_eq!(port_rows(&nodes[m]), 3);
         assert!(node_size(&nodes[m], ch).y > node_size(&nodes[t], ch).y);
         assert!(node_size(&nodes[t], ch).y > NODE_H);
-        // `x = sea * 2` is an expression node: one row, for `sea` (#85).
-        assert_eq!(port_rows(&nodes[x]), 1);
-        assert_eq!(node_size(&nodes[x], ch).y, HEADER_H + PORT_ROW + BODY_PAD);
+        // `x = sea * 2` is an expression node: a row for `sea` (#85) and a
+        // value row for its literal `2` (#94).
+        assert_eq!(port_rows(&nodes[x]), 2);
+        assert_eq!(
+            node_size(&nodes[x], ch).y,
+            HEADER_H + 2.0 * PORT_ROW + BODY_PAD
+        );
         assert_eq!(
             binding_label(&nodes[m].inputs[2]).as_deref(),
             Some(" = 0.5")
@@ -3870,11 +3875,11 @@ out o = mix2
         assert!(can_connect(&nodes, t, x).is_ok());
         assert!(can_connect(&nodes, x, x).is_err());
         // Targets cover every input row (blocks, and the expression `x`'s
-        // `sea` row, #85), and only those.
+        // `sea` row, #85, and its literal's row, #94), and only those.
         let all = targets(&nodes, &mut |i, k| {
             if k == 0 { Ok(()) } else { Err(format!("{i}")) }
         });
-        assert_eq!(all.len(), 2 + 3 + 1);
+        assert_eq!(all.len(), 2 + 3 + 2);
         assert!(all.keys().all(|&(i, _)| i == t || i == m || i == x));
         assert_eq!(all[&(m, 0)], Ok(()));
         assert_eq!(all[&(m, 2)], Err(format!("{m}")));
@@ -4067,14 +4072,24 @@ out o = mix2
                 input: e.input
             }
         );
-        // Into a plain `let`: unplug that one source.
+        // Into an expression node's row: disconnected by row, so a literal
+        // operand the wire replaced comes back (#94).
         let e = find("warp", "lit");
         assert_eq!(
             remove_wire(&g.nodes, &e),
+            Wire::Disconnect {
+                node: e.to,
+                input: e.input
+            }
+        );
+        // Into an `out`: unplug that one source.
+        let o = find("shade", "albedo");
+        assert_eq!(
+            remove_wire(&g.nodes, &o),
             Wire::Unplug {
-                from: e.from,
-                out: e.out,
-                to: e.to
+                from: o.from,
+                out: o.out,
+                to: o.to
             }
         );
         assert_eq!(

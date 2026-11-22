@@ -9,7 +9,8 @@
 //!   ([`Form::Call`], [`crate::args`]), wired, holding a value widget or the
 //!   parameter's default, or a read-only expression chip;
 //! - **expression `let`** (#85): any other `let`: one input row per distinct
-//!   name its value reads, each wired to its source ([`Form::Expr`]);
+//!   name its value reads, each wired to its source ([`Form::Expr`]), then a
+//!   value row per literal operand (#94);
 //! - **`param`**: a source, one output (and an input if it references other
 //!   params);
 //! - **`out`**: a sink, one input;
@@ -93,7 +94,8 @@ pub enum Form {
         slots: Vec<Option<usize>>,
     },
     /// An expression `let` (#85): one row per distinct name its value
-    /// reads, `name` or `(block, output)` for `block.output`.
+    /// reads, `name` or `(block, output)` for `block.output`. Its inputs
+    /// past these are its literal operand rows (#94).
     Expr(Vec<(String, Option<String>)>),
 }
 
@@ -473,6 +475,15 @@ fn swatches(
             is_swatch(port).then_some(x.span)
         })
         .collect();
+    // An expression's colour operands are rows with a swatch (#94).
+    if matches!(form, Form::Expr(_)) {
+        widgets.extend(
+            crate::args::operands(&s.value)
+                .iter()
+                .filter(|o| matches!(o.lit.kind, ExprKind::Color(_)))
+                .map(|o| o.lit.span),
+        );
+    }
     if let (Form::Call { slots, .. }, ExprKind::Call { args, .. }) = (form, &s.value.kind) {
         for (port, slot) in inputs.iter().zip(slots) {
             if let Some(a) = slot.and_then(|a| args.get(a))
@@ -569,10 +580,13 @@ fn call_rows(
 }
 
 /// Make `node` an expression node (#85): one row per distinct name the
-/// value of `s` reads that resolves to a node (`source`), each wired to it.
+/// value of `s` reads that resolves to a node (`source`), each wired to it,
+/// then one value row per literal operand of its operator tree (#94,
+/// [`crate::args::operands`]), labelled `a`, `b`, … in source order.
 fn expr_node(
     node: &mut Node,
     s: &Stmt,
+    text: &dyn Fn(Span) -> String,
     blocks: &HashMap<&str, &BlockInfo>,
     edges: &mut Vec<Edge>,
     source: &mut Resolve<'_>,
@@ -604,6 +618,14 @@ fn expr_node(
         });
         node.inputs.push(port);
         rows.push((name, output));
+    }
+    for (k, op) in crate::args::operands(&s.value).iter().enumerate() {
+        let mut port = Port::new(
+            crate::args::operand_label(k),
+            crate::args::operand_type(op.lit),
+        );
+        port.binding = Binding::Expr(text(op.lit.span));
+        node.inputs.push(port);
     }
     node.form = Form::Expr(rows);
 }
@@ -827,7 +849,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                             slots,
                         };
                     }
-                    None => expr_node(&mut node, s, &blocks, &mut edges, &mut source),
+                    None => expr_node(&mut node, s, &text, &blocks, &mut edges, &mut source),
                 }
                 node.outputs
                     .push(Port::new(&s.name.name, lets.get(&i).copied()));
@@ -1547,7 +1569,12 @@ out o = height + soft + chain + n + d
         let (_, c) = find(&g, "c", Some(StmtKind::Let));
         assert_eq!(c.inputs[0].binding, Binding::Expr("#000000".into()));
         assert!(c.swatches.is_empty(), "{:?}", c.swatches);
-        // A colour in an expression keeps its strip swatch.
+        // A colour operand of an expression is a value row (#94); one under
+        // a swizzle keeps its strip swatch.
+        let (_, e) = find(&g, "e", Some(StmtKind::Let));
+        assert!(e.swatches.is_empty(), "{:?}", e.swatches);
+        assert_eq!(e.inputs[1].binding, Binding::Expr("#00ff00".into()));
+        let g = graph("let e = fbm(uv) * #00ff00.g\nout o = e\n");
         let (_, e) = find(&g, "e", Some(StmtKind::Let));
         assert_eq!(e.swatches.len(), 1);
     }

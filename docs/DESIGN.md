@@ -1482,8 +1482,31 @@ The canvas as built (#8–#17):
 - **Expression nodes** (#85) **[decided]**. Any other `let` (operators, nested
   calls, pipe chains) is subtitled `expression`, not its outermost operator. It
   has one input row per distinct name its value reads (`a`, `b.out`), labelled
-  with that name and wired to its source; there is no value widget, and the
-  node's hover tooltip shows the whole expression (#40).
+  with that name and wired to its source, and the node's hover tooltip shows
+  the whole expression (#40).
+- **Literal operands** (#94) **[decided]**. After its name rows, an expression
+  node has one row per *literal operand* of its operator tree, labelled by
+  position in source order (`a`, `b`, …, then `a1`, `b1`, … past 26), each with
+  a value widget like a call argument's (`args::operands`). The rule:
+  - the walk starts at the `let`'s value and goes only through binary
+    operators, unary minus and parentheses;
+  - a literal it reaches is an operand: a number, a colour, or `vec2`/`vec3`/
+    `vec4` of (signed) number literals with no named arguments. Under a unary
+    minus the operand is the literal itself (`-0.0` shows `0.0`); setting it to
+    a negative value drops the minus rather than writing `--`;
+  - anything else ends the walk, so literals inside it stay hidden: names,
+    calls (and pipes and method calls), swizzles (`#f80.r`) and gradient stops.
+    The `5` in `fbm(p, 5) * 2.0` is hidden; the `2.0` is row `a`.
+
+  So `let expr = vec2(1.0, 0.0) + vec2(0.0, 0.0)` has rows `a` and `b`,
+  `let negate = -0.0` row `a`, and `let multiply = curl2 * vec2(0.5, 0.5)` rows
+  `curl2` and `a`. **Wiring** into an operand row replaces that literal with the
+  source's name (`-0.0` → `-uv`, the source hoisted when it comes later), and
+  the row becomes the source's name row. **Unwiring** a name row puts back the
+  literal the wire replaced this session, else the zero of the source's type
+  (`0.0`, `vec2(0.0, 0.0)`, …). A colour operand's swatch is its row's, not the
+  node's swatch strip. The arithmetic presets and quick expressions (#87)
+  insert exactly such literals, so their placeholders show as rows.
 - **Wires.** Cubic beziers with horizontal tangents, from an output port to an input
   port, 1.5 px in the source type's colour, dimmed. Wires that touch the node under
   the code cursor are drawn on top, 2 px in `ACCENT`, as is the wire that follows the
