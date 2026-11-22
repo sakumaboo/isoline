@@ -2835,10 +2835,10 @@ and `curvature` take their step as at least one texel of every pass the field re
 preview bake graphs with passes through their stages on either backend
 (`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
 prints one shader per stage. Thumbnails leave out a block output that reads a pass.
-Graphs with passes live in `tests/passes/` (with goldens in `tests/golden/`); the GPU
-cross-check bakes them too (`pass_example_agrees`). Moving them to `examples/` needs
-the example-wide tests that assume single-stage graphs (in `isoline-lang` among
-others) to accept staged ones first.
+Graphs with passes are examples like any other (`examples/blur.isoline`, with goldens
+in `tests/golden/`), so the example-wide tests (goldens, seams, the GPU cross-check,
+`fmt`, the editor's) bake them through their stages; `tests/passes/` keeps only graphs
+that need test inputs (`image.isoline` reads `tests/images/`).
 
 ### 19.4 Semantics
 

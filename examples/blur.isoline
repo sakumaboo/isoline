@@ -1,4 +1,4 @@
-// tests/passes/blur.isoline — a soft cell mask: a hard mask stored in a pass, then
+// examples/blur.isoline — a soft cell mask: a hard mask stored in a pass, then
 // blurred by two more passes, horizontally and then vertically (5 binomial taps each)
 param radius = 0.012 in 0.0..0.05
 
