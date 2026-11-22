@@ -2206,10 +2206,16 @@ impl Canvas {
                         Stroke::new(1.0, NODE_BORDER),
                         StrokeKind::Inside,
                     );
-                    if z >= 0.5 {
+                    painter.line_segment(
+                        [w.left_bottom(), w.right_top()],
+                        Stroke::new(1.0, NODE_BORDER),
+                    );
+                    // The label goes beside the box (it is wider than a
+                    // swatch), when nothing follows it in the strip.
+                    if z >= 0.5 && j + 1 == n.swatches.len() {
                         painter.text(
-                            w.center(),
-                            Align2::CENTER_CENTER,
+                            pos2(w.right() + 3.0 * z, w.center().y),
+                            Align2::LEFT_CENTER,
                             "computed",
                             FontId::monospace((9.0 * z).max(6.0)),
                             DIM,
