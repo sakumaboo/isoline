@@ -99,7 +99,7 @@ fn kind_takes(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops | Kind::Path | Kind::HexStr => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path(_) | Kind::HexStr => false,
     }
 }
 
@@ -402,7 +402,7 @@ pub(crate) fn placeholder(k: Kind) -> String {
         Kind::Stops => "[0.0: #000000, 1.0: #ffffff]".into(),
         Kind::Enum(opts) => opts.first().copied().unwrap_or("0").into(),
         // A file next to the graph; a missing one is a diagnostic on it.
-        Kind::Path => "\"texture.png\"".into(),
+        Kind::Path(_) => "\"texture.png\"".into(),
         Kind::HexStr => "\"#ffffff\"".into(),
     }
 }
