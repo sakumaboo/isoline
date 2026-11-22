@@ -549,3 +549,250 @@ fn image_inputs_build_and_rebuild_when_the_file_changes() {
     );
     assert!(err.contains("no such file"), "{err}");
 }
+
+/// #100: `--only` bakes any top-level `let`, param or block output, named
+/// like an output; a second run is fresh; an unknown name lists the valid
+/// ones; a value that reads a pass is refused.
+#[test]
+fn build_only_bakes_lets_params_and_block_outputs() {
+    let out = scratch("only-values");
+    let build = |only: &str| {
+        run(bin()
+            .arg("build")
+            .arg(root().join("examples/bricks_blocks.isoline"))
+            .args(["--size", "16", "--backend", "cpu", "--only", only])
+            .args(["--message-format", "json", "--out"])
+            .arg(&out))
+    };
+    let (code, stdout, err) = build("mask.m,shape,gap,albedo");
+    assert_eq!(code, 0, "{err}");
+    for f in ["mask.m", "shape", "gap", "albedo"] {
+        assert!(
+            out.join(format!("bricks_blocks_{f}.png")).is_file(),
+            "missing {f}"
+        );
+    }
+    assert!(!out.join("bricks_blocks_height.png").exists());
+    let artifacts = |s: &str| s.lines().filter(|l| l.contains("\"artifact\"")).count();
+    assert_eq!(artifacts(&stdout), 4, "{stdout}");
+    let (code, stdout, err) = build("mask.m,shape,gap,albedo");
+    assert_eq!(code, 0, "{err}");
+    assert!(stdout.contains("\"fresh_graphs\":1"), "{stdout}");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(root().join("examples/bricks_blocks.isoline"))
+        .args(["--size", "16", "--only", "mask.x", "--out"])
+        .arg(&out));
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("outputs: height, normal, albedo, orm; lets: height; params: rows, cols, gap; block outputs: shape.s, mask.m"),
+        "{err}"
+    );
+    let graph = out.join("pass.isoline");
+    std::fs::write(
+        &graph,
+        "pass h = fbm(uv, freq=4)\nlet b = h * 0.5\nout o = b\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu", "--only", "b", "--out"])
+        .arg(&out));
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("`b` reads a pass"), "{err}");
+}
+
+/// A baked `let` is the same pixels as an `out` of the same value.
+#[test]
+fn baked_let_matches_an_out_of_it() {
+    let out = scratch("only-let-eq");
+    let graph = out.join("g.isoline");
+    std::fs::write(
+        &graph,
+        "let n = fbm(uv, freq=4)\nout a = n\nout b = n * 2.0\n",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu", "--only", "n,a", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read(out.join("g_n.png")).unwrap(),
+        std::fs::read(out.join("g_a.png")).unwrap()
+    );
+}
+
+/// #100: `isoline nodes FILE [NAME]` lists a graph's blocks and fns, with
+/// signatures (block types inferred where not written) and `#[doc]`.
+#[test]
+fn nodes_for_a_file() {
+    let blocks = root().join("examples/bricks_blocks.isoline");
+    let rings = root().join("examples/rings.isoline");
+    let (code, out, err) = run(bin().arg("nodes").arg(&blocks));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf"),
+        "{out}"
+    );
+    assert!(out.contains("Chipped brick distance field"), "{out}");
+    assert!(
+        out.contains("block mask(d: sdf = shape, soft: float = 0.004) -> m: float"),
+        "{out}"
+    );
+    let (code, out, err) = run(bin().arg("nodes").arg(&rings).arg("ring"));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("fn ring(p: vec2, r: float, w: float = 0.04) -> sdf\n"),
+        "{out}"
+    );
+    assert!(out.contains("rings.isoline:9"), "{out}");
+    let (code, out, err) = run(bin().arg("nodes").arg(&blocks).arg("--json"));
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let nodes = v["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["kind"], "block");
+    assert_eq!(nodes[0]["doc"], "Chipped brick distance field");
+    assert_eq!(nodes[1]["inputs"][0]["binding"], "shape");
+    assert_eq!(nodes[1]["outputs"][0]["type"], "float");
+    let (code, out, _) = run(bin().arg("nodes").arg(&rings).args(["cell", "--json"]));
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v[0]["returns"], "vec2");
+    assert_eq!(v[0]["params"][1]["type"], "int");
+    let (code, _, err) = run(bin().arg("nodes").arg(&rings).arg("rng"));
+    assert_eq!(code, 2);
+    assert!(err.contains("did you mean `ring`?"), "{err}");
+    let (code, _, _) = run(bin().args(["nodes", "missing.isoline"]));
+    assert_eq!(code, 3);
+    let (code, _, _) = run(bin().args(["nodes", "fbm", "octaves"]));
+    assert_eq!(code, 2, "a NAME needs a file first");
+    let (code, out, _) = run(bin().args(["nodes", "fbm", "--json"]));
+    assert_eq!(code, 0);
+    assert!(out.contains("\"category\":\"noise\""), "{out}");
+}
+
+/// #100: `--tile NxM` also writes `NAME.tiled.png` (always PNG), the
+/// output repeated; a value baked with `--only` gets one too.
+#[test]
+fn build_tile_writes_contact_sheets() {
+    let out = scratch("tile");
+    let build = || {
+        run(bin()
+            .arg("build")
+            .arg(root().join("examples/bricks_blocks.isoline"))
+            .args(["--size", "16x8", "--backend", "cpu", "--format", "exr"])
+            .args(["--only", "albedo,mask.m", "--tile", "3x2", "--out"])
+            .arg(&out))
+    };
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    for name in ["albedo", "mask.m"] {
+        assert!(out.join(format!("bricks_blocks_{name}.exr")).is_file());
+        let png = std::fs::read(out.join(format!("bricks_blocks_{name}.tiled.png"))).unwrap();
+        // IHDR: width and height, big-endian, after the 8-byte signature
+        // and the chunk's length and type.
+        let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((dim(16), dim(20)), (48, 16), "{name}");
+    }
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("up to date (4 file(s)"), "{err}");
+    std::fs::remove_file(out.join("bricks_blocks_albedo.tiled.png")).unwrap();
+    let (_, _, err) = build();
+    assert!(err.contains("wrote"), "a missing sheet rebakes: {err}");
+    let (code, _, _) = run(bin().args(["build", "--tile", "17"]));
+    assert_eq!(code, 2);
+}
+
+/// #100: `let:NAME` / `out:NAME` / `param:NAME` pick the kind when names
+/// clash; a plain name keeps preferring the `out`. `--only` errors are JSON
+/// diagnostics (code, name, valid names) in JSON mode, and exit 2.
+#[test]
+fn build_only_prefixes_and_json_errors() {
+    let out = scratch("only-prefix");
+    let graph = root().join("examples/bricks_blocks.isoline");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu"])
+        .args(["--only", "height,let:height,out:height,param:gap", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    let names: Vec<String> = {
+        let mut v: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        names,
+        [
+            "bricks_blocks_height.png",
+            "bricks_blocks_let-height.png",
+            "bricks_blocks_param-gap.png"
+        ]
+    );
+    // Where the out and the let differ, each prefix bakes its own.
+    let clash = out.join("clash.isoline");
+    std::fs::write(
+        &clash,
+        "let v = fbm(uv, freq=4)
+out v = 1.0 - v
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&clash)
+        .args(["--size", "16", "--backend", "cpu"])
+        .args(["--only", "v,let:v", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(
+        std::fs::read(out.join("clash_v.png")).unwrap(),
+        std::fs::read(out.join("clash_let-v.png")).unwrap(),
+    );
+    let json_err = |g: &Path, only: &str| {
+        let (code, stdout, _) = run(bin()
+            .arg("build")
+            .arg(g)
+            .args(["--size", "16", "--backend", "cpu", "--only", only])
+            .args(["--message-format", "json", "--out"])
+            .arg(&out));
+        assert_eq!(code, 2, "{stdout}");
+        let d: serde_json::Value = stdout
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["type"] == "diagnostic")
+            .unwrap_or_else(|| panic!("no diagnostic: {stdout}"));
+        assert_eq!(d["severity"], "error");
+        d
+    };
+    for only in ["nope", "let:normal", "out:shape"] {
+        let d = json_err(&graph, only);
+        assert_eq!(d["code"], "E0901");
+        assert_eq!(d["name"], only);
+        assert_eq!(d["valid_names"]["lets"], serde_json::json!(["height"]));
+        assert_eq!(
+            d["valid_names"]["block_outputs"],
+            serde_json::json!(["shape.s", "mask.m"])
+        );
+    }
+    let pass = out.join("pass.isoline");
+    std::fs::write(
+        &pass,
+        "pass h = fbm(uv, freq=4)\nlet b = h * 0.5\nout o = b\n",
+    )
+    .unwrap();
+    let d = json_err(&pass, "b");
+    assert_eq!(d["code"], "E0902");
+    assert_eq!(d["valid_names"]["outputs"], serde_json::json!(["o"]));
+}

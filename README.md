@@ -67,12 +67,13 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 
 | Command | |
 |---|---|
-| `isoline build [PATHS]` | bake graphs (or every target in `isoline.toml`); skips up-to-date targets |
-| `isoline check [--seams]` | type-check; `--seams` measures tiling seams numerically |
+| `isoline build [PATHS]` | bake graphs (or every target in `isoline.toml`); skips up-to-date targets. `--only` picks outputs, or bakes any `let`, param or block output (`--only terrain.height`; `let:NAME` / `out:NAME` when names clash) |
+| `isoline check [--seams]` | type-check; `--seams` measures tiling seams numerically (`build --tile 2x2` writes a repeated `NAME.tiled.png` to check them by eye) |
 | `isoline fmt [--check] [--paths relative\|absolute]` | canonical formatting (idempotent, keeps comments); `--paths` also writes every path argument relative to the graph or absolute |
 | `isoline watch` | rebuild on change |
 | `isoline init` | create `isoline.toml` and an example graph |
 | `isoline nodes [NAME]` | builtin reference ([`docs/nodes.md`](docs/nodes.md) is generated from it) |
+| `isoline nodes FILE [NAME] [--json]` | a graph's blocks and `fn`s, with signatures and `#[doc]` |
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
 

@@ -1430,13 +1430,15 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --out DIR              (default: ./out or manifest out_dir)
         --backend auto|cpu|gpu
         --format png|exr       --bits 8|16|32
-        --only OUTPUT[,..]     bake a subset of outputs
+        --only NAME[,..]       bake a subset of outputs, or any top-level `let`,
+                               param or block output (`terrain.height`)
         --param NAME=VALUE     override a param (repeatable): scale=8, offset=0.1,0.0,
                                tint=#ffcd75
         --seed N               global seed mixed into every node
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
         --force                bake even if the outputs are up to date
+        --tile N | NxM         also write NAME.tiled.png, each output repeated (#100)
 isoline fmt [PATHS...]         rewrite graphs in canonical form (§5.6)
         --check                don't write; exit 1 if a file would change
 isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
@@ -1444,10 +1446,58 @@ isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
 isoline watch [PATHS...]       rebuild on change (debounced), keep going on errors
 isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
+isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
+        --json                 JSON instead of text (also for builtins)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
 ```
+
+`--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
+value of the graph (#100): a top-level `let`, a param, or a block output written
+`block.output` (a block with one output also by its own name). A plain name is an `out`
+first, then a block output, a `let`, a param. When names clash, a prefix picks the kind:
+`out:NAME`, `let:NAME` or `param:NAME` (`--only height,let:height` bakes both the `out`
+and the `let` called `height`). The values that are not `out`s are lowered as a second
+program (`isoline_lang::compile_with_extra_outputs`, the same lowering as the editor's
+thumbnails, #86) at the target's size, seed and params, baked on the same backend, and
+written like outputs: `<graph>_<name>.<ext>`, with `:` written as `-`
+(`bricks_mask.m.png`, `bricks_let-height.png`), with `[target.outputs.NAME]` overrides
+(keyed by the name as given), artefact lines and stamps as for an `out`. A baked `let`
+is the same pixels as an `out` of the same value.
+
+`--only` errors are usage errors (exit 2). They are printed as an error line, and with
+`--message-format json` as a diagnostic: `{"type": "diagnostic", "severity": "error",
+"code", "message", "file", "name", "valid_names": {"outputs", "lets", "params",
+"block_outputs"}, "rendered"}`, where `primary` is `null` because the name comes from
+the command line, not the source. The codes are in a range of their own for the CLI:
+
+| Code | Meaning |
+|---|---|
+| E0901 | `--only` names no `out`, `let`, param or block output (or none of the prefix's kind) |
+| E0902 | `--only` names a value that reads a computed pass |
+
+**Known limitation (pending #79).** A value that reads a computed `pass` cannot be baked
+on its own yet (E0902), because the extra program never runs a pass (§19.9). Bake an
+`out` that uses it instead.
+
+`isoline nodes FILE.isoline` lists the file's `block`s and `fn`s in source order, each
+with its signature and `#[doc("…")]`; `isoline nodes FILE NAME` shows one, with its
+line (an unknown name suggests the nearest one, usage error). A block's signature is
+`block NAME(IN: TYPE = BINDING, …) -> OUT: TYPE`, a port type not written taken from the
+checker when it gets that far; a `fn`'s is its header, defaults included. `--json` prints
+`{"file", "nodes": [...]}` (or an array for one name), each node with `kind`, `name`,
+`signature`, `doc`, `file`, `line`, and `inputs` / `outputs` (`name`, `type`,
+`binding`) for a block or `params` (`name`, `type`, `default`) and `returns` for a
+`fn`. A first argument ending in `.isoline` is a file; anything else is a builtin as
+before (`--json` there prints `kind`, `name`, `category`, `signature`, `doc`).
+
+`--tile NxM` (or `N`, each 1–16; also in `watch`) writes, next to each file, a
+contact sheet `NAME.tiled.png` (`bricks_height.png` → `bricks_height.tiled.png`): the
+baked output repeated N across and M down, encoded as PNG whatever the output's format
+(at its bit depth when that is a PNG one), for checking seams by eye; `check --seams`
+measures them. The sheets count as the target's files for its stamp, and the tile
+count is part of the build key, so adding or changing `--tile` rebakes once.
 
 A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
 for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like
