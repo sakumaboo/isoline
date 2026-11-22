@@ -22,6 +22,7 @@ mod placement;
 mod ports;
 mod preview;
 mod profile;
+mod quick;
 mod refactor;
 #[cfg(test)]
 mod stress;

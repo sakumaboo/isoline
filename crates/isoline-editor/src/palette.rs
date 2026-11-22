@@ -29,6 +29,9 @@
 //!   (#85, [`crate::args::PRESETS`]). The app then opens the node editor on
 //!   it.
 //!
+//! A query that is a formula (`(_ + 7) / 4`, `*3+2`) puts a quick-expression
+//! entry on top, with its live check; see [`crate::quick`] (#87).
+//!
 //! Started from an output port, the new node's first input that takes the
 //! port is wired from it: each input is tried in turn and the first one the
 //! checker accepts wins, as for wiring (#11, [`crate::ports`]). The text goes
@@ -42,7 +45,7 @@ use isoline_lang::ast::{File, FnDef, StmtKind, is_swizzle};
 use isoline_lang::builtins::{self, Builtin, CATALOGUE, Category, Dflt, Kind};
 
 use crate::ports::{self, Source};
-use crate::theme::{ACCENT, BORDER, DIM, PANEL, TEXT};
+use crate::theme::{ACCENT, BORDER, DIM, ERROR, PANEL, TEXT};
 
 /// What an entry inserts.
 #[derive(Clone, Copy, Debug)]
@@ -469,7 +472,7 @@ pub struct Inserted {
 }
 
 /// The statement index defining top-level `name` (a param, `let` or block).
-fn defining(file: &File, name: &str) -> Option<usize> {
+pub(crate) fn defining(file: &File, name: &str) -> Option<usize> {
     file.stmts
         .iter()
         .position(|s| s.name.name == name && !matches!(s.kind, StmtKind::Out | StmtKind::Set))
@@ -478,7 +481,13 @@ fn defining(file: &File, name: &str) -> Option<usize> {
 /// `text` with statement `body` (one or more lines, no attribute) inserted
 /// with a `#[pos(x, y)]` line above it: after statement `after` or at the
 /// end, separated by a blank line.
-fn place(text: &str, file: &File, body: &str, at: (i64, i64), after: Option<usize>) -> String {
+pub(crate) fn place(
+    text: &str,
+    file: &File,
+    body: &str,
+    at: (i64, i64),
+    after: Option<usize>,
+) -> String {
     let nl = ports::newline(text);
     let body = body.replace('\n', nl);
     let stmt = format!("#[pos({}, {})]{nl}{body}{nl}", at.0, at.1);
@@ -509,7 +518,7 @@ fn place(text: &str, file: &File, body: &str, at: (i64, i64), after: Option<usiz
 
 /// The error messages inside the statement named `name` (of kind `kind`)
 /// in `text`.
-fn errors_of(text: &str, name: &str, kind: StmtKind) -> Vec<String> {
+pub(crate) fn errors_of(text: &str, name: &str, kind: StmtKind) -> Vec<String> {
     let parsed = isoline_lang::parser::parse(text);
     if let Some(d) = parsed.diagnostics.iter().find(|d| d.is_error()) {
         return vec![d.message.clone()];
@@ -670,6 +679,9 @@ pub struct State {
     pub from_ty: Option<Type>,
     /// Opened this frame.
     pub fresh: bool,
+    /// The live check of the query as a quick expression (#87), computed by
+    /// the canvas when the query changes ([`crate::quick::preview`]).
+    pub quick: Option<crate::quick::Preview>,
     /// The selection moved by key: scroll it into view.
     scroll: bool,
     /// Keyboard input held back from an earlier frame ([`hold_keys`]).
@@ -686,6 +698,7 @@ impl State {
             from,
             from_ty: None,
             fresh: true,
+            quick: None,
             scroll: false,
             held: Vec::new(),
         }
@@ -698,6 +711,37 @@ pub enum Action {
     Close,
     /// Insert this item (an index into `items`).
     Choose(usize),
+    /// Insert this quick expression (#87, [`crate::quick::insert`]).
+    Quick(String),
+}
+
+/// Whether row 0 is the quick-expression entry: the query is one (#87).
+pub fn quick_row(query: &str) -> bool {
+    crate::quick::is_expr(query)
+}
+
+/// What Enter (or a click) on row `selected` does. With a quick-expression
+/// query row 0 is its entry, inserted only when its live check passed:
+/// while the query doesn't compile Enter does nothing (#87). The other rows
+/// are `matches`; with no row there, the palette closes.
+pub fn pick(
+    query: &str,
+    quick: Option<&crate::quick::Preview>,
+    selected: usize,
+    matches: &[usize],
+) -> Action {
+    let extra = usize::from(quick_row(query));
+    if extra == 1 && selected == 0 {
+        let ok = quick.is_some_and(|p| p.query == query && p.result.is_ok());
+        return if ok {
+            Action::Quick(query.to_string())
+        } else {
+            Action::Stay
+        };
+    }
+    matches
+        .get(selected.wrapping_sub(extra))
+        .map_or(Action::Close, |&i| Action::Choose(i))
 }
 
 const WIDTH: f32 = 360.0;
@@ -769,6 +813,18 @@ pub fn hover(selected: usize, row: usize, hovered: bool, moved: bool) -> usize {
     if hovered && moved { row } else { selected }
 }
 
+/// The quick-expression entry's note: `→ float`, or the first diagnostic.
+fn quick_note(state: &State) -> (String, egui::Color32) {
+    match state.quick.as_ref().filter(|p| p.query == state.query) {
+        Some(crate::quick::Preview {
+            result: Ok((_, ty)),
+            ..
+        }) => (format!("→ {ty}"), DIM),
+        Some(crate::quick::Preview { result: Err(e), .. }) => (e.clone(), ERROR),
+        None => ("…".into(), DIM),
+    }
+}
+
 pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     // Input held back last frame goes first, then this frame's.
     let ctx = ui.ctx();
@@ -783,6 +839,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
         ctx.request_repaint();
     }
     let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
+    let extra = usize::from(quick_row(&state.query));
     // Keys first, before the text field sees them.
     let (down, up, enter, esc) = ui.ctx().input_mut(|i| {
         (
@@ -795,13 +852,15 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     if esc {
         return Action::Close;
     }
-    state.selected = step(state.selected, matches.len(), down, up);
+    state.selected = step(state.selected, matches.len() + extra, down, up);
     state.scroll |= down || up;
     let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     if enter {
-        return matches
-            .get(state.selected)
-            .map_or(Action::Close, |&i| Action::Choose(i));
+        match pick(&state.query, state.quick.as_ref(), state.selected, &matches) {
+            // A quick expression that doesn't compile: Enter does nothing.
+            Action::Stay => {}
+            a => return a,
+        }
     }
     // The whole popup: text field, list, doc line and key hint, with margins.
     let size = vec2(WIDTH + 18.0, LIST_H + 140.0);
@@ -825,9 +884,9 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                             egui::TextEdit::singleline(&mut state.query)
                                 .frame(egui::Frame::NONE)
                                 .hint_text(if state.from.is_some() {
-                                    "add a node wired from this port"
+                                    "add a node wired from this port, or type _ * 2"
                                 } else {
-                                    "add a node"
+                                    "add a node, or type an expression"
                                 })
                                 .desired_width(f32::INFINITY),
                         );
@@ -840,7 +899,8 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                     });
                     ui.colored_label(BORDER, "─".repeat(46));
                     let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
-                    if matches.is_empty() {
+                    let extra = usize::from(quick_row(&state.query));
+                    if matches.is_empty() && extra == 0 {
                         ui.colored_label(DIM, "no match");
                     }
                     let grouped = state.query.trim().is_empty();
@@ -850,7 +910,48 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         .show(ui, |ui| {
                             let mut group = "";
                             let mut hovered_row = None;
+                            // The quick expression's entry, with its live
+                            // check (#87).
+                            if extra == 1 {
+                                let sel = state.selected == 0;
+                                let (note, color) = quick_note(state);
+                                let r = ui
+                                    .horizontal(|ui| {
+                                        let r = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{}expression: {}",
+                                                    if sel { "▸ " } else { "  " },
+                                                    state.query.trim()
+                                                ))
+                                                .color(if sel { ACCENT } else { TEXT }),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(note).color(color),
+                                            )
+                                            .truncate(),
+                                        );
+                                        r
+                                    })
+                                    .inner;
+                                if r.clicked()
+                                    && let a @ Action::Quick(_) =
+                                        pick(&state.query, state.quick.as_ref(), 0, &matches)
+                                {
+                                    action = a;
+                                }
+                                if r.hovered() {
+                                    hovered_row = Some(0);
+                                }
+                                if sel && std::mem::take(&mut state.scroll) {
+                                    r.scroll_to_me(None);
+                                }
+                            }
                             for (row, &i) in matches.iter().enumerate() {
+                                let row = row + extra;
                                 let it = &items[i];
                                 if grouped && it.group != group {
                                     group = it.group;
@@ -898,13 +999,31 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                             }
                         });
                     ui.colored_label(BORDER, "─".repeat(46));
-                    if let Some(it) = matches.get(state.selected).map(|&i| &items[i]) {
+                    if extra == 1 && state.selected == 0 {
+                        // The statement it inserts, or why it can't.
+                        let (line, color) = match state.quick.as_ref().map(|p| &p.result) {
+                            Some(Ok((stmt, _))) => (stmt.as_str(), DIM),
+                            Some(Err(e)) => (e.as_str(), ERROR),
+                            None => ("checking…", DIM),
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(line).color(color)).truncate(),
+                        );
+                    } else if let Some(it) = state
+                        .selected
+                        .checked_sub(extra)
+                        .and_then(|s| matches.get(s))
+                        .map(|&i| &items[i])
+                    {
                         ui.add(
                             egui::Label::new(egui::RichText::new(it.doc.as_str()).color(DIM))
                                 .truncate(),
                         );
                     }
-                    ui.colored_label(DIM, "type to filter · ↑↓ · Enter adds · Esc closes");
+                    ui.colored_label(
+                        DIM,
+                        "type to filter, or an expression (_ is the source) · ↑↓ · Enter adds · Esc closes",
+                    );
                 });
         });
     let fresh = std::mem::take(&mut state.fresh);
@@ -1004,6 +1123,42 @@ mod tests {
         let held = hold_keys(&mut ev, true);
         assert_eq!(ev, vec![moved]);
         assert_eq!(held, vec![text("f"), key(Key::Enter)]);
+    }
+
+    /// A quick-expression query (#87) puts its entry on row 0: Enter inserts
+    /// it only once its live check passed for that very query; the other
+    /// rows shift down by one. A plain name is still a fuzzy search.
+    #[test]
+    fn enter_on_a_quick_expression_needs_it_to_compile() {
+        let items = items();
+        let fbm = visible(&items, "fbm", None);
+        assert!(!quick_row("fbm") && !quick_row("smooth_union"));
+        assert!(matches!(pick("fbm", None, 0, &fbm), Action::Choose(i) if i == fbm[0]));
+        let t = "let add = uv.x\n\nout o = add\n";
+        let add = From {
+            src: Source {
+                name: "add".into(),
+                output: None,
+            },
+            ty: Some(Type::Float),
+        };
+        let q = "(_ + 7) / 4";
+        assert!(quick_row(q));
+        let ok = crate::quick::preview(t, q, Some(&add));
+        assert_eq!(
+            ok.result,
+            Ok(("let expr = (add + 7) / 4".into(), "float".into()))
+        );
+        assert!(matches!(pick(q, Some(&ok), 0, &[]), Action::Quick(s) if s == q));
+        // Not checked yet, checked for another query, or broken: nothing.
+        assert!(matches!(pick(q, None, 0, &[]), Action::Stay));
+        assert!(matches!(pick("_ + 1", Some(&ok), 0, &[]), Action::Stay));
+        let bad = crate::quick::preview(t, "(_ +", Some(&add));
+        assert!(bad.result.is_err());
+        assert!(matches!(pick("(_ +", Some(&bad), 0, &[]), Action::Stay));
+        // Row 1 is the first match.
+        assert!(matches!(pick(q, Some(&ok), 1, &[7]), Action::Choose(7)));
+        assert!(matches!(pick(q, Some(&ok), 2, &[7]), Action::Close));
     }
 
     #[test]

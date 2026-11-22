@@ -33,6 +33,7 @@ use crate::lines::{self, Clip};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::profile::Profile;
+use crate::quick;
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{args, palette, placement, ports, refactor, thumbs, widgets, wiring};
 
@@ -94,6 +95,9 @@ struct NodeEdit {
     settle: u8,
     /// Put the editor's cursor at the app's cursor (on open, undo, redo).
     sync_cursor: bool,
+    /// On open, select these file bytes instead (a quick expression's
+    /// placeholder, #87).
+    select: Option<(usize, usize)>,
     /// The selection last mirrored to the code pane (file bytes).
     mirrored: Option<(usize, usize)>,
     /// The node's box on screen when last drawn.
@@ -1821,6 +1825,7 @@ impl App {
             fresh: true,
             settle: 2,
             sync_cursor: true,
+            select: None,
             mirrored: None,
             anchor: Rect::NOTHING,
             paused: false,
@@ -1956,6 +1961,19 @@ impl App {
             let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
             let ch = CCursor::new(doc::byte_to_char(&shown, at));
             state.cursor.set_char_range(Some(CCursorRange::one(ch)));
+            // A quick expression's placeholder, selected to type over (#87).
+            if let Some((s, e)) = ne.select.take()
+                && (region.start..=region.end).contains(&s)
+                && (region.start..=region.end).contains(&e)
+            {
+                let d = |b| {
+                    let at = nodecode::to_display(&self.doc.text, &region, b);
+                    CCursor::new(doc::byte_to_char(&shown, at))
+                };
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::two(d(s), d(e))));
+            }
             state.store(&ctx, id);
             ne.sync_cursor = false;
             ne.mirrored = None;
@@ -2251,6 +2269,10 @@ impl App {
             })
         });
         let file = &self.doc.compiled.file;
+        if let Some(q) = &a.expr {
+            let r = quick::insert(&self.doc.text, file, q, a.at, from.as_ref());
+            return self.add_quick(r, from);
+        }
         let param = matches!(a.entry, palette::Entry::Param(_));
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
             Ok(r) => {
@@ -2293,6 +2315,48 @@ impl App {
                 }
             }
             Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// Apply a quick expression inserted from the palette (#87): one undoable
+    /// edit, labelled "added expr". Without a source, the node editor opens
+    /// with the first placeholder selected.
+    fn add_quick(&mut self, r: Result<quick::Quick, String>, from: Option<palette::From>) {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.message = Some((format!("can't add the expression: {e}"), WARNING));
+                return;
+            }
+        };
+        let label = format!("added {}", r.name);
+        let note = from
+            .map(|f| format!(" ← {}", f.src.text()))
+            .unwrap_or_default();
+        self.replace_text_labeled(r.text, Some(label.clone()));
+        if let Some(i) = self
+            .doc
+            .compiled
+            .file
+            .stmts
+            .iter()
+            .position(|s| s.name.name == r.name && s.kind == StmtKind::Let)
+        {
+            self.select_stmt(i);
+        }
+        self.message = Some((format!("{label}{note} · u to undo"), OK));
+        if let Some(sel) = r.select
+            && let Some(i) = self
+                .graph
+                .nodes
+                .iter()
+                .position(|n| n.name == r.name && n.kind == Some(StmtKind::Let))
+        {
+            self.cursor = sel.start;
+            self.open_node_edit(i, Expand::Code);
+            if let Some(ne) = self.node_edit.as_mut() {
+                ne.select = Some((sel.start, sel.end));
+            }
         }
     }
 
@@ -3528,7 +3592,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "↑ / ↓ / Enter / Esc",
-                "in the add-node list: type to filter, pick (or hover), insert, close",
+                "in the add-node list: type to filter, pick (or hover), insert, close; or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles",
             ),
         ],
     ),
