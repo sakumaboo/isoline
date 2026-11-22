@@ -1,17 +1,17 @@
 // examples/bricks.isoline — tileable bricks with chipped edges
 param rows: int = 8
 param cols: int = 4
-param gap       = 0.03 in 0.0..0.1
+param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
-let shape  = (b + chip) |> round(0.01)
-let mask   = shape |> fill(soft=0.004)
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
+let shape = (b + chip) |> round(0.01)
+let mask = shape |> fill(soft=0.004)
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)

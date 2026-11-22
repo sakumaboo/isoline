@@ -25,8 +25,9 @@ use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
 use crate::graph;
 use crate::help;
-use crate::highlight::{Class, classify};
+use crate::highlight::{Class, classify_at};
 use crate::history::{self, History, Snapshot};
+use crate::instances;
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::layout::{self, Border, Layout};
 use crate::lines::{self, Clip};
@@ -1243,11 +1244,12 @@ impl App {
 
     fn code_pane(&mut self, ui: &mut Ui) {
         let diags = self.diag_list();
+        let id = Id::unique(CODE_ID);
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-            let job = code_layout(buf.as_str(), &diags, swatch_space(ui));
+            let text = buf.as_str();
+            let job = code_layout(text, &diags, swatch_space(ui), edit_cursor(ui, id, text));
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
-        let id = Id::unique(CODE_ID);
         if let Some(ch) = self.jump.take() {
             let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
             state
@@ -1737,8 +1739,8 @@ impl App {
         if let Some(why) = out.refused {
             self.message = Some((why, WARNING));
         }
-        if !out.place.is_empty() {
-            self.place(out.place);
+        if !out.place.is_empty() || !out.instances.is_empty() {
+            self.place(out.place, out.instances);
         }
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
@@ -2130,7 +2132,9 @@ impl App {
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
                 let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, w: f32| {
-                    let mut job = code_layout(b.as_str(), &diags, swatch_space(ui));
+                    let text = b.as_str();
+                    let cursor = edit_cursor(ui, id, text);
+                    let mut job = code_layout(text, &diags, swatch_space(ui), cursor);
                     job.wrap.max_width = w;
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
@@ -2280,7 +2284,9 @@ impl App {
                 let note = from
                     .map(|f| format!(" ← {}", f.src.text()))
                     .unwrap_or_default();
-                self.replace_text_labeled(r.text, Some(label.clone()));
+                // Its own `uv` node, just left of it (#94).
+                let text = instances::with_own(&r.text, &r.name);
+                self.replace_text_labeled(text, Some(label.clone()));
                 if let Some(i) = self
                     .doc
                     .compiled
@@ -2333,7 +2339,12 @@ impl App {
         let note = from
             .map(|f| format!(" ← {}", f.src.text()))
             .unwrap_or_default();
-        self.replace_text_labeled(r.text, Some(label.clone()));
+        // Its own `uv` node, just left of it (#94): the attribute goes above
+        // the statement, so the placeholder moves by what it adds.
+        let text = instances::with_own(&r.text, &r.name);
+        let grew = text.len() - r.text.len();
+        let select = r.select.map(|s| s.start + grew..s.end + grew);
+        self.replace_text_labeled(text, Some(label.clone()));
         if let Some(i) = self
             .doc
             .compiled
@@ -2345,7 +2356,7 @@ impl App {
             self.select_stmt(i);
         }
         self.message = Some((format!("{label}{note} · u to undo"), OK));
-        if let Some(sel) = r.select
+        if let Some(sel) = select
             && let Some(i) = self
                 .graph
                 .nodes
@@ -2473,6 +2484,16 @@ impl App {
                 format!("set {}.{}", n.name, p.name),
                 args::set_value(&self.doc.text, file, stmt, c.input, &c.text),
             ),
+            // An expression's literal operand (#94): rewritten in place.
+            Some(p) if matches!(n.form, graph::Form::Expr(_)) => (
+                format!("set {}.{}", n.name, p.name),
+                match args::row(n, c.input) {
+                    Some(args::Row::Lit(k)) => {
+                        args::set_operand(&self.doc.text, file, stmt, k, &c.text)
+                    }
+                    _ => Err(format!("{}.{} is not a value", n.name, p.name)),
+                },
+            ),
             Some(p) => (
                 format!("set {}.{}", n.name, p.name),
                 widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
@@ -2574,8 +2595,9 @@ impl App {
         self.message = Some((format!("{label} · u to undo"), OK));
     }
 
-    /// Write moved nodes' positions as `#[pos]` attributes: one undoable edit.
-    fn place(&mut self, moves: Vec<(NodeKey, i64, i64)>) {
+    /// Write moved nodes' positions as `#[pos]` attributes, and moved,
+    /// duplicated or deleted `uv` instances (#94): one undoable edit.
+    fn place(&mut self, moves: Vec<(NodeKey, i64, i64)>, inst: Vec<instances::Change>) {
         self.flush();
         if !self.canvas.parse_ok() {
             self.message = Some(("fix the parse error to move nodes".into(), WARNING));
@@ -2592,9 +2614,12 @@ impl App {
             })
             .collect();
         let new = placement::set_positions(&self.doc.text, file, &moves);
-        let label = match names.as_slice() {
-            [one] => format!("moved {one}"),
-            many => format!("moved {} nodes", many.len()),
+        let new = instances::apply(&new, &inst);
+        let label = match (names.as_slice(), inst.as_slice()) {
+            ([], []) => return,
+            ([], changes) => instances::label(changes, file),
+            ([one], _) => format!("moved {one}"),
+            (many, _) => format!("moved {} nodes", many.len()),
         };
         self.replace_text_labeled(new, Some(label.clone()));
         self.message = Some((format!("{label} · u to undo"), OK));
@@ -2649,7 +2674,7 @@ impl App {
                     let target = port_name(to, input);
                     let compiled = &self.doc.compiled;
                     args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
-                        let key = (name(to), nodes[to].inputs[input].name.clone());
+                        let key = (name(to), record_name(&row, &nodes[to].inputs[input], &src));
                         record = r.replaced.map(|lit| (key, lit));
                         let note = r
                             .moved
@@ -2764,7 +2789,8 @@ impl App {
                                 (old_ty, recorded),
                             )
                             .map(|r| {
-                                let key = (name(to), nodes[to].inputs[to_input].name.clone());
+                                let port = &nodes[to].inputs[to_input];
+                                let key = (name(to), record_name(&row, port, &src));
                                 record = r.replaced.map(|lit| (key, lit));
                                 let note = r
                                     .moved
@@ -3994,13 +4020,34 @@ fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
 }
 
+/// The row name a replaced literal is recorded under, for unwiring to put
+/// it back: the row's own name, or for an expression's operand row (#94),
+/// the source's (the row the wire lands in reads it).
+fn record_name(row: &args::Row, port: &graph::Port, src: &ports::Source) -> String {
+    match row {
+        args::Row::Lit(_) => src.text(),
+        _ => port.name.clone(),
+    }
+}
+
+/// The byte cursor of the text field `id` over `text`, for
+/// [`code_layout`] (kept while the field is unfocused, so NORMAL mode still
+/// shows the cursor line's attributes readable).
+fn edit_cursor(ui: &Ui, id: Id, text: &str) -> Option<usize> {
+    let state = egui::text_edit::TextEditState::load(ui.ctx(), id)?;
+    let ch = state.cursor.char_range()?.primary.index.into();
+    Some(doc::char_to_byte(text, ch))
+}
+
 /// Syntax-coloured layout of the code, with diagnostics underlined, and
 /// `swatch` points of room before each colour literal for its swatch (0 for
-/// none).
+/// none). `#[...]` attributes are faded, except on the line of the byte
+/// `cursor` (#94).
 fn code_layout(
     text: &str,
     diags: &[(std::ops::Range<usize>, Severity, String)],
     swatch: f32,
+    cursor: Option<usize>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -4010,8 +4057,10 @@ fn code_layout(
         .flat_map(|(r, _, _)| [r.start, r.end])
         .collect();
     cuts.sort_unstable();
-    for (range, class) in classify(text) {
+    for (range, class) in classify_at(text, cursor) {
         let color = match class {
+            Class::Attr => theme::ATTR,
+            Class::AttrActive => DIM,
             Class::Keyword => ACCENT,
             Class::Number => OK,
             Class::Color => WARNING,
@@ -4357,7 +4406,7 @@ mod code_layout_tests {
     #[test]
     fn colour_literals_get_swatch_room() {
         let text = "param t = #fc8\nout o = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #fff]) * t\n";
-        let job = code_layout(text, &[], 12.0);
+        let job = code_layout(text, &[], 12.0, None);
         assert_eq!(job.text, text);
         let spaced: Vec<&str> = job
             .sections
@@ -4366,7 +4415,7 @@ mod code_layout_tests {
             .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(spaced, ["#fc8", "#1a1c2c", "#fff"]);
-        let none = code_layout(text, &[], 0.0);
+        let none = code_layout(text, &[], 0.0, None);
         assert!(none.sections.iter().all(|s| s.leading_space == 0.0));
     }
 }

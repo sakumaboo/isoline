@@ -26,7 +26,11 @@
 //! An **expression node** is any other `let`. It has one input row per
 //! distinct name its value reads (`a`, `b.out`); connecting a source into a
 //! row replaces every reference to that name in the value
-//! ([`connect_name`]). Unplugging uses [`crate::refactor::unplug`].
+//! ([`connect_name`]). Unplugging uses [`crate::refactor::unplug`]. After
+//! those, one value row per literal operand of its operator tree
+//! ([`operands`], #94): a widget edit rewrites the literal
+//! ([`set_operand`]); wiring replaces it with the source's name
+//! ([`connect_operand`]), and unwiring that name puts it back.
 //!
 //! Every function returns the whole new text, formatted when the old text
 //! was `fmt`-clean ([`crate::ports::finish`]); the app records it as one
@@ -608,6 +612,143 @@ pub fn try_connect_name(
     Ok(r)
 }
 
+// ---- literal operands of expression nodes (#94) ---------------------------
+
+/// A literal operand of an expression's operator tree: the literal, and the
+/// span of the unary minus directly around it (`-0.5`), if any.
+#[derive(Clone, Copy, Debug)]
+pub struct Operand<'a> {
+    pub lit: &'a Expr,
+    pub neg: Option<isoline_lang::Span>,
+}
+
+/// Whether `e` is a literal an operand row shows: a number, a colour, or a
+/// `vec2`/`vec3`/`vec4` call whose arguments are all positional numbers
+/// (signed or not).
+pub fn is_operand_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Number { .. } | ExprKind::Color(_) => true,
+        ExprKind::Call {
+            func,
+            args,
+            style: CallStyle::Plain,
+        } => {
+            matches!(func.name.as_str(), "vec2" | "vec3" | "vec4")
+                && !args.is_empty()
+                && args.iter().all(|a| {
+                    a.name.is_none()
+                        && match &a.value.kind {
+                            ExprKind::Number { .. } => true,
+                            ExprKind::Neg(x) => matches!(x.kind, ExprKind::Number { .. }),
+                            _ => false,
+                        }
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The literal operands of `e`'s operator tree, in source order (#94,
+/// docs/DESIGN.md §14.1): the walk goes through binary operators, unary
+/// minus and parentheses, and a literal ([`is_operand_literal`]) it reaches
+/// is an operand (under a unary minus, the literal itself: `-0.0` has the
+/// operand `0.0`). Anything else ends the walk: names, calls (and pipes and
+/// methods), swizzles and gradient stops, so the `5` in `fbm(p, 5) * 2.0`
+/// is not an operand.
+pub fn operands(e: &Expr) -> Vec<Operand<'_>> {
+    fn walk<'a>(e: &'a Expr, neg: Option<isoline_lang::Span>, out: &mut Vec<Operand<'a>>) {
+        match &e.kind {
+            _ if is_operand_literal(e) => out.push(Operand { lit: e, neg }),
+            ExprKind::Neg(x) => walk(x, Some(e.span), out),
+            ExprKind::Paren(x) => walk(x, None, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk(lhs, None, out);
+                walk(rhs, None, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(e, None, &mut out);
+    out
+}
+
+/// The label of operand row `k`: `a`, `b`, … `z`, then `a1`, `b1`, ….
+pub fn operand_label(k: usize) -> String {
+    let c = (b'a' + (k % 26) as u8) as char;
+    match k / 26 {
+        0 => c.to_string(),
+        n => format!("{c}{n}"),
+    }
+}
+
+/// The type an operand row shows for `lit`.
+pub fn operand_type(lit: &Expr) -> Option<Type> {
+    match &lit.kind {
+        ExprKind::Number { is_int: true, .. } => Some(Type::Int),
+        ExprKind::Number { .. } => Some(Type::Float),
+        ExprKind::Color(_) => Some(Type::Color),
+        ExprKind::Call { func, .. } => Type::from_name(&func.name),
+        _ => None,
+    }
+}
+
+/// Operand `k` of the `let` at statement `stmt`.
+fn operand_at(file: &File, stmt: usize, k: usize) -> Result<Operand<'_>, String> {
+    let s = file.stmts.get(stmt).ok_or("no such statement")?;
+    if s.kind != StmtKind::Let || call_of(s).is_some() {
+        return Err(format!("`{}` is not an expression node", s.name.name));
+    }
+    operands(&s.value)
+        .get(k)
+        .copied()
+        .ok_or_else(|| "no such operand".to_string())
+}
+
+/// The edit that writes `with` in place of operand `op`. A negative literal
+/// written under a unary minus replaces the minus too (`-0.5` set to
+/// `-0.25` is `0.25`), so the text never reads `--0.25`.
+fn operand_edit(op: &Operand<'_>, with: &str) -> Edit {
+    match (op.neg, with.trim().strip_prefix('-')) {
+        (Some(n), Some(pos)) => (n.range(), pos.to_string()),
+        _ => (op.lit.span.range(), with.trim().to_string()),
+    }
+}
+
+/// A value widget on operand row `k` of the expression node at `stmt`
+/// changed to `lit`: the literal is rewritten in place.
+pub fn set_operand(
+    text: &str,
+    file: &File,
+    stmt: usize,
+    k: usize,
+    lit: &str,
+) -> Result<String, String> {
+    let op = operand_at(file, stmt, k)?;
+    Ok(finish(text, vec![operand_edit(&op, lit)]))
+}
+
+/// Wire `src` into operand row `k` of the expression node at statement `to`:
+/// the literal becomes `src`'s name (`-0.0` → `-uv`). The literal replaced
+/// is returned, for unwiring to put back.
+pub fn connect_operand(
+    text: &str,
+    file: &File,
+    src: &Source,
+    to: usize,
+    k: usize,
+) -> Result<Rewrite, String> {
+    let op = operand_at(file, to, k)?;
+    let replaced = text[op.lit.span.range()].trim().to_string();
+    let mut edits = vec![(op.lit.span.range(), src.text())];
+    let moved = hoist(text, file, &src.name, to, &mut edits)?;
+    Ok(Rewrite {
+        text: finish(text, edits),
+        moved,
+        replaced: Some(replaced),
+    })
+}
+
 // ---- rows of any node -------------------------------------------------------
 
 /// An input row of a node with rows, for wiring (#11, #85).
@@ -619,6 +760,8 @@ pub enum Row {
     Arg(usize),
     /// The row of an expression node that reads `name` (or `name.output`).
     Name(String, Option<String>),
+    /// Literal operand `k` of an expression node (#94), after its name rows.
+    Lit(usize),
 }
 
 /// What input `input` of graph node `n` is, if it is a row.
@@ -627,9 +770,11 @@ pub fn row(n: &crate::graph::Node, input: usize) -> Option<Row> {
     match &n.form {
         Form::Block if input < n.inputs.len() => Some(Row::Block(input)),
         Form::Call { .. } if input < n.inputs.len() => Some(Row::Arg(input)),
-        Form::Expr(rows) => rows
-            .get(input)
-            .map(|(a, b)| Row::Name(a.clone(), b.clone())),
+        Form::Expr(rows) if input < rows.len() => {
+            let (a, b) = &rows[input];
+            Some(Row::Name(a.clone(), b.clone()))
+        }
+        Form::Expr(rows) if input < n.inputs.len() => Some(Row::Lit(input - rows.len())),
         _ => None,
     }
 }
@@ -648,6 +793,13 @@ pub fn try_connect_row(
         Row::Block(k) => crate::ports::try_connect(text, compiled, src, to, *k, types),
         Row::Arg(k) => try_connect(text, compiled, src, to, *k, types),
         Row::Name(n, o) => try_connect_name(text, compiled, src, to, n, o.as_deref(), types),
+        Row::Lit(k) => {
+            let r = connect_operand(text, &compiled.file, src, to, *k)?;
+            let s = &compiled.file.stmts[to];
+            crate::ports::check_stmt_edit(compiled, &r.text, &s.name.name, s.kind)
+                .map_err(|why| refusal(src, types, &why))?;
+            Ok(r)
+        }
     }
 }
 
@@ -655,8 +807,9 @@ pub fn try_connect_row(
 /// `stmt` (#11, #56, #85): a block input or a call argument reverts (to
 /// `recorded`, a param's value, the parameter's default or the zero of
 /// `ty`); in an argument's expression chip or an expression node, the
-/// references to `src` become a literal. Returns the new text and what the
-/// row now reads, for the status line.
+/// references to `src` become a literal (`recorded`, in an expression node,
+/// #94). Returns the new text and what the row now reads, for the status
+/// line.
 pub fn disconnect_row(
     text: &str,
     compiled: &Compiled,
@@ -697,11 +850,17 @@ pub fn disconnect_row(
             };
             Ok((disconnect(text, file, stmt, *k, &r)?, note))
         }
+        // An expression row: the literal a wire into an operand row
+        // replaced this session (#94), else the zero of the source's type.
         Row::Name(..) => {
-            let u =
-                crate::refactor::unplug(text, compiled, stmt, &src.name, src.output.as_deref())?;
+            let (name, output) = (&src.name, src.output.as_deref());
+            let u = match recorded {
+                Some(l) => crate::refactor::unplug_as(text, compiled, stmt, name, output, l)?,
+                None => crate::refactor::unplug(text, compiled, stmt, name, output)?,
+            };
             Ok((u.text, format!("= {}", u.literal)))
         }
+        Row::Lit(_) => Err("a value row has no wire".into()),
     }
 }
 
@@ -790,16 +949,16 @@ mod tests {
     }
 
     const SRC: &str = "\
-param k    = 3
-let cells  = worley(uv, freq=4)
-let add    = fbm(uv)
+param k = 3
+let cells = worley(uv, freq=4)
+let add = fbm(uv)
 let height = mix(cells, 1.0, add)
-let soft   = cells |> smoothstep(0.0, 0.6)
-let ring   = circle(uv - 0.5, 0.3)
-let edge   = ring |> fill
-let chain  = cells |> smoothstep(0.0, 0.6) |> invert
-let n      = fbm(uv, freq=k, octaves=3)
-out o      = height + soft + edge + chain + n
+let soft = cells |> smoothstep(0.0, 0.6)
+let ring = circle(uv - 0.5, 0.3)
+let edge = ring |> fill
+let chain = cells |> smoothstep(0.0, 0.6) |> invert
+let n = fbm(uv, freq=k, octaves=3)
+out o = height + soft + edge + chain + n
 ";
 
     #[test]
@@ -846,7 +1005,7 @@ out o      = height + soft + edge + chain + n
         sound(&t);
         // An omitted one is added by name.
         let t = set(SRC, "add", 1, Some("8"));
-        assert!(t.contains("let add    = fbm(uv, freq=8)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, freq=8)"), "{t}");
         sound(&t);
         // Under a pipe the receiver is argument 0; the rest shift by one.
         let t = set(SRC, "soft", 2, Some("0.9"));
@@ -871,7 +1030,7 @@ out o      = height + soft + edge + chain + n
     fn removing_arguments_keeps_the_others_bound() {
         // A named argument goes with its comma.
         let t = set(SRC, "n", 2, None);
-        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        assert!(t.contains("let n = fbm(uv, freq=k)\n"), "{t}");
         sound(&t);
         // A positional one in the middle: the ones after it get names.
         let src = "let a = fbm(uv, 8, 3)\nout o = a\n";
@@ -900,20 +1059,20 @@ out o      = height + soft + edge + chain + n
         let i = stmt(&c.file, "n");
         // `freq` defaults to 4: setting it to 4.0 removes it.
         let t = set_value(SRC, &c.file, i, 1, "4.0").unwrap();
-        assert!(t.contains("let n      = fbm(uv, octaves=3)"), "{t}");
+        assert!(t.contains("let n = fbm(uv, octaves=3)"), "{t}");
         sound(&t);
         // Anything else writes it; an omitted one is added by name.
         let t = set_value(SRC, &c.file, i, 1, "6").unwrap();
         assert!(t.contains("fbm(uv, freq=6, octaves=3)"), "{t}");
         let j = stmt(&c.file, "add");
         let t = set_value(SRC, &c.file, j, 1, "6").unwrap();
-        assert!(t.contains("let add    = fbm(uv, freq=6)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, freq=6)"), "{t}");
         sound(&t);
         // An enum: the default removes it, another choice is written.
         let ps = params(&c.file, SRC, "fbm", &[]).unwrap();
         let basis = ps.iter().position(|p| p.name == "basis").unwrap();
         let t = set_value(SRC, &c.file, j, basis, "simplex").unwrap();
-        assert!(t.contains("let add    = fbm(uv, basis=simplex)"), "{t}");
+        assert!(t.contains("let add = fbm(uv, basis=simplex)"), "{t}");
         sound(&t);
         let c2 = compile(&t);
         let back = set_value(&t, &c2.file, j, basis, "perlin").unwrap();
@@ -946,7 +1105,7 @@ out o      = height + soft + edge + chain + n
         let rv = revert(SRC, &c.file, n, 2, None, None).unwrap();
         assert_eq!(rv, Revert::Default);
         let t = disconnect(SRC, &c.file, n, 2, &rv).unwrap();
-        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        assert!(t.contains("let n = fbm(uv, freq=k)\n"), "{t}");
         let rv = revert(SRC, &c.file, h, 0, Some(Type::Float), None).unwrap();
         assert_eq!(rv, Revert::Literal("0.0".into()));
         let t = disconnect(SRC, &c.file, h, 0, &rv).unwrap();
@@ -955,11 +1114,7 @@ out o      = height + soft + edge + chain + n
         // Wiring into an omitted argument adds it by name.
         let a = stmt(&c.file, "add");
         let r = try_connect(SRC, &c, &src, a, 1, (None, None)).unwrap();
-        assert!(
-            r.text.contains("let add    = fbm(uv, freq=k)"),
-            "{}",
-            r.text
-        );
+        assert!(r.text.contains("let add = fbm(uv, freq=k)"), "{}", r.text);
         sound(&r.text);
         // A source defined after the node moves above it.
         let late = Source {
@@ -1034,6 +1189,151 @@ out o = e
         .unwrap();
         assert!(r.text.contains("let e = (a + b.o) * a - a"), "{}", r.text);
         sound(&r.text);
+    }
+
+    const OPS: &str = "\
+let curl2 = curl(uv, freq=3)
+let expr = vec2(1.0, 0.0) + vec2(0.0, 0.0)
+let negate = -0.0
+let multiply = curl2 * vec2(0.5, 0.5)
+let mixed = fbm(uv, 5) * 2.0 - -(0.5 + #ff8800.r)
+let tint = #ff8800 * 0.5
+out o = expr.x + negate + multiply.y + mixed + tint.r
+";
+
+    fn ops_of(src: &str, name: &str) -> Vec<String> {
+        let c = compile(src);
+        let s = &c.file.stmts[stmt(&c.file, name)];
+        operands(&s.value)
+            .iter()
+            .map(|o| src[o.lit.span.range()].to_string())
+            .collect()
+    }
+
+    fn uv() -> Source {
+        Source {
+            name: "uv".into(),
+            output: None,
+        }
+    }
+
+    #[test]
+    fn operands_of_the_operator_tree() {
+        sound(OPS);
+        assert_eq!(ops_of(OPS, "expr"), ["vec2(1.0, 0.0)", "vec2(0.0, 0.0)"]);
+        // Under a unary minus, the literal itself.
+        assert_eq!(ops_of(OPS, "negate"), ["0.0"]);
+        assert_eq!(ops_of(OPS, "multiply"), ["vec2(0.5, 0.5)"]);
+        // Literals in a call (`5`) or under a swizzle (`#ff8800.r`) stay
+        // hidden; those in parentheses do not.
+        assert_eq!(ops_of(OPS, "mixed"), ["2.0", "0.5"]);
+        assert_eq!(ops_of(OPS, "tint"), ["#ff8800", "0.5"]);
+        let c = compile(OPS);
+        let ty = |name: &str| {
+            let s = &c.file.stmts[stmt(&c.file, name)];
+            operands(&s.value)
+                .iter()
+                .map(|o| operand_type(o.lit))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ty("expr"), [Some(Type::Vec2); 2]);
+        assert_eq!(ty("tint"), [Some(Type::Color), Some(Type::Float)]);
+        assert_eq!(ty("mixed"), [Some(Type::Float); 2]);
+        assert_eq!(ty("negate"), [Some(Type::Float)]);
+        assert_eq!([0, 1, 2].map(operand_label), ["a", "b", "c"]);
+        assert_eq!(operand_label(27), "b1");
+    }
+
+    #[test]
+    fn wiring_and_setting_operands() {
+        let c = compile(OPS);
+        // Wiring into an operand replaces that literal with the source.
+        let r = connect_operand(OPS, &c.file, &uv(), stmt(&c.file, "expr"), 1).unwrap();
+        assert!(
+            r.text.contains("let expr = vec2(1.0, 0.0) + uv\n"),
+            "{}",
+            r.text
+        );
+        assert_eq!(r.replaced.as_deref(), Some("vec2(0.0, 0.0)"));
+        sound(&r.text);
+        // Under a unary minus the minus stays.
+        let r = connect_operand(OPS, &c.file, &uv(), stmt(&c.file, "negate"), 0).unwrap();
+        assert!(r.text.contains("let negate = -uv\n"), "{}", r.text);
+        assert_eq!(r.replaced.as_deref(), Some("0.0"));
+        sound(&r.text);
+        // A source defined later moves up.
+        let src = "let m = 0.5 * 2.0\nlet late = fbm(uv)\nout o = m\n";
+        let c2 = compile(src);
+        let late = Source {
+            name: "late".into(),
+            output: None,
+        };
+        let r = connect_operand(src, &c2.file, &late, 0, 1).unwrap();
+        assert_eq!(
+            r.text,
+            "let late = fbm(uv)\nlet m = 0.5 * late\nout o = m\n"
+        );
+        assert!(r.moved.is_some());
+        sound(&r.text);
+        // A value edit rewrites the literal in place; a negative value under
+        // a minus drops the minus instead of writing `--`.
+        let t = set_operand(OPS, &c.file, stmt(&c.file, "mixed"), 0, "3.5").unwrap();
+        assert!(
+            t.contains("let mixed = fbm(uv, 5) * 3.5 - -(0.5 + #ff8800.r)"),
+            "{t}"
+        );
+        sound(&t);
+        let t = set_operand(OPS, &c.file, stmt(&c.file, "negate"), 0, "-0.25").unwrap();
+        assert!(t.contains("let negate = 0.25\n"), "{t}");
+        sound(&t);
+        let multiply = stmt(&c.file, "multiply");
+        let t = set_operand(OPS, &c.file, multiply, 0, "vec2(0.25, 1.0)").unwrap();
+        assert!(t.contains("let multiply = curl2 * vec2(0.25, 1.0)"), "{t}");
+        sound(&t);
+        // Call nodes and missing operands are refused.
+        assert!(set_operand(OPS, &c.file, stmt(&c.file, "curl2"), 0, "1.0").is_err());
+        assert!(set_operand(OPS, &c.file, stmt(&c.file, "negate"), 1, "1.0").is_err());
+    }
+
+    #[test]
+    fn operand_rows_wire_and_unwire_through_the_graph() {
+        let c = compile(OPS);
+        let g = crate::graph::build(OPS, &c);
+        let n = g.nodes.iter().find(|n| n.name == "multiply").unwrap();
+        // The name row first, then the literal's row.
+        let labels: Vec<&str> = n.inputs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(labels, ["curl2", "a"]);
+        assert_eq!(row(n, 1), Some(Row::Lit(0)));
+        assert_eq!(n.inputs[1].ty, Some(Type::Vec2));
+        assert_eq!(
+            n.inputs[1].binding,
+            crate::graph::Binding::Expr("vec2(0.5, 0.5)".into())
+        );
+        let e = g.nodes.iter().find(|n| n.name == "negate").unwrap();
+        let labels: Vec<&str> = e.inputs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(labels, ["a"]);
+        // A colour operand is a row with a swatch, not a strip swatch.
+        let t = g.nodes.iter().find(|n| n.name == "tint").unwrap();
+        assert_eq!(t.inputs[0].ty, Some(Type::Color));
+        assert!(t.swatches.is_empty());
+        // Wire uv into `a`, then unwire it: the literal comes back.
+        let to = stmt(&c.file, "multiply");
+        let types = (Some(Type::Vec2), Some(Type::Vec2));
+        let r = try_connect_row(OPS, &c, &uv(), to, &Row::Lit(0), types).unwrap();
+        assert!(r.text.contains("let multiply = curl2 * uv\n"), "{}", r.text);
+        sound(&r.text);
+        let c2 = compile(&r.text);
+        let back = Row::Name("uv".into(), None);
+        let lit = r.replaced.as_deref();
+        let (t, note) = disconnect_row(&r.text, &c2, to, &back, &uv(), None, lit).unwrap();
+        assert_eq!(t, OPS);
+        assert_eq!(note, "= vec2(0.5, 0.5)");
+        // With nothing recorded, the zero of the source's type.
+        let (t, _) = disconnect_row(&r.text, &c2, to, &back, &uv(), None, None).unwrap();
+        assert!(t.contains("let multiply = curl2 * vec2(0.0, 0.0)\n"), "{t}");
+        sound(&t);
+        // A value row has no wire to remove.
+        assert!(disconnect_row(OPS, &c, to, &Row::Lit(0), &uv(), None, None).is_err());
     }
 
     #[test]

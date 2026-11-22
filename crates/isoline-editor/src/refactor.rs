@@ -839,6 +839,31 @@ pub fn unplug_in(
     output: Option<&str>,
     within: Option<Span>,
 ) -> Result<Unplugged, String> {
+    unplug_with(text, compiled, stmt, name, output, within, None)
+}
+
+/// [`unplug`], with `literal` in place of every reference (#94: the
+/// literal a wire into an expression's operand row replaced).
+pub fn unplug_as(
+    text: &str,
+    compiled: &Compiled,
+    stmt: usize,
+    name: &str,
+    output: Option<&str>,
+    literal: &str,
+) -> Result<Unplugged, String> {
+    unplug_with(text, compiled, stmt, name, output, None, Some(literal))
+}
+
+fn unplug_with(
+    text: &str,
+    compiled: &Compiled,
+    stmt: usize,
+    name: &str,
+    output: Option<&str>,
+    within: Option<Span>,
+    with: Option<&str>,
+) -> Result<Unplugged, String> {
     let typed_view;
     let compiled = match typed(text, compiled) {
         Some(c) => {
@@ -856,8 +881,11 @@ pub fn unplug_in(
         ));
     }
     let def = def_of(file, name);
-    let literal = match def.map(|d| &file.stmts[d]) {
-        Some(p) if p.kind == StmtKind::Param => text[p.value.span.range()].trim().to_string(),
+    let literal = match (with, def.map(|d| &file.stmts[d])) {
+        (Some(w), _) => w.to_string(),
+        (None, Some(p)) if p.kind == StmtKind::Param => {
+            text[p.value.span.range()].trim().to_string()
+        }
         _ => {
             let ty = match def {
                 Some(_) => type_of(compiled, name, output),
@@ -1115,7 +1143,7 @@ out o = w
             .position(|s| s.kind == StmtKind::Out && s.name.name == "height")
             .unwrap();
         let out = rename(BRICKS, &c, o, "hh").unwrap();
-        assert!(out.contains("out hh     = height\n"), "{out}");
+        assert!(out.contains("out hh = height\n"), "{out}");
         assert!(out.contains("let height = mask"), "{out}");
     }
 

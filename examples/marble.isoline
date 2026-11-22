@@ -1,12 +1,12 @@
 // examples/marble.isoline — domain-warped ridged noise
 param warp_amount = 0.08 in 0.0..0.3
 
-let flow   = curl(uv, freq=2, seed=1)
-let veins  = ridged(uv, freq=4, octaves=6, basis=simplex).warp(flow * warp_amount)
-let base   = billow(uv, freq=6, octaves=3, seed=4)
+let flow = curl(uv, freq=2, seed=1)
+let veins = ridged(uv, freq=4, octaves=6, basis=simplex).warp(flow * warp_amount)
+let base = billow(uv, freq=6, octaves=3, seed=4)
 let height = blend(base, veins, mode=screen, opacity=0.8) |> levels(in_lo=0.1, in_hi=0.95)
 
 out height = height
 out normal = normal_from_height(height, strength=0.5)
 out albedo = gradient_map(height, [0.0: #3b3f45, 0.55: #c9c4ba, 1.0: #f4f1ea])
-out rough  = 1.0 - 0.4 * veins
+out rough = 1.0 - 0.4 * veins

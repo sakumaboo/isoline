@@ -19,7 +19,7 @@ document and source of truth.
 // a trimmed-down examples/cells.isoline
 param scale: int = 6 in 1..32
 
-let cells  = worley(uv, freq=scale, jitter=0.9)
+let cells = worley(uv, freq=scale, jitter=0.9)
 let height = cells |> smoothstep(0.0, 0.6) |> invert
 
 out height = height
@@ -40,7 +40,7 @@ program as its flat form.
 // from examples/bricks_blocks.isoline
 #[pos(320, 80), doc("Chipped brick distance field")]
 block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
-    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
+    let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap) // sdf, per-brick local
     let chip = fbm(uv, freq=16, octaves=4) * 0.04
     (b + chip) |> round(0.01)
 }
