@@ -1212,7 +1212,8 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
   slices and volume outputs (v2).
 - Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
 - Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
-- Image inputs: built (`image("x.png")`, §11.4, #70). **Texture-to-SDF** (a
+- Image inputs: built (`image("x.png")`, §11.4, #70), in the catalogue's own
+  **image** category (#97), where later image tools go too. **Texture-to-SDF** (a
   signed distance field from a mask image) is deferred to `distance_transform`
   (#77): it is `distance_transform(image("mask.png").a)`, an exact EDT over the
   image read as a field, so it needs no builtin of its own and is built there on
@@ -2065,7 +2066,9 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   works as before. Opened from a port, by `+` or a drop, the palette lists only the
   entries with an input that takes the port's type (`Entry::takes`, the checker's
   rule for builtin arguments; an empty block, an out and a `fn` take any wire, a
-  param none); inserting still checks the wiring.
+  param none); inserting still checks the wiring. The builtins are grouped by
+  catalogue category; `image()` has its own **image** group, and **input** holds
+  only the implicit values `uv` and `texel` (#97, below).
 - **Params and outs from the palette** (#47): "param int" inserts
   `param count: int = 4 in 1..16` and "param float" inserts
   `param amount: float = 0.5 in 0.0..1.0`; "param vec2", "param vec3", "param vec4"
@@ -2132,6 +2135,21 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   - Wires dragged from an instance work as from the shared node (they connect
     `uv`). Instances are keyed `uv@let a` by their owner, so they are selected and
     placed one by one.
+  - **From the palette** (#97): `uv` and `texel` are entries under **input**.
+    Choosing one places a *transient* node at the palette's anchor. It has no
+    text: the canvas keeps it for the session only, draws it with the hint "wire
+    me — not saved until connected", and it is gone on reload (or another file).
+    `Ctrl+D` and `Del` copy and remove it like any node. **Wiring it** into an
+    input writes `uv` into that argument (or binding) and saves the node on that
+    consumer as `#[uv(dx, dy)]` where it stands: one edit, one undo step (the undo
+    does not bring the transient node back). A consumer that already had its own
+    `uv` node now has this one.
+  - **On a vec2 input** (#97): a `+` on a hovered, unwired vec2 input, or a wire
+    dragged out of one and dropped on empty canvas, opens the palette on that
+    input. It lists the implicit values, `uv` first, and has no quick-expression
+    row; choosing one adds a fresh node already wired in, as that consumer's own
+    instance at the anchor, in one undo step. Inputs of other types open
+    nothing, as before; quick expressions (#87) are unchanged.
 - **Help and examples** (#20): the grouped `?` help, the README's block example and
   editor section, and block-form starters for `isoline init` and new editor buffers.
 

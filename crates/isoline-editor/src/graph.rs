@@ -137,6 +137,11 @@ pub struct Node {
     /// An implicit value's node of one consumer's own (#94,
     /// [`crate::instances`]); `None` for the shared node and every other.
     pub instance: Option<crate::instances::Instance>,
+    /// A `uv` / `texel` node placed from the palette but not wired yet
+    /// (#97): it has no text, lives for the session only, and is saved as
+    /// its consumer's own instance once wired. The id keeps it apart from
+    /// other transient nodes.
+    pub transient: Option<u32>,
 }
 
 /// A colour literal in a node's statement, edited by a swatch on the node.
@@ -374,6 +379,16 @@ impl Graph {
         } else {
             self.stale = true;
         }
+    }
+
+    /// Replace the transient nodes (#97) by `list`, as `(id, name)`: they go
+    /// after every node built from the text, with no edges, so the indices
+    /// of the others hold. The canvas keeps the list; the app calls this
+    /// after each build.
+    pub fn set_transients(&mut self, list: &[(u32, String)]) {
+        self.nodes.retain(|n| n.transient.is_none());
+        self.nodes
+            .extend(list.iter().map(|(id, name)| transient_node(name, *id)));
     }
 }
 
@@ -656,6 +671,19 @@ fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instan
         doc: None,
         tint: None,
         instance,
+        transient: None,
+    }
+}
+
+/// A transient `uv` / `texel` node (#97): see [`Node::transient`].
+pub fn transient_node(name: &str, id: u32) -> Node {
+    let ty = IMPLICIT
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(Type::Vec2, |(_, t)| *t);
+    Node {
+        transient: Some(id),
+        ..implicit_node(name, ty, None)
     }
 }
 
@@ -762,6 +790,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 doc: None,
                 tint: None,
                 instance: None,
+                transient: None,
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -807,6 +836,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             doc: doc_attr(s),
             tint: color_attr(src, s),
             instance: None,
+            transient: None,
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
