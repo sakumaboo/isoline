@@ -8,6 +8,7 @@ mod colorpick;
 mod commands;
 mod complete;
 mod doc;
+mod export;
 mod files;
 mod graph;
 mod help;

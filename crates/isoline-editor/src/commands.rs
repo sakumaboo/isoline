@@ -34,6 +34,8 @@ pub enum Command {
     WriteQuit,
     /// `:bake [SIZE]`: full-resolution bake to disk via the CLI build path.
     Bake(Option<(u32, u32)>),
+    /// `:export`: File → Export… (#64).
+    Export,
     /// `:size N`: preview size.
     Size(u32),
     /// `:backend cpu|gpu|auto`: preview backend.
@@ -52,6 +54,10 @@ pub const PALETTE: &[(&str, &str)] = &[
     (
         "bake",
         "bake every output to disk (same path as `isoline build`)",
+    ),
+    (
+        "export",
+        "export textures: folder, size, formats (File → Export…)",
     ),
     ("fmt", "format the graph (also done on save)"),
     ("tile 1", "preview a single tile"),
@@ -83,6 +89,7 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "q!" | "quit!" => Command::Quit { force: true },
         "wq" | "x" => Command::WriteQuit,
         "bake" => Command::Bake(arg.map(size).transpose()?),
+        "export" => Command::Export,
         "size" => {
             let (w, h) = size(arg.ok_or("usage: :size N")?)?;
             if w != h {

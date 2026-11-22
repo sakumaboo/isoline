@@ -134,6 +134,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | ``Ctrl+` `` or `Ctrl+~` | toggle INSERT / NORMAL (from the canvas it opens the code pane; a node editor stays open) |
 | `Ctrl+C` · `Ctrl+X` · `Ctrl+V` with nothing selected | copy · cut the whole line · paste a copied line above the cursor's line (as in VS Code) |
 | `Ctrl+N` · `Ctrl+O` · `Ctrl+S` · `Ctrl+Shift+S` · `Ctrl+Q` | File menu: new · open · save · save as · exit (asks before dropping unsaved changes) |
+| `Ctrl+Shift+E` · `:export` | File → Export…: pick a folder, size, outputs, PNG / EXR and bit depth per output, and backend; bakes through `isoline build`'s code, so the files are the same bytes. "Remember settings" writes them as a `[[target]]` in `isoline.toml`, so `isoline build` reproduces the export |
 | `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 

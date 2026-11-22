@@ -1,4 +1,5 @@
-//! The File menu and its shortcuts (#48): New, Open…, Save, Save As…, Exit.
+//! The File menu and its shortcuts (#48): New, Open…, Save, Save As…,
+//! Export… (#64), Exit.
 //! The pure parts (which key runs what, which ops ask first, file names)
 //! live here; `App` runs them.
 
@@ -15,12 +16,21 @@ pub enum Op {
     Open,
     Save,
     SaveAs,
+    /// File → Export… (#64), see [`crate::export`].
+    Export,
     Exit,
 }
 
 impl Op {
     /// In menu order.
-    pub const ALL: [Op; 5] = [Op::New, Op::Open, Op::Save, Op::SaveAs, Op::Exit];
+    pub const ALL: [Op; 6] = [
+        Op::New,
+        Op::Open,
+        Op::Save,
+        Op::SaveAs,
+        Op::Export,
+        Op::Exit,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -28,6 +38,7 @@ impl Op {
             Op::Open => "Open…",
             Op::Save => "Save",
             Op::SaveAs => "Save As…",
+            Op::Export => "Export…",
             Op::Exit => "Exit",
         }
     }
@@ -39,6 +50,8 @@ impl Op {
             Op::Open => (Modifiers::COMMAND, Key::O),
             Op::Save => (Modifiers::COMMAND, Key::S),
             Op::SaveAs => (Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
+            // Ctrl+E shows or hides the code pane.
+            Op::Export => (Modifiers::COMMAND | Modifiers::SHIFT, Key::E),
             Op::Exit => (Modifiers::COMMAND, Key::Q),
         }
     }
@@ -62,7 +75,7 @@ impl Op {
 
     /// Consume this frame's File shortcut, if any. Ops with more modifiers
     /// go first: `consume_key` ignores an extra Shift, so Ctrl+S would
-    /// otherwise eat Ctrl+Shift+S.
+    /// otherwise eat Ctrl+Shift+S (and Ctrl+E, run after this, Ctrl+Shift+E).
     pub fn consume(input: &mut egui::InputState) -> Option<Op> {
         let mut ops = Op::ALL;
         ops.sort_by_key(|op| std::cmp::Reverse(op.key().0.shift));
@@ -165,12 +178,22 @@ mod tests {
         // Ctrl+D duplicate, Ctrl+Z / Ctrl+Y / Ctrl+R undo and redo,
         // Ctrl+P palette, Ctrl+E code pane.
         for taken in [Key::D, Key::Z, Key::Y, Key::R, Key::P, Key::E] {
-            assert!(keys.iter().all(|(_, k)| *k != taken), "{taken:?} clashes");
+            assert!(
+                !keys.contains(&(Modifiers::COMMAND, taken)),
+                "{taken:?} clashes"
+            );
         }
         let shown: Vec<_> = Op::ALL.iter().map(|o| o.shortcut()).collect();
         assert_eq!(
             shown,
-            ["Ctrl+N", "Ctrl+O", "Ctrl+S", "Ctrl+Shift+S", "Ctrl+Q"]
+            [
+                "Ctrl+N",
+                "Ctrl+O",
+                "Ctrl+S",
+                "Ctrl+Shift+S",
+                "Ctrl+Shift+E",
+                "Ctrl+Q"
+            ]
         );
     }
 
@@ -198,6 +221,8 @@ mod tests {
     fn consume_picks_the_most_specific_op() {
         let ctrl = Modifiers::COMMAND;
         assert_eq!(press(ctrl | Modifiers::SHIFT, Key::S), Some(Op::SaveAs));
+        assert_eq!(press(ctrl | Modifiers::SHIFT, Key::E), Some(Op::Export));
+        assert_eq!(press(ctrl, Key::E), None);
         assert_eq!(press(ctrl, Key::S), Some(Op::Save));
         assert_eq!(press(ctrl, Key::N), Some(Op::New));
         assert_eq!(press(ctrl, Key::O), Some(Op::Open));
