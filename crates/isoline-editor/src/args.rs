@@ -55,6 +55,8 @@ pub struct Param {
     pub default: Option<String>,
     /// An enum parameter's choices (`perlin`, `value`, …).
     pub options: &'static [&'static str],
+    /// A path parameter's file extensions (#99).
+    pub exts: Option<&'static [&'static str]>,
 }
 
 /// The type a builtin parameter of kind `k` shows on its port.
@@ -94,6 +96,10 @@ fn builtin_params(b: &builtins::Builtin) -> Vec<Param> {
                 Kind::Enum(o) => o,
                 _ => &[],
             },
+            exts: match p.kind {
+                Kind::Path(e) => Some(e),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -121,6 +127,7 @@ pub fn params(file: &File, src: &str, func: &str, args: &[Arg]) -> Option<Vec<Pa
                     .and_then(|d| src.get(d.span.range()))
                     .map(|t| t.trim().to_string()),
                 options: &[],
+                exts: None,
             })
             .collect();
         return bind(&ps, args).map(|_| ps);

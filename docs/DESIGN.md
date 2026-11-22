@@ -1318,6 +1318,17 @@ for any field). `image("h.exr").r` is a float field; alpha is `.a`.
 - **Paths** are string literals, relative to the graph's folder (absolute paths are
   used as written; the editor's untitled buffer resolves them against the current
   directory). Use `/` on every platform.
+- **Path parameters** (#99) **[built]**. A builtin parameter that names a file has
+  the kind `Path(exts)`: `image`'s `path` takes `png` and `exr`, and any later
+  file-reading builtin declares its own. The checker treats it as a string; the
+  editor uses the kind to know which strings are paths and which files its dialog
+  shows. `isoline_lang::paths` holds the path arithmetic the editor and the CLI
+  share, on text and the same on every host: `\` and `/` both separate, drive
+  letters (`C:/`) and UNC shares (`//server/share`) are roots, drive letters and
+  Windows names compare without case, `.` and `..` fold lexically, and paths are
+  written with `/`. A file on another drive or share can only be written absolute.
+  `isoline fmt --paths relative|absolute` rewrites every path argument of a graph
+  relative to its folder or absolute (a file on another volume stays absolute).
 - **Formats**: PNG at 8 or 16 bits per channel, any colour type (palettes and low bit
   depths are expanded, `tRNS` becomes alpha), and OpenEXR (half or float, the first
   layer; channels `R G B A`, or `Y`, or a single channel of any name). The file is
@@ -2183,6 +2194,35 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
     else at the end, in its own order. The pasted nodes become the selection;
     pasting again pastes again, with new names. The result compiles with no more
     errors than before, or nothing changes and the error shows.
+- **Path rows and files** (#99) **[built]** (`pathops.rs`, `isoline_lang::paths`,
+  §11.4). A path argument's row shows the file name (red, with the read error on
+  hover, when the file can't be read) and a **…** button:
+  - **…** opens the native dialog, filtered to the parameter's extensions, in the
+    current file's folder (else the graph's). The pick is written relative to a
+    saved graph's folder (`../art/rock.png`; absolute when on another drive or
+    share), and absolute for an unsaved graph, with no prompt. One undo step; the
+    image reloads from the new path (#70).
+  - **Clicking the name** types the path as text (#86); Enter or a click away
+    writes it, Esc cancels.
+  - **Right-click on the row**: *choose file…*, and *make relative* or *make
+    absolute*, whichever applies; *make relative* is disabled (with the reason)
+    for an unsaved graph or a file on another volume.
+  - **Every path**: File → *Make paths relative* / *Make paths absolute*, or
+    `:paths relative|absolute`, rewrites every path argument as one undo step and
+    says how many changed. An unsaved graph's relative paths start at the current
+    directory.
+  - **Save As into another folder rebases relative paths**, so they name the
+    same files (relative again, or absolute when the new folder is on another
+    volume), one undo step applied with the save; absolute paths are left alone.
+  - **Dropping files** from the OS: on a path row, the file becomes its path; on
+    the canvas, each `png` / `exr` file becomes `let NAME = image("…")` where it
+    fell (stacked when several), NAME from the file's stem (`Rock Wall.png` →
+    `rock_wall`, unique), the path written as for **…**; other files are skipped
+    and named in the status line. One undo step; the new nodes are selected.
+  - **Code pane**: with the cursor in a path string, `Ctrl+Shift+O` (NORMAL; it
+    comes before the File menu's `Ctrl+O`) opens the same dialog and replaces the
+    string; `:path relative|absolute|browse` does the same for that string. The
+    hover on a path string says so.
 - **Input instances** (#94, #108) **[decided]**. Every node of an implicit value
   (`uv`, `texel`) is an *instance* belonging to one consumer, the statement that
   reads it, so no source fans out long wires. **There is no shared node.** The

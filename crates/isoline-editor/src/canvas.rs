@@ -377,6 +377,15 @@ pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
     })
 }
 
+/// Width of a path row's widget (#99), in characters: the file name and
+/// its `…` button.
+const PATH_CHARS: f32 = 18.0;
+
+/// The last part of a path (`art/rock.png` → `rock.png`).
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// `text` cut to `max` characters, ending in `…` when cut.
 fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -434,6 +443,9 @@ fn widget_chars(lit: Lit) -> f32 {
 /// Width of input `p`'s widget in characters: a literal's, or a dropdown
 /// as wide as its longest choice and its arrow.
 fn port_widget_chars(p: &Port) -> Option<f32> {
+    if p.path.is_some() {
+        return p.path_value().map(|_| PATH_CHARS);
+    }
     match widget_lit(p) {
         Some(lit) => Some(widget_chars(lit)),
         None => widget_choice(p).map(|_| {
@@ -1009,6 +1021,14 @@ struct Renaming {
     fresh: bool,
 }
 
+/// A path row being typed into (#99): after a click on its file name.
+struct PathType {
+    key: NodeKey,
+    input: usize,
+    buf: String,
+    fresh: bool,
+}
+
 /// A widget being typed into (#86): after a click, or reached with Tab.
 struct LitType {
     key: NodeKey,
@@ -1158,6 +1178,22 @@ pub struct Output {
     pub expand: Option<(usize, Expand)>,
     /// Each node's box on screen, by graph index.
     pub screen: Vec<Rect>,
+    /// Browse for a path row's file (#99): (node, input).
+    pub path_pick: Option<(usize, usize)>,
+    /// Write a path row's path relative or absolute (#99): (node, input).
+    pub path_convert: Option<(usize, usize, isoline_lang::paths::Mode)>,
+    /// Files dropped from the OS (#99).
+    pub drop_files: Option<DropFiles>,
+}
+
+/// Files dropped on the canvas (#99): onto a path row, or where they fell.
+#[derive(Clone, Debug)]
+pub struct DropFiles {
+    pub files: Vec<std::path::PathBuf>,
+    /// Canvas units.
+    pub at: (f32, f32),
+    /// The path row under the drop: (node, input).
+    pub onto: Option<(usize, usize)>,
 }
 
 /// The [`Adopt`] for a wire from node `from` into node `to` (`rects` in
@@ -1240,6 +1276,10 @@ pub struct Canvas {
     fit: bool,
     lit_press: Option<LitPress>,
     lit_type: Option<LitType>,
+    path_type: Option<PathType>,
+    /// The graph's folder (#99), for which path conversions apply; `None`
+    /// for an unsaved graph. Set by the app.
+    pub graph_dir: Option<String>,
     picker: Option<Picker>,
     /// The dropdown of an enum argument, when open (#85).
     choosing: Option<Choosing>,
@@ -1291,6 +1331,8 @@ impl Default for Canvas {
             fit: true,
             lit_press: None,
             lit_type: None,
+            path_type: None,
+            graph_dir: None,
             picker: None,
             choosing: None,
             palette: None,
@@ -1370,6 +1412,7 @@ impl Canvas {
     /// keyboard, so NORMAL-mode keys must not see it.
     pub fn wants_keys(&self) -> bool {
         self.lit_type.is_some()
+            || self.path_type.is_some()
             || self.palette.is_some()
             || self.renaming.is_some()
             || matches!(self.attr_edit, Some(AttrEdit::Doc { .. }))
@@ -2358,6 +2401,32 @@ impl Canvas {
             &port_font,
             &mut out,
         );
+        // Files dropped from the OS (#99): onto a path row, or new nodes.
+        let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let at = ui
+                .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+                .filter(|p| rect.contains(*p))
+                .unwrap_or(rect.center());
+            let onto = lit_widgets
+                .iter()
+                .find(|(i, k, r)| {
+                    r.contains(at) && nodes[*i].inputs.get(*k).is_some_and(|p| p.path.is_some())
+                })
+                .map(|&(i, k, _)| (i, k));
+            let c = self.view.to_canvas(origin, at);
+            out.drop_files = Some(DropFiles {
+                files: dropped,
+                at: (c.x, c.y),
+                onto,
+            });
+        }
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
         self.clip_keys(ui, graph, &rects, rect, pointer, &mut out);
         self.node_keys(ui, graph, &rects, selected, &mut out);
@@ -2407,6 +2476,18 @@ impl Canvas {
             placement::snap(self.menu_at.x),
             placement::snap(self.menu_at.y),
         );
+        // The path row the menu was opened on (#99).
+        let menu_path = menu.and_then(|i| {
+            let n = &nodes[i];
+            (0..n.inputs.len())
+                .find(|&k| {
+                    n.inputs[k].path.is_some()
+                        && widget_rect(n, rects[i], k, pch)
+                            .is_some_and(|w| w.contains(self.menu_at))
+                })
+                .map(|k| (i, k))
+        });
+        let graph_dir = self.graph_dir.clone();
         let shown = resp.context_menu(|ui| {
             widgets::menu_keys(ui);
             // A wire (#56): remove it, or jump to where it comes from.
@@ -2461,6 +2542,38 @@ impl Canvas {
                 return;
             };
             let n = &nodes[i];
+            // A path row (#99): browse, and make it relative or absolute.
+            if let Some((_, k)) = menu_path.filter(|m| m.0 == i) {
+                if ui.button("choose file…").clicked() {
+                    out.path_pick = Some((i, k));
+                    ui.close();
+                }
+                if let Some(cur) = n.inputs[k].path_value() {
+                    use isoline_lang::paths::{self, Mode};
+                    if paths::is_absolute(&cur) {
+                        let why = match graph_dir.as_deref() {
+                            None => Some("save the graph first"),
+                            Some(d) if paths::relative(&cur, d).is_none() => {
+                                Some("the file is on another volume")
+                            }
+                            Some(_) => None,
+                        };
+                        let b = ui.add_enabled(why.is_none(), egui::Button::new("make relative"));
+                        let b = match why {
+                            Some(w) => b.on_disabled_hover_text(w),
+                            None => b,
+                        };
+                        if b.clicked() {
+                            out.path_convert = Some((i, k, Mode::Relative));
+                            ui.close();
+                        }
+                    } else if ui.button("make absolute").clicked() {
+                        out.path_convert = Some((i, k, Mode::Absolute));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
             // A connected input (#56): one entry per wire into it.
             if let Some((mi, k)) = menu_input
                 && mi == i
@@ -3352,8 +3465,130 @@ impl Canvas {
         // Tab / Shift+Tab out of a typed widget: from (node, slot), back.
         let mut tab_from: Option<((usize, usize), bool)> = None;
         let ch = font.size * 0.6;
+        let mut path_seen = false;
         for &(i, k, wr) in list {
             let n = &nodes[i];
+            if let Some(p) = n.inputs.get(k).filter(|p| p.path.is_some()) {
+                // A path row (#99): the file name, typed after a click, and
+                // `…` for the file dialog.
+                let Some(cur) = p.path_value() else {
+                    continue;
+                };
+                let vis = wr.intersect(clip);
+                if !vis.is_positive() {
+                    continue;
+                }
+                let nk = key(n);
+                let typing = self
+                    .path_type
+                    .as_ref()
+                    .is_some_and(|t| t.key == nk && t.input == k);
+                if typing {
+                    path_seen = true;
+                    let ty = self.path_type.as_mut().expect("typing");
+                    let field_id = Id::unique(("isoline-path-field", &nk.name, nk.kind, k));
+                    let w = wr.width().max(32.0 * ch);
+                    let field =
+                        Rect::from_min_size(wr.min, vec2(w, wr.height())).expand2(vec2(2.0, 2.0));
+                    let r = ui.put(
+                        field,
+                        egui::TextEdit::singleline(&mut ty.buf)
+                            .id(field_id)
+                            .font(font.clone())
+                            .margin(vec2(2.0, 0.0)),
+                    );
+                    if std::mem::take(&mut ty.fresh) {
+                        r.request_focus();
+                        continue;
+                    }
+                    let (enter, esc) =
+                        ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                    if esc {
+                        self.path_type = None;
+                    } else if enter || !r.has_focus() {
+                        let b = ty.buf.trim().to_string();
+                        if b != cur {
+                            out.literal = Some(LitChange {
+                                node: i,
+                                input: k,
+                                text: isoline_lang::paths::literal(&b),
+                            });
+                        }
+                        self.path_type = None;
+                    }
+                    continue;
+                }
+                let bw = (2.0 * ch + 4.0).min(wr.width() * 0.4);
+                let name_r = Rect::from_min_max(wr.min, pos2(wr.max.x - bw, wr.max.y));
+                let btn_r = Rect::from_min_max(pos2(wr.max.x - bw, wr.min.y), wr.max);
+                let id = Id::unique(("isoline-path", &nk.name, nk.kind, k));
+                let resp = ui.interact(name_r.intersect(clip), id, Sense::click());
+                let bresp = ui.interact(btn_r.intersect(clip), id.with("browse"), Sense::click());
+                let border = |hot: bool| {
+                    Stroke::new(
+                        1.0,
+                        if p.missing {
+                            ERROR
+                        } else if hot {
+                            ACCENT
+                        } else {
+                            NODE_BORDER
+                        },
+                    )
+                };
+                painter.rect(
+                    name_r,
+                    radius,
+                    WIDGET_FILL,
+                    border(resp.hovered()),
+                    StrokeKind::Inside,
+                );
+                painter.rect(
+                    btn_r,
+                    radius,
+                    WIDGET_FILL,
+                    border(bresp.hovered()),
+                    StrokeKind::Inside,
+                );
+                let fits = (name_r.width() / ch).floor() as usize;
+                painter.text(
+                    name_r.left_center() + vec2(4.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    cut(file_name(&cur), fits.saturating_sub(1).max(1)),
+                    font.clone(),
+                    if p.missing { ERROR } else { TEXT },
+                );
+                painter.text(
+                    btn_r.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    font.clone(),
+                    if bresp.hovered() { ACCENT } else { DIM },
+                );
+                if resp.hovered() || bresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let tip = if p.missing {
+                    format!("{cur}\ncan't be read")
+                } else {
+                    cur.clone()
+                };
+                let resp = resp.on_hover_text(tip);
+                let bresp = bresp.on_hover_text("choose a file…");
+                if resp.clicked() {
+                    path_seen = true;
+                    self.path_type = Some(PathType {
+                        key: nk.clone(),
+                        input: k,
+                        buf: cur.clone(),
+                        fresh: true,
+                    });
+                }
+                if bresp.clicked() {
+                    out.path_pick = Some((i, k));
+                }
+                continue;
+            }
             // An omitted argument shows its default, dimmed (#85).
             let default = n
                 .inputs
@@ -3660,6 +3895,9 @@ impl Canvas {
         if !typing_seen {
             // The widget scrolled away, zoomed out or lost its literal.
             self.lit_type = None;
+        }
+        if !path_seen {
+            self.path_type = None;
         }
         // Tab: type into the next (Shift: previous) widget on screen, in
         // node order and then slot order (#86); enum dropdowns are skipped

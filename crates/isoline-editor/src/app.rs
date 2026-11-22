@@ -3,7 +3,7 @@
 //! diagnostics as box-drawn panes on the right, and a status line
 //! (docs/DESIGN.md §14.2). The pane borders can be dragged (#48).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use egui::{
 use isoline_core::{Baked, Type};
 use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
+use isoline_lang::paths::{self, Mode};
 
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::clip;
@@ -715,6 +716,193 @@ impl App {
                 });
             }
             Command::Help => self.overlay = Overlay::Help,
+            Command::Paths(m) => self.paths_all(m),
+            Command::Path(m) => self.code_path(m),
+        }
+    }
+
+    // ---- path arguments (#99) ----------------------------------------------
+
+    /// The saved graph's folder; `None` for an unsaved graph.
+    fn graph_dir(&self) -> Option<String> {
+        self.doc.path.as_deref().and_then(paths::graph_dir)
+    }
+
+    /// Where the graph's relative paths start: its folder, or the current
+    /// directory for an unsaved graph.
+    fn path_base(&self) -> Option<String> {
+        self.graph_dir().or_else(paths::current_dir)
+    }
+
+    /// The folder the file dialog opens in for `cur`: the current file's,
+    /// else the graph's.
+    fn pick_dir(&self, cur: Option<&str>) -> Option<PathBuf> {
+        let base = self.path_base();
+        cur.zip(base.as_deref())
+            .map(|(c, b)| PathBuf::from(paths::absolute(c, b)))
+            .and_then(|f| f.parent().map(Path::to_path_buf))
+            .filter(|d| d.is_dir())
+            .or_else(|| self.graph_dir().map(PathBuf::from))
+    }
+
+    /// `chosen` as the graph writes it: relative to a saved graph's folder
+    /// (absolute on another volume), absolute for an unsaved graph.
+    fn written(&self, chosen: &Path) -> String {
+        paths::written(&chosen.to_string_lossy(), self.graph_dir().as_deref())
+    }
+
+    /// The `…` of a path row: the file dialog, then the row's path.
+    fn pick_path(&mut self, node: usize, input: usize) {
+        let Some(p) = self.graph.nodes.get(node).and_then(|n| n.inputs.get(input)) else {
+            return;
+        };
+        let exts = p.path.unwrap_or(&[]);
+        let dir = self.pick_dir(p.path_value().as_deref());
+        if let Some(f) = files::pick_file(dir.as_deref(), exts) {
+            self.set_path(node, input, &f);
+        }
+    }
+
+    /// Set a path row to the file `f`: one undo step.
+    fn set_path(&mut self, node: usize, input: usize, f: &Path) {
+        let text = paths::literal(&self.written(f));
+        self.set_literal(canvas::LitChange { node, input, text }, false);
+    }
+
+    /// A path row written relative or absolute (its menu).
+    fn convert_path(&mut self, node: usize, input: usize, mode: Mode) {
+        let Some(cur) = self
+            .graph
+            .nodes
+            .get(node)
+            .and_then(|n| n.inputs.get(input))
+            .and_then(graph::Port::path_value)
+        else {
+            return;
+        };
+        match self.convert_one(&cur, mode) {
+            Ok(new) => {
+                let text = paths::literal(&new);
+                self.set_literal(canvas::LitChange { node, input, text }, false);
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// `cur` written the `mode` way, or why not.
+    fn convert_one(&self, cur: &str, mode: Mode) -> Result<String, String> {
+        let base = match (mode, self.graph_dir()) {
+            (Mode::Relative, None) => {
+                return Err("save the graph first: relative paths start at its folder".into());
+            }
+            (_, Some(d)) => d,
+            (Mode::Absolute, None) => self.path_base().ok_or("no current folder")?,
+        };
+        paths::convert(cur, mode, &base).ok_or_else(|| match mode {
+            Mode::Relative if paths::is_absolute(cur) => {
+                format!("{cur} is on another volume: it can only be absolute")
+            }
+            m => format!("{cur} is already {}", m.name()),
+        })
+    }
+
+    /// Every path argument written the `mode` way (File menu, `:paths`):
+    /// one undo step.
+    fn paths_all(&mut self, mode: Mode) {
+        self.flush();
+        let base = match (mode, self.graph_dir()) {
+            (Mode::Relative, None) => {
+                self.message = Some((
+                    "save the graph first: relative paths start at its folder".into(),
+                    WARNING,
+                ));
+                return;
+            }
+            (_, Some(d)) => d,
+            (Mode::Absolute, None) => match self.path_base() {
+                Some(d) => d,
+                None => return,
+            },
+        };
+        let (new, n) = paths::convert_all(&self.doc.text, mode, &base);
+        if n == 0 {
+            self.message = Some((format!("no paths to make {}", mode.name()), DIM));
+            return;
+        }
+        let label = format!(
+            "made {n} path{} {}",
+            if n == 1 { "" } else { "s" },
+            mode.name()
+        );
+        self.replace_text_labeled(new, Some(label.clone()));
+        self.message = Some((format!("{label} · u to undo"), OK));
+    }
+
+    /// The path string under the code cursor (`:path`, Ctrl+Shift+O):
+    /// browse for its file, or write it relative or absolute.
+    fn code_path(&mut self, mode: Option<Mode>) {
+        self.flush();
+        let Some(arg) = crate::pathops::path_at(&self.doc.compiled.file, self.cursor) else {
+            self.message = Some(("put the cursor in a path string".into(), WARNING));
+            return;
+        };
+        let new = match mode {
+            None => {
+                let dir = self.pick_dir(Some(&arg.text));
+                match files::pick_file(dir.as_deref(), arg.exts) {
+                    Some(f) => self.written(&f),
+                    None => return,
+                }
+            }
+            Some(m) => match self.convert_one(&arg.text, m) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.message = Some((e, WARNING));
+                    return;
+                }
+            },
+        };
+        if let Ok(t) = widgets::set_span(&self.doc.text, arg.span, &paths::literal(&new)) {
+            let label = format!("set path {new}");
+            self.replace_text_labeled(t, Some(label.clone()));
+            self.message = Some((format!("{label} · u to undo"), OK));
+        }
+    }
+
+    /// Files dropped on the canvas: onto a path row, its new file; else one
+    /// `image` node per image file where they fell, one undo step.
+    fn drop_files(&mut self, d: canvas::DropFiles) {
+        if let Some((node, input)) = d.onto {
+            let exts = self.graph.nodes[node].inputs[input].path.unwrap_or(&[]);
+            match d.files.iter().find(|f| crate::pathops::has_ext(f, exts)) {
+                Some(f) => self.set_path(node, input, f),
+                None => {
+                    self.message = Some((format!("not a {} file", exts.join(" or ")), WARNING));
+                }
+            }
+            return;
+        }
+        let exts = isoline_lang::builtins::IMAGE_EXTS;
+        let (clip, skipped) = crate::pathops::image_clip(
+            &self.doc.compiled.file,
+            &d.files,
+            exts,
+            self.graph_dir().as_deref(),
+        );
+        let skip = match skipped.len() {
+            0 => String::new(),
+            _ => format!(" · skipped {} (not png or exr)", skipped.join(", ")),
+        };
+        if clip.is_empty() {
+            self.message = Some((format!("nothing to add{skip}"), WARNING));
+            return;
+        }
+        let at = (placement::snap(d.at.0), placement::snap(d.at.1));
+        self.node_op(canvas::NodeOp::Paste { text: clip, at });
+        if let Some((m, OK)) = &self.message
+            && let Some(rest) = m.strip_prefix("pasted ")
+        {
+            self.message = Some((format!("added {rest}{skip}"), OK));
         }
     }
 
@@ -876,12 +1064,26 @@ impl App {
             Ok(false) => "",
             Err(_) => " (not formatted: parse errors)",
         };
+        // Save As into another folder (#99): relative paths are rebased, so
+        // they name the same files; one undo step with the save.
+        let mut rebased = String::new();
+        if let Some(p) = &path
+            && let (Some(old), Some(new)) = (self.path_base(), paths::graph_dir(p))
+            && old != new
+        {
+            let (t, n) = paths::rebase_all(&self.doc.text, &old, &new);
+            if n > 0 {
+                let label = format!("rebased {n} path{}", if n == 1 { "" } else { "s" });
+                rebased = format!(" ({label})");
+                self.replace_text_labeled(t, Some(label));
+            }
+        }
         let r = match path {
             Some(p) => self.doc.save_as(p),
             None => self.doc.save(),
         };
         self.message = Some(match r {
-            Ok(p) => (format!("wrote {}{fmt_note}", p.display()), OK),
+            Ok(p) => (format!("wrote {}{fmt_note}{rebased}", p.display()), OK),
             Err(e) => (e.to_string(), ERROR),
         });
     }
@@ -1006,6 +1208,11 @@ impl App {
                 d.input.push(e);
             }
             return;
+        }
+        // Browse for the path string under the code cursor (#99), before the
+        // File shortcuts: Ctrl+O would take it.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+            self.code_path(None);
         }
         // Global shortcuts: the File menu's (#48), then the editor's.
         if let Some(op) = ctx.input_mut(Op::consume) {
@@ -1684,6 +1891,26 @@ impl App {
             .map(|d| d.message.clone());
         let tip =
             diag.or_else(|| help::ident(&self.graph, &self.doc.compiled.file, &self.doc.text, at));
+        // A path string (#99): how to browse or convert it.
+        let tip = match crate::pathops::path_at(&self.doc.compiled.file, at) {
+            Some(p) => {
+                let how = format!(
+                    "{}
+Ctrl+Shift+O (NORMAL): choose a file
+:path relative · :path absolute",
+                    p.text
+                );
+                Some(match tip {
+                    Some(t) => format!(
+                        "{t}
+
+{how}"
+                    ),
+                    None => how,
+                })
+            }
+            None => tip,
+        };
         if let Some(t) = tip {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.label(egui::RichText::new(t).monospace());
@@ -1782,6 +2009,7 @@ impl App {
             && matches!(self.overlay, Overlay::None)
             && !colorpick::has_keyboard(ui.ctx());
         self.canvas.colours = colorpick::palette(&self.doc.text);
+        self.canvas.graph_dir = self.graph_dir();
         // A node's help tooltip (#40), from the same function the code pane
         // uses for the name it defines.
         let tip = |i: usize| help::node(g, i, &doc.compiled.file, &doc.text);
@@ -1833,6 +2061,15 @@ impl App {
         }
         if let Some(t) = self.clipboard_out.take() {
             ui.ctx().copy_text(t);
+        }
+        if let Some((n, k)) = out.path_pick {
+            self.pick_path(n, k);
+        }
+        if let Some((n, k, m)) = out.path_convert {
+            self.convert_path(n, k, m);
+        }
+        if let Some(d) = out.drop_files.take() {
+            self.drop_files(d);
         }
         let down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(c) = out.literal {
@@ -3571,6 +3808,15 @@ impl App {
                 ui.set_min_width(220.0);
                 for op in Op::ALL {
                     if op == Op::Exit {
+                        // Every path argument (#99).
+                        ui.separator();
+                        for m in [Mode::Relative, Mode::Absolute] {
+                            let b = egui::Button::new(format!("Make paths {}", m.name()))
+                                .shortcut_text(format!(":paths {}", m.name()));
+                            if ui.add(b).clicked() {
+                                self.paths_all(m);
+                            }
+                        }
                         ui.separator();
                     }
                     let b = egui::Button::new(op.label()).shortcut_text(op.shortcut());
@@ -4211,6 +4457,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "on the canvas: paste isoline text under the mouse, layout kept; clashing names get fresh ones, names the file lacks are unwired",
             ),
             (
+                "click path row",
+                "click the name to type the path; … opens the file dialog; right-click: make relative / absolute; drop a file on it to replace",
+            ),
+            (
+                "drag files in",
+                "png / exr files dropped on the canvas become image nodes where they fall",
+            ),
+            (
                 "Del",
                 "delete the selected nodes (inputs wired to them reset)",
             ),
@@ -4331,6 +4585,18 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "Ctrl+V",
                 "after a line copy or cut: paste the line above the cursor's line",
+            ),
+            (
+                "Ctrl+Shift+O",
+                "NORMAL, cursor in a path string: choose its file",
+            ),
+            (
+                ":path browse / :path relative / :path absolute",
+                "the path string under the code cursor: choose its file, or rewrite it",
+            ),
+            (
+                ":paths relative / :paths absolute",
+                "rewrite every path argument (also in the File menu); Save As rebases relative paths",
             ),
             ("e / Ctrl+E", "show / hide the code pane"),
             (

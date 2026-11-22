@@ -80,8 +80,8 @@ fn split(s: &str) -> Split {
             Some(Root::Drive(b[0].to_ascii_uppercase() as char)),
             &s[2..],
         )
-    } else if s.starts_with('/') {
-        (Some(Root::Unix), &s[1..])
+    } else if let Some(rest) = s.strip_prefix('/') {
+        (Some(Root::Unix), rest)
     } else {
         (None, &s[..])
     };
