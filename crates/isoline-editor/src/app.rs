@@ -5133,7 +5133,7 @@ mod help_tests {
         include_str!("complete.rs"),
         include_str!("palette.rs"),
         include_str!("nodecode.rs"),
-        include_str!("refactor.rs"),
+        include_str!("../../isoline-edit/src/refactor.rs"),
     ];
 
     const MOUSE: &[&str] = &["click", "drag", "wheel", "pinch", "hover"];

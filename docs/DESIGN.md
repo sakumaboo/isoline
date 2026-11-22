@@ -1847,6 +1847,12 @@ capturing terminal, so editor bakes and `isoline build` cannot diverge. Params
 without a declared range get a slider range fixed when first seen. `:fmt` and save
 both run `isoline fmt` (save skips it while the buffer has parse errors).
 
+The graph model (nodes, ports, wires built from the text) and every structural
+edit the canvas makes (wiring, rename, promote / inline, delete, duplicate,
+placement, `uv` instances, quick expressions, literal widgets' parsers) live in
+the `isoline-edit` crate, which has no egui dependency (#101). Each edit is a pure
+function from text to text, so the CLI runs the same code as the canvas.
+
 **Vector and colour params (#50).** The params pane shows one slider row per
 component of a `vec2`/`vec3`/`vec4` param (labelled `x`, `y`, `z`, `w`; the declared
 or guessed range is shared by every component), and a swatch for a `color` param that
@@ -2282,6 +2288,8 @@ isoline/
 │  ├─ isoline-cpu/            batch IR evaluator, rayon baking
 │  ├─ isoline-gpu/            headless wgpu context, WGSL codegen + prelude, banded bake
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
+│  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
+│  │                          the editor and `isoline graph`
 │  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
 ├─ examples/                  sample graphs (also used by tests)

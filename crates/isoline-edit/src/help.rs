@@ -133,7 +133,7 @@ fn binding(g: &Graph, i: usize, k: usize) -> Option<String> {
             .edges
             .iter()
             .find(|e| e.to == i && e.input == k)
-            .map(|e| crate::canvas::source_label(&g.nodes, e)),
+            .map(|e| crate::graph::source_label(&g.nodes, e)),
         Binding::Expr(t) | Binding::Chip(t) => Some(squash(t, 40)),
         Binding::Default(t) => Some(format!("{} (default)", squash(t, 40))),
         Binding::None => None,

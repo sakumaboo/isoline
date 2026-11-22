@@ -1,0 +1,14 @@
+[package]
+name = "isoline-edit"
+description = "isoline's graph model and structural text edits, shared by the editor and the CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+isoline-core.workspace = true
+isoline-lang.workspace = true
+
+[lints]
+workspace = true

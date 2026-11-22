@@ -1852,6 +1852,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "isoline-edit"
+version = "0.1.0"
+dependencies = [
+ "isoline-core",
+ "isoline-lang",
+]
+
+[[package]]
 name = "isoline-editor"
 version = "0.1.0"
 dependencies = [
@@ -1861,6 +1869,7 @@ dependencies = [
  "isoline-cli",
  "isoline-core",
  "isoline-cpu",
+ "isoline-edit",
  "isoline-gpu",
  "isoline-io",
  "isoline-lang",
