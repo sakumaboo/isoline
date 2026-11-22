@@ -5,6 +5,11 @@
 //! There is no control flow. Programs are built through a [`Builder`], which
 //! hash-conses (CSE) and constant-folds as it goes; [`Builder::finish`] runs
 //! dead-code elimination and renumbers registers densely.
+//!
+//! [`Op::Param`] loads a *uniform slot*: a value that is not baked into the
+//! program's structure, so two programs that differ only in their
+//! [`Program::uniforms`] share one GPU pipeline (docs/DESIGN.md §8.1). The
+//! builder never folds a slot.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -121,6 +126,8 @@ pub const MAX_INTRINSIC_ARGS: usize = 6;
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     Const(f32),
+    /// Uniform slot `i`: its value is [`Program::uniforms`]`[i]`.
+    Param(u32),
     CoordU,
     CoordV,
     Un(UnOp, Reg),
@@ -134,7 +141,7 @@ impl Op {
     /// Calls `f` for every operand register of this op.
     pub fn for_each_operand(&self, mut f: impl FnMut(Reg)) {
         match *self {
-            Op::Const(_) | Op::CoordU | Op::CoordV => {}
+            Op::Const(_) | Op::Param(_) | Op::CoordU | Op::CoordV => {}
             Op::Un(_, a) => f(a),
             Op::Bin(_, a, b) => {
                 f(a);
@@ -151,7 +158,7 @@ impl Op {
 
     fn map_operands(&self, f: impl Fn(Reg) -> Reg) -> Op {
         match *self {
-            Op::Const(_) | Op::CoordU | Op::CoordV => *self,
+            Op::Const(_) | Op::Param(_) | Op::CoordU | Op::CoordV => *self,
             Op::Un(o, a) => Op::Un(o, f(a)),
             Op::Bin(o, a, b) => Op::Bin(o, f(a), f(b)),
             Op::Tern(o, a, b, c) => Op::Tern(o, f(a), f(b), f(c)),
@@ -170,6 +177,7 @@ impl PartialEq for Op {
     fn eq(&self, other: &Op) -> bool {
         match (self, other) {
             (Op::Const(a), Op::Const(b)) => a.to_bits() == b.to_bits(),
+            (Op::Param(a), Op::Param(b)) => a == b,
             (Op::CoordU, Op::CoordU) | (Op::CoordV, Op::CoordV) => true,
             (Op::Un(o1, a1), Op::Un(o2, a2)) => o1 == o2 && a1 == a2,
             (Op::Bin(o1, a1, b1), Op::Bin(o2, a2, b2)) => o1 == o2 && a1 == a2 && b1 == b2,
@@ -189,6 +197,7 @@ impl Hash for Op {
         std::mem::discriminant(self).hash(state);
         match self {
             Op::Const(c) => c.to_bits().hash(state),
+            Op::Param(i) => i.hash(state),
             Op::CoordU | Op::CoordV => {}
             Op::Un(o, a) => (o, a).hash(state),
             Op::Bin(o, a, b) => (o, a, b).hash(state),
@@ -211,6 +220,9 @@ pub struct Output {
 pub struct Program {
     pub ops: Vec<Op>,
     pub outputs: Vec<Output>,
+    /// The value of each uniform slot ([`Op::Param`]). Empty when every
+    /// param is folded into the ops.
+    pub uniforms: Vec<f32>,
 }
 
 impl Program {
@@ -225,14 +237,23 @@ impl Program {
             .iter()
             .filter_map(|n| self.outputs.iter().find(|o| o.name == *n).cloned())
             .collect();
-        dce(&self.ops, outputs)
+        dce(&self.ops, outputs, self.uniforms.clone())
+    }
+
+    /// Do `self` and `other` have the same structure: the same ops and
+    /// outputs, whatever their uniform values? Such programs share one GPU
+    /// pipeline.
+    pub fn same_structure(&self, other: &Program) -> bool {
+        self.ops == other.ops
+            && self.outputs == other.outputs
+            && self.uniforms.len() == other.uniforms.len()
     }
 
     /// Evaluate every output at a single coordinate (slow; for tests and tooling).
     pub fn eval_at(&self, u: f32, v: f32) -> Vec<Vec<f32>> {
         let mut regs = vec![0f32; self.ops.len()];
         for (i, op) in self.ops.iter().enumerate() {
-            regs[i] = eval_op(op, &regs, u, v);
+            regs[i] = eval_op(op, &regs, &self.uniforms, u, v);
         }
         self.outputs
             .iter()
@@ -242,10 +263,11 @@ impl Program {
 }
 
 #[inline]
-fn eval_op(op: &Op, regs: &[f32], u: f32, v: f32) -> f32 {
+fn eval_op(op: &Op, regs: &[f32], uniforms: &[f32], u: f32, v: f32) -> f32 {
     let r = |x: Reg| regs[x as usize];
     match *op {
         Op::Const(c) => c,
+        Op::Param(i) => uniforms[i as usize],
         Op::CoordU => u,
         Op::CoordV => v,
         Op::Un(o, a) => scalar::un(o, r(a)),
@@ -266,6 +288,7 @@ fn eval_op(op: &Op, regs: &[f32], u: f32, v: f32) -> f32 {
 pub struct Builder {
     ops: Vec<Op>,
     memo: HashMap<Op, Reg>,
+    uniforms: Vec<f32>,
 }
 
 impl Builder {
@@ -305,6 +328,14 @@ impl Builder {
 
     pub fn constant(&mut self, c: f32) -> Reg {
         self.intern(Op::Const(c))
+    }
+
+    /// A new uniform slot holding `value`, loaded as an opaque register
+    /// (never folded). Callers dedupe slots themselves; every call adds one.
+    pub fn param(&mut self, value: f32) -> Reg {
+        let slot = self.uniforms.len() as u32;
+        self.uniforms.push(value);
+        self.intern(Op::Param(slot))
     }
 
     pub fn coord_u(&mut self) -> Reg {
@@ -405,12 +436,13 @@ impl Builder {
 
     /// Finish building: keep only ops reachable from `outputs` and renumber densely.
     pub fn finish(self, outputs: Vec<Output>) -> Program {
-        dce(&self.ops, outputs)
+        dce(&self.ops, outputs, self.uniforms)
     }
 }
 
 /// Dead-code elimination + dense renumbering, preserving topological order.
-fn dce(ops: &[Op], mut outputs: Vec<Output>) -> Program {
+/// Uniform slots keep their numbers (a dead slot is just never loaded).
+fn dce(ops: &[Op], mut outputs: Vec<Output>, uniforms: Vec<f32>) -> Program {
     let mut live = vec![false; ops.len()];
     for o in &outputs {
         for &r in &o.regs {
@@ -438,6 +470,7 @@ fn dce(ops: &[Op], mut outputs: Vec<Output>) -> Program {
     Program {
         ops: out_ops,
         outputs,
+        uniforms,
     }
 }
 
@@ -484,6 +517,7 @@ impl fmt::Display for Program {
             write!(f, "r{i:<5} = ")?;
             match op {
                 Op::Const(c) => writeln!(f, "const {}", fmt_f32(*c))?,
+                Op::Param(i) => writeln!(f, "uniform u{i}")?,
                 Op::CoordU => writeln!(f, "coord.u")?,
                 Op::CoordV => writeln!(f, "coord.v")?,
                 Op::Un(o, a) => writeln!(f, "{o} r{a}")?,
@@ -500,6 +534,9 @@ impl fmt::Display for Program {
         for o in &self.outputs {
             let regs: Vec<String> = o.regs.iter().map(|r| format!("r{r}")).collect();
             writeln!(f, "out {}: {} = ({})", o.name, o.ty, regs.join(", "))?;
+        }
+        for (i, u) in self.uniforms.iter().enumerate() {
+            writeln!(f, "u{i} = {}", fmt_f32(*u))?;
         }
         Ok(())
     }
@@ -566,5 +603,30 @@ mod tests {
         assert_eq!(p.ops.len(), 3);
         assert_eq!(p.outputs[0].regs, vec![2]);
         assert_eq!(p.eval_at(0.25, 0.0)[0][0], 0.5);
+    }
+
+    #[test]
+    fn uniform_slots_are_not_folded() {
+        let mut b = Builder::new();
+        let u = b.coord_u();
+        let k = b.param(3.0);
+        let two = b.constant(2.0);
+        // A slot is opaque: `k * 2` stays an op, though `k` holds a constant.
+        let k2 = b.bin(BinOp::Mul, k, two);
+        assert!(b.const_value(k2).is_none());
+        let x = b.bin(BinOp::Mul, u, k2);
+        let p = b.finish(vec![Output {
+            name: "o".into(),
+            ty: Type::Float,
+            regs: vec![x],
+        }]);
+        assert_eq!(p.uniforms, vec![3.0]);
+        assert_eq!(p.eval_at(0.5, 0.0)[0][0], 3.0);
+        let mut q = p.clone();
+        q.uniforms[0] = 5.0;
+        assert!(p.same_structure(&q));
+        assert_ne!(p, q);
+        assert_eq!(q.eval_at(0.5, 0.0)[0][0], 5.0);
+        assert!(p.to_string().contains("uniform u0"), "{p}");
     }
 }

@@ -6,6 +6,10 @@ use std::path::PathBuf;
 pub enum PreviewBackend {
     Cpu,
     Gpu,
+    /// The GPU when one is available, else the CPU (the default, as in the
+    /// CLI). A param drag on the GPU only rewrites its uniform buffer
+    /// (docs/DESIGN.md §5.2, open question 18).
+    Auto,
 }
 
 impl PreviewBackend {
@@ -13,6 +17,7 @@ impl PreviewBackend {
         match self {
             PreviewBackend::Cpu => "cpu",
             PreviewBackend::Gpu => "gpu",
+            PreviewBackend::Auto => "auto",
         }
     }
 }
@@ -31,7 +36,7 @@ pub enum Command {
     Bake(Option<(u32, u32)>),
     /// `:size N`: preview size.
     Size(u32),
-    /// `:backend cpu|gpu`: preview backend.
+    /// `:backend cpu|gpu|auto`: preview backend.
     Backend(PreviewBackend),
     /// `:tile 1|2|3`
     Tile(u32),
@@ -88,7 +93,8 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "backend" => match arg {
             Some("cpu") => Command::Backend(PreviewBackend::Cpu),
             Some("gpu") => Command::Backend(PreviewBackend::Gpu),
-            _ => return Err("usage: :backend cpu|gpu".into()),
+            Some("auto") => Command::Backend(PreviewBackend::Auto),
+            _ => return Err("usage: :backend cpu|gpu|auto".into()),
         },
         "tile" => match arg.and_then(|a| a.parse::<u32>().ok()) {
             Some(n @ 1..=3) => Command::Tile(n),
@@ -123,6 +129,11 @@ mod tests {
             parse(":backend gpu").unwrap(),
             Command::Backend(PreviewBackend::Gpu)
         );
+        assert_eq!(
+            parse(":backend auto").unwrap(),
+            Command::Backend(PreviewBackend::Auto)
+        );
+        assert!(parse(":backend vulkan").is_err());
         assert!(parse(":tile 4").is_err());
         assert!(
             parse(":frobnicate")

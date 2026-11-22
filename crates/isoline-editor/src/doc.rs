@@ -44,7 +44,7 @@ pub struct Document {
     /// Bumped on every change; used to discard stale preview results.
     pub generation: u64,
     /// The node thumbnail program (#14), from the same compile.
-    pub thumbs: Option<isoline_core::Program>,
+    pub thumbs: Option<isoline_lang::Extra>,
 }
 
 impl Document {
@@ -234,6 +234,18 @@ pub fn compile_at(text: &str, size: u32) -> Compiled {
     )
 }
 
+/// Marks a structural param's slider (after its type).
+pub const STRUCTURAL_MARK: &str = "◆";
+
+/// The hover note for a structural param's slider; `None` for a param whose
+/// change only rewrites the GPU's uniform buffer (docs/DESIGN.md §5.2).
+pub fn structural_note(p: &isoline_lang::ParamInfo) -> Option<&'static str> {
+    p.structural.then_some(
+        "structural: its value shapes the program (an octave count, a seed, a tiling \
+         frequency…), so changing it rebuilds the GPU pipeline",
+    )
+}
+
 /// Format a param value as source text: integers for `int`, short decimals otherwise.
 pub fn format_param(v: f64, ty: Type) -> String {
     if ty == Type::Int {
@@ -347,6 +359,35 @@ mod tests {
         assert!(d.text.contains("param n: int = 7\n"), "{}", d.text);
         assert_eq!(d.compiled.params[1].value, [7.0]);
         assert!(d.dirty());
+    }
+
+    /// #66: a drag on a non-structural slider keeps the GPU program's
+    /// structure (so the preview reuses its pipeline and only rewrites the
+    /// uniform buffer); a structural one changes it and says so.
+    #[test]
+    fn non_structural_drags_keep_the_gpu_structure() {
+        let mut d = Document::with_text(
+            None,
+            "param gap = 0.03 in 0.0..0.1\nparam o: int = 3 in 1..8\n\
+             out m = bricks(uv, rows=4, cols=2, gap=gap) |> fill(soft=gap * 0.1)\n\
+             out n = fbm(uv, freq=4, octaves=o)\n"
+                .into(),
+            String::new(),
+            64,
+        );
+        let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
+        let (gap, o) = (&d.compiled.params[0], &d.compiled.params[1]);
+        assert!(structural_note(gap).is_none());
+        assert!(structural_note(o).is_some());
+        let before = gpu(&d);
+        for v in [0.05, 0.0, 0.08] {
+            assert!(d.set_param_component(0, 0, v));
+            let after = gpu(&d);
+            assert!(before.same_structure(&after), "gap = {v}");
+            assert_ne!(before.uniforms, after.uniforms);
+        }
+        assert!(d.set_param_component(1, 0, 5.0));
+        assert!(!before.same_structure(&gpu(&d)));
     }
 
     /// A document holding `src`, formatted.

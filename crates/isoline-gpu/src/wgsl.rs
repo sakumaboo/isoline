@@ -11,10 +11,35 @@ pub const PRELUDE: &str = include_str!("prelude.wgsl");
 
 pub const WORKGROUP: u32 = 8;
 
-/// Byte size of the uniform block (`Params` below).
+/// Byte size of the fixed head of the uniform block (`Params` below).
 pub const PARAMS_SIZE: u64 = 32;
 
-/// Generate the complete WGSL module for `program`.
+/// Byte size of the whole uniform block for `program`: the fixed head, then
+/// its uniform slots ([`isoline_core::Op::Param`]) packed four to a `vec4`
+/// (std140: an array element in the uniform address space is 16-byte aligned).
+pub fn params_size(program: &Program) -> u64 {
+    PARAMS_SIZE + 16 * program.uniforms.len().div_ceil(4) as u64
+}
+
+/// The uniform block's bytes for one band: the head, then the slots.
+pub fn params_bytes(program: &Program, width: u32, height: u32, y0: u32, rows: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(params_size(program) as usize);
+    for v in [width, height, y0, rows] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in &program.uniforms {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.resize(params_size(program) as usize, 0);
+    b
+}
+
+/// Generate the complete WGSL module for `program`. It depends only on the
+/// program's structure, never on its uniform values, so programs that differ
+/// only in those share one module and one pipeline (docs/DESIGN.md §8.1).
 pub fn generate(program: &Program) -> String {
     let mut s = String::with_capacity(PRELUDE.len() + program.ops.len() * 48);
     s.push_str(PRELUDE);
@@ -32,7 +57,15 @@ struct Params {
     pinf: f32,
     ninf: f32,
     _pad: f32,
-}
+",
+    );
+    let n = program.uniforms.len().div_ceil(4);
+    if n > 0 {
+        let _ = writeln!(s, "    // Uniform slots (params), four to a vec4.");
+        let _ = writeln!(s, "    u: array<vec4<f32>, {n}>,");
+    }
+    s.push_str(
+        "}
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> out_buf: array<f32>;
@@ -49,6 +82,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let _ = write!(s, "    let r{i} = ");
         match *op {
             Op::Const(c) => s.push_str(&literal(c)),
+            Op::Param(k) => {
+                let _ = write!(s, "P.u[{}u][{}u]", k / 4, k % 4);
+            }
             Op::CoordU => s.push_str("(f32(gid.x) + 0.5) / f32(P.width)"),
             Op::CoordV => s.push_str("(f32(y) + 0.5) / f32(P.height)"),
             Op::Un(o, a) => {

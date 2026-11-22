@@ -353,3 +353,61 @@ fn errors_inside_block_bodies_have_exact_spans() {
     assert_eq!(e0214["secondary"][0]["line"], 1);
     assert_eq!(e0214["secondary"][0]["column"], 7);
 }
+
+/// #66: targets of one graph that differ only in non-structural params share
+/// one GPU pipeline in a single `isoline build` run.
+#[test]
+fn targets_share_a_gpu_pipeline() {
+    let dir = scratch("pipelines");
+    std::fs::write(
+        dir.join("g.isoline"),
+        "param gap = 0.03 in 0.0..0.1\nparam o: int = 3\nout m = bricks(uv, rows=4, cols=2, gap=gap) |> fill(soft=0.004)\nout n = fbm(uv, freq=4, octaves=o)\n",
+    )
+    .unwrap();
+    let target = |out: &str, params: &str| {
+        format!("[[target]]\ngraph = \"g.isoline\"\nout_dir = \"{out}\"\nparams = {{ {params} }}\n")
+    };
+    let pipelines = |targets: &[String]| -> Option<u64> {
+        std::fs::write(
+            dir.join("isoline.toml"),
+            format!(
+                "[defaults]\nsize = 16\nbackend = \"auto\"\n\n{}",
+                targets.concat()
+            ),
+        )
+        .unwrap();
+        let (code, out, err) =
+            run(bin()
+                .current_dir(&dir)
+                .args(["build", "--force", "--message-format", "json"]));
+        assert_eq!(code, 0, "{err}");
+        let line = out
+            .lines()
+            .find(|l| l.contains("\"build-finished\""))
+            .unwrap_or_else(|| panic!("no build-finished in {out}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        // Baked on the CPU (no GPU here): nothing to count.
+        out.contains("\"backend\":\"gpu\"")
+            .then(|| v["gpu_pipelines"].as_u64().unwrap())
+    };
+    let gaps: Vec<String> = ["0.01", "0.05", "0.09"]
+        .iter()
+        .enumerate()
+        .map(|(i, g)| target(&format!("a{i}"), &format!("gap = {g}")))
+        .collect();
+    let Some(n) = pipelines(&gaps) else {
+        eprintln!("targets_share_a_gpu_pipeline: SKIPPED, baked on the CPU");
+        return;
+    };
+    assert_eq!(n, 1, "three gaps, one structure");
+    // `octaves` is structural: a second value is a second pipeline.
+    let mixed = [
+        target("b0", "gap = 0.02, o = 3"),
+        target("b1", "gap = 0.06, o = 5"),
+    ];
+    assert_eq!(pipelines(&mixed), Some(2));
+    // The images still differ by gap.
+    let a = std::fs::read(dir.join("a0/g_m.png")).unwrap();
+    let b = std::fs::read(dir.join("a2/g_m.png")).unwrap();
+    assert_ne!(a, b);
+}

@@ -16,8 +16,8 @@ use egui::{
     Color32, ColorImage, Context, CornerRadius, Id, Painter, Rect, Stroke, StrokeKind,
     TextureHandle, TextureId, TextureOptions, pos2, vec2,
 };
-use isoline_core::{Baked, BakedOutput, Program};
-use isoline_lang::{BlockInfo, Compiled, ExtraOutput, Options};
+use isoline_core::{Baked, BakedOutput};
+use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, Options};
 
 use crate::graph::Node;
 use crate::theme::{NODE_BORDER, NODE_FILL};
@@ -67,7 +67,7 @@ pub fn select(blocks: &[BlockInfo]) -> Vec<ExtraOutput> {
 }
 
 /// Compile `text` for a `size`² preview, plus the thumbnail program.
-pub fn compile(text: &str, size: u32) -> (Compiled, Option<Program>) {
+pub fn compile(text: &str, size: u32) -> (Compiled, Option<Extra>) {
     let opts = Options {
         width: size,
         height: size,
@@ -256,9 +256,9 @@ mod tests {
             }]
         );
         let extra = extra.expect("a thumbnail program");
-        assert_eq!(extra.outputs.len(), 1);
-        assert_eq!(extra.outputs[0].name, "mask");
-        assert_eq!(extra.outputs[0].ty, Type::Float);
+        assert_eq!(extra.program.outputs.len(), 1);
+        assert_eq!(extra.program.outputs[0].name, "mask");
+        assert_eq!(extra.program.outputs[0].ty, Type::Float);
         // The main program is the plain compile's.
         let plain = isoline_lang::compile(
             SRC,
@@ -275,14 +275,14 @@ mod tests {
         let (c, extra) = compile(src, 16);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].output, "lo");
-        assert_eq!(extra.unwrap().outputs[0].ty, Type::Float);
+        assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Float);
 
         // `#[preview(dir)]` shows that output instead.
         let named = src.replace("#[preview]", "#[preview(dir)]");
         let (c, extra) = compile(&named, 16);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].output, "dir");
-        assert_eq!(extra.unwrap().outputs[0].ty, Type::Vec2);
+        assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Vec2);
 
         // No `#[preview]`: no thumbnail program.
         let off = SRC.replace(", preview]", "]");
@@ -361,7 +361,7 @@ out o = t.a
     #[test]
     fn thumbnail_bakes_match_the_block_output() {
         let (_, extra) = compile(SRC, 64);
-        let thumb = isoline_cpu::bake(&extra.unwrap(), 16, 16);
+        let thumb = isoline_cpu::bake(&extra.unwrap().program, 16, 16);
         let flat = format!("{SRC}\nout probe = mask\n");
         let c = isoline_lang::compile(
             &flat,
