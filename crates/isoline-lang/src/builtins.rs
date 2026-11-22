@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use isoline_core::{BinOp, Intrinsic, Reg, TernOp, Type, UnOp};
 
 use crate::check::{TArg, TCall, kind_name};
-use crate::lower::{Lowerer, V};
+use crate::lower::{Konst, Lowerer, V};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
@@ -229,6 +229,8 @@ fn b(
 enum Freq {
     Const(f64),
     Dyn(Reg),
+    /// A uniform slot already holding the scaled frequency (no tiling).
+    Uniform(Reg),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -251,6 +253,14 @@ fn basis_of(s: &str) -> Basis {
 /// Frequency of argument `i` multiplied by `scale`; in tile mode rounded to an
 /// integer period (even for simplex), warning when the written value changed.
 fn freq(lw: &mut Lowerer, call: &TCall, i: usize, scale: f64, even: bool) -> Freq {
+    // Without tiling a frequency is only a multiplier, so a uniform param
+    // stays one: a slot holding the scaled value the folded program uses.
+    if !lw.tile
+        && lw.konst_opt(call, i) == Konst::Uniform
+        && let Some(r) = lw.konst_slot(call, i, scale)
+    {
+        return Freq::Uniform(r);
+    }
     match lw.konst(call, i) {
         Some(f) => {
             let f = f * scale;
@@ -307,7 +317,7 @@ fn lattice(lw: &mut Lowerer, p: V, f: Freq) -> (Reg, Reg, Reg) {
             let per = if lw.tile { kr } else { lw.c(0.0) };
             (x, y, per)
         }
-        Freq::Dyn(r) => {
+        Freq::Dyn(r) | Freq::Uniform(r) => {
             let x = lw.mul(p.x(), r);
             let y = lw.mul(p.y(), r);
             (x, y, lw.c(0.0))
@@ -737,15 +747,28 @@ fn smooth_k(lw: &mut Lowerer, a: Reg, b: Reg, k: Reg, mode: u8) -> Reg {
     }
 }
 
-fn fill(lw: &mut Lowerer, s: Reg, soft: Reg, soft_k: Option<f64>) -> Reg {
-    if soft_k == Some(0.0) {
+fn fill(lw: &mut Lowerer, s: Reg, soft: Reg, soft_k: Konst) -> Reg {
+    let hard = |lw: &mut Lowerer| {
         let z = lw.c(0.0);
         let st = lw.bin(BinOp::Step, z, s);
         lw.rsubc(1.0, st)
-    } else {
+    };
+    let smooth = |lw: &mut Lowerer| {
         let ns = lw.neg(soft);
         let sm = lw.tern(TernOp::Smoothstep, ns, soft, s);
         lw.rsubc(1.0, sm)
+    };
+    match soft_k {
+        Konst::Const(0.0) => hard(lw),
+        // A uniform `soft` may be 0 later: pick the edge per bake, as the
+        // folded program would.
+        Konst::Uniform => {
+            let h = hard(lw);
+            let m = smooth(lw);
+            let a = lw.abs(soft);
+            lw.tern(TernOp::Select, a, m, h)
+        }
+        _ => smooth(lw),
     }
 }
 
@@ -1004,7 +1027,7 @@ fn catalogue() -> Vec<Builtin> {
                 const D: f32 = 0.01; // step in lattice units
                 let e = match f {
                     Freq::Const(k) => lw.c(D / k as f32),
-                    Freq::Dyn(r) => {
+                    Freq::Dyn(r) | Freq::Uniform(r) => {
                         let d = lw.c(D);
                         lw.div(d, r)
                     }
@@ -1177,14 +1200,15 @@ fn catalogue() -> Vec<Builtin> {
                 let f = freq(lw, c, 1, 1.0, false);
                 let jitter = lw.argf(c, 2);
                 let rotation = lw.argf(c, 3);
-                let turn = lw.konst(c, 3) != Some(0.0);
+                // A uniform rotation may be 0 later; turning by 0 is exact.
+                let turn = lw.konst_opt(c, 3) != Konst::Const(0.0);
                 let s0 = seed_arg(lw, c, 4, 0);
                 let s1 = seed_arg(lw, c, 4, 7717);
                 let s2 = seed_arg(lw, c, 4, 15_401);
                 let p = lw.arg(c, 5);
                 let (n, wrap) = match f {
                     Freq::Const(k) => (lw.c(k as f32), lw.tile),
-                    Freq::Dyn(r) => (r, false),
+                    Freq::Dyn(r) | Freq::Uniform(r) => (r, false),
                 };
                 let qx = lw.mul(p.x(), n);
                 let qy = lw.mul(p.y(), n);
@@ -1616,7 +1640,7 @@ fn catalogue() -> Vec<Builtin> {
             |lw, c| {
                 let s = lw.argf(c, 0);
                 let soft = lw.argf(c, 1);
-                let k = lw.konst(c, 1);
+                let k = lw.konst_opt(c, 1);
                 V::scalar(fill(lw, s, soft, k))
             },
         ),
@@ -1630,7 +1654,7 @@ fn catalogue() -> Vec<Builtin> {
                 let s = lw.argf(c, 0);
                 let w = lw.argf(c, 1);
                 let soft = lw.argf(c, 2);
-                let k = lw.konst(c, 2);
+                let k = lw.konst_opt(c, 2);
                 let a = lw.abs(s);
                 let hw = lw.mulc(w, 0.5);
                 let d = lw.sub(a, hw);

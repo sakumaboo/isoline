@@ -4,13 +4,17 @@
 //! `compatible_surface: None`, so this works on servers and CI machines
 //! (including software adapters such as lavapipe or WARP). Large images are
 //! baked in row bands so a single storage binding stays within the device
-//! limits. Compiled pipelines are cached by a hash of the WGSL source.
+//! limits. Compiled pipelines are cached by a hash of the WGSL source, which
+//! depends only on a program's structure: its uniform slots (params, docs/
+//! DESIGN.md §5.2) are written to the uniform buffer on every bake, so a
+//! program that differs only in them reuses the pipeline.
 
 pub mod wgsl;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use isoline_core::{Baked, Program};
@@ -38,6 +42,8 @@ pub struct Gpu {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     cache: Mutex<HashMap<u64, Arc<wgpu::ComputePipeline>>>,
+    /// Pipelines created so far (cache misses).
+    created: AtomicUsize,
     max_binding: u64,
 }
 
@@ -121,6 +127,7 @@ impl Gpu {
             layout,
             pipeline_layout,
             cache: Mutex::new(HashMap::new()),
+            created: AtomicUsize::new(0),
             max_binding,
         })
     }
@@ -133,6 +140,12 @@ impl Gpu {
     /// Is this a software (CPU) adapter such as lavapipe or WARP?
     pub fn is_software(&self) -> bool {
         self.info.device_type == wgpu::DeviceType::Cpu
+    }
+
+    /// How many compute pipelines this device has created: one per program
+    /// structure baked, whatever its uniform values.
+    pub fn pipelines_created(&self) -> usize {
+        self.created.load(Ordering::Relaxed)
     }
 
     fn pipeline(&self, source: &str) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
@@ -163,11 +176,14 @@ impl Gpu {
             return Err(err(format!("generated WGSL failed to compile: {e}")));
         }
         let p = Arc::new(pipeline);
+        self.created.fetch_add(1, Ordering::Relaxed);
         self.cache.lock().unwrap().insert(key, p.clone());
         Ok(p)
     }
 
-    /// Bake `program` at `width × height`.
+    /// Bake `program` at `width × height`. The pipeline comes from the cache
+    /// when a program of the same structure was baked before (see
+    /// [`Self::pipelines_created`]).
     pub fn bake(&self, program: &Program, width: u32, height: u32) -> Result<Baked, GpuError> {
         let mut out = Baked::new(program, width, height);
         let nc = program.channel_count();
@@ -197,7 +213,7 @@ impl Gpu {
         });
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("isoline params"),
-            size: wgsl::PARAMS_SIZE,
+            size: wgsl::params_size(program),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -219,13 +235,7 @@ impl Gpu {
         let mut y0 = 0u32;
         while y0 < height {
             let rows = band_rows.min(height - y0);
-            let mut params = Vec::with_capacity(wgsl::PARAMS_SIZE as usize);
-            for v in [width, height, y0, rows] {
-                params.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
-                params.extend_from_slice(&v.to_le_bytes());
-            }
+            let params = wgsl::params_bytes(program, width, height, y0, rows);
             self.queue.write_buffer(&uniform, 0, &params);
             let used = row_bytes * rows as u64;
             let mut enc = self

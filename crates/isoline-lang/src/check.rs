@@ -1,10 +1,12 @@
 //! Name resolution and type checking: AST → typed tree.
 //!
 //! Params and settings are compile-time constants and are folded here; every
-//! `int` expression must constant-fold. Builtin calls are bound against their
-//! signatures (positional + named arguments, defaults filled in).
+//! `int` expression must constant-fold. A param stays visible in the tree as
+//! [`TKind::Param`] (with its folded value), so lowering can either fold it or
+//! load it from a uniform slot (docs/DESIGN.md §5.2). Builtin calls are bound
+//! against their signatures (positional + named arguments, defaults filled in).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use isoline_core::Type;
 
@@ -25,8 +27,12 @@ pub struct TExpr {
 pub enum TKind {
     Number(f64),
     Color([f32; 4]),
-    /// A constant vector or colour (a `vec2`/`vec3`/`vec4`/`color` param).
-    Vector(Vec<f64>),
+    /// A use of param `index` (into [`Checked::params`]), with its value: one
+    /// number per component. A scalar use also carries it as `konst`.
+    Param {
+        index: usize,
+        value: Vec<f64>,
+    },
     Uv,
     Texel,
     Let(usize),
@@ -96,6 +102,12 @@ pub struct ParamInfo {
     /// Span of the value expression in the source (rewritten by the editor).
     pub value_span: Span,
     pub stmt_span: Span,
+    /// The param's value shapes the program (docs/DESIGN.md §5.2): it reaches
+    /// an argument that must be a constant (`octaves`, `freq`, `seed`, …), a
+    /// setting, or the value of another structural param. Changing it
+    /// rebuilds the GPU pipeline; changing any other param only rewrites the
+    /// uniform buffer. Set by lowering, so `false` when the graph has errors.
+    pub structural: bool,
 }
 
 impl ParamInfo {
@@ -190,12 +202,61 @@ pub struct Checked {
     pub let_names: Vec<String>,
     pub outputs: Vec<CheckedOutput>,
     pub params: Vec<ParamInfo>,
+    /// For each param, the params its value is computed from.
+    pub param_deps: Vec<Vec<usize>>,
+    /// Params that a setting (`set seed = …`) is computed from.
+    pub setting_params: Vec<usize>,
     pub blocks: Vec<BlockInfo>,
     /// The type of each top-level `let`, as `(statement index, type)` in
     /// source order. A `let` whose value has an error is left out.
     pub let_types: Vec<(usize, Type)>,
     pub tile: bool,
     pub seed: i64,
+}
+
+/// Add every param that `e` uses, directly or through lets (into `lets`),
+/// to `out`. `memo` caches each let's params across calls.
+pub fn param_refs(
+    e: &TExpr,
+    lets: &[TExpr],
+    memo: &mut HashMap<usize, Vec<usize>>,
+    out: &mut BTreeSet<usize>,
+) {
+    match &e.kind {
+        TKind::Param { index, .. } => {
+            out.insert(*index);
+        }
+        TKind::Let(i) => {
+            if !memo.contains_key(i) {
+                let mut own = BTreeSet::new();
+                if let Some(l) = lets.get(*i) {
+                    param_refs(l, lets, memo, &mut own);
+                }
+                memo.insert(*i, own.into_iter().collect());
+            }
+            out.extend(memo[i].iter().copied());
+        }
+        TKind::Cast(a) | TKind::Neg(a) | TKind::Swizzle(a, _) => param_refs(a, lets, memo, out),
+        TKind::Arith(_, a, b) => {
+            param_refs(a, lets, memo, out);
+            param_refs(b, lets, memo, out);
+        }
+        TKind::Call(c) => {
+            for a in &c.args {
+                match a {
+                    TArg::Expr(x) => param_refs(x, lets, memo, out),
+                    TArg::Stops(stops) => {
+                        for (t, v) in stops {
+                            param_refs(t, lets, memo, out);
+                            param_refs(v, lets, memo, out);
+                        }
+                    }
+                    TArg::Enum(..) => {}
+                }
+            }
+        }
+        TKind::Number(_) | TKind::Color(_) | TKind::Uv | TKind::Texel | TKind::Error => {}
+    }
 }
 
 /// A block as seen by later statements: its outputs by name.
@@ -219,6 +280,7 @@ struct BodyCtx {
 #[derive(Clone, Debug)]
 enum Binding {
     Param {
+        index: usize,
         value: Vec<f64>,
         ty: Type,
     },
@@ -462,7 +524,7 @@ pub fn fold_const(e: &TExpr) -> Option<Vec<f64>> {
     Some(match &e.kind {
         TKind::Number(x) => vec![*x],
         TKind::Color(c) => c.iter().map(|&x| f64::from(x)).collect(),
-        TKind::Vector(v) => v.clone(),
+        TKind::Param { value, .. } => value.clone(),
         TKind::Cast(inner) => {
             let v = fold_const(inner)?;
             match v.len() {
@@ -619,10 +681,21 @@ impl<'a> Checker<'a> {
     }
 
     fn const_value(&mut self, e: &Expr, what: &str) -> Option<(f64, Type)> {
+        self.const_value_refs(e, what, &mut BTreeSet::new())
+    }
+
+    /// [`Self::const_value`], also adding the params it uses to `refs`.
+    fn const_value_refs(
+        &mut self,
+        e: &Expr,
+        what: &str,
+        refs: &mut BTreeSet<usize>,
+    ) -> Option<(f64, Type)> {
         let t = self.expr(e);
         if t.is_error() {
             return None;
         }
+        param_refs(&t, &self.out.lets, &mut HashMap::new(), refs);
         match t.konst {
             Some(v) if t.ty.is_scalar() => Some((
                 v,
@@ -801,11 +874,16 @@ impl<'a> Checker<'a> {
                 .at(s.name.span, "range declared here"),
             );
         }
+        let index = self.out.params.len();
         let binding = Binding::Param {
+            index,
             value: value.clone(),
             ty,
         };
         if self.define(&s.name, binding) {
+            let mut refs = BTreeSet::new();
+            param_refs(&e, &self.out.lets, &mut HashMap::new(), &mut refs);
+            self.out.param_deps.push(refs.into_iter().collect());
             self.out.params.push(ParamInfo {
                 name: s.name.name.clone(),
                 ty,
@@ -814,14 +892,17 @@ impl<'a> Checker<'a> {
                 range,
                 value_span: s.value.span,
                 stmt_span: s.span,
+                structural: false,
             });
         }
     }
 
     fn setting(&mut self, s: &Stmt) {
-        let Some((v, _)) = self.const_value(&s.value, "a setting") else {
+        let mut refs = BTreeSet::new();
+        let Some((v, _)) = self.const_value_refs(&s.value, "a setting", &mut refs) else {
             return;
         };
+        self.out.setting_params.extend(refs);
         match s.name.name.as_str() {
             "tile" => self.tile = v != 0.0,
             "seed" => {
@@ -1667,12 +1748,11 @@ impl<'a> Checker<'a> {
     fn use_binding(&mut self, b: Binding, span: Span) -> TExpr {
         match b {
             Binding::Poisoned => TExpr::error(span),
-            Binding::Param { value, ty } if ty.is_scalar() => TExpr::number(value[0], ty, span),
-            Binding::Param { value, ty } => TExpr {
+            Binding::Param { index, value, ty } => TExpr {
                 ty,
-                kind: TKind::Vector(value),
+                konst: ty.is_scalar().then(|| value[0]),
+                kind: TKind::Param { index, value },
                 span,
-                konst: None,
             },
             Binding::Let { idx, ty, konst } => TExpr {
                 ty,

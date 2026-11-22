@@ -265,11 +265,24 @@ impl Baker {
             .map_err(|e| e.as_str())
     }
 
-    /// Bake on the requested backend; returns the result and the backend used.
+    /// GPU pipelines created so far (0 when the GPU was never opened).
+    /// Targets whose programs differ only in non-structural params share one
+    /// (docs/DESIGN.md §8.1).
+    pub fn pipelines_created(&self) -> usize {
+        match self.gpu.get() {
+            Some(Ok(g)) => g.pipelines_created(),
+            _ => 0,
+        }
+    }
+
+    /// Bake on the requested backend; returns the result and the backend
+    /// used. The CPU bakes `program`, the GPU `gpu_program`: the same graph
+    /// with its non-structural params as uniforms ([`isoline_lang::Compiled`]).
     pub fn bake(
         &self,
         term: &Term,
         program: &Program,
+        gpu_program: &Program,
         size: (u32, u32),
         backend: Backend,
     ) -> Result<(Baked, &'static str), String> {
@@ -277,13 +290,13 @@ impl Baker {
             Backend::Cpu => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
             Backend::Gpu => {
                 let g = self.gpu(term).map_err(|e| e.to_string())?;
-                g.bake(program, size.0, size.1)
+                g.bake(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string())
             }
             Backend::Auto => match self.gpu(term) {
                 Ok(g) => g
-                    .bake(program, size.0, size.1)
+                    .bake(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string()),
                 Err(e) => {
@@ -310,6 +323,7 @@ pub fn build_targets(term: &Term, baker: &Baker, targets: &[Target], compile: &C
     term.emit(json!({
         "type": "build-finished", "success": ok,
         "files": stats.written, "fresh_graphs": stats.fresh,
+        "gpu_pipelines": baker.pipelines_created(),
     }));
     if targets.len() > 1 || !ok {
         let mut msg = format!("{} graph(s) · {} file(s)", targets.len(), stats.written);
@@ -361,7 +375,7 @@ fn build_one(
             return EXIT_IO;
         }
     };
-    let Some(program) = &l.compiled.program else {
+    let (Some(program), Some(gpu_program)) = (&l.compiled.program, &l.compiled.gpu_program) else {
         term.verb(
             "error",
             format!(
@@ -386,11 +400,14 @@ fn build_one(
             return EXIT_USAGE;
         }
     }
-    let program = if t.only.is_empty() {
-        program.clone()
+    let (program, gpu_program) = if t.only.is_empty() {
+        (program.clone(), gpu_program.clone())
     } else {
         let names: Vec<&str> = t.only.iter().map(String::as_str).collect();
-        program.select_outputs(&names)
+        (
+            program.select_outputs(&names),
+            gpu_program.select_outputs(&names),
+        )
     };
     // Validate encodings before spending time baking.
     for o in &program.outputs {
@@ -474,7 +491,7 @@ fn build_one(
         return 0;
     }
     let tb = Instant::now();
-    let (baked, backend_name) = match baker.bake(term, &program, t.size, t.backend) {
+    let (baked, backend_name) = match baker.bake(term, &program, &gpu_program, t.size, t.backend) {
         Ok(b) => b,
         Err(e) => {
             term.verb("error", format!("{}: {e}", l.display));

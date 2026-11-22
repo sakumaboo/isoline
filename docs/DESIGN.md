@@ -192,6 +192,30 @@ when any component is outside). A `color` param takes no range (E0307, "`color` 
 `NAME` cannot have a range"). Lowering treats every param as constants, so a param and
 its value written inline lower to the same IR.
 
+**Structural and uniform params (#66)** **[decided]**. A param is *structural* when its
+value shapes the program: it reaches an argument that lowering needs at compile time
+(`octaves`, `lacunarity`, `gain`, a `seed`, the corners of `ngon` and `star`, a frequency while
+`tile` is on, since that is rounded to a period), a setting, or the value of another
+structural param. Constness is followed through `let`s, block ports and `fn` call
+sites, so a param passed through a `fn` into `octaves` is structural, while the same
+`fn` called with a literal leaves it alone. Every other param (`float`, `vecN`,
+`color`, an `int` used only arithmetically, a frequency with `set tile = false`) is
+*non-structural*. `Compiled::params[i].structural` says which, so the editor knows which
+slider changes are cheap. Lowering produces two programs from one check:
+
+- `Compiled::program`, the **canonical** program: every param folded, exactly as
+  before. The CPU bakes it; golden images and stamps use it.
+- `Compiled::gpu_program`, where each non-structural param, and each constant
+  sub-expression of them (`gap * 0.5`), is an `Op::Param(i)` load of a **uniform slot**
+  holding the value the checker folded. Everything else folds as usual. The slots hold
+  exactly the canonical program's constants, so both programs compute the same values
+  bit for bit on the CPU (tested over every example, with randomised params). Where a
+  constant only enables a shortcut (`fill`'s hard edge at `soft = 0`, `scatter`'s
+  rotation by 0), the uniform form handles any value at run time.
+
+Two `gpu_program`s that differ only in non-structural params have the same ops and
+outputs (`Program::same_structure`), so the GPU reuses their pipeline (§8.1).
+
 ```text
 param offset = vec2(0.1, 0.0) in -1.0..1.0
 param tint: color = #ffcd75
@@ -1037,7 +1061,14 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
   `array<f32>` storage buffer, planar per output.
 - Workgroup 8×8. Large images are baked in row bands so a single binding stays under
   `max_storage_buffer_binding_size`.
-- Shaders are cached by a hash of the WGSL source.
+- Shaders are cached by a hash of the WGSL source. The GPU bakes
+  `Compiled::gpu_program` (§5.2), whose WGSL depends only on its structure: uniform
+  slots are read from the uniform block (`P.u[i / 4][i % 4]`, packed four to a `vec4`
+  as std140 requires) and written on every bake. A change to a non-structural param
+  therefore only rewrites the uniform buffer and re-dispatches; a test counts pipeline
+  creations (`Gpu::pipelines_created`), and `isoline build` reuses a pipeline across
+  targets of one graph that differ only in such params (`gpu_pipelines` in its JSON
+  `build-finished` message).
 - Constants are emitted as `f`-suffixed literals printed in shortest round-trip form,
   so the GPU sees exactly the CPU's `f32` values. Non-finite constants (which WGSL
   cannot spell as literals) are passed in through the uniform block.
@@ -1048,10 +1079,13 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
   itself takes milliseconds. For one-shot CLI bakes at ≤1024² the CPU backend is often
   faster end to end; the GPU wins for large sizes and for the editor, where the device
   and pipelines are reused. A persistent pipeline cache (`wgpu::PipelineCache` on disk)
-  and moving params to uniforms (open question 7) are the planned mitigations.
-- Parameters are compile-time constants **[default]**: a param change recompiles. WGSL
-  compilation is milliseconds for MVP-sized graphs. Moving non-structural params into
-  a uniform buffer is an M6 optimisation.
+  remains a possible mitigation for the first bake.
+- Non-structural params are uniforms **[decided, #66]**; structural ones stay
+  compile-time constants and recompile. Measured headlessly
+  (`cargo run --release -p isoline-gpu --example param_drag`, RTX 4060 / Vulkan,
+  `bricks_blocks` at 512², dragging `gap`): compile + bake per step went from a median
+  of 210 ms (a new pipeline per value) to 7 ms (none); the language compile is 0.2 ms
+  of that.
 
 ### 8.2 CPU (isoline-cpu)
 
@@ -1070,8 +1104,10 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
    of `sin/cos` of a hash.
 2. **Cross-check tests.** Every example graph and every builtin's unit graph is baked
    on both backends and compared with a tolerance (`max |Δ| ≤ 1e-3` on normalised
-   outputs; tighter on intrinsic-only tests). These tests run whenever an adapter is
-   available (including software adapters) and are skipped with a notice otherwise.
+   outputs; tighter on intrinsic-only tests). The GPU side also bakes each example's
+   uniform program with randomised non-structural params against the CPU's canonical
+   program. These tests run whenever an adapter is available (including software
+   adapters) and are skipped with a notice otherwise.
 3. **Golden images** are produced by the CPU backend only.
 
 ## 9. Determinism
@@ -1581,7 +1617,7 @@ stacked on the right, above a full-width status line.
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
   a unit test checks it against the key handlers (#20).
 - **Commands:** `:w`, `:e FILE`, `:q`, `:wq`, `:x`, `:q!`, `:e!`, `:bake [size]` (full-res
-  bake to disk via the same code path as the CLI), `:size N`, `:backend cpu|gpu`,
+  bake to disk via the same code path as the CLI), `:size N`, `:backend cpu|gpu|auto`,
   `:tile N`, `:fmt`, `:help`.
 
 `isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer). The CLI is also
@@ -1599,6 +1635,14 @@ keeps its reference to `gap`; any other value (a splat, an expression) is rewrit
 as `vecN(…)` of the current components. Picking a colour rewrites the value as a
 colour literal in the literal's form (see the colour picker below); a value that was
 not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step.
+
+**Preview backend and param drags (#66).** The preview defaults to `auto`: the GPU when
+an adapter opens, the CPU otherwise, as in the CLI (`:backend cpu|gpu|auto` overrides).
+The CPU bakes the canonical program, the GPU the uniform one (§5.2). A slider drag is
+still a text edit and a (sub-millisecond) compile, but for a non-structural param the
+new `gpu_program` has the same structure, so the preview worker's long-lived device
+reuses its pipeline and only rewrites the uniform buffer. A structural param's type
+tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
 
 #### Canvas (built)
 
@@ -1868,8 +1912,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 5. **Coordinate convention**: **origin top-left, v down** (image/DirectX/most engines)
    vs math convention y-up.
 6. **Normal map convention** — *confirmed*: **OpenGL (Y+)** by default with `flip_y=true` for DirectX?
-7. **Params as compile-time constants** (recompile on change) vs uniforms. Simpler and
-   folds better; may need revisiting for very large graphs in the editor.
+7. **Params as compile-time constants vs uniforms** — *decided (#66)*: both. Structural
+   params (those whose value shapes the IR) stay constants; the rest are uniform slots
+   in the GPU's program, while the CPU keeps folding every param (§5.2, §8.1).
 8. **Accent colour** — *confirmed* — for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
 9. **Multi-pass operators** — *decided (#69, §19)*. Blur, distance transform and
    erosion break the "one function of uv" model. Decided: an explicit top-level
@@ -1895,10 +1940,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     or `rand(uv / texel)` for per-pixel white noise). Alternative: hash the float bits.
 17. **SDF outputs in PNG** are stored as **`0.5 + d`** (uv units). Alternative: a
     configurable spread (`0.5 - d / spread`, as in font SDF atlases), or clamping raw `d`.
-18. **Editor preview backend**: **CPU by default**. Because params are compile-time
-    constants (question 7), every slider move recompiles the GPU pipeline (~0.1–0.3 s),
-    while a 512² CPU preview takes tens of milliseconds. `:backend gpu` switches.
-    Revisit once params become uniforms.
+18. **Editor preview backend** — *decided (#66)*: **`auto`** (GPU when available, else
+    CPU), as in the CLI. With non-structural params as uniforms, a slider move no
+    longer rebuilds the pipeline (§14). `:backend cpu|gpu|auto` overrides.
 19. **MSRV 1.95**, raised from 1.85 because eframe/egui 0.37 (the editor) require it.
     Alternative: pin an older egui to keep a lower MSRV for the CLI crates only.
 20. **`:bake` refuses unsaved buffers** ("`:w` first") because it runs the exact CLI

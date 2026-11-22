@@ -21,12 +21,13 @@ pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 
             return EXIT_IO;
         }
     };
-    let Some(program) = &l.compiled.program else {
+    let (Some(program), Some(gpu_program)) = (&l.compiled.program, &l.compiled.gpu_program) else {
         return EXIT_DIAGNOSTICS;
     };
     match emit {
         Emit::Ir => print!("{program}"),
-        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(program)),
+        // What the GPU bakes: non-structural params read from uniform slots.
+        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(gpu_program)),
     }
     0
 }
