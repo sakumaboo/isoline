@@ -27,6 +27,7 @@
 //! moved, deleted and opened in the node editor. Only when recovery fails is
 //! the last good graph kept instead ([`Graph::sync`]).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use isoline_core::Type;
@@ -133,6 +134,9 @@ pub struct Node {
     pub doc: Option<String>,
     /// The statement's `#[color(#…)]`, which tints the node (#40).
     pub tint: Option<[u8; 4]>,
+    /// An implicit value's node of one consumer's own (#94,
+    /// [`crate::instances`]); `None` for the shared node and every other.
+    pub instance: Option<crate::instances::Instance>,
 }
 
 /// A colour literal in a node's statement, edited by a swatch on the node.
@@ -630,6 +634,31 @@ fn expr_node(
     node.form = Form::Expr(rows);
 }
 
+/// The node of implicit value `name`: the shared one, or one consumer's own
+/// (`instance`, #94).
+fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instance>) -> Node {
+    Node {
+        name: name.into(),
+        kind: None,
+        stmt: None,
+        span: Span::default(),
+        op: String::new(),
+        form: Form::Compact,
+        inputs: Vec::new(),
+        outputs: vec![Port::new(name, Some(ty))],
+        deps: Vec::new(),
+        layer: 0,
+        row: 0,
+        error: false,
+        collapsed: false,
+        broken: None,
+        swatches: Vec::new(),
+        doc: None,
+        tint: None,
+        instance,
+    }
+}
+
 /// Build the graph from a compile of `src`; after a parse error, from the
 /// statements the parser recovered, with an error node per broken one.
 pub fn build(src: &str, compiled: &Compiled) -> Graph {
@@ -654,36 +683,35 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     };
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut implicit: HashMap<&str, usize> = HashMap::new();
+    // The statement being built: the implicit values it has its own nodes
+    // of (#94), and those nodes once made.
+    let own: RefCell<Vec<(&'static str, (f64, f64))>> = RefCell::new(Vec::new());
+    let here: RefCell<HashMap<&'static str, usize>> = RefCell::new(HashMap::new());
     // The node and output port that `name` (or `name.output`) refers to,
-    // adding an implicit node on first use.
+    // adding an implicit node on first use: the shared one, or the
+    // statement's own instance when it declares one.
     let mut source = |nodes: &mut Vec<Node>,
                       by_name: &HashMap<String, usize>,
                       name: &str,
                       output: Option<&str>|
      -> Option<(usize, usize)> {
         if let Some(&(iname, ty)) = IMPLICIT.iter().find(|(n, _)| *n == name) {
-            let i = *implicit.entry(iname).or_insert_with(|| {
-                nodes.push(Node {
-                    name: iname.into(),
-                    kind: None,
-                    stmt: None,
-                    span: Span::default(),
-                    op: String::new(),
-                    form: Form::Compact,
-                    inputs: Vec::new(),
-                    outputs: vec![Port::new(iname, Some(ty))],
-                    deps: Vec::new(),
-                    layer: 0,
-                    row: 0,
-                    error: false,
-                    collapsed: false,
-                    broken: None,
-                    swatches: Vec::new(),
-                    doc: None,
-                    tint: None,
-                });
+            let mut make = |instance: Option<crate::instances::Instance>| {
+                nodes.push(implicit_node(iname, ty, instance));
                 nodes.len() - 1
-            });
+            };
+            let offset = own.borrow().iter().find(|(n, _)| *n == iname).map(|o| o.1);
+            let i = match offset {
+                Some((dx, dy)) => *here.borrow_mut().entry(iname).or_insert_with(|| {
+                    make(Some(crate::instances::Instance {
+                        owner: usize::MAX,
+                        owner_name: String::new(),
+                        owner_kind: "",
+                        offset: egui::vec2(dx as f32, dy as f32),
+                    }))
+                }),
+                None => *implicit.entry(iname).or_insert_with(|| make(None)),
+            };
             return Some((i, 0));
         }
         let &i = by_name.get(name)?;
@@ -733,6 +761,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 swatches: Vec::new(),
                 doc: None,
                 tint: None,
+                instance: None,
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -753,6 +782,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         if matches!(s.kind, StmtKind::Set | StmtKind::Fn) {
             continue;
         }
+        *own.borrow_mut() = crate::instances::read(s);
+        here.borrow_mut().clear();
         let mut node = Node {
             name: s.name.name.clone(),
             kind: Some(s.kind),
@@ -775,6 +806,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             swatches: Vec::new(),
             doc: doc_attr(s),
             tint: color_attr(src, s),
+            instance: None,
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
@@ -918,6 +950,13 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         }
         g.nodes.push(node);
         g.edges.extend(unique);
+        for &k in here.borrow().values() {
+            if let Some(inst) = g.nodes[k].instance.as_mut() {
+                inst.owner = me;
+                inst.owner_name = s.name.name.clone();
+                inst.owner_kind = s.kind.keyword();
+            }
+        }
         if s.kind != StmtKind::Out {
             by_name.entry(s.name.name.clone()).or_insert(me);
         }

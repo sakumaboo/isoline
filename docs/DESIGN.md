@@ -466,6 +466,7 @@ a node on the canvas is a one-line diff **[decided]**.
 | `collapsed` | none | Draw the node collapsed to its header. |
 | `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
 | `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |
+| `uv(dx, dy)`, `texel(dx, dy)` | two number literals, possibly negated, as for `pos` | The statement has its own node of that implicit value (#94, §14.3), its top-left corner at `(dx, dy)` canvas units from the statement's node. Ignored when the statement does not read the value itself. |
 
 Every attribute may appear on every statement kind; the editor ignores those that
 mean nothing for it (for example `preview` on a `set`) **[default]**. Unknown
@@ -1993,6 +1994,26 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   (`Ctrl+D`; fresh name, `#[pos]` two grid cells away), delete (`Del`; inputs wired
   to it reset), toggle `#[collapsed]`; all also in the context menu, and duplicate
   and delete act on the whole selection.
+- **Input instances** (#94) **[decided]**. An implicit value (`uv`, `texel`) can
+  appear as several nodes, so one source does not fan out long wires. The text
+  stays plain `uv`; the instances are layout, stored on the *consumer* as
+  `#[uv(dx, dy)]` (`#[texel(dx, dy)]`): the statement has its own `uv` node, at
+  `(dx, dy)` from its own top-left corner (§5.7.1). A consumer without the
+  attribute reads the shared `uv` node, so files without it look as before. One
+  consumer has at most one instance per value (`instances.rs`).
+  - **New nodes** that read `uv` (palette entries, presets, quick expressions) get
+    their own, at `uv(-160, 0)`: just left of the node.
+  - **Duplicate** (`Ctrl+D` or the menu) on any `uv` node gives the nearest reader
+    of the *shared* node its own instance, one step below the duplicated node;
+    refused when every reader already has one.
+  - **Moving** an instance rewrites its offset; moving its consumer carries it
+    along (no edit for the instance). Moves and instance edits are one undo step.
+  - **Delete** (`Del` or the menu) on an instance removes its attribute, and the
+    consumer's wire falls back to the shared node. The shared node has no delete:
+    it is drawn while something reads it.
+  - Wires dragged from an instance work as from the shared node (they connect
+    `uv`). Instances are keyed `uv@let a` by their owner, so they are selected and
+    placed one by one.
 - **Help and examples** (#20): the grouped `?` help, the README's block example and
   editor section, and block-form starters for `isoline init` and new editor buffers.
 

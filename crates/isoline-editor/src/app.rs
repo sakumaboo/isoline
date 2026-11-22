@@ -27,6 +27,7 @@ use crate::graph;
 use crate::help;
 use crate::highlight::{Class, classify_at};
 use crate::history::{self, History, Snapshot};
+use crate::instances;
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::layout::{self, Border, Layout};
 use crate::lines::{self, Clip};
@@ -1738,8 +1739,8 @@ impl App {
         if let Some(why) = out.refused {
             self.message = Some((why, WARNING));
         }
-        if !out.place.is_empty() {
-            self.place(out.place);
+        if !out.place.is_empty() || !out.instances.is_empty() {
+            self.place(out.place, out.instances);
         }
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
@@ -2283,7 +2284,9 @@ impl App {
                 let note = from
                     .map(|f| format!(" ← {}", f.src.text()))
                     .unwrap_or_default();
-                self.replace_text_labeled(r.text, Some(label.clone()));
+                // Its own `uv` node, just left of it (#94).
+                let text = instances::with_own(&r.text, &r.name);
+                self.replace_text_labeled(text, Some(label.clone()));
                 if let Some(i) = self
                     .doc
                     .compiled
@@ -2336,7 +2339,12 @@ impl App {
         let note = from
             .map(|f| format!(" ← {}", f.src.text()))
             .unwrap_or_default();
-        self.replace_text_labeled(r.text, Some(label.clone()));
+        // Its own `uv` node, just left of it (#94): the attribute goes above
+        // the statement, so the placeholder moves by what it adds.
+        let text = instances::with_own(&r.text, &r.name);
+        let grew = text.len() - r.text.len();
+        let select = r.select.map(|s| s.start + grew..s.end + grew);
+        self.replace_text_labeled(text, Some(label.clone()));
         if let Some(i) = self
             .doc
             .compiled
@@ -2348,7 +2356,7 @@ impl App {
             self.select_stmt(i);
         }
         self.message = Some((format!("{label}{note} · u to undo"), OK));
-        if let Some(sel) = r.select
+        if let Some(sel) = select
             && let Some(i) = self
                 .graph
                 .nodes
@@ -2587,8 +2595,9 @@ impl App {
         self.message = Some((format!("{label} · u to undo"), OK));
     }
 
-    /// Write moved nodes' positions as `#[pos]` attributes: one undoable edit.
-    fn place(&mut self, moves: Vec<(NodeKey, i64, i64)>) {
+    /// Write moved nodes' positions as `#[pos]` attributes, and moved,
+    /// duplicated or deleted `uv` instances (#94): one undoable edit.
+    fn place(&mut self, moves: Vec<(NodeKey, i64, i64)>, inst: Vec<instances::Change>) {
         self.flush();
         if !self.canvas.parse_ok() {
             self.message = Some(("fix the parse error to move nodes".into(), WARNING));
@@ -2605,9 +2614,12 @@ impl App {
             })
             .collect();
         let new = placement::set_positions(&self.doc.text, file, &moves);
-        let label = match names.as_slice() {
-            [one] => format!("moved {one}"),
-            many => format!("moved {} nodes", many.len()),
+        let new = instances::apply(&new, &inst);
+        let label = match (names.as_slice(), inst.as_slice()) {
+            ([], []) => return,
+            ([], changes) => instances::label(changes, file),
+            ([one], _) => format!("moved {one}"),
+            (many, _) => format!("moved {} nodes", many.len()),
         };
         self.replace_text_labeled(new, Some(label.clone()));
         self.message = Some((format!("{label} · u to undo"), OK));
