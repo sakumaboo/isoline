@@ -2,8 +2,10 @@
 //! listing every builtin from the catalogue, grouped by its category, plus
 //! "empty block" and the file's own `fn`s under "functions" (#68).
 //!
-//! It opens from the `+` on an output port, or with a double-click or Tab on
-//! empty canvas. Choosing an entry inserts a statement with default inputs at
+//! It opens from the `+` on an output port, from an output's wire dropped on
+//! empty canvas (#86), or with a double-click or Tab on empty canvas. Opened
+//! from a port, it lists only the entries with an input that takes the
+//! port's type ([`Entry::takes`]). Choosing an entry inserts a statement with default inputs at
 //! the cursor's canvas position, as `#[pos(x, y)]` snapped to the grid
 //! ([`insert`]):
 //!
@@ -54,6 +56,36 @@ impl Entry {
     /// cannot, so it is hidden from a palette opened from a port.
     pub fn takes_wire(self) -> bool {
         !matches!(self, Entry::Param(_))
+    }
+
+    /// Whether the entry has an input a wire of type `ty` may go into, for a
+    /// palette opened from a port of that type (#86): a builtin needs a
+    /// parameter whose kind takes `ty`; an empty block, an out and a `fn`
+    /// take any wire (a `fn`'s parameters are checked on insertion); a param
+    /// takes none. An untyped port (`None`) fits every entry that takes a
+    /// wire. Only a filter: [`insert`] still checks the wiring.
+    pub fn takes(self, ty: Option<Type>) -> bool {
+        match (self, ty) {
+            (Entry::Param(_), _) => false,
+            (Entry::Builtin(b), Some(t)) => b.params.iter().any(|p| kind_takes(p.kind, t)),
+            _ => true,
+        }
+    }
+}
+
+/// Whether a builtin parameter of kind `k` takes a value of type `t`, as
+/// the checker's rule for arguments.
+fn kind_takes(k: Kind, t: Type) -> bool {
+    use Type::*;
+    match k {
+        Kind::Float | Kind::FloatField | Kind::Freq | Kind::ConstFloat => t.is_scalar(),
+        Kind::ConstInt => matches!(t, Int | Float),
+        Kind::Vec2 => matches!(t, Int | Float | Vec2),
+        Kind::Vec3 => matches!(t, Int | Float | Vec3),
+        Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
+        Kind::Sdf | Kind::SdfField => t == Sdf,
+        Kind::Generic | Kind::Field => true,
+        Kind::Enum(_) | Kind::Stops => false,
     }
 }
 
@@ -258,12 +290,13 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
-/// The matches the popup lists: [`search`], without the entries that take
-/// no wire when it was opened from a port.
-pub fn visible(items: &[Item], query: &str, from_port: bool) -> Vec<usize> {
+/// The matches the popup lists: [`search`]; opened from a port of type
+/// `from` (`Some(ty)`), only the entries with an input that takes it
+/// ([`Entry::takes`], #86).
+pub fn visible(items: &[Item], query: &str, from: Option<Option<Type>>) -> Vec<usize> {
     search(items, query)
         .into_iter()
-        .filter(|&i| !from_port || items[i].entry.takes_wire())
+        .filter(|&i| from.is_none_or(|ty| items[i].entry.takes(ty)))
         .collect()
 }
 
@@ -597,6 +630,9 @@ pub struct State {
     pub at: Pos2,
     /// The output port it was opened from: `(node, output)`.
     pub from: Option<(usize, usize)>,
+    /// That port's type: only entries with an input taking it are listed
+    /// (#86). `None` for an untyped port.
+    pub from_ty: Option<Type>,
     /// Opened this frame.
     pub fresh: bool,
     /// The selection moved by key: scroll it into view.
@@ -613,6 +649,7 @@ impl State {
             anchor,
             at,
             from,
+            from_ty: None,
             fresh: true,
             scroll: false,
             held: Vec::new(),
@@ -710,7 +747,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     if !state.held.is_empty() {
         ctx.request_repaint();
     }
-    let matches = visible(items, &state.query, state.from.is_some());
+    let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
     // Keys first, before the text field sees them.
     let (down, up, enter, esc) = ui.ctx().input_mut(|i| {
         (
@@ -767,7 +804,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         }
                     });
                     ui.colored_label(BORDER, "─".repeat(46));
-                    let matches = visible(items, &state.query, state.from.is_some());
+                    let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
                     if matches.is_empty() {
                         ui.colored_label(DIM, "no match");
                     }
@@ -1253,18 +1290,100 @@ mod tests {
         }
     }
 
+    /// A wire dropped on empty canvas (#86) opens the palette from its port,
+    /// listing only entries with an input of the port's type. Choosing one
+    /// inserts it at the drop point with `#[pos]`, wired from the port; a
+    /// builtin the filter hides could not have been wired.
+    #[test]
+    fn a_dropped_wire_lists_only_entries_that_take_it() {
+        let t = example();
+        let file = compiled(&t).file;
+        let items = items();
+        let src = |name: &str, ty| From {
+            src: Source {
+                name: name.into(),
+                output: None,
+            },
+            ty: Some(ty),
+        };
+        let cases = [
+            ("uv", Type::Vec2),
+            ("mask", Type::Float),
+            ("tint3", Type::Vec3),
+        ];
+        // A vec3 source to drop from.
+        let t3 = format!("{t}\nlet tint3 = vec3(0.5, 0.25, 1.0)\n");
+        let file3 = compiled(&t3).file;
+        for (name, ty) in cases {
+            let (text, file) = if ty == Type::Vec3 {
+                (&t3, &file3)
+            } else {
+                (&t, &file)
+            };
+            let shown = visible(&items, "", Some(Some(ty)));
+            assert!(shown.len() < items.len(), "{ty:?} filters");
+            assert!(
+                shown
+                    .iter()
+                    .all(|&i| !matches!(items[i].entry, Entry::Param(_)))
+            );
+            for (i, item) in items.iter().enumerate() {
+                let Entry::Builtin(_) = item.entry else {
+                    continue;
+                };
+                if !shown.contains(&i) {
+                    assert!(
+                        insert(text, file, item.entry, (0, 0), Some(&src(name, ty))).is_err(),
+                        "{} is hidden from a {ty:?} wire but takes it",
+                        item.name
+                    );
+                }
+            }
+        }
+        // From a float wire, `invert` is listed; dropped at (440, 620) it
+        // goes there, wired from the port, as one statement.
+        let shown = visible(&items, "invert", Some(Some(Type::Float)));
+        assert_eq!(items[shown[0]].name, "invert");
+        let r = insert(
+            &t,
+            &file,
+            items[shown[0]].entry,
+            (440, 620),
+            Some(&src("mask", Type::Float)),
+        )
+        .unwrap();
+        clean(&r.text);
+        assert!(
+            r.text
+                .contains(&format!("#[pos(440, 620)]\nlet {} = invert(mask", r.name)),
+            "{}",
+            r.text
+        );
+        // An sdf wire hides the builtins that take no sdf.
+        let sdf = visible(&items, "", Some(Some(Type::Sdf)));
+        assert!(sdf.iter().all(|&i| match items[i].entry {
+            Entry::Builtin(b) => b.params.iter().any(|p| kind_takes(p.kind, Type::Sdf)),
+            _ => true,
+        }));
+        // An untyped port only hides the params.
+        assert_eq!(
+            visible(&items, "", Some(None)).len(),
+            visible(&items, "", None).len() - IO_ENTRIES.len() + 1
+        );
+    }
+
     #[test]
     fn a_palette_opened_from_a_port_hides_params() {
         let items = items();
-        let all = visible(&items, "param", false);
+        let all = visible(&items, "param", None);
         assert!(
             all.iter()
                 .any(|&i| matches!(items[i].entry, Entry::Param(_)))
         );
-        let wired = visible(&items, "param", true);
+        let wired = visible(&items, "param", Some(None));
         assert!(wired.iter().all(|&i| items[i].entry.takes_wire()));
         assert!(
-            visible(&items, "out", true)
+            visible(&items, "out", Some(None))
                 .iter()
                 .any(|&i| items[i].name == "out")
         );

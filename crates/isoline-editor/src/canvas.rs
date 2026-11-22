@@ -15,7 +15,8 @@
 //! port, whether the wire may be dropped there (compatible ports are ringed,
 //! incompatible ones dimmed); the app decides by checking the edit
 //! ([`crate::ports`]). Dropping on a block input rewrites its binding;
-//! dropping on a plain node uses the M5 rules ([`crate::wiring`]).
+//! dropping on a plain node uses the M5 rules ([`crate::wiring`]); dropping
+//! on empty canvas opens the add-node palette from that port, there (#86).
 //!
 //! Wiring from inputs (#46): dragging from an empty input (or a plain node's
 //! input) pulls a new wire out of it; outputs are then ringed or dimmed the
@@ -1347,6 +1348,14 @@ impl Canvas {
                             }
                             Err(e) => out.refused = Some(e),
                         },
+                        // On empty canvas (#86): the palette, from this
+                        // port, adds a node at the drop point wired from it.
+                        None => {
+                            if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+                                let at = self.view.to_canvas(origin, p);
+                                self.open_palette(nodes, p, at, Some((from, k)));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2347,9 +2356,7 @@ impl Canvas {
                 Vec2::ZERO
             };
             let at = view.to_canvas(origin, p) + shift;
-            self.palette = Some(palette::State::new(p + vec2(8.0, 8.0), at, from));
-            self.lit_type = None;
-            self.picker = None;
+            self.open_palette(nodes, p, at, from);
         }
         let Some(st) = self.palette.as_mut() else {
             return;
@@ -2366,6 +2373,17 @@ impl Canvas {
                 self.palette = None;
             }
         }
+    }
+
+    /// Open the add-node palette with its popup at screen point `p`, adding
+    /// at canvas point `at`; opened from output `from`, it lists only the
+    /// entries with an input of that port's type (#13, #86).
+    fn open_palette(&mut self, nodes: &[Node], p: Pos2, at: Pos2, from: Option<(usize, usize)>) {
+        let mut st = palette::State::new(p + vec2(8.0, 8.0), at, from);
+        st.from_ty = from.and_then(|(i, k)| nodes.get(i)?.outputs.get(k)?.ty);
+        self.palette = Some(st);
+        self.lit_type = None;
+        self.picker = None;
     }
 
     /// The nodes a node operation acts on, with their top-left corners

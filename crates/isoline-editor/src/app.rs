@@ -3480,6 +3480,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "connect an output as a let / out's source input",
             ),
             (
+                "drag port to empty",
+                "add a node there, wired from the port: the palette lists the nodes that take it (Esc cancels)",
+            ),
+            (
                 "drag input to port",
                 "wire from an input: drop it on an output (type feedback as from an output)",
             ),

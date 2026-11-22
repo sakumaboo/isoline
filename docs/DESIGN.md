@@ -1818,7 +1818,14 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   empty canvas, opens a fuzzy-search palette of builtins (by category) plus "empty
   block" and the file's `fn`s under "functions" (§5.8.7). The inserted item gets a fresh name and a `#[pos]` at the cursor; from a
   port, its first input that accepts the port is wired, and it goes right after the
-  source's statement.
+  source's statement. **Dropping an output's wire on empty canvas** (#86) opens the
+  same palette from that port, at the drop point: choosing an entry inserts it there
+  (its `#[pos]` is the drop point, snapped) wired from the port, as one undo step;
+  `Esc` or a click away closes it and nothing changes. Dropping on a node or a port
+  works as before. Opened from a port, by `+` or a drop, the palette lists only the
+  entries with an input that takes the port's type (`Entry::takes`, the checker's
+  rule for builtin arguments; an empty block, an out and a `fn` take any wire, a
+  param none); inserting still checks the wiring.
 - **Params and outs from the palette** (#47): "param int" inserts
   `param count: int = 4 in 1..16` and "param float" inserts
   `param amount: float = 0.5 in 0.0..1.0`; "param vec2", "param vec3", "param vec4"
@@ -1829,7 +1836,8 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   the file), with a fresh name and `#[pos]` at the cursor; the rename editor then
   opens on the new param. "out" inserts `out output = SOURCE` when the palette was
   opened from an output port, else `out output = uv.x`, at the end of the file. A
-  palette opened from a port hides the params, which take no wire. The same
+  palette opened from a port (or a dropped wire) hides the params, which take no
+  wire. The same
   entries are in the empty-canvas right-click menu, placed at the click.
 - **Thumbnails** (#14, #33): blocks with `#[preview]` show a small live thumbnail of
   their first output (or the one named by `#[preview(name)]`), baked as extra

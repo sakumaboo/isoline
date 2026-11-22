@@ -114,6 +114,7 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag / click a value, click a swatch | scrub / type a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
 | while typing a value: `Enter` · `Esc` · `Tab` / `Shift+Tab` · `↑` / `↓` | set it (an invalid value shows in red and is not set) · cancel · set it and type the next / previous value · nudge one step (Shift ×0.1, Ctrl ×10) |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
+| drag an output's wire onto empty canvas | add a node there, wired from the output: the list shows only nodes with an input that takes it (`Esc` cancels) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
 | right-click a node | edit, preview, set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
