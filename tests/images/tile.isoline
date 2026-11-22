@@ -1,5 +1,5 @@
 // Generator for tests/images/tile.png (32×32): a tileable colour texture
 // with hard edges, so filtering and seams show.
-let cells  = worley(uv, freq=3, jitter=0.8)
-let c      = checker(uv, 4)
+let cells = worley(uv, freq=3, jitter=0.8)
+let c = checker(uv, 4)
 out albedo = gradient_map(cells, [0.0: #1a1c2c, 0.5: #b13e53, 1.0: #ffcd75]) * (0.6 + 0.4 * c)

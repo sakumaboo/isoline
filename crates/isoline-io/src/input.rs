@@ -242,8 +242,11 @@ impl FileStamp {
 /// again, and a changed file is read afresh on the next compile.
 #[derive(Default)]
 pub struct FileLoader {
-    cache: Mutex<HashMap<(PathBuf, Option<ColorSpace>), (FileStamp, Arc<ImageData>)>>,
+    cache: Mutex<HashMap<CacheKey, (FileStamp, Arc<ImageData>)>>,
 }
+
+/// A decoded file: its path and the colour space it was asked in.
+type CacheKey = (PathBuf, Option<ColorSpace>);
 
 impl FileLoader {
     pub fn new() -> FileLoader {

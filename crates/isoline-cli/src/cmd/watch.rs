@@ -197,7 +197,7 @@ mod tests {
         let rock = r.get(&canon_file(&dir.join("rock.png"))).unwrap();
         assert_eq!(rock.iter().collect::<Vec<_>>(), [&canon(&a)]);
         assert_eq!(r[&canon_file(&dir.join("h.exr"))].len(), 2);
-        assert!(r.get(&canon_file(&dir.join("other.png"))).is_none());
+        assert!(!r.contains_key(&canon_file(&dir.join("other.png"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

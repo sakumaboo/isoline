@@ -1,7 +1,7 @@
 // Image inputs (#70): a colour PNG and a float EXR read as fields. Paths
 // are relative to this file; both images tile, so the outputs do too.
-let tex    = image("../images/tile.png")
-let h      = image("../images/height.exr").r
+let tex = image("../images/tile.png")
+let h = image("../images/height.exr").r
 let warped = image("../images/tile.png", p=uv * 2.0 + vec2(h * 0.05, 0.0))
 
 out albedo = mix(tex, warped, 0.5)
