@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use isoline_core::{Baked, Program, Staged};
+use isoline_core::{Baked, Staged};
 use isoline_lang::Extra;
 
 use crate::commands::PreviewBackend;
@@ -89,18 +89,20 @@ type GpuSlot = Option<Result<isoline_gpu::Gpu, String>>;
 
 /// Bake at `size`² on `backend`: `program` on the CPU, `gpu_program` on the
 /// GPU, falling back to the CPU. Returns the result, the backend used and a
-/// one-off note (GPU adapter or fallback).
+/// one-off note (GPU adapter or fallback). A graph without passes bakes
+/// exactly as a single [`Program`]; one with passes runs its stages on
+/// either backend (docs/DESIGN.md §19.7).
 fn bake(
     gpu: &mut GpuSlot,
     backend: PreviewBackend,
-    program: &Program,
-    gpu_program: &Program,
+    program: &Staged,
+    gpu_program: &Staged,
     size: u32,
 ) -> (Result<Baked, String>, PreviewBackend, Option<String>) {
     let mut note = None;
     match backend {
         PreviewBackend::Cpu => (
-            Ok(isoline_cpu::bake(program, size, size)),
+            Ok(isoline_cpu::bake_staged(program, size, size)),
             PreviewBackend::Cpu,
             None,
         ),
@@ -116,41 +118,19 @@ fn bake(
             });
             match g {
                 Ok(g) => (
-                    g.bake(gpu_program, size, size).map_err(|e| e.to_string()),
+                    g.bake_staged(gpu_program, size, size)
+                        .map_err(|e| e.to_string()),
                     PreviewBackend::Gpu,
                     note,
                 ),
                 Err(_) => (
-                    Ok(isoline_cpu::bake(program, size, size)),
+                    Ok(isoline_cpu::bake_staged(program, size, size)),
                     PreviewBackend::Cpu,
                     note,
                 ),
             }
         }
     }
-}
-
-/// [`bake`] for a staged program: one without passes bakes exactly as
-/// [`bake`] does; one with passes bakes on the CPU, with a note the first
-/// time (`noted`) another backend was asked for.
-fn bake_stages(
-    gpu: &mut GpuSlot,
-    noted: &mut bool,
-    backend: PreviewBackend,
-    program: &Staged,
-    gpu_program: &Staged,
-    size: u32,
-) -> (Result<Baked, String>, PreviewBackend, Option<String>) {
-    if program.is_single() && gpu_program.is_single() {
-        return bake(gpu, backend, &program.main, &gpu_program.main, size);
-    }
-    let note = (backend != PreviewBackend::Cpu && !std::mem::replace(noted, true))
-        .then(|| "this graph has passes; previewing on the CPU".to_string());
-    (
-        Ok(isoline_cpu::bake_staged(program, size, size)),
-        PreviewBackend::Cpu,
-        note,
-    )
 }
 
 fn worker(
@@ -160,7 +140,6 @@ fn worker(
     wake: impl Fn(),
 ) {
     let mut gpu: GpuSlot = None;
-    let mut noted = false;
     // A job taken off the queue while deciding whether to bake thumbnails.
     let mut next: Option<Job> = None;
     let mut last_thumbs: Option<Instant> = None;
@@ -177,9 +156,8 @@ fn worker(
             job = newer;
         }
         let t = Instant::now();
-        let (baked, backend, note) = bake_stages(
+        let (baked, backend, note) = bake(
             &mut gpu,
-            &mut noted,
             job.backend,
             &job.program,
             &job.gpu_program,
@@ -206,11 +184,12 @@ fn worker(
             continue;
         }
         let t = Instant::now();
+        // Thumbnails never read a pass: each is a single stage.
         let (baked, _, _) = bake(
             &mut gpu,
             job.backend,
-            &extra.program,
-            &extra.gpu_program,
+            &extra.program.clone().into(),
+            &extra.gpu_program.clone().into(),
             thumbs::SIZE,
         );
         last_thumbs = Some(Instant::now());
@@ -228,6 +207,7 @@ fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isoline_core::Program;
 
     fn compiled(src: &str) -> isoline_lang::Compiled {
         let c = crate::doc::compile_at(src, 16);
@@ -242,11 +222,15 @@ mod tests {
         (a, b)
     }
 
+    fn st(p: &Program) -> Staged {
+        p.clone().into()
+    }
+
     #[test]
     fn the_cpu_bakes_the_canonical_program() {
         let (a, b) = pair();
         let mut gpu: GpuSlot = None;
-        let (baked, used, note) = bake(&mut gpu, PreviewBackend::Cpu, &a, &b, 8);
+        let (baked, used, note) = bake(&mut gpu, PreviewBackend::Cpu, &st(&a), &st(&b), 8);
         assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
         assert_eq!(used, PreviewBackend::Cpu);
         assert!(note.is_none() && gpu.is_none(), "the GPU is never opened");
@@ -257,47 +241,45 @@ mod tests {
         let (a, b) = pair();
         for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
             let mut gpu: GpuSlot = Some(Err("none".into()));
-            let (baked, used, _) = bake(&mut gpu, backend, &a, &b, 8);
+            let (baked, used, _) = bake(&mut gpu, backend, &st(&a), &st(&b), 8);
             assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
             assert_eq!(used, PreviewBackend::Cpu);
         }
     }
 
-    /// A graph with passes previews on the CPU whatever the backend, with a
-    /// note the first time (#76 adds GPU stages).
+    /// A graph with passes previews on the CPU when asked, and through its
+    /// stages on the GPU otherwise (falling back to the CPU without one).
     #[test]
-    fn graphs_with_passes_preview_on_the_cpu() {
-        let c = compiled("pass p = fbm(uv) with res=16\nout o = p.at(uv * 2)");
+    fn graphs_with_passes_preview_on_either_backend() {
+        let c = compiled(
+            "pass p = fbm(uv) with res=16
+out o = p.at(uv * 2)",
+        );
         let (s, g) = (c.staged.unwrap(), c.gpu_staged.unwrap());
         assert_eq!(s.passes.len(), 1);
         let want = isoline_cpu::bake_staged(&s, 8, 8);
         let mut gpu: GpuSlot = None;
-        let mut noted = false;
-        for (i, backend) in [
-            PreviewBackend::Auto,
-            PreviewBackend::Gpu,
-            PreviewBackend::Cpu,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (baked, used, note) = bake_stages(&mut gpu, &mut noted, backend, &s, &g, 8);
-            assert_eq!(baked.unwrap(), want);
-            assert_eq!(used, PreviewBackend::Cpu);
-            assert_eq!(note.is_some(), i == 0, "{backend:?}: {note:?}");
+        let (baked, used, note) = bake(&mut gpu, PreviewBackend::Cpu, &s, &g, 8);
+        assert_eq!(baked.unwrap(), want);
+        assert_eq!(used, PreviewBackend::Cpu);
+        assert!(note.is_none() && gpu.is_none(), "the GPU is never opened");
+        for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
+            let (baked, used, _) = bake(&mut gpu, backend, &s, &g, 8);
+            let baked = baked.unwrap();
+            if used == PreviewBackend::Cpu {
+                assert_eq!(baked, want);
+                continue;
+            }
+            for (x, y) in want.data.iter().zip(&baked.data) {
+                assert!((x - y).abs() <= 1e-3, "{backend:?}: {x} vs {y}");
+            }
         }
-        assert!(gpu.is_none(), "the GPU is never opened");
-        // A graph without passes bakes exactly as before.
-        let (a, b) = pair();
-        let (baked, _, _) = bake_stages(
-            &mut gpu,
-            &mut noted,
-            PreviewBackend::Cpu,
-            &a.clone().into(),
-            &b.into(),
-            8,
-        );
-        assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
+        // Without a GPU, both fall back to the CPU.
+        let mut none: GpuSlot = Some(Err("none".into()));
+        for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
+            let (baked, used, _) = bake(&mut none, backend, &s, &g, 8);
+            assert_eq!((baked.unwrap(), used), (want.clone(), PreviewBackend::Cpu));
+        }
     }
 
     /// On a GPU (skipped without one): `auto` bakes the uniform program, and
@@ -314,7 +296,7 @@ mod tests {
         for gap in [0.02, 0.06, 0.09] {
             let c = compiled(&src(gap));
             let (p, g) = (c.program.unwrap(), c.gpu_program.unwrap());
-            let (baked, used, _) = bake(&mut gpu, PreviewBackend::Auto, &p, &g, 32);
+            let (baked, used, _) = bake(&mut gpu, PreviewBackend::Auto, &st(&p), &st(&g), 32);
             if used == PreviewBackend::Cpu {
                 eprintln!("auto_reuses_the_gpu_pipeline: SKIPPED, no GPU");
                 return;
