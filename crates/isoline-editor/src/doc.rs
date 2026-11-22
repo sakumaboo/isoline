@@ -122,6 +122,17 @@ impl Document {
         self.text != self.saved
     }
 
+    /// The text last loaded or saved: the base of a merge with the disk (#103).
+    pub fn saved_text(&self) -> &str {
+        &self.saved
+    }
+
+    /// The disk holds `text` now (a reload or merge, #103): the buffer is
+    /// dirty when it differs.
+    pub fn set_saved(&mut self, text: String) {
+        self.saved = text;
+    }
+
     /// Recompile after the text (or size) changed.
     pub fn changed(&mut self) {
         let images = isoline_cli::images_for(self.path.as_deref());

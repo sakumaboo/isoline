@@ -17,6 +17,7 @@ mod nodecode;
 mod palette;
 mod preview;
 mod profile;
+mod reload;
 #[cfg(test)]
 mod stress;
 mod theme;

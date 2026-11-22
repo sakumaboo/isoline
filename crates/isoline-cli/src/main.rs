@@ -64,13 +64,8 @@ enum Command {
         #[command(flatten)]
         compile: CompileArgs,
     },
-    /// List builtins, or show one builtin's signature and documentation
-    Nodes {
-        name: Option<String>,
-        /// Print the catalogue as Markdown (for docs)
-        #[arg(long)]
-        markdown: bool,
-    },
+    /// List builtins, or a graph file's blocks and fns; show one's signature and docs
+    Nodes(cmd::nodes::NodesArgs),
     /// Write an isoline.toml and an example graph
     Init {
         /// Directory to initialise
@@ -127,7 +122,7 @@ fn main() -> ExitCode {
             size,
             compile,
         } => cmd::ir::run(&file, emit, size, &compile),
-        Command::Nodes { name, markdown } => cmd::nodes::run(name.as_deref(), markdown),
+        Command::Nodes(args) => cmd::nodes::run(&args),
         Command::Init { dir } => cmd::init::run(&dir),
         Command::Edit { file } => edit(file),
     };

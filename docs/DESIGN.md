@@ -1430,13 +1430,15 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --out DIR              (default: ./out or manifest out_dir)
         --backend auto|cpu|gpu
         --format png|exr       --bits 8|16|32
-        --only OUTPUT[,..]     bake a subset of outputs
+        --only NAME[,..]       bake a subset of outputs, or any top-level `let`,
+                               param or block output (`terrain.height`)
         --param NAME=VALUE     override a param (repeatable): scale=8, offset=0.1,0.0,
                                tint=#ffcd75
         --seed N               global seed mixed into every node
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
         --force                bake even if the outputs are up to date
+        --tile N | NxM         also write NAME.tiled.png, each output repeated (#100)
 isoline fmt [PATHS...]         rewrite graphs in canonical form (§5.6)
         --check                don't write; exit 1 if a file would change
 isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
@@ -1444,10 +1446,58 @@ isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
 isoline watch [PATHS...]       rebuild on change (debounced), keep going on errors
 isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
+isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
+        --json                 JSON instead of text (also for builtins)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
 ```
+
+`--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
+value of the graph (#100): a top-level `let`, a param, or a block output written
+`block.output` (a block with one output also by its own name). A plain name is an `out`
+first, then a block output, a `let`, a param. When names clash, a prefix picks the kind:
+`out:NAME`, `let:NAME` or `param:NAME` (`--only height,let:height` bakes both the `out`
+and the `let` called `height`). The values that are not `out`s are lowered as a second
+program (`isoline_lang::compile_with_extra_outputs`, the same lowering as the editor's
+thumbnails, #86) at the target's size, seed and params, baked on the same backend, and
+written like outputs: `<graph>_<name>.<ext>`, with `:` written as `-`
+(`bricks_mask.m.png`, `bricks_let-height.png`), with `[target.outputs.NAME]` overrides
+(keyed by the name as given), artefact lines and stamps as for an `out`. A baked `let`
+is the same pixels as an `out` of the same value.
+
+`--only` errors are usage errors (exit 2). They are printed as an error line, and with
+`--message-format json` as a diagnostic: `{"type": "diagnostic", "severity": "error",
+"code", "message", "file", "name", "valid_names": {"outputs", "lets", "params",
+"block_outputs"}, "rendered"}`, where `primary` is `null` because the name comes from
+the command line, not the source. The codes are in a range of their own for the CLI:
+
+| Code | Meaning |
+|---|---|
+| E0901 | `--only` names no `out`, `let`, param or block output (or none of the prefix's kind) |
+| E0902 | `--only` names a value that reads a computed pass |
+
+**Known limitation (pending #79).** A value that reads a computed `pass` cannot be baked
+on its own yet (E0902), because the extra program never runs a pass (§19.9). Bake an
+`out` that uses it instead.
+
+`isoline nodes FILE.isoline` lists the file's `block`s and `fn`s in source order, each
+with its signature and `#[doc("…")]`; `isoline nodes FILE NAME` shows one, with its
+line (an unknown name suggests the nearest one, usage error). A block's signature is
+`block NAME(IN: TYPE = BINDING, …) -> OUT: TYPE`, a port type not written taken from the
+checker when it gets that far; a `fn`'s is its header, defaults included. `--json` prints
+`{"file", "nodes": [...]}` (or an array for one name), each node with `kind`, `name`,
+`signature`, `doc`, `file`, `line`, and `inputs` / `outputs` (`name`, `type`,
+`binding`) for a block or `params` (`name`, `type`, `default`) and `returns` for a
+`fn`. A first argument ending in `.isoline` is a file; anything else is a builtin as
+before (`--json` there prints `kind`, `name`, `category`, `signature`, `doc`).
+
+`--tile NxM` (or `N`, each 1–16; also in `watch`) writes, next to each file, a
+contact sheet `NAME.tiled.png` (`bricks_height.png` → `bricks_height.tiled.png`): the
+baked output repeated N across and M down, encoded as PNG whatever the output's format
+(at its bit depth when that is a PNG one), for checking seams by eye; `check --seams`
+measures them. The sheets count as the target's files for its stamp, and the tile
+count is part of the build key, so adding or changing `--tile` rebakes once.
 
 A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
 for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like
@@ -1812,6 +1862,35 @@ stacked on the right, above a full-width status line.
 - **Commands:** `:w`, `:e FILE`, `:q`, `:wq`, `:x`, `:q!`, `:e!`, `:bake [size]` (full-res
   bake to disk via the same code path as the CLI), `:export` (File → Export…, below),
   `:size N`, `:backend cpu|gpu|auto`, `:tile N`, `:fmt`, `:help`.
+
+**The open file changed on disk (#103) [built]** (`reload.rs`). An agent using the
+CLI, another editor or `git checkout` can rewrite the open `.isoline` file. The
+editor polls its stamp (mtime and length) every 500 ms, like the image reload
+(#70), and reads it once the stamp has held still for one more poll, so a write in
+progress is not read half done. It then compares a content hash with the text it
+last loaded or saved: its own saves, and writes of the same text, are no change.
+
+- **No unsaved edits:** the buffer is replaced in place as one undo step labelled
+  "external edit" (Ctrl+Z goes back to the previous text), and the status line
+  says "reloaded: changed on disk". The canvas is keyed by node name, so the view,
+  the selection and collapsed nodes stay; the code cursor and an open node editor
+  are carried to the same line of the new text (`reload::map_offset`), and the
+  node editor then follows its node by name where it still exists.
+- **Unsaved edits:** a line-based three-way merge (`reload::merge`, diff3: base =
+  the text last loaded or saved, ours = the buffer, theirs = the disk). Changes
+  that don't touch the same lines merge as one "external edit" step and the
+  buffer stays dirty against the disk's text. Where both sides changed the same
+  (or adjacent) lines, a dialog asks: **keep mine** (the disk's text becomes the
+  base; saving overwrites it), **take disk** (one undo step, so Ctrl+Z gets the
+  buffer back) or **show diff** (buffer against disk, with context). It has no
+  default: Esc only hides the diff, so neither side is lost silently.
+- **Deleted or renamed away:** the buffer is kept, the title says
+  `[deleted on disk]` and the status line says so; saving recreates the file. A
+  file that comes back unchanged clears the mark.
+- **Saving onto newer text:** a save to the open file first reads it; text other
+  than last loaded or saved (a change the poll has not acted on yet) asks
+  **overwrite / merge / cancel**. Merge runs the steps above and leaves the save
+  to the user.
 
 **File → Export… (#64).** `Ctrl+Shift+E`, the File menu or `:export` opens a dialog:
 the folder (typed, or a native picker; empty means the graph's folder, and a relative

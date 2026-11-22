@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use isoline_core::{Baked, PassKind, Staged};
+use isoline_core::{Baked, BakedOutput, PassKind, Staged};
 use isoline_gpu::Gpu;
 use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
 use serde_json::json;
 
-use super::{collect_graphs, display_path, load, stamp};
+use isoline_lang::ast::{self, StmtKind};
+use isoline_lang::{BlockInfo, ExtraOutput, ExtraTarget};
+
+use super::{collect_graphs, display_path, load_with_extra, stamp};
 use crate::term::{MessageFormat, Term, fmt_ms};
 use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
@@ -64,7 +67,8 @@ pub struct BuildArgs {
     /// Bits per channel: 8|16 for PNG, 16|32 for EXR (default depends on output type)
     #[arg(long)]
     pub bits: Option<u8>,
-    /// Bake only these outputs (comma-separated)
+    /// Bake only these (comma-separated): outputs, or any top-level `let`,
+    /// param or block output (`terrain.height`)
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
     /// Use this manifest instead of searching for isoline.toml
@@ -73,11 +77,30 @@ pub struct BuildArgs {
     /// Bake even if the outputs are up to date
     #[arg(long)]
     pub force: bool,
+    /// Also write `NAME.tiled.png`, each output repeated N×M times (N or
+    /// NxM, up to 16), to check seams by eye
+    #[arg(long, value_name = "NxM", value_parser = parse_tile)]
+    pub tile: Option<(u32, u32)>,
     #[command(flatten)]
     pub compile: CompileArgs,
     #[arg(long, value_enum, default_value_t)]
     pub message_format: MessageFormat,
 }
+
+/// `--tile`: `N` or `NxM`, each 1..=16.
+pub fn parse_tile(s: &str) -> Result<(u32, u32), String> {
+    let (n, m) =
+        crate::parse_size(s).map_err(|_| format!("invalid tile `{s}` (expected N or NxM)"))?;
+    if n > MAX_TILE || m > MAX_TILE {
+        return Err(format!(
+            "invalid tile `{s}` (at most {MAX_TILE}x{MAX_TILE})"
+        ));
+    }
+    Ok((n, m))
+}
+
+/// The most repeats `--tile` takes per side.
+pub const MAX_TILE: u32 = 16;
 
 pub fn parse_format(s: &str) -> Result<Format, String> {
     Format::from_name(s).ok_or_else(|| format!("unknown format `{s}` (expected png or exr)"))
@@ -106,6 +129,8 @@ pub struct Target {
     pub outputs: BTreeMap<String, OutputSpec>,
     /// Ignore the stamp file and always bake.
     pub force: bool,
+    /// Also write each output repeated N×M times as `NAME.tiled.png` (#100).
+    pub tile: Option<(u32, u32)>,
 }
 
 /// Locate the manifest: `--manifest`, else search upwards from the current directory.
@@ -201,6 +226,7 @@ pub fn resolve_targets(
             })
             .unwrap_or_default(),
         force: args.force,
+        tile: args.tile,
         graph,
     };
     if args.paths.is_empty() {
@@ -377,11 +403,157 @@ struct Stats {
 
 /// One file a target produces.
 struct Planned {
+    /// Index of the program (in `build_one`'s bakes) that makes it.
+    bake: usize,
     output: String,
     ty: isoline_core::Type,
     path: PathBuf,
     format: Format,
     bits: Option<u8>,
+    /// Where its `--tile` sheet goes, when asked for.
+    tiled: Option<PathBuf>,
+}
+
+/// What a `--only` name bakes (#100).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// The `out` of this (bare) name: an output of the graph's program.
+    Out(String),
+    /// A `let`, a param or a block output: an output of the extra program
+    /// ([`isoline_lang::compile_with_extra_outputs`]).
+    Value(ExtraTarget),
+}
+
+/// The prefixes that say which kind of item a `--only` name is, for when an
+/// `out`, a `let` and a param share a name: `out:height`, `let:height`,
+/// `param:height`.
+pub const ONLY_PREFIXES: [&str; 3] = ["out", "let", "param"];
+
+/// What `name` in `--only` names in a graph. With a prefix (`let:NAME`,
+/// [`ONLY_PREFIXES`]) only that kind is looked up. Without one: an `out`
+/// first, then a block output (`terrain.height`, or a block with one output
+/// by its own name), a top-level `let`, a param. `None` when it names none
+/// of these.
+pub fn pick(name: &str, file: &ast::File, blocks: &[BlockInfo]) -> Option<Pick> {
+    let has = |k: StmtKind, name: &str| {
+        file.stmts
+            .iter()
+            .any(|s| s.kind == k && s.name.name == name)
+    };
+    if let Some((prefix, bare)) = name.split_once(':') {
+        let (kind, pick) = match prefix {
+            "out" => (StmtKind::Out, Pick::Out(bare.to_string())),
+            "let" => (
+                StmtKind::Let,
+                Pick::Value(ExtraTarget::Let(bare.to_string())),
+            ),
+            "param" => (
+                StmtKind::Param,
+                Pick::Value(ExtraTarget::Param(bare.to_string())),
+            ),
+            _ => return None,
+        };
+        return has(kind, bare).then_some(pick);
+    }
+    let block_output = |block: &str, output: &str| {
+        Pick::Value(ExtraTarget::BlockOutput {
+            block: block.to_string(),
+            output: output.to_string(),
+        })
+    };
+    if has(StmtKind::Out, name) {
+        return Some(Pick::Out(name.to_string()));
+    }
+    if let Some((block, output)) = name.split_once('.') {
+        let b = blocks.iter().find(|b| b.name == block)?;
+        return b
+            .outputs
+            .iter()
+            .any(|o| o.name == output)
+            .then(|| block_output(block, output));
+    }
+    if let Some(b) = blocks.iter().find(|b| b.name == name) {
+        return match b.outputs.as_slice() {
+            [o] => Some(block_output(name, &o.name)),
+            _ => None,
+        };
+    }
+    if has(StmtKind::Let, name) {
+        return Some(Pick::Value(ExtraTarget::Let(name.to_string())));
+    }
+    if has(StmtKind::Param, name) {
+        return Some(Pick::Value(ExtraTarget::Param(name.to_string())));
+    }
+    None
+}
+
+/// Every name `--only` accepts in a graph, by group: `outputs`, `lets`,
+/// `params`, `block_outputs` (`block.output`), each in source order.
+pub fn only_names(file: &ast::File, blocks: &[BlockInfo]) -> Vec<(&'static str, Vec<String>)> {
+    let of = |k: StmtKind| {
+        let mut v: Vec<String> = Vec::new();
+        for s in file.stmts.iter().filter(|s| s.kind == k) {
+            if !v.contains(&s.name.name) {
+                v.push(s.name.name.clone());
+            }
+        }
+        v
+    };
+    let block_outputs: Vec<String> = blocks
+        .iter()
+        .flat_map(|b| {
+            b.outputs
+                .iter()
+                .map(move |o| format!("{}.{}", b.name, o.name))
+        })
+        .collect();
+    vec![
+        ("outputs", of(StmtKind::Out)),
+        ("lets", of(StmtKind::Let)),
+        ("params", of(StmtKind::Param)),
+        ("block_outputs", block_outputs),
+    ]
+}
+
+/// [`only_names`] as text: `outputs: a, b; lets: c; block outputs: e.f`
+/// (empty groups left out).
+fn only_names_text(groups: &[(&str, Vec<String>)]) -> String {
+    groups
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(what, v)| format!("{}: {}", what.replace('_', " "), v.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `--only` names no `out`, `let`, param or block output (exit 2).
+pub const E_ONLY_UNKNOWN: &str = "E0901";
+/// `--only` names a value that reads a computed pass (exit 2).
+pub const E_ONLY_READS_PASS: &str = "E0902";
+
+/// Report a `--only` name that cannot be baked: an error line, and in JSON
+/// mode a diagnostic with `code`, the name and every valid name (#100).
+fn only_error(term: &Term, l: &super::Loaded, code: &str, name: &str, message: String) -> u8 {
+    let groups = only_names(&l.compiled.file, &l.compiled.blocks);
+    let text = format!("{}: {message} ({})", l.display, only_names_text(&groups));
+    term.verb("error", &text);
+    let valid: serde_json::Map<String, serde_json::Value> = groups
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), json!(v)))
+        .collect();
+    term.emit(json!({
+        "type": "diagnostic", "severity": "error", "code": code,
+        "message": message, "file": l.display, "name": name,
+        "valid_names": valid, "primary": null, "secondary": [], "notes": [],
+        "rendered": format!("error[{code}]: {text}\n"),
+    }));
+    EXIT_USAGE
+}
+
+/// The file-name part of an output called `name`: `let:height` →
+/// `let-height` (`:` is not allowed in Windows file names).
+fn file_part(name: &str) -> String {
+    name.replace(':', "-")
 }
 
 fn build_one(
@@ -396,7 +568,29 @@ fn build_one(
         params: compile.params.clone(),
         seed: t.seed,
     };
-    let l = match load(term, &t.graph, &args, t.size, &t.params) {
+    let mut only: Vec<&str> = Vec::new();
+    for n in &t.only {
+        if !only.contains(&n.as_str()) {
+            only.push(n);
+        }
+    }
+    // Names that are not `out`s are lowered as a second program (#100).
+    let loaded = load_with_extra(term, &t.graph, &args, t.size, &t.params, |src, blocks| {
+        if only.is_empty() {
+            return Vec::new();
+        }
+        let file = isoline_lang::parser::parse(src).file;
+        only.iter()
+            .filter_map(|n| match pick(n, &file, blocks)? {
+                Pick::Out(_) => None,
+                Pick::Value(target) => Some(ExtraOutput {
+                    name: n.to_string(),
+                    target,
+                }),
+            })
+            .collect()
+    });
+    let (l, extra) = match loaded {
         Ok(l) => l,
         Err(e) => {
             term.verb("error", e);
@@ -415,36 +609,70 @@ fn build_one(
         );
         return EXIT_DIAGNOSTICS;
     };
-    for name in &t.only {
-        if !program.main.outputs.iter().any(|o| &o.name == name) {
-            let names: Vec<&str> = program
-                .main
-                .outputs
-                .iter()
-                .map(|o| o.name.as_str())
-                .collect();
-            term.verb(
-                "error",
-                format!(
-                    "{}: no output named `{name}` (outputs: {})",
-                    l.display,
-                    names.join(", ")
-                ),
-            );
-            return EXIT_USAGE;
+    let (mut outs, mut values): (Vec<String>, Vec<&str>) = (Vec::new(), Vec::new());
+    for &name in &only {
+        match pick(name, &l.compiled.file, &l.compiled.blocks) {
+            Some(Pick::Out(out)) => {
+                if !outs.contains(&out) {
+                    outs.push(out);
+                }
+            }
+            Some(Pick::Value(_)) => {
+                let lowered = extra
+                    .as_ref()
+                    .is_some_and(|x| x.program.main.outputs.iter().any(|o| o.name == name));
+                if !lowered {
+                    return only_error(
+                        term,
+                        &l,
+                        E_ONLY_READS_PASS,
+                        name,
+                        format!(
+                            "`{name}` reads a pass, so it cannot be baked on its own yet (#79); bake an `out` that uses it"
+                        ),
+                    );
+                }
+                values.push(name);
+            }
+            None => {
+                return only_error(
+                    term,
+                    &l,
+                    E_ONLY_UNKNOWN,
+                    name,
+                    format!("no output, let, param or block output named `{name}`"),
+                );
+            }
         }
     }
-    let (program, gpu_program) = if t.only.is_empty() {
-        (program.clone(), gpu_program.clone())
+    let outs: Vec<&str> = outs.iter().map(String::as_str).collect();
+    // The programs to bake: the graph's outs (all, or those asked for), then
+    // the other values asked for.
+    let mut bakes: Vec<(Staged, Staged)> = Vec::new();
+    if only.is_empty() {
+        bakes.push((program.clone(), gpu_program.clone()));
     } else {
-        let names: Vec<&str> = t.only.iter().map(String::as_str).collect();
-        (
-            program.select_outputs(&names),
-            gpu_program.select_outputs(&names),
-        )
+        if !outs.is_empty() {
+            bakes.push((
+                program.select_outputs(&outs),
+                gpu_program.select_outputs(&outs),
+            ));
+        }
+        if let Some(x) = extra.as_ref().filter(|_| !values.is_empty()) {
+            bakes.push((
+                x.program.select_outputs(&values),
+                x.gpu_program.select_outputs(&values),
+            ));
+        }
+    }
+    let outputs = || {
+        bakes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (p, _))| p.main.outputs.iter().map(move |o| (i, o)))
     };
     // Validate encodings before spending time baking.
-    for o in &program.main.outputs {
+    for (_, o) in outputs() {
         let (format, bits) = encoding_for(t, &o.name);
         if let Some(b) = bits
             && let Err(e) = validate_bits(format, b)
@@ -458,8 +686,12 @@ fn build_one(
         format!(
             "{}   {} outputs · {}  {}",
             l.display,
-            program.main.outputs.len(),
-            ops_summary(&program),
+            outputs().count(),
+            bakes
+                .iter()
+                .map(|(p, _)| ops_summary(p))
+                .collect::<Vec<_>>()
+                .join(" + "),
             term.dim(&format!("({})", fmt_ms(tc.elapsed())))
         ),
     );
@@ -468,20 +700,19 @@ fn build_one(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
-    let plan: Vec<Planned> = program
-        .main
-        .outputs
-        .iter()
-        .map(|o| {
+    let plan: Vec<Planned> = outputs()
+        .map(|(bake, o)| {
             let (format, bits) = encoding_for(t, &o.name);
             let file = t
                 .outputs
                 .get(&o.name)
                 .and_then(|s| s.file.clone())
-                .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
+                .unwrap_or_else(|| output_file_name(&graph_name, &file_part(&o.name), format));
             Planned {
+                bake,
                 output: o.name.clone(),
                 ty: o.ty,
+                tiled: t.tile.map(|_| tiled_path(&t.out_dir.join(&file))),
                 path: t.out_dir.join(file),
                 format,
                 bits,
@@ -491,9 +722,11 @@ fn build_one(
     // Incremental build: skip if the stamp matches and every file exists.
     let key = {
         let mut h = stamp::Fnv::new();
-        h.write(env!("CARGO_PKG_VERSION").as_bytes())
-            .write(program.to_string().as_bytes())
-            .write(&t.size.0.to_le_bytes())
+        h.write(env!("CARGO_PKG_VERSION").as_bytes());
+        for (p, _) in &bakes {
+            h.write(p.to_string().as_bytes());
+        }
+        h.write(&t.size.0.to_le_bytes())
             .write(&t.size.1.to_le_bytes())
             .write(format!("{:?}", t.backend).as_bytes());
         for p in &plan {
@@ -502,10 +735,16 @@ fn build_one(
                 .write(p.format.ext().as_bytes())
                 .write(&[p.bits.unwrap_or(0)]);
         }
+        if let Some((n, m)) = t.tile {
+            h.write(format!("tile {n}x{m}").as_bytes());
+        }
         h.finish()
     };
     let stamp_path = stamp::path(&t.out_dir, &graph_name);
-    let files: Vec<PathBuf> = plan.iter().map(|p| p.path.clone()).collect();
+    let files: Vec<PathBuf> = plan
+        .iter()
+        .flat_map(|p| std::iter::once(p.path.clone()).chain(p.tiled.clone()))
+        .collect();
     if !t.force && stamp::is_fresh(&stamp_path, key, &files) {
         stats.fresh += 1;
         for p in &plan {
@@ -520,19 +759,26 @@ fn build_one(
             "fresh",
             format!(
                 "{graph_name}   up to date ({} file(s); --force to rebake)",
-                plan.len()
+                files.len()
             ),
         );
         return 0;
     }
     let tb = Instant::now();
-    let (baked, backend_name) = match baker.bake(term, &program, &gpu_program, t.size, t.backend) {
-        Ok(b) => b,
-        Err(e) => {
-            term.verb("error", format!("{}: {e}", l.display));
-            return EXIT_IO;
+    let mut baked = Vec::new();
+    let mut backend_name = "cpu";
+    for (program, gpu_program) in &bakes {
+        match baker.bake(term, program, gpu_program, t.size, t.backend) {
+            Ok((b, name)) => {
+                baked.push(b);
+                backend_name = name;
+            }
+            Err(e) => {
+                term.verb("error", format!("{}: {e}", l.display));
+                return EXIT_IO;
+            }
         }
-    };
+    }
     term.verb(
         "baked",
         format!(
@@ -547,14 +793,17 @@ fn build_one(
         return EXIT_IO;
     }
     let mut paths = Vec::new();
-    for (o, p) in baked.outputs.iter().zip(&plan) {
-        debug_assert_eq!(o.name, p.output);
+    for p in &plan {
+        let baked = &baked[p.bake];
         let fail = |e: String| {
             term.verb("error", format!("{}: {e}", display_path(&p.path)));
             stamp::remove(&stamp_path);
             EXIT_IO
         };
-        let bytes = match encode(&baked, o, p.format, p.bits) {
+        let Some(o) = baked.outputs.iter().find(|o| o.name == p.output) else {
+            return fail(format!("output `{}` was not baked", p.output));
+        };
+        let bytes = match encode(baked, o, p.format, p.bits) {
             Ok(b) => b,
             Err(e) => return fail(e.to_string()),
         };
@@ -569,6 +818,28 @@ fn build_one(
             "width": t.size.0, "height": t.size.1, "backend": backend_name, "fresh": false,
         }));
         paths.push(shown);
+        if let (Some(tiled_file), Some(tile)) = (&p.tiled, t.tile) {
+            let sheet = tiled(baked, o, tile);
+            // A contact sheet is for eyes: always PNG, at the output's
+            // depth when that is a PNG depth.
+            let bits = p.bits.filter(|_| p.format == Format::Png);
+            let bytes = match encode(&sheet, &sheet.outputs[0], Format::Png, bits) {
+                Ok(b) => b,
+                Err(e) => return fail(e.to_string()),
+            };
+            if let Err(e) = write_if_changed(tiled_file, &bytes) {
+                return fail(e.to_string());
+            }
+            stats.written += 1;
+            let shown = display_path(tiled_file);
+            term.emit(json!({
+                "type": "artifact", "graph": l.display, "output": o.name, "path": shown,
+                "format": "png", "bits": bits.unwrap_or_else(|| isoline_io::default_bits(Format::Png, o.ty)),
+                "width": sheet.width, "height": sheet.height, "backend": backend_name,
+                "fresh": false, "tile": [tile.0, tile.1],
+            }));
+            paths.push(shown);
+        }
     }
     term.verb("wrote", paths.join("  "));
     if let Err(e) = stamp::write(&stamp_path, key, &files) {
@@ -626,10 +897,87 @@ pub fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {
     (format, bits)
 }
 
+/// `out/bricks_height.png` → `out/bricks_height.tiled.png`.
+pub fn tiled_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.tiled.png"))
+}
+
+/// Output `o` of `baked` repeated `n` times across and `m` down, as a bake
+/// of its own with that one output (#100).
+pub fn tiled(baked: &Baked, o: &BakedOutput, (n, m): (u32, u32)) -> Baked {
+    let (w, h) = (baked.width as usize, baked.height as usize);
+    let (tw, th) = (w * n as usize, h * m as usize);
+    let mut data = Vec::with_capacity(o.channels * tw * th);
+    for plane in baked.output_planes(o) {
+        for y in 0..th {
+            let row = &plane[(y % h) * w..(y % h + 1) * w];
+            for _ in 0..n {
+                data.extend_from_slice(row);
+            }
+        }
+    }
+    Baked {
+        width: tw as u32,
+        height: th as u32,
+        outputs: vec![BakedOutput {
+            first_channel: 0,
+            ..o.clone()
+        }],
+        data,
+    }
+}
+
 /// Avoid touching files whose content is unchanged (keeps build systems quiet).
 fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
     std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_repeats_each_plane() {
+        let o = BakedOutput {
+            name: "v".into(),
+            ty: isoline_core::Type::Vec2,
+            first_channel: 1,
+            channels: 2,
+        };
+        // Three planes of 2×1: an unrelated one, then the output's two.
+        let baked = Baked {
+            width: 2,
+            height: 1,
+            outputs: vec![o.clone()],
+            data: vec![9.0, 9.0, 1.0, 2.0, 3.0, 4.0],
+        };
+        let t = tiled(&baked, &o, (2, 2));
+        assert_eq!((t.width, t.height), (4, 2));
+        assert_eq!(t.outputs[0].first_channel, 0);
+        assert_eq!(
+            t.data,
+            [
+                1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0
+            ]
+        );
+    }
+
+    #[test]
+    fn tile_names_and_parsing() {
+        assert_eq!(
+            tiled_path(Path::new("out/bricks_height.exr")),
+            Path::new("out/bricks_height.tiled.png")
+        );
+        assert_eq!(parse_tile("3"), Ok((3, 3)));
+        assert_eq!(parse_tile("2x4"), Ok((2, 4)));
+        assert!(parse_tile("0x2").is_err());
+        assert!(parse_tile("17").is_err());
+    }
 }
