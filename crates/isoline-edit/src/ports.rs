@@ -169,16 +169,16 @@ fn depends_on(file: &File, defs: &HashMap<&str, usize>, i: usize, target: usize)
     false
 }
 
-pub(crate) fn line_start(text: &str, at: usize) -> usize {
+pub fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |n| n + 1)
 }
 
 /// Just past the newline ending the line that contains `at`.
-pub(crate) fn line_end(text: &str, at: usize) -> usize {
+pub fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |n| at + n + 1)
 }
 
-pub(crate) fn newline(text: &str) -> &'static str {
+pub fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
@@ -195,7 +195,7 @@ fn block_input(file: &File, to: usize, input: usize) -> Result<(&Stmt, &BlockInp
 
 /// A literal widget binding (§5.7.2): a number, a negated number, a colour,
 /// `true` or `false`.
-pub(crate) fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
+pub fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
     match &e.kind {
         ExprKind::Number { .. } | ExprKind::Color(_) => true,
         ExprKind::Neg(x) => matches!(x.kind, ExprKind::Number { .. }),
@@ -206,7 +206,7 @@ pub(crate) fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
 
 /// `text` after `edits`; if `text` was `fmt`-clean, the result is formatted
 /// too (a no-op for the edited lines when they are already canonical).
-pub(crate) fn finish(text: &str, edits: Vec<crate::wiring::Edit>) -> String {
+pub fn finish(text: &str, edits: Vec<crate::wiring::Edit>) -> String {
     let new = crate::wiring::apply(text, edits);
     let was_clean = isoline_lang::fmt::format(text).is_ok_and(|f| f == text);
     match isoline_lang::fmt::format(&new) {
@@ -414,10 +414,7 @@ pub fn disconnect(
 }
 
 /// Error diagnostics whose primary span lies in `span`.
-pub(crate) fn errors_in(
-    diags: &[isoline_lang::Diagnostic],
-    span: Span,
-) -> Vec<&isoline_lang::Diagnostic> {
+pub fn errors_in(diags: &[isoline_lang::Diagnostic], span: Span) -> Vec<&isoline_lang::Diagnostic> {
     diags
         .iter()
         .filter(|d| d.is_error())

@@ -34,7 +34,7 @@ use isoline_core::Type;
 use isoline_lang::ast::{CallStyle, ErrorItem, Expr, ExprKind, File, Stmt, StmtKind};
 use isoline_lang::{BlockInfo, Compiled, Span};
 
-use crate::widgets;
+use crate::literal as widgets;
 
 /// Implicit values shown as source nodes when referenced.
 pub const IMPLICIT: [(&str, Type); 2] = [("uv", Type::Vec2), ("texel", Type::Vec2)];
@@ -495,7 +495,7 @@ fn refs(e: &Expr, blocks: &HashMap<&str, &BlockInfo>, out: &mut Vec<(String, Opt
     }
 }
 
-pub(crate) fn op_of(e: &Expr) -> String {
+pub fn op_of(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Call { func, .. } => func.name.clone(),
         ExprKind::Binary { op, .. } => op.symbol().to_string(),
@@ -777,7 +777,10 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     owner: usize::MAX,
                     owner_name: String::new(),
                     owner_kind: "",
-                    offset: egui::vec2(dx as f32, dy as f32),
+                    offset: crate::instances::Offset {
+                        x: dx as f32,
+                        y: dy as f32,
+                    },
                     auto,
                 }))
             });
@@ -835,7 +838,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
-                        let r = crate::nodecode::broken_region(src, e);
+                        let r = crate::region::broken_region(src, e);
                         src[r.start..r.end].trim().to_string()
                     },
                     message,
@@ -1086,8 +1089,80 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     g
 }
 
+/// What a node computes, shown under it on the canvas. Types come from
+/// the graph's ports, so they stay while a parse error keeps the last
+/// good graph.
+pub fn subtitle(n: &Node) -> String {
+    let ty = |p: Option<&Port>| p.and_then(|p| p.ty);
+    if let Some(b) = &n.broken {
+        return broken_subtitle(b);
+    }
+    match n.kind {
+        // Placed from the palette, not in the text yet (#97).
+        None if n.transient.is_some() => crate::instances::TRANSIENT_HINT.into(),
+        None => "input".into(),
+        Some(StmtKind::Param) => {
+            ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
+        }
+        Some(StmtKind::Out) => ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}")),
+        Some(StmtKind::Block) => String::new(),
+        _ if n.op.is_empty() => "let".into(),
+        _ => n.op.clone(),
+    }
+}
+
+/// Identifies a node across recompiles: its name plus its kind, since a `let`
+/// and an `out` may share a name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NodeKey {
+    pub name: String,
+    pub kind: &'static str,
+}
+
+/// The [`NodeKey::kind`] of an error node (#49).
+pub const ERROR_KIND: &str = "error";
+
+/// The key of transient node `id` of implicit value `name` (#97).
+pub fn transient_key(name: &str, id: u32) -> NodeKey {
+    NodeKey {
+        name: format!("{name} ~{id}"),
+        kind: "uv",
+    }
+}
+
+pub fn key(n: &Node) -> NodeKey {
+    if let Some(id) = n.transient {
+        return transient_key(&n.name, id);
+    }
+    // An implicit value's own node of one consumer (#94): keyed by its owner,
+    // so it is selected and placed by itself.
+    if let Some(inst) = &n.instance {
+        return NodeKey {
+            name: format!("{}@{} {}", n.name, inst.owner_kind, inst.owner_name),
+            kind: "uv",
+        };
+    }
+    NodeKey {
+        name: n.name.clone(),
+        kind: if n.broken.is_some() {
+            ERROR_KIND
+        } else {
+            n.kind.map_or("uv", StmtKind::keyword)
+        },
+    }
+}
+
+/// What feeds wire `e`: its source's name, or `block.output`.
+pub fn source_label(nodes: &[Node], e: &Edge) -> String {
+    let s = &nodes[e.from];
+    match s.outputs.get(e.out) {
+        Some(o) if s.is_block() => format!("{}.{}", s.name, o.name),
+        _ => s.name.clone(),
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
     use isoline_lang::ast::File;
 
@@ -1159,29 +1234,7 @@ out o = a
         find(&g, "height", Some(StmtKind::Out));
     }
 
-    /// A block-form graph: a two-output block, wires to specific output ports,
-    /// a literal binding, an expression binding and an implicit-value wire.
-    pub const BLOCKS: &str = "\
-param scale: int = 6 in 1..32
-param sea = 0.45
-
-#[pos(40, 60)]
-block terrain(freq: int = scale, sea: float = sea) -> (height: float, coast: float) {
-    let h = ridged(uv, freq=freq, octaves=5)
-    (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
-}
-
-block shade(h: float = terrain.height, m: float = terrain.coast, p = uv, soft: float = 0.004, k: float = sea * 2) -> (c: color, d: sdf) {
-    (c: mix(#000000, #ffffff, h * m), d: as_sdf(length(p) - soft * k))
-}
-
-let warp = curl(uv, freq=3) * 0.02
-let lit = terrain.height.at(uv + warp)
-
-out height = lit
-out coast = terrain.coast
-out albedo = shade.c
-";
+    pub use crate::fixtures::BLOCKS;
 
     #[test]
     fn block_graph_kinds_ports_and_edges() {
@@ -1590,18 +1643,7 @@ out albedo = shade.c
 
     // ---- functions (#68) ----
 
-    pub(crate) const FNS: &str = "#[doc(\"A ring of radius r\")]
-fn ring(p: vec2, r: float, w: float = 0.02) -> sdf = circle(p, r) |> onion(w)
-
-fn tile(p: vec2, n: int) -> vec2 {
-    let q = fract(p * n)
-    q - 0.5
-}
-
-let shape = ring(tile(uv, 4), 0.3)
-let m = shape |> fill
-out o = m
-";
+    pub use crate::fixtures::FNS;
 
     #[test]
     fn fns_are_not_nodes_and_their_calls_are_operations() {
@@ -1764,8 +1806,8 @@ out o = c + d + m
         assert_eq!(m.swatches.len(), 1, "{:?}", m.swatches);
         assert_eq!(&src[m.swatches[0].span.range()], "rgb8(255, 136, 0)");
         assert!(matches!(
-            crate::widgets::parse("rgb8(255, 136, 0)", Some(Type::Color)),
-            Some(crate::widgets::Lit::Color(_))
+            crate::literal::parse("rgb8(255, 136, 0)", Some(Type::Color)),
+            Some(crate::literal::Lit::Color(_))
         ));
     }
 

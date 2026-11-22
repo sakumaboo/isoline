@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use isoline_core::Type;
-use isoline_lang::{Compiled, Options, compile};
+use isoline_lang::Compiled;
 
 pub const STARTER: &str = r#"// New graph. Edit me; the preview updates as you type.
 #[pos(40, 0)]
@@ -289,19 +289,7 @@ impl Document {
     }
 }
 
-/// Compile `text` for a `size`² preview, without the thumbnail program (the
-/// document itself uses [`crate::thumbs::compile`]).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compile_at(text: &str, size: u32) -> Compiled {
-    compile(
-        text,
-        &Options {
-            width: size,
-            height: size,
-            ..Options::default()
-        },
-    )
-}
+pub use isoline_edit::doc::compile_at;
 
 /// Marks a structural param's slider (after its type).
 pub const STRUCTURAL_MARK: &str = "◆";

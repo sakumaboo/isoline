@@ -1451,6 +1451,10 @@ isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
+isoline graph show|node|deps|users|doc FILE …   inspect a graph as the canvas does (§14.4)
+isoline graph add|rm|rename|mv|wire|unwire|set|dup|promote|inline|collapse|preview FILE …
+isoline graph apply FILE EDITS.json             edit it as the canvas does, all or nothing
+        --json --dry-run
 ```
 
 `--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
@@ -1926,6 +1930,12 @@ capturing terminal, so editor bakes and `isoline build` cannot diverge. Params
 without a declared range get a slider range fixed when first seen. `:fmt` and save
 both run `isoline fmt` (save skips it while the buffer has parse errors).
 
+The graph model (nodes, ports, wires built from the text) and every structural
+edit the canvas makes (wiring, rename, promote / inline, delete, duplicate,
+placement, `uv` instances, quick expressions, literal widgets' parsers) live in
+the `isoline-edit` crate, which has no egui dependency (#101). Each edit is a pure
+function from text to text, so the CLI runs the same code as the canvas.
+
 **Vector and colour params (#50).** The params pane shows one slider row per
 component of a `vec2`/`vec3`/`vec4` param (labelled `x`, `y`, `z`, `w`; the declared
 or guessed range is shared by every component), and a swatch for a `color` param that
@@ -2349,6 +2359,110 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
 - **Help and examples** (#20): the grouped `?` help, the README's block example and
   editor section, and block-form starters for `isoline init` and new editor buffers.
 
+### 14.4 The graph from the command line (`isoline graph`, #101)
+
+Everything the canvas does to a graph, an agent or a script can do with `isoline
+graph`, without the GUI and without editing text by hand. The model and the edits are
+the `isoline-edit` crate (§15), shared with the editor: each edit command calls the
+same function as the canvas action it mirrors, so the bytes written are the same.
+
+**Naming nodes.** A node is named as in the text. `KIND:NAME` picks one of a `let`
+and an `out` that share a name (`out:height`; a bare name means the statement, not the
+`out`). An implicit value's own node (#94) is `uv@CONSUMER`. A port is `NODE.PORT`:
+an input row by the label the canvas shows (a call's parameter, a block input, an
+expression's name or literal operand `a`, `b`, …), an output by its name.
+
+**Queries** print text, or with `--json` one JSON object on stdout:
+
+| Command | Result |
+|---|---|
+| `graph show FILE` | `nodes`, `wires`, `fns`, `diagnostics` |
+| `graph node FILE NAME` | one node: as in `nodes`, plus `code`, `span`, `help`, `deps`, `users` |
+| `graph deps FILE NAME [--depth N]` / `users` | `nodes`: `{name, kind, depth}`, breadth first, upstream / downstream |
+| `graph doc FILE NAME` | `found` (`node`, `fn`, `builtin`, `implicit`) and `text`: the editor's hover help |
+
+A node in JSON:
+
+```json
+{"name": "mask", "kind": "block", "subtitle": "", "form": "block",
+ "pos": [600, 80], "collapsed": false, "preview": true, "error": false,
+ "doc": "…", "color": "#rrggbbaa", "op": "worley",
+ "inputs": [{"name": "d", "type": "sdf",
+             "binding": {"kind": "wire", "from": ["shape.s"]}},
+            {"name": "soft", "type": "float",
+             "binding": {"kind": "value", "text": "0.004", "from": []}}],
+ "outputs": [{"name": "m", "type": "float"}],
+ "instance": {"of": "uv", "consumer": "height", "offset": [-160, 0], "written": true},
+ "broken": {"text": "…", "message": "…"}}
+```
+
+`kind` is the statement keyword, `uv` / `texel` for an implicit value, or `error` for a
+statement that does not parse (#49, with `broken`). `form` is `compact`, `block`,
+`call` or `expr` (#85). `preview` is `null`, `true`, or the output `#[preview(o)]`
+names. `binding.kind` is `wire`, `value` (a literal or expression written there),
+`default` (an omitted call argument), `expr` (a read-only chip, with the names it
+reads in `from`) or `none`. `op`, `doc`, `color`, `instance` and `broken` appear only
+when they apply; `type` is `null` when the checker does not know it. A wire is
+`{from, output, to, input, secondary}`; diagnostics are the `check --message-format
+json` objects.
+
+**Edits**, each one canvas action:
+
+| Command | Editor action (`isoline-edit` call) |
+|---|---|
+| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | the palette: a palette entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`), or a quick expression (`'(_ + 7) / 4'`); its own `uv` node (`palette::insert` / `quick::insert`, `instances::with_own`) |
+| `rm FILE NAME…` | delete: readers get a literal default; `uv@C` deletes an implicit node (`refactor::delete`, `instances::delete`) |
+| `rename FILE NAME NEW` | rename, scope-aware (`refactor::rename`) |
+| `mv FILE NAME X,Y` | drag, snapped to the grid (`placement::set_positions`, `instances::apply`) |
+| `wire FILE SRC[.OUT] DST[.INPUT]` | drop a wire on an input row, or on a plain node's body; `uv` / `texel` as SRC gives DST its own node (`actions::wire`) |
+| `unwire FILE DST[.INPUT] [--from SRC]` | remove that wire: the input reverts by the #11 / #56 rules (`actions::remove_wire`, `actions::wire`) |
+| `set FILE DST.INPUT VALUE` | an inline widget: numbers, `x, y` / `vec2(x, y)` and colours are checked as the widget checks them (`literal::checked`, `actions::set_value`) |
+| `dup FILE NAME` | duplicate (`refactor::duplicate`) |
+| `promote FILE NAME` / `inline FILE NAME` | promote a `let` to a block / inline a block (`refactor::promote`, `refactor::inline`) |
+| `collapse FILE NAME [--off]` | `#[collapsed]` (`placement::set_flag`) |
+| `preview FILE NAME [--output O] [--off]` | `#[preview]` (`placement::set_preview`) |
+| `apply FILE EDITS.json` | several of the above, in order |
+
+Every edit writes formatted text (when the file was formatted) that compiles with no
+more errors than before, or writes nothing and exits 1 with the reason (and the new
+diagnostics). `--dry-run` prints a unified diff instead of writing. `--json` prints
+`{"schema": 1, "ok": true, "file", "written", "edits": [{op, label, note}], "new",
+"changed", "removed", "diagnostics"}` (and `diff` with `--dry-run`): `label` is the
+editor's undo label (`connected gap → mask.soft`); `new`, `changed` and `removed` are
+statement names (`out:NAME` for an `out`).
+
+`graph apply` reads a JSON list of edits (or `{"edits": […]}`; `-` is stdin). Each is
+an object with `op` and the command's arguments by name, applied to the result of the
+previous one; if any fails, or the result would not compile, nothing is written and the
+error names it (`"edit": 1`, 0-based):
+
+```json
+[{"op": "add", "entry": "fbm", "name": "detail", "at": [880, 400], "from": "mask"},
+ {"op": "rename", "node": "mask", "to": "cutout"},
+ {"op": "wire", "from": "gap", "to": "cutout.soft"},
+ {"op": "unwire", "to": "cutout.soft", "from": "gap"},
+ {"op": "set", "to": "detail.octaves", "value": "6"},
+ {"op": "mv", "node": "detail", "at": [880, 520]},
+ {"op": "rm", "nodes": ["detail"]},
+ {"op": "dup", "node": "shape"}, {"op": "promote", "node": "height"},
+ {"op": "inline", "node": "height"},
+ {"op": "collapse", "node": "shape", "on": true},
+ {"op": "preview", "node": "shape", "output": "s", "on": false}]
+```
+
+**Errors** with `--json` are `{"schema": 1, "ok": false, "type": "error", "message",
+…}` on stdout (with `edit` and `op` for a refused edit, `diagnostics` for a result that
+would not compile). Exit codes are §13's: 1 an edit refused, 2 a usage error (an
+unknown node in a query), 3 a file that can't be read or written.
+
+The schema is versioned: a change that removes or renames a field bumps `schema`; new
+fields may appear without a bump.
+
+The editor keeps some session state the CLI does not: the literal a wire replaced
+(#94) is put back when the editor unwires it in the same session; the CLI starts each
+command with none, so unwiring reverts to the default. Transient `uv` nodes (#97) exist
+only in the editor.
+
 ## 15. Workspace layout
 
 ```text
@@ -2361,6 +2475,8 @@ isoline/
 │  ├─ isoline-cpu/            batch IR evaluator, rayon baking
 │  ├─ isoline-gpu/            headless wgpu context, WGSL codegen + prelude, banded bake
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
+│  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
+│  │                          the editor and `isoline graph`
 │  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
 ├─ examples/                  sample graphs (also used by tests)

@@ -330,7 +330,7 @@ fn same_literal(a: &str, b: &str) -> bool {
     a == b
         || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
         || matches!(
-            (crate::widgets::Hex::parse(a), crate::widgets::Hex::parse(b)),
+            (crate::literal::Hex::parse(a), crate::literal::Hex::parse(b)),
             (Some(x), Some(y)) if x.rgba == y.rgba
         )
 }

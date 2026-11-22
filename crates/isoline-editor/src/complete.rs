@@ -1552,7 +1552,7 @@ pub fn show_hint(
 mod tests {
     use super::*;
 
-    const BLOCKS: &str = crate::graph::tests::BLOCKS;
+    const BLOCKS: &str = isoline_edit::fixtures::BLOCKS;
 
     fn compiled(src: &str) -> Compiled {
         crate::doc::compile_at(src, 16)
@@ -1986,7 +1986,7 @@ mod tests {
 
     // ---- functions (#68) ----
 
-    const FNS: &str = crate::graph::tests::FNS;
+    const FNS: &str = isoline_edit::fixtures::FNS;
 
     #[test]
     fn fns_are_listed_after_their_definition() {
