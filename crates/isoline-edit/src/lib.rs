@@ -10,6 +10,7 @@
 pub mod actions;
 pub mod args;
 pub mod clip;
+pub mod complete;
 pub mod doc;
 #[doc(hidden)]
 pub mod fixtures;
