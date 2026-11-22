@@ -103,6 +103,17 @@ struct NodeEdit {
     paused: bool,
 }
 
+/// A params-pane value being typed into after a click (#86): component
+/// `comp` of param `param`, checked like a node's value widget.
+struct ParamTyping {
+    param: usize,
+    comp: usize,
+    buf: String,
+    like: widgets::Lit,
+    /// Focus the field, its text selected, on the next frame.
+    fresh: bool,
+}
+
 struct LastBake {
     baked: Baked,
     backend: PreviewBackend,
@@ -172,6 +183,8 @@ pub struct App {
     /// The colour picker open on a colour param: its index, and whether it
     /// opened this frame (#50).
     param_picker: Option<(usize, bool)>,
+    /// A params-pane value being typed into (#86).
+    param_typing: Option<ParamTyping>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -261,6 +274,7 @@ impl App {
             literal_run: widgets::Run::default(),
             code_picker: None,
             param_picker: None,
+            param_typing: None,
             node_edit: None,
             mirror: None,
             layout: cc
@@ -931,6 +945,7 @@ impl App {
         }
         if !matches!(self.overlay, Overlay::None)
             || self.canvas.wants_keys()
+            || self.param_typing.is_some()
             || colorpick::has_keyboard(ctx)
         {
             return;
@@ -2806,6 +2821,7 @@ impl App {
         let mut pick: Option<(usize, [u8; 4])> = None;
         let mut picker_at: Option<(usize, [u8; 4], bool, egui::Pos2)> = None;
         let mut select = None;
+        let mut typing = self.param_typing.take();
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
             .auto_shrink([false, false])
@@ -2838,7 +2854,20 @@ impl App {
                             if let Some((rgba, alpha)) = colors[i] {
                                 // A colour: its literal, and a swatch that opens the picker.
                                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
-                                ui.colored_label(TEXT, format!("{text:>10}"));
+                                let like = widgets::Lit::Color(
+                                    widgets::Hex::parse(text).unwrap_or_default(),
+                                );
+                                if let Some(typed) = param_value(
+                                    ui,
+                                    &mut typing,
+                                    (i, 0),
+                                    &format!("{text:>10}"),
+                                    text,
+                                    like,
+                                ) && let Some(h) = widgets::Hex::parse(&typed)
+                                {
+                                    pick = Some((i, h.rgba));
+                                }
                                 let h = theme::row_height(ui);
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(h * 1.6, h), Sense::click());
@@ -2875,7 +2904,23 @@ impl App {
                                 (1, _) => String::new(),
                                 (_, k) => format!("{} ", ["x", "y", "z", "w"][k.min(3)]),
                             };
-                            ui.colored_label(TEXT, format!("{comp:>2}{shown:>8}"));
+                            ui.colored_label(TEXT, format!("{comp:>2}"));
+                            let like = if p.ty == Type::Int {
+                                widgets::Lit::Int(v0.round() as i64)
+                            } else {
+                                widgets::Lit::Float(v0)
+                            };
+                            if let Some(typed) = param_value(
+                                ui,
+                                &mut typing,
+                                (i, k),
+                                &format!("{shown:>8}"),
+                                &shown,
+                                like,
+                            ) && let Ok(v) = typed.parse::<f64>()
+                            {
+                                change = Some((i, k, v));
+                            }
                             let (lo, hi) = ranges[i];
                             let mut v = v0;
                             let ty = match p.ty {
@@ -2909,6 +2954,13 @@ impl App {
                     }
                 }
             });
+        // A value whose param is gone takes no more keys.
+        let params = &self.doc.compiled.params;
+        self.param_typing = typing.filter(|t| {
+            params
+                .get(t.param)
+                .is_some_and(|p| t.comp == 0 || t.comp < p.value.len())
+        });
         if let Some((i, k)) = select {
             self.param = i;
             self.param_comp = k;
@@ -3454,8 +3506,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "scrub a literal input (Shift: finer); one undo step",
             ),
             (
-                "dbl-click a value",
-                "type a literal input (Enter sets, Esc cancels)",
+                "click a value",
+                "type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); also in the params pane",
+            ),
+            (
+                "Tab / Shift+Tab",
+                "while typing a value: set it and type the next / previous value of the node, then the next node",
+            ),
+            (
+                "↑ / ↓",
+                "while typing a number: nudge it one step (Shift ×0.1, Ctrl ×10); each is one undo step",
             ),
             (
                 "click a swatch",
@@ -3671,6 +3731,83 @@ fn paint_diags(
             theme::mono(),
             color.gamma_multiply(0.8),
         );
+    }
+}
+
+/// One value of the params pane (#86): a label, `shown`, that a click turns
+/// into a text field holding `raw`. Enter (or clicking away) gives the typed
+/// text once [`widgets::checked`] accepts it as `like`; an invalid value
+/// stays in the field in red with the reason on hover. Esc cancels.
+fn param_value(
+    ui: &mut Ui,
+    typing: &mut Option<ParamTyping>,
+    (param, comp): (usize, usize),
+    shown: &str,
+    raw: &str,
+    like: widgets::Lit,
+) -> Option<String> {
+    let Some(ty) = typing
+        .as_mut()
+        .filter(|t| (t.param, t.comp) == (param, comp))
+    else {
+        let r =
+            ui.add(egui::Label::new(egui::RichText::new(shown).color(TEXT)).sense(Sense::click()));
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if r.clicked() {
+            *typing = Some(ParamTyping {
+                param,
+                comp,
+                buf: raw.trim().to_string(),
+                like,
+                fresh: true,
+            });
+        }
+        return None;
+    };
+    let valid = widgets::checked(&ty.buf, ty.like);
+    let w = theme::char_width(ui) * shown.chars().count().max(8) as f32;
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut ty.buf)
+            .desired_width(w)
+            .text_color(if valid.is_ok() { TEXT } else { ERROR }),
+    );
+    if std::mem::take(&mut ty.fresh) {
+        r.request_focus();
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(ty.buf.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), r.id);
+        }
+        return None;
+    }
+    if let Err(e) = &valid {
+        ui.colored_label(ERROR, "✗").on_hover_text(e);
+    }
+    let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+    if esc {
+        *typing = None;
+        None
+    } else if enter {
+        match valid {
+            Ok(text) => {
+                *typing = None;
+                Some(text)
+            }
+            Err(_) => {
+                r.request_focus();
+                None
+            }
+        }
+    } else if !r.has_focus() {
+        *typing = None;
+        valid.ok()
+    } else {
+        None
     }
 }
 

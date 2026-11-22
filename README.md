@@ -111,7 +111,8 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
 | drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input reverts to its default, a `let` / `out` reference to a literal) · move it there · cancel |
 | click a wire, then `Del` / `Backspace` · right-click a wire or a connected input | remove it · "disconnect" (dashed wires come from params and `uv`) |
-| drag / double-click a value, click a swatch | edit a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
+| drag / click a value, click a swatch | scrub / type a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
+| while typing a value: `Enter` · `Esc` · `Tab` / `Shift+Tab` · `↑` / `↓` | set it (an invalid value shows in red and is not set) · cancel · set it and type the next / previous value · nudge one step (Shift ×0.1, Ctrl ×10) |
 | `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |

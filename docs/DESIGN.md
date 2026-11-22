@@ -1763,9 +1763,28 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
     their original order. The status line names what moved. The wire is refused
     only when it would close a cycle.
 - **Inline widgets** (#12): block inputs bound to a number literal are drag-values
-  (Shift for finer steps; double-click to type a value), and colour literals are
-  swatches with a colour picker. Each change rewrites the literal's span; a whole
-  drag is one undo step. Block inputs have no enum type, so there are no dropdowns.
+  (Shift for finer steps), `vec2(x, y)` literals with number components are typed
+  boxes (#86), and colour literals are swatches with a colour picker. Each change
+  rewrites the literal's span; a whole drag is one undo step. Block inputs have no
+  enum type, so there are no dropdowns.
+- **Typing values** (#86). A single click on a number or `vec2` widget focuses it
+  for typing with its text selected. A press that moves more than 4 px is a drag
+  (a scrub) instead, even if it comes back; a release without moving is a click
+  (`widgets::Press`). While a widget is typed into:
+  - `Enter` commits, `Esc` cancels, and clicking away commits a valid value;
+  - `Tab` / `Shift+Tab` commit and move to the next / previous widget of the same
+    node, then of the next node (graph order, wrapping; colour swatches are typed
+    as hex when reached this way, and a click on a swatch still opens the picker);
+  - `↑` / `↓` nudge a number by one step and commit it: a float by the drag step
+    for its magnitude (`widgets::quantum`), an int by 1; Shift ×0.1, Ctrl ×10
+    (an int never steps by less than 1).
+
+  Typed text is checked against the input's kind (`widgets::checked`): an int takes
+  a whole number, a float any finite number (written with a decimal point), a
+  colour a hex literal, a `vec2` `vec2(x, y)` or `x, y`. An invalid value turns red
+  with the reason under the field and is not committed. Each commit is one undo
+  step. The params pane works the same way: a click on a value (or a colour
+  param's hex) types it, `Enter` sets it, `Esc` cancels.
 - **A colour picker on every colour literal** (#50). Every colour literal written in
   the source (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) can be picked:
   - on a block input bound to the literal (`tint: color = #ffcd75`), as its inline
