@@ -191,6 +191,33 @@ arithmetic on them for a scalar; for a vector or colour, a constructor of consta
 (`vec2(0.1, 0.0)`, `rgb(1.0, 0.5, 0.0)`), a colour literal (`#ffcd75`), a scalar that
 splats (`param s: vec3 = 0.5`), or arithmetic, negation and swizzles of those. A
 `color` value is linear RGBA, exactly as the literal or `rgba(…)` means it.
+
+**Colour constructors** **[built, #98]**. Every way of writing a colour gives a linear
+RGBA `color`; the conversions are done in lowering with existing IR ops, so the
+backends need nothing new. The formulas are written once more as plain Rust in
+`isoline_lang::color`, which the editor's picker uses, and tests keep the two equal.
+
+| Builtin | Arguments | Meaning |
+|---|---|---|
+| `rgb(r, g, b)`, `rgba(r, g, b, a)` | floats 0–1 | linear, not converted |
+| `srgb(r, g, b)`, `srgba(r, g, b, a)` | floats 0–1 | sRGB-encoded, decoded to linear; alpha linear |
+| `rgb8(r, g, b)`, `rgba8(r, g, b, a)` | 0–255 | sRGB 8-bit as in CSS, decoded; alpha `a / 255` |
+| `hsv(h, s, v)`, `hsva(h, s, v, a)` | floats | HSV on sRGB-encoded values, decoded to linear |
+| `hsl(h, s, l)`, `hsla(h, s, l, a)` | floats | HSL (as CSS) on sRGB-encoded values, decoded |
+| `gray(v)`, `graya(v, a)` | float 0–1 | `srgb(v, v, v)` |
+| `hex("#ff8800")` | a string | the same as the literal `#ff8800` |
+
+- **Hue is in turns**: `h` in 0..1 goes once round the wheel (red 0, yellow 1/6, green
+  1/3, cyan 1/2, blue 2/3, magenta 5/6) and wraps (`fract`), like the language's
+  other 0..1 conventions. A `deg=` overload is not provided (the catalogue has no
+  overloads by argument name); write `hsv(30 / 360, …)`.
+- HSV is `v · mix(1, hue(h), s)` and HSL `l + s · (hue(h) − ½) · (1 − |2l − 1|)`, with
+  `hue(h)` per channel `clamp(|fract(h + k) · 6 − 3| − 1, 0, 1)` for `k` = 0, 2/3,
+  1/3; sRGB decoding is the standard curve (linear below 0.04045).
+- Any argument can be a field: the conversion runs per pixel. `hex`'s argument must
+  be a string holding a colour literal (E0311 otherwise), read like the literal.
+- `rgb8(255, 136, 0)`, `srgb(1.0, 136 / 255, 0.0)`, `hex("#ff8800")` and `#ff8800`
+  are the same colour (`examples/swatches.isoline` shows them side by side).
 `in LO..HI` on a vector param applies to every component (W0002 names the whole value
 when any component is outside). A `color` param takes no range (E0307, "`color` param
 `NAME` cannot have a range"). Lowering treats every param as constants, so a param and
@@ -1203,7 +1230,8 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 | SDF → mask | `fill(s, soft)`, `outline(s, width, soft)` |
 | Adjust | `remap`, `invert`, `posterize`, `levels`, `blend(a, b, mode, opacity)`, `gradient_map`, `grayscale`, `saturate` |
 | Derived | `normal_from_height`, `curvature`, `ao_from_height` |
-| Output | `pack(r, g, b, a)`, `rgb`, `rgba` |
+| Color (#98) | `rgb`, `rgba`, `srgb`, `srgba`, `rgb8`, `rgba8`, `hsv`, `hsva`, `hsl`, `hsla`, `gray`, `graya`, `hex("#…")` (§5.2) |
+| Output | `pack(r, g, b, a)` |
 | Math | `abs floor ceil fract sqrt sin cos tan exp log sign round min max clamp mix smoothstep step pow atan2 mod length distance dot normalize` |
 
 ### 11.2 Later
@@ -2055,6 +2083,19 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   literal with alpha digits); the letter case is kept. Each pick is one undo step,
   and a drag in the picker is coalesced into one, like a slider drag. A pick on a
   span that no longer holds a colour literal (a stale graph) is refused.
+- **A picker on every colour constructor** (#98). A colour constructor call whose
+  arguments are all literals (`rgb8(255, 136, 0)`, `hsv(0.1, 0.8, 0.9)`,
+  `hex("#f80")`, …) is a colour like a literal, everywhere a literal is: a block
+  input bound to it gets the swatch widget, its node (or the node it is nested in)
+  a strip swatch, and the code pane, node editor and params pane a swatch before
+  it. Picking writes the **same call back in its own form**: `rgb8` / `rgba8` as
+  ints, the others as floats with at most 4 decimals (exact on 8-bit colours), `hsv`
+  / `hsl` keeping their hue on a grey and their saturation on black, alpha only in
+  the `…a` forms (the picker shows alpha for those), `hex("…")` keeping its literal's
+  form inside the string. When an argument is wired or computed, the node's swatch
+  reads "computed" and has no picker; the literal rows (#85) stay editable.
+- **Colour nodes from the palette** (#98): the builtins are under **color**, and its
+  **hex** entry inserts `let color = #ffffff`, a plain colour node with its swatch.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on
   empty canvas, opens a fuzzy-search palette of builtins (by category) plus "empty
   block" and the file's `fn`s under "functions" (§5.8.7). The inserted item gets a fresh name and a `#[pos]` at the cursor; from a

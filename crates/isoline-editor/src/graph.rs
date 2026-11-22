@@ -144,11 +144,15 @@ pub struct Node {
     pub transient: Option<u32>,
 }
 
-/// A colour literal in a node's statement, edited by a swatch on the node.
+/// A colour literal or colour constructor call (#98) in a node's statement,
+/// edited by a swatch on the node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swatch {
     pub span: Span,
     pub hex: widgets::Hex,
+    /// A constructor call with a wired (computed) argument: the swatch shows
+    /// "computed" and has no picker; `hex` is a placeholder.
+    pub computed: bool,
 }
 
 impl Node {
@@ -474,13 +478,7 @@ pub(crate) fn op_of(e: &Expr) -> String {
 /// argument does not already have its own swatch widget (`inputs`, in row
 /// order; `form` maps a call node's rows to its arguments), such as
 /// `gradient_map` stops, a colour param's value or a colour in an expression.
-fn swatches(
-    src: &str,
-    tokens: &[isoline_lang::lexer::Token],
-    s: &isoline_lang::ast::Stmt,
-    inputs: &[Port],
-    form: &Form,
-) -> Vec<Swatch> {
+fn swatches(src: &str, s: &isoline_lang::ast::Stmt, inputs: &[Port], form: &Form) -> Vec<Swatch> {
     let is_swatch = |port: &Port| {
         matches!(&port.binding, Binding::Expr(t)
             if matches!(widgets::parse(t, port.ty), Some(widgets::Lit::Color(_))))
@@ -512,21 +510,28 @@ fn swatches(
             }
         }
     }
-    tokens
-        .iter()
-        .filter(|t| {
-            t.tok == isoline_lang::lexer::Tok::Color
-                && t.span.start >= s.span.start
-                && t.span.end <= s.span.end
-                && !widgets.contains(&t.span)
-        })
-        .filter_map(|t| {
-            Some(Swatch {
-                span: t.span,
-                hex: widgets::Hex::parse(src.get(t.span.range())?)?,
-            })
-        })
-        .collect()
+    // Colour literals and colour constructor calls (#98), outermost only.
+    let base = s.span.start;
+    let Some(text) = src.get(s.span.range()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Swatch> = Vec::new();
+    for (sp, hex) in widgets::colours(text) {
+        let span = Span {
+            start: sp.start + base,
+            end: sp.end + base,
+        };
+        let inside = |o: &Span| o.start <= span.start && span.end <= o.end;
+        if widgets.iter().any(inside) || out.iter().any(|w| inside(&w.span)) {
+            continue;
+        }
+        out.push(Swatch {
+            span,
+            hex: hex.unwrap_or_default(),
+            computed: hex.is_none(),
+        });
+    }
+    out
 }
 
 /// Resolves a name (or `name.output`) to its node and output port.
@@ -697,7 +702,6 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     let block_at: HashMap<usize, &BlockInfo> = types.blocks.iter().map(|b| (b.stmt, b)).collect();
     let lets: HashMap<usize, Type> = types.let_types.iter().copied().collect();
     let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
-    let tokens = isoline_lang::lexer::lex(src).tokens;
 
     let mut g = Graph {
         fns: file
@@ -955,7 +959,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 }
             }
         }
-        node.swatches = swatches(src, &tokens, s, &node.inputs, &node.form);
+        node.swatches = swatches(src, s, &node.inputs, &node.form);
         // Implicit nodes may have been added while resolving inputs, so this
         // node's index is only known now.
         let me = g.nodes.len();
@@ -1646,6 +1650,36 @@ out o = height + soft + chain + n + d
         let g = graph("let e = fbm(uv) * #00ff00.g\nout o = e\n");
         let (_, e) = find(&g, "e", Some(StmtKind::Let));
         assert_eq!(e.swatches.len(), 1);
+    }
+
+    /// #98: a colour constructor call is a strip swatch of its node; one
+    /// with a wired argument is "computed"; one that is a whole colour
+    /// argument is a widget instead.
+    #[test]
+    fn colour_calls_have_swatches() {
+        let src = "let k = fbm(uv)
+let c = hsv(0.1, 0.8, 0.9)
+let d = rgb8(k * 255, 136, 0)
+let m = mix(rgb8(255, 136, 0), #000000, k)
+out o = c + d + m
+";
+        let g = graph(src);
+        let (_, c) = find(&g, "c", Some(StmtKind::Let));
+        assert_eq!(c.swatches.len(), 1, "{:?}", c.swatches);
+        assert!(!c.swatches[0].computed);
+        assert_eq!(&src[c.swatches[0].span.range()], "hsv(0.1, 0.8, 0.9)");
+        let (_, d) = find(&g, "d", Some(StmtKind::Let));
+        assert_eq!(d.swatches.len(), 1);
+        assert!(d.swatches[0].computed);
+        // A call nested as an argument is a strip swatch (the literal
+        // beside it is a row widget).
+        let (_, m) = find(&g, "m", Some(StmtKind::Let));
+        assert_eq!(m.swatches.len(), 1, "{:?}", m.swatches);
+        assert_eq!(&src[m.swatches[0].span.range()], "rgb8(255, 136, 0)");
+        assert!(matches!(
+            crate::widgets::parse("rgb8(255, 136, 0)", Some(Type::Color)),
+            Some(crate::widgets::Lit::Color(_))
+        ));
     }
 
     #[test]

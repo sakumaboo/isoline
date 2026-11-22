@@ -20,6 +20,9 @@ pub enum Category {
     SdfMask,
     Adjust,
     Derived,
+    /// Colour constructors (#98): `rgb`, `srgb`, `rgb8`, `hsv`, `hsl`,
+    /// `gray`, `hex` and their alpha forms.
+    Color,
     Output,
     Math,
     /// Outside data read from files: `image` (#70, #97).
@@ -37,13 +40,14 @@ impl Category {
             Category::SdfMask => "sdf → mask",
             Category::Adjust => "adjust",
             Category::Derived => "derived",
+            Category::Color => "color",
             Category::Output => "output",
             Category::Math => "math",
             Category::Image => "image",
         }
     }
 
-    pub const ALL: [Category; 11] = [
+    pub const ALL: [Category; 12] = [
         Category::Domain,
         Category::Noise,
         Category::Pattern,
@@ -52,6 +56,7 @@ impl Category {
         Category::SdfMask,
         Category::Adjust,
         Category::Derived,
+        Category::Color,
         Category::Output,
         Category::Math,
         Category::Image,
@@ -86,6 +91,8 @@ pub enum Kind {
     Stops,
     /// A string literal: a file path, relative to the graph (`image`).
     Path,
+    /// A string literal holding a colour literal, `"#ff8800"` (`hex`, #98).
+    HexStr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,6 +236,190 @@ fn b(
         ret,
         lower,
     }
+}
+
+// ---------------------------------------------------------------- colours
+
+/// sRGB-encoded `c` → linear, as [`crate::color::srgb_decode`]: the linear
+/// piece at or below 0.04045, else the power curve.
+fn srgb_dec(lw: &mut Lowerer, c: Reg) -> Reg {
+    let lin = lw.mulc(c, 1.0 / 12.92);
+    let t = lw.addc(c, 0.055);
+    let t = lw.mulc(t, 1.0 / 1.055);
+    let zero = lw.c(0.0);
+    let t = lw.max(t, zero);
+    let e = lw.c(2.4);
+    let curve = lw.bin(BinOp::Pow, t, e);
+    let edge = lw.c(0.04045);
+    // 1 when c <= 0.04045.
+    let low = lw.bin(BinOp::Step, c, edge);
+    lw.mix(curve, lin, low)
+}
+
+/// [`crate::color::hue_rgb`]: the fully saturated colour of hue `h` (turns).
+fn hue_rgb(lw: &mut Lowerer, h: Reg) -> [Reg; 3] {
+    [0.0, 2.0 / 3.0, 1.0 / 3.0].map(|k| {
+        let x = lw.addc(h, k);
+        let f = lw.fract(x);
+        let f = lw.mulc(f, 6.0);
+        let f = lw.addc(f, -3.0);
+        let a = lw.abs(f);
+        let a = lw.addc(a, -1.0);
+        lw.clamp01(a)
+    })
+}
+
+/// The linear colour of constructor `ctor` from its colour arguments (the
+/// call's first ones) and, with `alpha`, the next one as alpha: the formulas
+/// of [`crate::color`].
+fn lower_ctor(lw: &mut Lowerer, c: &TCall, ctor: crate::color::Ctor, alpha: bool) -> V {
+    use crate::color::Ctor;
+    let n = ctor.params().len();
+    let a: Vec<Reg> = (0..n).map(|i| lw.argf(c, i)).collect();
+    let srgb: [Reg; 3] = match ctor {
+        Ctor::Rgb | Ctor::Srgb | Ctor::Hex => [a[0], a[1], a[2]],
+        Ctor::Rgb8 => [a[0], a[1], a[2]].map(|x| lw.mulc(x, 1.0 / 255.0)),
+        Ctor::Gray => [a[0]; 3],
+        Ctor::Hsv => {
+            // v · mix(1, hue, s)
+            let hue = hue_rgb(lw, a[0]);
+            let one = lw.c(1.0);
+            hue.map(|h| {
+                let m = lw.mix(one, h, a[1]);
+                lw.mul(a[2], m)
+            })
+        }
+        Ctor::Hsl => {
+            // l + s · (hue − ½) · (1 − |2l − 1|)
+            let hue = hue_rgb(lw, a[0]);
+            let l2 = lw.mulc(a[2], 2.0);
+            let l2 = lw.addc(l2, -1.0);
+            let l2 = lw.abs(l2);
+            let chroma = lw.rsubc(1.0, l2);
+            let sc = lw.mul(a[1], chroma);
+            hue.map(|h| {
+                let d = lw.addc(h, -0.5);
+                let d = lw.mul(d, sc);
+                lw.add(a[2], d)
+            })
+        }
+    };
+    let mut out: Vec<Reg> = match ctor {
+        Ctor::Rgb => srgb.to_vec(),
+        _ => srgb.iter().map(|&x| srgb_dec(lw, x)).collect(),
+    };
+    let alpha = if alpha {
+        let x = lw.argf(c, n);
+        if ctor == Ctor::Rgb8 {
+            lw.mulc(x, 1.0 / 255.0)
+        } else {
+            x
+        }
+    } else {
+        lw.c(1.0)
+    };
+    out.push(alpha);
+    V::from_slice(&out)
+}
+
+/// The colour constructors (#98), in the `color` category.
+fn colour_ctors() -> Vec<Builtin> {
+    use crate::color::Ctor;
+    // Each constructor without and with alpha, with their lowerings (plain
+    // fns, so one per form).
+    let forms: [(&str, &str, Ctor, &str, &str, LowerFn, LowerFn); 6] = [
+        (
+            "rgb",
+            "rgba",
+            Ctor::Rgb,
+            "A colour from **linear** red, green and blue in 0..1, not converted (alpha 1).",
+            "A colour from **linear** red, green, blue and alpha in 0..1, not converted.",
+            |lw, c| lower_ctor(lw, c, Ctor::Rgb, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Rgb, true),
+        ),
+        (
+            "srgb",
+            "srgba",
+            Ctor::Srgb,
+            "A colour from **sRGB-encoded** red, green and blue in 0..1, as a colour picker shows them; decoded to linear (alpha 1).",
+            "A colour from **sRGB-encoded** red, green and blue in 0..1, decoded to linear, and linear alpha `a`.",
+            |lw, c| lower_ctor(lw, c, Ctor::Srgb, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Srgb, true),
+        ),
+        (
+            "rgb8",
+            "rgba8",
+            Ctor::Rgb8,
+            "A colour from sRGB 8-bit red, green and blue in 0..255, as in CSS: `rgb8(255, 136, 0)` is `#ff8800` (alpha 1).",
+            "A colour from sRGB 8-bit red, green, blue and alpha in 0..255, as in CSS; alpha is `a / 255`.",
+            |lw, c| lower_ctor(lw, c, Ctor::Rgb8, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Rgb8, true),
+        ),
+        (
+            "hsv",
+            "hsva",
+            Ctor::Hsv,
+            "A colour from hue, saturation and value in sRGB space, decoded to linear (alpha 1). Hue is in **turns**: 0..1 goes once round the wheel (red, yellow at 1/6, green at 1/3, cyan, blue, magenta) and wraps.",
+            "A colour from hue (in turns, wrapping), saturation and value in sRGB space, decoded to linear, and linear alpha `a`.",
+            |lw, c| lower_ctor(lw, c, Ctor::Hsv, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Hsv, true),
+        ),
+        (
+            "hsl",
+            "hsla",
+            Ctor::Hsl,
+            "A colour from hue, saturation and lightness in sRGB space, as CSS `hsl`, decoded to linear (alpha 1). Hue is in **turns**: 0..1 goes once round the wheel and wraps.",
+            "A colour from hue (in turns, wrapping), saturation and lightness in sRGB space, decoded to linear, and linear alpha `a`.",
+            |lw, c| lower_ctor(lw, c, Ctor::Hsl, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Hsl, true),
+        ),
+        (
+            "gray",
+            "graya",
+            Ctor::Gray,
+            "An sRGB grey: `gray(v)` is `srgb(v, v, v)` (alpha 1).",
+            "An sRGB grey with linear alpha: `graya(v, a)` is `srgba(v, v, v, a)`.",
+            |lw, c| lower_ctor(lw, c, Ctor::Gray, false),
+            |lw, c| lower_ctor(lw, c, Ctor::Gray, true),
+        ),
+    ];
+    let mut v = Vec::new();
+    for (name, aname, ctor, doc, adoc, l, la) in forms {
+        let ps: Vec<Param> = ctor.params().iter().map(|p| req(p, Kind::Float)).collect();
+        let mut pa = ps.clone();
+        pa.push(req("a", Kind::Float));
+        v.push(b(
+            name,
+            Category::Color,
+            doc,
+            ps,
+            Ret::Fixed(Type::Color),
+            l,
+        ));
+        v.push(b(
+            aname,
+            Category::Color,
+            adoc,
+            pa,
+            Ret::Fixed(Type::Color),
+            la,
+        ));
+    }
+    v.push(b(
+        "hex",
+        Category::Color,
+        "A colour from a colour literal written as a string: `hex(\"#ff8800\")` is `#ff8800` (`#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, sRGB). There so a colour has a call form too.",
+        vec![req("text", Kind::HexStr)],
+        Ret::Fixed(Type::Color),
+        |lw, c| {
+            let TArg::Hex(rgba, _) = c.args[0] else {
+                panic!("the text of `hex` was not checked");
+            };
+            let regs: Vec<Reg> = rgba.iter().map(|&x| lw.c(x)).collect();
+            V::from_slice(&regs)
+        },
+    ));
+    v
 }
 
 // ---------------------------------------------------------------- helpers
@@ -2004,34 +2195,6 @@ fn catalogue() -> Vec<Builtin> {
                 V::from_slice(&r)
             },
         ),
-        b(
-            "rgb",
-            Output,
-            "A colour from linear red, green and blue (alpha 1).",
-            vec![req("r", K::Float), req("g", K::Float), req("b", K::Float)],
-            Ret::Fixed(Type::Color),
-            |lw, c| {
-                let mut r: Vec<Reg> = (0..3).map(|i| lw.argf(c, i)).collect();
-                r.push(lw.c(1.0));
-                V::from_slice(&r)
-            },
-        ),
-        b(
-            "rgba",
-            Output,
-            "A colour from linear red, green, blue and alpha.",
-            vec![
-                req("r", K::Float),
-                req("g", K::Float),
-                req("b", K::Float),
-                req("a", K::Float),
-            ],
-            Ret::Fixed(Type::Color),
-            |lw, c| {
-                let r: Vec<Reg> = (0..4).map(|i| lw.argf(c, i)).collect();
-                V::from_slice(&r)
-            },
-        ),
         // ---------------------------------------------------------- image
         b(
             "image",
@@ -2047,6 +2210,8 @@ fn catalogue() -> Vec<Builtin> {
             |lw, c| lw.image(c),
         ),
     ]);
+    // ---------------------------------------------------------- color
+    v.extend(colour_ctors());
     // ---------------------------------------------------------- math
     let unary: [(&'static str, UnOp, &'static str); 12] = [
         ("abs", UnOp::Abs, "Absolute value."),

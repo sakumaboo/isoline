@@ -99,7 +99,7 @@ fn kind_takes(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops | Kind::Path => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path | Kind::HexStr => false,
     }
 }
 
@@ -123,6 +123,12 @@ pub const FN_GROUP: &str = "functions";
 pub const INPUT_GROUP: &str = "input";
 /// The heading of "expression" and the arithmetic presets (#85).
 pub const EXPR_GROUP: &str = "expression";
+/// The palette entry `hex` (#98): it inserts a colour literal,
+/// `let color = #ffffff`, a plain colour node with a swatch and the picker,
+/// rather than a `hex("…")` call.
+const HEX: &str = "hex";
+const HEX_BASE: &str = "color";
+const HEX_DOC: &str = "A colour node: let color = #ffffff, with a swatch that opens the colour picker. (In code, hex(\"#ffffff\") is the call form.)";
 /// The name "empty block" derives node names from.
 const BLOCK_BASE: &str = "node";
 /// The names new params and outs derive from.
@@ -220,7 +226,11 @@ pub fn items() -> Vec<Item> {
             v.push(Item {
                 name: b.name.into(),
                 group: cat.name(),
-                doc: b.doc.into(),
+                doc: if b.name == HEX {
+                    HEX_DOC.into()
+                } else {
+                    b.doc.into()
+                },
                 entry: Entry::Builtin(b),
             });
         }
@@ -393,6 +403,7 @@ fn placeholder(k: Kind) -> String {
         Kind::Enum(opts) => opts.first().copied().unwrap_or("0").into(),
         // A file next to the graph; a missing one is a diagnostic on it.
         Kind::Path => "\"texture.png\"".into(),
+        Kind::HexStr => "\"#ffffff\"".into(),
     }
 }
 
@@ -597,6 +608,7 @@ pub fn insert(
         _ => None,
     };
     let base = match entry {
+        Entry::Builtin(b) if b.name == HEX => HEX_BASE,
         Entry::Builtin(b) => b.name,
         Entry::EmptyBlock => BLOCK_BASE,
         Entry::Param(t) => param_base(t),
@@ -628,6 +640,12 @@ pub fn insert(
     };
     // The candidate statements, in order of preference.
     let bodies: Vec<String> = match entry {
+        // "hex" is a colour literal node, with its swatch (#98).
+        // It takes no wire.
+        Entry::Builtin(b) if b.name == HEX => match src {
+            None => vec![format!("let {name} = #ffffff")],
+            Some(_) => Vec::new(),
+        },
         Entry::Builtin(b) => match &src {
             None => vec![format!("let {name} = {}", call(b, None))],
             Some(s) => (0..b.params.len())
@@ -1277,6 +1295,59 @@ mod tests {
         assert_eq!(
             items.len(),
             distinct.len() + 1 + IO_ENTRIES.len() + presets + implicit
+        );
+    }
+
+    /// #98: the colour constructors are under "color" (`rgb` moved from
+    /// "output"), and its `hex` entry inserts a colour literal node.
+    #[test]
+    fn color_category_and_hex_entry() {
+        let items = items();
+        let group = |g: &str| -> Vec<&str> {
+            items
+                .iter()
+                .filter(|it| it.group == g)
+                .map(|it| it.name.as_str())
+                .collect()
+        };
+        assert_eq!(group("output"), ["pack"]);
+        assert_eq!(
+            group("color"),
+            [
+                "rgb", "rgba", "srgb", "srgba", "rgb8", "rgba8", "hsv", "hsva", "hsl", "hsla",
+                "gray", "graya", "hex"
+            ]
+        );
+        let f = compiled(
+            "out o = 1
+",
+        )
+        .file;
+        let hex = items.iter().find(|it| it.name == "hex").unwrap();
+        let r = insert(
+            "out o = 1
+",
+            &f,
+            hex.entry,
+            (40, 80),
+            None,
+        )
+        .unwrap();
+        assert!(
+            r.text.contains(
+                "#[pos(40, 80)]
+let color = #ffffff
+"
+            ),
+            "{}",
+            r.text
+        );
+        assert!(crate::help::palette(hex).contains("#ffffff"));
+        // Not offered from a port: it takes no wire.
+        assert!(
+            !visible(&items, "hex", Some(Some(Type::Color)))
+                .iter()
+                .any(|&i| items[i].name == "hex")
         );
     }
 

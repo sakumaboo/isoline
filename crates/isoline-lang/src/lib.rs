@@ -12,6 +12,7 @@
 pub mod ast;
 pub mod builtins;
 pub mod check;
+pub mod color;
 pub mod diag;
 pub mod fmt;
 pub mod lexer;

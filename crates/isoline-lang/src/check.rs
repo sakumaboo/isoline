@@ -69,6 +69,8 @@ pub enum TArg {
     Path(String, Span),
     /// An image input: an index into [`Checked::images`].
     Image(usize),
+    /// `hex`'s colour literal (#98), already read: linear RGBA.
+    Hex([f32; 4], Span),
 }
 
 /// An image input read by `image()` (docs/DESIGN.md §11.4).
@@ -307,7 +309,7 @@ pub fn param_refs(
                             param_refs(v, lets, memo, out);
                         }
                     }
-                    TArg::Enum(..) | TArg::Path(..) | TArg::Image(_) => {}
+                    TArg::Enum(..) | TArg::Path(..) | TArg::Image(_) | TArg::Hex(..) => {}
                 }
             }
         }
@@ -2696,6 +2698,42 @@ impl<'a> Checker<'a> {
     fn arg(&mut self, b: &'static Builtin, p: &builtins::Param, e: &Expr) -> Option<TArg> {
         match (p.kind, &e.kind) {
             (Kind::Path, ExprKind::Str(s)) => return Some(TArg::Path(s.clone(), e.span)),
+            (Kind::HexStr, ExprKind::Str(s)) => {
+                return match crate::lexer::parse_color(s.trim()) {
+                    Some(c) => {
+                        let lin = [
+                            crate::lexer::srgb_to_linear(c[0]),
+                            crate::lexer::srgb_to_linear(c[1]),
+                            crate::lexer::srgb_to_linear(c[2]),
+                            c[3],
+                        ];
+                        Some(TArg::Hex(lin, e.span))
+                    }
+                    None => {
+                        self.err(
+                            Diagnostic::error(
+                                "E0311",
+                                format!("`{}` of `{}` is not a colour", p.name, b.name),
+                            )
+                            .at(e.span, "expected a colour literal, such as \"#ff8800\""),
+                        );
+                        None
+                    }
+                };
+            }
+            (Kind::HexStr, _) => {
+                self.err(
+                    Diagnostic::error(
+                        "E0311",
+                        format!("`{}` of `{}` must be a string", p.name, b.name),
+                    )
+                    .at(
+                        e.span,
+                        "expected a colour literal string, such as \"#ff8800\"",
+                    ),
+                );
+                return None;
+            }
             (Kind::Path, _) => {
                 self.err(
                     Diagnostic::error(
@@ -2959,7 +2997,7 @@ fn kind_accepts(k: Kind, t: Type) -> bool {
         Kind::Vec4 | Kind::Color => matches!(t, Int | Float | Vec4 | Color),
         Kind::Sdf | Kind::SdfField => t == Sdf,
         Kind::Generic | Kind::Field => true,
-        Kind::Enum(_) | Kind::Stops | Kind::Path => false,
+        Kind::Enum(_) | Kind::Stops | Kind::Path | Kind::HexStr => false,
     }
 }
 
@@ -2975,6 +3013,6 @@ pub fn kind_name(k: Kind) -> &'static str {
         Kind::Generic | Kind::Field => "T",
         Kind::Enum(_) => "enum",
         Kind::Stops => "stops",
-        Kind::Path => "string",
+        Kind::Path | Kind::HexStr => "string",
     }
 }
