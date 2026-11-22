@@ -1871,10 +1871,11 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 7. **Params as compile-time constants** (recompile on change) vs uniforms. Simpler and
    folds better; may need revisiting for very large graphs in the editor.
 8. **Accent colour** — *confirmed* — for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
-9. **Multi-pass operators** (blur, distance transform, erosion) break the "one
-   function of uv" model. — *decided (#69, §19)*: an explicit top-level `pass` item that bakes a field to an
-   intermediate texture at a declared resolution and exposes it as a sampled field,
-   plus multi-pass builtins that create passes implicitly.
+9. **Multi-pass operators** — *decided (#69, §19)*. Blur, distance transform and
+   erosion break the "one function of uv" model. Decided: an explicit top-level
+   `pass` item that bakes a field to an intermediate texture at a declared
+   resolution and exposes it as a sampled field, plus multi-pass builtins that
+   create passes implicitly (decisions in §19.12).
 10. **Editor as subcommand vs separate binary**: MVP ships **`isoline-editor`
     separately** so the CLI never links windowing code; `isoline edit` could exec it.
 11. **Licensing of example assets/golden images**: same dual licence as code (**yes**)?
