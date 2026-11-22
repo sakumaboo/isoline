@@ -86,6 +86,21 @@ impl Stmt {
     pub fn attr(&self, name: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name.name == name)
     }
+
+    /// The text of the last `#[doc("…")]`, if it is well-formed.
+    pub fn doc(&self) -> Option<&str> {
+        match self
+            .attrs
+            .iter()
+            .rev()
+            .find(|a| a.name.name == "doc")?
+            .args
+            .as_slice()
+        {
+            [AttrArg::Str(t, _)] => Some(t),
+            _ => None,
+        }
+    }
 }
 
 /// A `block` item (docs/DESIGN.md §5.7). Every piece keeps its exact span, so

@@ -1445,6 +1445,8 @@ isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
 isoline watch [PATHS...]       rebuild on change (debounced), keep going on errors
 isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
+isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
+        --json                 JSON instead of text (also for builtins)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
@@ -1462,6 +1464,17 @@ backend, and written like outputs: `<graph>_<name>.<ext>` (`bricks_mask.m.png`),
 listing every valid one (`outputs: …; lets: …; params: …; block outputs: …`). A value
 that reads a computed pass cannot be baked on its own yet (usage error); bake an `out`
 that uses it.
+
+`isoline nodes FILE.isoline` lists the file's `block`s and `fn`s in source order, each
+with its signature and `#[doc("…")]`; `isoline nodes FILE NAME` shows one, with its
+line (an unknown name suggests the nearest one, usage error). A block's signature is
+`block NAME(IN: TYPE = BINDING, …) -> OUT: TYPE`, a port type not written taken from the
+checker when it gets that far; a `fn`'s is its header, defaults included. `--json` prints
+`{"file", "nodes": [...]}` (or an array for one name), each node with `kind`, `name`,
+`signature`, `doc`, `file`, `line`, and `inputs` / `outputs` (`name`, `type`,
+`binding`) for a block or `params` (`name`, `type`, `default`) and `returns` for a
+`fn`. A first argument ending in `.isoline` is a file; anything else is a builtin as
+before (`--json` there prints `kind`, `name`, `category`, `signature`, `doc`).
 
 A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
 for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like

@@ -624,3 +624,53 @@ fn baked_let_matches_an_out_of_it() {
         std::fs::read(out.join("g_a.png")).unwrap()
     );
 }
+
+/// #100: `isoline nodes FILE [NAME]` lists a graph's blocks and fns, with
+/// signatures (block types inferred where not written) and `#[doc]`.
+#[test]
+fn nodes_for_a_file() {
+    let blocks = root().join("examples/bricks_blocks.isoline");
+    let rings = root().join("examples/rings.isoline");
+    let (code, out, err) = run(bin().arg("nodes").arg(&blocks));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf"),
+        "{out}"
+    );
+    assert!(out.contains("Chipped brick distance field"), "{out}");
+    assert!(
+        out.contains("block mask(d: sdf = shape, soft: float = 0.004) -> m: float"),
+        "{out}"
+    );
+    let (code, out, err) = run(bin().arg("nodes").arg(&rings).arg("ring"));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("fn ring(p: vec2, r: float, w: float = 0.04) -> sdf\n"),
+        "{out}"
+    );
+    assert!(out.contains("rings.isoline:9"), "{out}");
+    let (code, out, err) = run(bin().arg("nodes").arg(&blocks).arg("--json"));
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let nodes = v["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["kind"], "block");
+    assert_eq!(nodes[0]["doc"], "Chipped brick distance field");
+    assert_eq!(nodes[1]["inputs"][0]["binding"], "shape");
+    assert_eq!(nodes[1]["outputs"][0]["type"], "float");
+    let (code, out, _) = run(bin().arg("nodes").arg(&rings).args(["cell", "--json"]));
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v[0]["returns"], "vec2");
+    assert_eq!(v[0]["params"][1]["type"], "int");
+    let (code, _, err) = run(bin().arg("nodes").arg(&rings).arg("rng"));
+    assert_eq!(code, 2);
+    assert!(err.contains("did you mean `ring`?"), "{err}");
+    let (code, _, _) = run(bin().args(["nodes", "missing.isoline"]));
+    assert_eq!(code, 3);
+    let (code, _, _) = run(bin().args(["nodes", "fbm", "octaves"]));
+    assert_eq!(code, 2, "a NAME needs a file first");
+    let (code, out, _) = run(bin().args(["nodes", "fbm", "--json"]));
+    assert_eq!(code, 0);
+    assert!(out.contains("\"category\":\"noise\""), "{out}");
+}

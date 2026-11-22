@@ -73,6 +73,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline watch` | rebuild on change |
 | `isoline init` | create `isoline.toml` and an example graph |
 | `isoline nodes [NAME]` | builtin reference ([`docs/nodes.md`](docs/nodes.md) is generated from it) |
+| `isoline nodes FILE [NAME] [--json]` | a graph's blocks and `fn`s, with signatures and `#[doc]` |
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
 
