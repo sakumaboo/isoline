@@ -757,7 +757,7 @@ let late = extra * 0.01
         assert!(
             r.text.contains(
                 "#[pos(40, 40)]
-let late  = extra * 0.01
+let late = extra * 0.01
 "
             ),
             "{}",

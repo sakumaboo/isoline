@@ -9,7 +9,8 @@
 //!   ([`Form::Call`], [`crate::args`]), wired, holding a value widget or the
 //!   parameter's default, or a read-only expression chip;
 //! - **expression `let`** (#85): any other `let`: one input row per distinct
-//!   name its value reads, each wired to its source ([`Form::Expr`]);
+//!   name its value reads, each wired to its source ([`Form::Expr`]), then a
+//!   value row per literal operand (#94);
 //! - **`param`**: a source, one output (and an input if it references other
 //!   params);
 //! - **`out`**: a sink, one input;
@@ -26,6 +27,7 @@
 //! moved, deleted and opened in the node editor. Only when recovery fails is
 //! the last good graph kept instead ([`Graph::sync`]).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use isoline_core::Type;
@@ -93,7 +95,8 @@ pub enum Form {
         slots: Vec<Option<usize>>,
     },
     /// An expression `let` (#85): one row per distinct name its value
-    /// reads, `name` or `(block, output)` for `block.output`.
+    /// reads, `name` or `(block, output)` for `block.output`. Its inputs
+    /// past these are its literal operand rows (#94).
     Expr(Vec<(String, Option<String>)>),
 }
 
@@ -131,6 +134,9 @@ pub struct Node {
     pub doc: Option<String>,
     /// The statement's `#[color(#…)]`, which tints the node (#40).
     pub tint: Option<[u8; 4]>,
+    /// An implicit value's node of one consumer's own (#94,
+    /// [`crate::instances`]); `None` for the shared node and every other.
+    pub instance: Option<crate::instances::Instance>,
 }
 
 /// A colour literal in a node's statement, edited by a swatch on the node.
@@ -473,6 +479,15 @@ fn swatches(
             is_swatch(port).then_some(x.span)
         })
         .collect();
+    // An expression's colour operands are rows with a swatch (#94).
+    if matches!(form, Form::Expr(_)) {
+        widgets.extend(
+            crate::args::operands(&s.value)
+                .iter()
+                .filter(|o| matches!(o.lit.kind, ExprKind::Color(_)))
+                .map(|o| o.lit.span),
+        );
+    }
     if let (Form::Call { slots, .. }, ExprKind::Call { args, .. }) = (form, &s.value.kind) {
         for (port, slot) in inputs.iter().zip(slots) {
             if let Some(a) = slot.and_then(|a| args.get(a))
@@ -569,10 +584,13 @@ fn call_rows(
 }
 
 /// Make `node` an expression node (#85): one row per distinct name the
-/// value of `s` reads that resolves to a node (`source`), each wired to it.
+/// value of `s` reads that resolves to a node (`source`), each wired to it,
+/// then one value row per literal operand of its operator tree (#94,
+/// [`crate::args::operands`]), labelled `a`, `b`, … in source order.
 fn expr_node(
     node: &mut Node,
     s: &Stmt,
+    text: &dyn Fn(Span) -> String,
     blocks: &HashMap<&str, &BlockInfo>,
     edges: &mut Vec<Edge>,
     source: &mut Resolve<'_>,
@@ -605,7 +623,40 @@ fn expr_node(
         node.inputs.push(port);
         rows.push((name, output));
     }
+    for (k, op) in crate::args::operands(&s.value).iter().enumerate() {
+        let mut port = Port::new(
+            crate::args::operand_label(k),
+            crate::args::operand_type(op.lit),
+        );
+        port.binding = Binding::Expr(text(op.lit.span));
+        node.inputs.push(port);
+    }
     node.form = Form::Expr(rows);
+}
+
+/// The node of implicit value `name`: the shared one, or one consumer's own
+/// (`instance`, #94).
+fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instance>) -> Node {
+    Node {
+        name: name.into(),
+        kind: None,
+        stmt: None,
+        span: Span::default(),
+        op: String::new(),
+        form: Form::Compact,
+        inputs: Vec::new(),
+        outputs: vec![Port::new(name, Some(ty))],
+        deps: Vec::new(),
+        layer: 0,
+        row: 0,
+        error: false,
+        collapsed: false,
+        broken: None,
+        swatches: Vec::new(),
+        doc: None,
+        tint: None,
+        instance,
+    }
 }
 
 /// Build the graph from a compile of `src`; after a parse error, from the
@@ -632,36 +683,35 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     };
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut implicit: HashMap<&str, usize> = HashMap::new();
+    // The statement being built: the implicit values it has its own nodes
+    // of (#94), and those nodes once made.
+    let own: RefCell<Vec<(&'static str, (f64, f64))>> = RefCell::new(Vec::new());
+    let here: RefCell<HashMap<&'static str, usize>> = RefCell::new(HashMap::new());
     // The node and output port that `name` (or `name.output`) refers to,
-    // adding an implicit node on first use.
+    // adding an implicit node on first use: the shared one, or the
+    // statement's own instance when it declares one.
     let mut source = |nodes: &mut Vec<Node>,
                       by_name: &HashMap<String, usize>,
                       name: &str,
                       output: Option<&str>|
      -> Option<(usize, usize)> {
         if let Some(&(iname, ty)) = IMPLICIT.iter().find(|(n, _)| *n == name) {
-            let i = *implicit.entry(iname).or_insert_with(|| {
-                nodes.push(Node {
-                    name: iname.into(),
-                    kind: None,
-                    stmt: None,
-                    span: Span::default(),
-                    op: String::new(),
-                    form: Form::Compact,
-                    inputs: Vec::new(),
-                    outputs: vec![Port::new(iname, Some(ty))],
-                    deps: Vec::new(),
-                    layer: 0,
-                    row: 0,
-                    error: false,
-                    collapsed: false,
-                    broken: None,
-                    swatches: Vec::new(),
-                    doc: None,
-                    tint: None,
-                });
+            let mut make = |instance: Option<crate::instances::Instance>| {
+                nodes.push(implicit_node(iname, ty, instance));
                 nodes.len() - 1
-            });
+            };
+            let offset = own.borrow().iter().find(|(n, _)| *n == iname).map(|o| o.1);
+            let i = match offset {
+                Some((dx, dy)) => *here.borrow_mut().entry(iname).or_insert_with(|| {
+                    make(Some(crate::instances::Instance {
+                        owner: usize::MAX,
+                        owner_name: String::new(),
+                        owner_kind: "",
+                        offset: egui::vec2(dx as f32, dy as f32),
+                    }))
+                }),
+                None => *implicit.entry(iname).or_insert_with(|| make(None)),
+            };
             return Some((i, 0));
         }
         let &i = by_name.get(name)?;
@@ -711,6 +761,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 swatches: Vec::new(),
                 doc: None,
                 tint: None,
+                instance: None,
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -731,6 +782,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         if matches!(s.kind, StmtKind::Set | StmtKind::Fn) {
             continue;
         }
+        *own.borrow_mut() = crate::instances::read(s);
+        here.borrow_mut().clear();
         let mut node = Node {
             name: s.name.name.clone(),
             kind: Some(s.kind),
@@ -753,6 +806,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             swatches: Vec::new(),
             doc: doc_attr(s),
             tint: color_attr(src, s),
+            instance: None,
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
@@ -827,7 +881,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                             slots,
                         };
                     }
-                    None => expr_node(&mut node, s, &blocks, &mut edges, &mut source),
+                    None => expr_node(&mut node, s, &text, &blocks, &mut edges, &mut source),
                 }
                 node.outputs
                     .push(Port::new(&s.name.name, lets.get(&i).copied()));
@@ -896,6 +950,13 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         }
         g.nodes.push(node);
         g.edges.extend(unique);
+        for &k in here.borrow().values() {
+            if let Some(inst) = g.nodes[k].instance.as_mut() {
+                inst.owner = me;
+                inst.owner_name = s.name.name.clone();
+                inst.owner_kind = s.kind.keyword();
+            }
+        }
         if s.kind != StmtKind::Out {
             by_name.entry(s.name.name.clone()).or_insert(me);
         }
@@ -996,10 +1057,10 @@ block shade(h: float = terrain.height, m: float = terrain.coast, p = uv, soft: f
 }
 
 let warp = curl(uv, freq=3) * 0.02
-let lit  = terrain.height.at(uv + warp)
+let lit = terrain.height.at(uv + warp)
 
 out height = lit
-out coast  = terrain.coast
+out coast = terrain.coast
 out albedo = shade.c
 ";
 
@@ -1416,8 +1477,8 @@ fn tile(p: vec2, n: int) -> vec2 {
 }
 
 let shape = ring(tile(uv, 4), 0.3)
-let m     = shape |> fill
-out o     = m
+let m = shape |> fill
+out o = m
 ";
 
     #[test]
@@ -1547,7 +1608,12 @@ out o = height + soft + chain + n + d
         let (_, c) = find(&g, "c", Some(StmtKind::Let));
         assert_eq!(c.inputs[0].binding, Binding::Expr("#000000".into()));
         assert!(c.swatches.is_empty(), "{:?}", c.swatches);
-        // A colour in an expression keeps its strip swatch.
+        // A colour operand of an expression is a value row (#94); one under
+        // a swizzle keeps its strip swatch.
+        let (_, e) = find(&g, "e", Some(StmtKind::Let));
+        assert!(e.swatches.is_empty(), "{:?}", e.swatches);
+        assert_eq!(e.inputs[1].binding, Binding::Expr("#00ff00".into()));
+        let g = graph("let e = fbm(uv) * #00ff00.g\nout o = e\n");
         let (_, e) = find(&g, "e", Some(StmtKind::Let));
         assert_eq!(e.swatches.len(), 1);
     }

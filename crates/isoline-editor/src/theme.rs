@@ -12,6 +12,10 @@ pub const PANEL: Color32 = Color32::from_rgb(0x12, 0x12, 0x12);
 pub const BORDER: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
 pub const TEXT: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
 pub const DIM: Color32 = Color32::from_rgb(0x6c, 0x6c, 0x6c);
+/// `#[...]` attributes in code (#94): the comment colour (`DIM`) at about 50%
+/// over the pane, so `#[pos(...)]` lines recede. On the cursor's line they are
+/// drawn in `DIM`.
+pub const ATTR: Color32 = Color32::from_rgb(0x3c, 0x3c, 0x3c);
 pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xb0, 0x00);
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
 pub const WARNING: Color32 = Color32::from_rgb(0xd7, 0xaf, 0x5f);

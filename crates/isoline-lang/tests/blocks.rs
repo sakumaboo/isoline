@@ -54,13 +54,13 @@ fn label(d: &Diagnostic) -> &str {
 pub const BRICKS_BLOCKS: &str = "// bricks, block form
 param rows: int = 8
 param cols: int = 4
-param gap       = 0.03 in 0.0..0.1
+param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
 #[pos(40, 80), doc(\"Chipped brick distance field\")]
 block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
-    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+    let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
     let chip = fbm(uv, freq=16, octaves=4) * 0.04
     (b + chip) |> round(0.01)
 }
@@ -75,7 +75,7 @@ let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 ";
 
 const TERRAIN: &str = "param scale: int = 6 in 1..32
@@ -86,11 +86,11 @@ block terrain(freq: int = scale, sea: float = 0.45) -> (height: float, coast: fl
     (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
 }
 
-let warp   = curl(uv, freq=3) * 0.02
+let warp = curl(uv, freq=3) * 0.02
 let warped = terrain.height.at(uv + warp)      // re-evaluates terrain at uv + warp
 
 out height = warped
-out coast  = terrain.coast
+out coast = terrain.coast
 out normal = normal_from_height(warped, strength=2.0)
 ";
 
@@ -516,7 +516,7 @@ fn attribute_warnings() {
     assert_eq!(label(&d), "did you mean `pos`?");
     assert_eq!(
         d.notes,
-        ["known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`"]
+        ["known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`"]
     );
     assert_eq!(label(&one("#[zzzzz]\nlet a = 1\nout o = a")), "ignored");
 
@@ -540,6 +540,12 @@ fn attribute_warnings() {
             "1",
         ),
         ("doc(1)", "attribute `doc` expects a string", "1"),
+        ("uv(1)", "attribute `uv` expects two numbers", "1"),
+        (
+            "texel(x, 1)",
+            "attribute `texel` expects two numbers",
+            "x, 1",
+        ),
     ] {
         let src = format!("#[{attr}]\nlet a = 1\nout o = a");
         let d = one(&src);
@@ -548,6 +554,8 @@ fn attribute_warnings() {
         assert_eq!(primary_text(&src, &d), at);
         assert_eq!(label(&d), "ignored");
     }
+    // `uv` and `texel` instances (#94) take two numbers, like `pos`.
+    clean("#[pos(200, 0), uv(-160, 0)]\nlet a = uv.x\n#[texel(-1.5, 2)]\nout o = a + texel.x");
     // Valid forms: negative and float positions, every colour form.
     clean(
         "#[pos(-1.5, 2), preview, collapsed, color(#fff), doc(\"x\")]\nlet a = 1\n#[color(#ffb000aa)]\nout o = a",
@@ -734,13 +742,13 @@ fn bricks_block_form_lowers_to_identical_ir() {
 fn terrain_block_form_lowers_to_identical_ir() {
     let flat = "param scale: int = 6 in 1..32
 
-let terrain_h     = ridged(uv, freq=scale, octaves=5)
+let terrain_h = ridged(uv, freq=scale, octaves=5)
 let terrain_coast = terrain_h |> smoothstep(0.45 - 0.02, 0.45 + 0.02)
-let warp          = curl(uv, freq=3) * 0.02
-let warped        = terrain_h.at(uv + warp)
+let warp = curl(uv, freq=3) * 0.02
+let warped = terrain_h.at(uv + warp)
 
 out height = warped
-out coast  = terrain_coast
+out coast = terrain_coast
 out normal = normal_from_height(warped, strength=2.0)
 ";
     assert_eq!(ir(TERRAIN), ir(flat));

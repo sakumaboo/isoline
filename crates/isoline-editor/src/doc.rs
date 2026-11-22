@@ -12,7 +12,7 @@ pub const STARTER: &str = r#"// New graph. Edit me; the preview updates as you t
 #[pos(40, 0)]
 param scale: int = 6 in 1..32
 #[pos(40, 120)]
-param soft       = 0.004 in 0.0..0.05
+param soft = 0.004 in 0.0..0.05
 
 #[pos(300, 0), preview]
 block cells(freq: int = scale) -> h: float {

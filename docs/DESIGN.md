@@ -29,7 +29,7 @@ game build.
 // examples/cells.isoline
 param scale: int = 6 in 1..32
 
-let cells  = worley(uv, freq=scale, jitter=0.9)
+let cells = worley(uv, freq=scale, jitter=0.9)
 let height = cells |> smoothstep(0.0, 0.6) |> invert
 let warped = fbm(uv, freq=4, octaves=5).at(uv + curl(uv, freq=3) * 0.02)
 
@@ -371,22 +371,23 @@ param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5)       // sdf, per-brick local
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
-let shape  = (b + chip) |> round(0.01)
-let mask   = shape |> fill(soft=0.004)
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5) // sdf, per-brick local
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
+let shape = (b + chip) |> round(0.01)
+let mask = shape |> fill(soft=0.004)
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 ```
 
 ### 5.6 Formatting
 
 `isoline fmt` (M2 stretch / M3) produces canonical text: one statement per line,
-aligned `=` within a block of consecutive statements, `|>` chains broken one per line
+exactly one space on each side of a statement's `=` (never aligned across statements,
+#94: a renamed or added `let` changes one line, not its neighbours), `|>` chains broken one per line
 when the line exceeds 90 columns, named args with no spaces around `=`. The editor
 applies the formatter on save. The formatter must be idempotent and preserve
 comments; this is a hard requirement because graph files are reviewed in PRs.
@@ -405,7 +406,7 @@ calls a block of consecutive statements, to avoid confusion with `block` items.
   before `]`, `, ` between attributes and between arguments, arguments copied from
   the source (like all literals). Groups are not merged and attributes are never
   sorted. An attribute line does *not* end a run: the statement below it stays in the
-  `=`-alignment run of the statements around it.
+  run of the statements around it (for trailing-comment alignment).
 - **Header** on one line when it fits in 90 columns:
   `block mask(d: sdf = shape, soft: float = 0.004) -> m: float {`. Inputs print as
   `name: type = binding` (`name = binding`, `name: type` when parts are absent).
@@ -415,8 +416,8 @@ calls a block of consecutive statements, to avoid confusion with `block` items.
   should change one line, not the whole header).
 - **Outputs** keep the form they were written in (`-> m` or `-> (m)`; a plain or a
   one-entry named tail); fmt does not convert between them.
-- **Body** indented 4 spaces. Body `let`s follow the top-level rules: `=` aligned
-  within a run, trailing comments aligned, `|>` chains broken past 90 columns
+- **Body** indented 4 spaces. Body `let`s follow the top-level rules: one space
+  around `=`, trailing comments aligned within a run, `|>` chains broken past 90 columns
   (measured including the indent, continuation lines indented 4 more). The tail is on
   its own line. A named tail is printed on one line when it fits,
   `(height: h, mask: m)`, otherwise one `name: expr` per line with a trailing comma.
@@ -468,6 +469,7 @@ a node on the canvas is a one-line diff **[decided]**.
 | `collapsed` | none | Draw the node collapsed to its header. |
 | `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
 | `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |
+| `uv(dx, dy)`, `texel(dx, dy)` | two number literals, possibly negated, as for `pos` | The statement has its own node of that implicit value (#94, §14.3), its top-left corner at `(dx, dy)` canvas units from the statement's node. Ignored when the statement does not read the value itself. |
 
 Every attribute may appear on every statement kind; the editor ignores those that
 mean nothing for it (for example `preview` on a `set`) **[default]**. Unknown
@@ -614,7 +616,7 @@ the source.
 | E0218 | output named like a swizzle, builtin or implicit value | `` `X` cannot be an output name `` | label: "choose another name"; note: "`B.X` would read as a swizzle" / "… as a call to the builtin `X`" / "`X` is a builtin value" |
 | E0219 | two inputs or two outputs share a name | `` `X` is declared twice in block `B` `` | label: "declared again here"; secondary: "first declared here" |
 | E0220 | input without a binding | `` input `X` of block `B` is not connected `` | label: "no value"; note: "wire it with `X = NAME` or give it a value"; if it also has no type: note "an unconnected input needs a type: `X: float`" |
-| W0005 | unknown attribute | `` unknown attribute `X` `` | label: "did you mean `pos`?" when close, else "ignored"; note: "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`" |
+| W0005 | unknown attribute | `` unknown attribute `X` `` | label: "did you mean `pos`?" when close, else "ignored"; note: "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`" |
 | W0006 | known attribute, wrong arguments | `` attribute `X` expects A `` (e.g. "`pos` expects two numbers") | label on the arguments: "ignored" |
 | W0007 | attribute repeated on one item | `` attribute `X` is given twice `` | label: "this one is used"; secondary: "this one is ignored" |
 
@@ -651,13 +653,13 @@ widget for `soft`.
 // bricks, block form
 param rows: int = 8
 param cols: int = 4
-param gap       = 0.03 in 0.0..0.1
+param gap = 0.03 in 0.0..0.1
 
 set seed = 7
 
 #[pos(40, 80), doc("Chipped brick distance field")]
 block shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {
-    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+    let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
     let chip = fbm(uv, freq=16, octaves=4) * 0.04
     (b + chip) |> round(0.01)
 }
@@ -672,7 +674,7 @@ let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 out height = height
 out normal = normal_from_height(height, strength=3.0)
 out albedo = gradient_map(height, [0.0: #2b1d14, 0.6: #8a4b2f, 1.0: #c47a52])
-out orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
+out orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)
 ```
 
 The equivalent flat form is the current example: inline each block, substituting
@@ -680,10 +682,10 @@ inputs by their bindings (`rows` → the param `rows`, `d` → `shape`, `soft` �
 `0.004`). Both lower to identical IR (§5.7.6).
 
 ```text
-let b      = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
-let chip   = fbm(uv, freq=16, octaves=4) * 0.04
-let shape  = (b + chip) |> round(0.01)
-let mask   = shape |> fill(soft=0.004)
+let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)
+let chip = fbm(uv, freq=16, octaves=4) * 0.04
+let shape = (b + chip) |> round(0.01)
+let mask = shape |> fill(soft=0.004)
 let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 ```
 
@@ -699,11 +701,11 @@ block terrain(freq: int = scale, sea: float = 0.45) -> (height: float, coast: fl
     (height: h, coast: h |> smoothstep(sea - 0.02, sea + 0.02))
 }
 
-let warp   = curl(uv, freq=3) * 0.02
+let warp = curl(uv, freq=3) * 0.02
 let warped = terrain.height.at(uv + warp)      // re-evaluates terrain at uv + warp
 
 out height = warped
-out coast  = terrain.coast
+out coast = terrain.coast
 out normal = normal_from_height(warped, strength=2.0)
 ```
 
@@ -711,10 +713,10 @@ out normal = normal_from_height(warped, strength=2.0)
 E0215 ("did you mean `height`?"). Flat equivalent:
 
 ```text
-let terrain_h     = ridged(uv, freq=scale, octaves=5)
+let terrain_h = ridged(uv, freq=scale, octaves=5)
 let terrain_coast = terrain_h |> smoothstep(0.45 - 0.02, 0.45 + 0.02)
-let warp          = curl(uv, freq=3) * 0.02
-let warped        = terrain_h.at(uv + warp)
+let warp = curl(uv, freq=3) * 0.02
+let warped = terrain_h.at(uv + warp)
 ```
 
 **`at()` through a wire.** `mask.at(q)` re-evaluates `mask` *and* the `shape` it is
@@ -933,8 +935,8 @@ Existing codes extended to functions:
 
 - **One-expression form.** It is printed on one line:
   `fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = EXPR`.
-  - It is never part of an `=`-alignment run: it does not pad the `let`s around it,
-    and they do not pad it.
+  - It is never part of a run: its trailing comment does not align with those of
+    the `let`s around it.
   - Consecutive one-line `fn`s are not separated by blank lines.
   - Past 90 columns, the parameters break one per line (indented 4, with a
     trailing comma), and `) -> TYPE = EXPR` goes on its own line. A long `|>` chain
@@ -1508,6 +1510,7 @@ Colours are the constants in `crates/isoline-editor/src/theme.rs`:
 | `BORDER` | `#3a3a3a` | pane borders |
 | `TEXT` | `#c8c8c8` | text; the stripe of `let` and `block` nodes |
 | `DIM` | `#6c6c6c` | secondary text, node subtitles; the stripe of the `uv` node |
+| `ATTR` | `#3c3c3c` | `#[...]` attributes in the code pane and node editor, `#[` to the matching `]` (`DIM` at about 50%); on the cursor's line they are drawn in `DIM` (#94) |
 | `ACCENT` | `#ffb000` | selection, focus, text cursor, highlighted wires and ports |
 | `ERROR` | `#ff5f5f` | errors |
 | `WARNING` | `#d7af5f` | warnings; the stripe of `param` nodes |
@@ -1565,8 +1568,31 @@ The canvas as built (#8–#17):
 - **Expression nodes** (#85) **[decided]**. Any other `let` (operators, nested
   calls, pipe chains) is subtitled `expression`, not its outermost operator. It
   has one input row per distinct name its value reads (`a`, `b.out`), labelled
-  with that name and wired to its source; there is no value widget, and the
-  node's hover tooltip shows the whole expression (#40).
+  with that name and wired to its source, and the node's hover tooltip shows
+  the whole expression (#40).
+- **Literal operands** (#94) **[decided]**. After its name rows, an expression
+  node has one row per *literal operand* of its operator tree, labelled by
+  position in source order (`a`, `b`, …, then `a1`, `b1`, … past 26), each with
+  a value widget like a call argument's (`args::operands`). The rule:
+  - the walk starts at the `let`'s value and goes only through binary
+    operators, unary minus and parentheses;
+  - a literal it reaches is an operand: a number, a colour, or `vec2`/`vec3`/
+    `vec4` of (signed) number literals with no named arguments. Under a unary
+    minus the operand is the literal itself (`-0.0` shows `0.0`); setting it to
+    a negative value drops the minus rather than writing `--`;
+  - anything else ends the walk, so literals inside it stay hidden: names,
+    calls (and pipes and method calls), swizzles (`#f80.r`) and gradient stops.
+    The `5` in `fbm(p, 5) * 2.0` is hidden; the `2.0` is row `a`.
+
+  So `let expr = vec2(1.0, 0.0) + vec2(0.0, 0.0)` has rows `a` and `b`,
+  `let negate = -0.0` row `a`, and `let multiply = curl2 * vec2(0.5, 0.5)` rows
+  `curl2` and `a`. **Wiring** into an operand row replaces that literal with the
+  source's name (`-0.0` → `-uv`, the source hoisted when it comes later), and
+  the row becomes the source's name row. **Unwiring** a name row puts back the
+  literal the wire replaced this session, else the zero of the source's type
+  (`0.0`, `vec2(0.0, 0.0)`, …). A colour operand's swatch is its row's, not the
+  node's swatch strip. The arithmetic presets and quick expressions (#87)
+  insert exactly such literals, so their placeholders show as rows.
 - **Wires.** Cubic beziers with horizontal tangents, from an output port to an input
   port, 1.5 px in the source type's colour, dimmed. Wires that touch the node under
   the code cursor are drawn on top, 2 px in `ACCENT`, as is the wire that follows the
@@ -2053,6 +2079,26 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   (`Ctrl+D`; fresh name, `#[pos]` two grid cells away), delete (`Del`; inputs wired
   to it reset), toggle `#[collapsed]`; all also in the context menu, and duplicate
   and delete act on the whole selection.
+- **Input instances** (#94) **[decided]**. An implicit value (`uv`, `texel`) can
+  appear as several nodes, so one source does not fan out long wires. The text
+  stays plain `uv`; the instances are layout, stored on the *consumer* as
+  `#[uv(dx, dy)]` (`#[texel(dx, dy)]`): the statement has its own `uv` node, at
+  `(dx, dy)` from its own top-left corner (§5.7.1). A consumer without the
+  attribute reads the shared `uv` node, so files without it look as before. One
+  consumer has at most one instance per value (`instances.rs`).
+  - **New nodes** that read `uv` (palette entries, presets, quick expressions) get
+    their own, at `uv(-160, 0)`: just left of the node.
+  - **Duplicate** (`Ctrl+D` or the menu) on any `uv` node gives the nearest reader
+    of the *shared* node its own instance, one step below the duplicated node;
+    refused when every reader already has one.
+  - **Moving** an instance rewrites its offset; moving its consumer carries it
+    along (no edit for the instance). Moves and instance edits are one undo step.
+  - **Delete** (`Del` or the menu) on an instance removes its attribute, and the
+    consumer's wire falls back to the shared node. The shared node has no delete:
+    it is drawn while something reads it.
+  - Wires dragged from an instance work as from the shared node (they connect
+    `uv`). Instances are keyed `uv@let a` by their owner, so they are selected and
+    placed one by one.
 - **Help and examples** (#20): the grouped `?` help, the README's block example and
   editor section, and block-form starters for `isoline init` and new editor buffers.
 
@@ -2318,7 +2364,7 @@ pass sharp = h + 0.5 * (h - blur(h, 0.004))       // unsharp mask, at the bake s
 
 out height = mix(h, eroded, strength)
 out normal = normal_from_height(eroded, strength=3.0)
-out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§19.2)
+out flow = erosion_flow(h, steps=120, seed=3) // same simulation, shared (§19.2)
 ```
 
 - **`res`**: a constant `int` (params allowed; it is structural under #66) in
@@ -2347,7 +2393,7 @@ out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§
 - **`fmt`**: `with` stays on the statement's line, and settings print as
   `res=512, addr=clamp` in source order (like named arguments). A line over 90
   columns breaks before `with`, indented 4. A `pass` item shares the
-  `=`-alignment run of the items around it, like a `let`.
+  run of the items around it, like a `let`.
 
 Diagnostics (#75):
 

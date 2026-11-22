@@ -1799,7 +1799,7 @@ impl<'a> Checker<'a> {
     /// W0005–W0007: attributes are editor metadata, so problems are warnings
     /// (docs/DESIGN.md §5.7.1).
     fn attributes(&mut self, s: &Stmt) {
-        const KNOWN: [&str; 5] = ["pos", "preview", "collapsed", "color", "doc"];
+        const KNOWN: [&str; 7] = ["pos", "preview", "collapsed", "color", "doc", "uv", "texel"];
         let number = |e: &Expr| match &e.kind {
             ExprKind::Number { .. } => true,
             ExprKind::Neg(x) => matches!(x.kind, ExprKind::Number { .. }),
@@ -1816,13 +1816,15 @@ impl<'a> Checker<'a> {
                 self.diags.push(
                     Diagnostic::warning("W0005", format!("unknown attribute `{n}`"))
                         .at(a.name.span, label)
-                        .note("known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`"),
+                        .note("known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`"),
                 );
                 continue;
             }
             let args = &a.args;
             let (ok, expects) = match n {
-                "pos" => (
+                // `uv(dx, dy)` and `texel(dx, dy)`: an own node of the implicit
+                // value, offset from the statement's (#94).
+                "pos" | "uv" | "texel" => (
                     args.len() == 2
                         && args
                             .iter()

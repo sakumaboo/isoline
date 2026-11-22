@@ -556,7 +556,7 @@ mod tests {
         );
         assert_eq!(tip(BLOCKS, "uv", 0), implicit("uv"));
         // The name a statement defines is its own node, an `out` included.
-        assert_eq!(tip(BLOCKS, "coast  =", 0), Some(node_tip(BLOCKS, "coast")));
+        assert_eq!(tip(BLOCKS, "coast =", 0), Some(node_tip(BLOCKS, "coast")));
         // A method call names a builtin; an output after a dot names nothing.
         assert_eq!(tip(BLOCKS, ".at(", 0), builtin("at"));
         assert_eq!(tip(BLOCKS, "height.at", 0), None);

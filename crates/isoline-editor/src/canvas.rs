@@ -148,9 +148,10 @@ pub enum Wire {
 }
 
 /// The edit that removes wire `e` (#56): a block input or call row reverts
-/// by the #11 rules; in a call row's expression chip, an expression node or
-/// an `out`, the source's references become a literal by the delete rule
-/// (#17).
+/// by the #11 rules; in a call row's expression chip or an `out`, the
+/// source's references become a literal by the delete rule (#17), and in an
+/// expression node too, unless the wire replaced a literal operand this
+/// session, which comes back (#94).
 pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
     let t = &nodes[e.to];
     let chip = matches!(
@@ -164,7 +165,7 @@ pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
             to: e.to,
             input: e.input,
         },
-        Form::Block | Form::Call { .. } => Wire::Disconnect {
+        Form::Block | Form::Call { .. } | Form::Expr(_) => Wire::Disconnect {
             node: e.to,
             input: e.input,
         },
@@ -296,6 +297,14 @@ pub struct NodeKey {
 pub const ERROR_KIND: &str = "error";
 
 pub fn key(n: &Node) -> NodeKey {
+    // An implicit value's own node of one consumer (#94): keyed by its owner,
+    // so it is selected and placed by itself.
+    if let Some(inst) = &n.instance {
+        return NodeKey {
+            name: format!("{}@{} {}", n.name, inst.owner_kind, inst.owner_name),
+            kind: "uv",
+        };
+    }
     NodeKey {
         name: n.name.clone(),
         kind: if n.broken.is_some() {
@@ -613,7 +622,10 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
         .iter()
         .map(|n| {
             let at = pos2(x[n.layer], y[n.layer]);
-            y[n.layer] += node_size(n, ch).y - NODE_H + ROW_PITCH;
+            // Instances sit by their owners (#94): they take no room here.
+            if n.instance.is_none() {
+                y[n.layer] += node_size(n, ch).y - NODE_H + ROW_PITCH;
+            }
             at
         })
         .collect()
@@ -622,7 +634,8 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
 /// Canvas rectangles for `nodes`. Nodes pinned by `#[pos]` go there; nodes
 /// with a stored session position keep it; the rest get their auto-layout
 /// position (moved down past any node already there), which is then stored
-/// so later recompiles keep it too.
+/// so later recompiles keep it too. An implicit value's own node (#94) goes
+/// at its offset from its owner.
 pub fn layout(
     nodes: &[Node],
     pins: &HashMap<NodeKey, Pos2>,
@@ -636,11 +649,12 @@ pub fn layout(
             let k = key(n);
             pins.get(&k)
                 .or_else(|| positions.get(&k))
+                .filter(|_| n.instance.is_none())
                 .map(|&p| Rect::from_min_size(p, node_size(n, ch)))
         })
         .collect();
     for (i, n) in nodes.iter().enumerate() {
-        if rects[i].is_some() {
+        if rects[i].is_some() || n.instance.is_some() {
             continue;
         }
         let mut r = Rect::from_min_size(auto[i], node_size(n, ch));
@@ -650,10 +664,13 @@ pub fn layout(
         positions.insert(key(n), r.min);
         rects[i] = Some(r);
     }
-    rects
+    let mut rects: Vec<Rect> = rects
         .into_iter()
-        .map(|r| r.unwrap_or(Rect::NOTHING))
-        .collect()
+        .zip(nodes)
+        .map(|(r, n)| r.unwrap_or(Rect::from_min_size(Pos2::ZERO, node_size(n, ch))))
+        .collect();
+    crate::instances::follow(nodes, &mut rects);
+    rects
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1065,6 +1082,9 @@ pub struct Output {
     /// Nodes moved to new grid-snapped positions, to write as `#[pos(x, y)]`
     /// in one edit.
     pub place: Vec<(NodeKey, i64, i64)>,
+    /// Edits of implicit-value instances (#94): moved, duplicated or
+    /// deleted `uv` nodes; with `place`, one edit.
+    pub instances: Vec<crate::instances::Change>,
     /// Set `#[preview]` on this block statement: off, or showing an output
     /// (#14, #33).
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
@@ -1420,7 +1440,9 @@ impl Canvas {
         }
         if let Some(Drag::Move { keys, delta }) = &self.drag {
             for (i, n) in nodes.iter().enumerate() {
-                if keys.contains(&key(n)) {
+                // An instance comes along with its owner (#94).
+                let owner = n.instance.as_ref().map(|o| key(&nodes[o.owner]));
+                if keys.contains(&key(n)) || owner.is_some_and(|o| keys.contains(&o)) {
                     rects[i] = base[i].translate(*delta);
                 }
             }
@@ -1565,7 +1587,7 @@ impl Canvas {
                     }
                 }
                 Some(Drag::Move { keys, delta }) if delta != Vec2::ZERO => {
-                    out.place = self.release_move(nodes, &base, &keys, delta);
+                    (out.place, out.instances) = self.release_move(graph, &base, &keys, delta);
                 }
                 Some(Drag::Select { from, to, mode }) => {
                     let r = Rect::from_two_pos(from, to);
@@ -2376,6 +2398,24 @@ impl Canvas {
                 }
                 ui.separator();
             }
+            // An implicit value's node (#94): duplicating gives a reader its
+            // own; an instance can be deleted.
+            if n.kind.is_none() && n.broken.is_none() {
+                if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
+                    match crate::instances::duplicate(graph, &rects, i) {
+                        Ok(c) => out.instances = vec![c],
+                        Err(e) => out.refused = Some(e),
+                    }
+                    ui.close();
+                }
+                if n.instance.is_some() && ui.button(format!("{:<17}Del", "delete")).clicked() {
+                    match crate::instances::delete(graph, i) {
+                        Ok(c) => out.instances = vec![c],
+                        Err(e) => out.refused = Some(e),
+                    }
+                    ui.close();
+                }
+            }
             // Promote / inline (#16).
             let refactor = match (n.kind, n.stmt) {
                 (Some(StmtKind::Let), Some(s)) => Some(("promote to block", NodeOp::Promote(s))),
@@ -2635,6 +2675,11 @@ impl Canvas {
             return;
         }
         let mut group = self.targets(nodes, rects, None);
+        // Only `uv` nodes selected (#94): the keys act on them, not on the
+        // node under the code cursor.
+        if group.is_empty() && self.implicit_keys(ui, graph, rects, out) {
+            return;
+        }
         if group.is_empty()
             && let Some(i) = nodes
                 .iter()
@@ -2665,6 +2710,55 @@ impl Canvas {
         } else if del {
             out.op = Some(NodeOp::Delete(group.into_iter().map(|g| g.0).collect()));
         }
+    }
+
+    /// Ctrl+D and Del on selected implicit-value nodes (#94): a duplicate
+    /// gives a reader its own node; deleting an instance removes it. Whether
+    /// any such node is selected (the keys are theirs then).
+    fn implicit_keys(
+        &mut self,
+        ui: &mut Ui,
+        graph: &Graph,
+        rects: &[Rect],
+        out: &mut Output,
+    ) -> bool {
+        let nodes = graph.nodes.as_slice();
+        let picked: Vec<usize> = (0..nodes.len())
+            .filter(|&i| {
+                let n = &nodes[i];
+                n.kind.is_none() && n.broken.is_none() && self.selection.contains(&key(n))
+            })
+            .collect();
+        if picked.is_empty() {
+            return false;
+        }
+        let (dup, del) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::D),
+                i.consume_key(Modifiers::NONE, Key::Delete),
+            )
+        });
+        let made: Vec<Result<crate::instances::Change, String>> = if dup {
+            picked
+                .iter()
+                .map(|&i| crate::instances::duplicate(graph, rects, i))
+                .collect()
+        } else if del {
+            picked
+                .iter()
+                .map(|&i| crate::instances::delete(graph, i))
+                .collect()
+        } else {
+            return true;
+        };
+        for r in made {
+            match r {
+                Ok(c) if !out.instances.contains(&c) => out.instances.push(c),
+                Ok(_) => {}
+                Err(e) => out.refused = Some(e),
+            }
+        }
+        true
     }
 
     /// Open the colour picker or doc editor on a node, closing the other
@@ -3288,32 +3382,45 @@ impl Canvas {
         }
     }
 
-    /// A finished move of `keys` by `delta`: snap each node to the grid. Nodes
-    /// without a statement (`uv`) keep the new place for the session; the rest
-    /// are returned for the app to write as `#[pos]`, unless they did not move.
+    /// A finished move of `keys` by `delta`: snap each node to the grid. The
+    /// shared `uv` node keeps the new place for the session; an instance
+    /// (#94) gets a new offset from its owner, unless it moved with it; the
+    /// rest are returned for the app to write as `#[pos]`, unless they did
+    /// not move.
     fn release_move(
         &mut self,
-        nodes: &[Node],
+        graph: &Graph,
         base: &[Rect],
         keys: &[NodeKey],
         delta: Vec2,
-    ) -> Vec<(NodeKey, i64, i64)> {
+    ) -> (Vec<(NodeKey, i64, i64)>, Vec<crate::instances::Change>) {
+        let nodes = graph.nodes.as_slice();
+        let snap = |p: Pos2| pos2(placement::snap(p.x) as f32, placement::snap(p.y) as f32);
+        // Where a node's corner ends up: snapped when it moved.
+        let end = |i: usize| {
+            if keys.contains(&key(&nodes[i])) {
+                snap(base[i].min + delta)
+            } else {
+                base[i].min
+            }
+        };
         let mut place = Vec::new();
+        let mut inst = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
             let k = key(n);
             if !keys.contains(&k) {
                 continue;
             }
-            let p = base[i].min + delta;
-            let (x, y) = (placement::snap(p.x), placement::snap(p.y));
-            let snapped = pos2(x as f32, y as f32);
-            if n.stmt.is_none() {
+            let snapped = end(i);
+            if let Some(o) = &n.instance {
+                inst.extend(crate::instances::moved(graph, i, snapped, end(o.owner)));
+            } else if n.stmt.is_none() {
                 self.positions.insert(k, snapped);
             } else if snapped != base[i].min {
-                place.push((k, x, y));
+                place.push((k, snapped.x as i64, snapped.y as i64));
             }
         }
-        place
+        (place, inst)
     }
 
     fn draw_grid(&self, painter: &Painter, rect: Rect) {
@@ -3691,18 +3798,20 @@ mod tests {
     fn a_move_snaps_and_skips_unmoved_nodes() {
         let src = "#[pos(40, 60)]\nlet a = uv * 2\nlet b = 1\nout a = a";
         let p = isoline_lang::parser::parse(src);
-        let nodes = nodes_of(src);
+        let g = graph::build(src, &crate::doc::compile_at(src, 16));
+        let nodes = &g.nodes;
         let mut c = Canvas {
             pins: pins(&p.file),
             ..Canvas::default()
         };
-        let base = layout(&nodes, &c.pins, &mut c.positions, 8.0);
+        let base = layout(nodes, &c.pins, &mut c.positions, 8.0);
         let keys: Vec<NodeKey> = nodes.iter().map(key).collect();
         let a = nodes.iter().position(|n| n.name == "a").unwrap();
         let uv = nodes.iter().position(|n| n.kind.is_none()).unwrap();
         // `a` snaps back onto its own grid point, so nothing is written for
         // it; `uv` is session-only; the others move to grid points.
-        let place = c.release_move(&nodes, &base, &keys, vec2(-6.0, 9.0));
+        let (place, inst) = c.release_move(&g, &base, &keys, vec2(-6.0, 9.0));
+        assert!(inst.is_empty());
         assert!(place.iter().all(|(k, ..)| k != &keys[a] && k.kind != "uv"));
         assert!(place.iter().all(|(_, x, y)| x % 20 == 0 && y % 20 == 0));
         assert_eq!(place.len(), nodes.len() - 2);
@@ -3714,8 +3823,44 @@ mod tests {
                 placement::snap(want.y) as f32
             )
         );
-        let place = c.release_move(&nodes, &base, &keys[a..=a], vec2(31.0, 0.0));
+        let (place, _) = c.release_move(&g, &base, &keys[a..=a], vec2(31.0, 0.0));
         assert_eq!(place, [(keys[a].clone(), 80, 60)]);
+    }
+
+    #[test]
+    fn uv_instances_sit_by_their_owner_and_move_by_offset() {
+        let src = "#[pos(200, 40), uv(-160, 0)]\nlet a = uv * 2\n#[pos(200, 160)]\nlet b = uv.x\nout o = a.x + b\n";
+        let g = graph::build(src, &crate::doc::compile_at(src, 16));
+        let nodes = &g.nodes;
+        let mut c = Canvas {
+            pins: pins(&isoline_lang::parser::parse(src).file),
+            ..Canvas::default()
+        };
+        let base = layout(nodes, &c.pins, &mut c.positions, 8.0);
+        let keys: Vec<NodeKey> = nodes.iter().map(key).collect();
+        let at = |n: &str| keys.iter().position(|k| k.name == n).unwrap();
+        let (a, own) = (at("a"), at("uv@let a"));
+        assert_eq!(base[own].min, pos2(40.0, 40.0));
+        // Moving the owner alone writes its `#[pos]`; the instance follows.
+        let (place, inst) = c.release_move(&g, &base, &keys[a..=a], vec2(40.0, 0.0));
+        assert_eq!(place, [(keys[a].clone(), 240, 40)]);
+        assert!(inst.is_empty());
+        // Moving both keeps the offset: only the owner's `#[pos]` changes.
+        let both = [keys[a].clone(), keys[own].clone()];
+        let (place, inst) = c.release_move(&g, &base, &both, vec2(40.0, 0.0));
+        assert_eq!(place.len(), 1);
+        assert!(inst.is_empty());
+        // Moving the instance alone writes its new offset.
+        let (place, inst) = c.release_move(&g, &base, &keys[own..=own], vec2(0.0, -41.0));
+        assert!(place.is_empty());
+        assert_eq!(
+            inst,
+            [crate::instances::Change::Set {
+                owner: 0,
+                name: "uv".into(),
+                at: (-160, -40)
+            }]
+        );
     }
 
     #[test]
@@ -3782,9 +3927,13 @@ out o = mix2
         assert_eq!(port_rows(&nodes[m]), 3);
         assert!(node_size(&nodes[m], ch).y > node_size(&nodes[t], ch).y);
         assert!(node_size(&nodes[t], ch).y > NODE_H);
-        // `x = sea * 2` is an expression node: one row, for `sea` (#85).
-        assert_eq!(port_rows(&nodes[x]), 1);
-        assert_eq!(node_size(&nodes[x], ch).y, HEADER_H + PORT_ROW + BODY_PAD);
+        // `x = sea * 2` is an expression node: a row for `sea` (#85) and a
+        // value row for its literal `2` (#94).
+        assert_eq!(port_rows(&nodes[x]), 2);
+        assert_eq!(
+            node_size(&nodes[x], ch).y,
+            HEADER_H + 2.0 * PORT_ROW + BODY_PAD
+        );
         assert_eq!(
             binding_label(&nodes[m].inputs[2]).as_deref(),
             Some(" = 0.5")
@@ -3870,11 +4019,11 @@ out o = mix2
         assert!(can_connect(&nodes, t, x).is_ok());
         assert!(can_connect(&nodes, x, x).is_err());
         // Targets cover every input row (blocks, and the expression `x`'s
-        // `sea` row, #85), and only those.
+        // `sea` row, #85, and its literal's row, #94), and only those.
         let all = targets(&nodes, &mut |i, k| {
             if k == 0 { Ok(()) } else { Err(format!("{i}")) }
         });
-        assert_eq!(all.len(), 2 + 3 + 1);
+        assert_eq!(all.len(), 2 + 3 + 2);
         assert!(all.keys().all(|&(i, _)| i == t || i == m || i == x));
         assert_eq!(all[&(m, 0)], Ok(()));
         assert_eq!(all[&(m, 2)], Err(format!("{m}")));
@@ -4067,14 +4216,24 @@ out o = mix2
                 input: e.input
             }
         );
-        // Into a plain `let`: unplug that one source.
+        // Into an expression node's row: disconnected by row, so a literal
+        // operand the wire replaced comes back (#94).
         let e = find("warp", "lit");
         assert_eq!(
             remove_wire(&g.nodes, &e),
+            Wire::Disconnect {
+                node: e.to,
+                input: e.input
+            }
+        );
+        // Into an `out`: unplug that one source.
+        let o = find("shade", "albedo");
+        assert_eq!(
+            remove_wire(&g.nodes, &o),
             Wire::Unplug {
-                from: e.from,
-                out: e.out,
-                to: e.to
+                from: o.from,
+                out: o.out,
+                to: o.to
             }
         );
         assert_eq!(

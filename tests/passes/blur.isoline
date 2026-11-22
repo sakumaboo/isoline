@@ -12,9 +12,9 @@ fn blur5(f: float, d: vec2) -> float {
 let cells = worley(uv, freq=6, jitter=0.9)
 
 #[preview]
-pass mask   = cells |> smoothstep(0.3, 0.32) with res=256
+pass mask = cells |> smoothstep(0.3, 0.32) with res=256
 pass soft_x = blur5(mask, vec2(radius / 2, 0.0))
-pass soft   = blur5(soft_x, vec2(0.0, radius / 2))
+pass soft = blur5(soft_x, vec2(0.0, radius / 2))
 
 out height = soft
 out normal = normal_from_height(soft, strength=2.0)

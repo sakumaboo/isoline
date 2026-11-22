@@ -13,6 +13,7 @@ mod graph;
 mod help;
 mod highlight;
 mod history;
+mod instances;
 mod keys;
 mod layout;
 mod lines;

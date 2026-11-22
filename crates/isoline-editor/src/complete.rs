@@ -1831,7 +1831,7 @@ mod tests {
     fn accepting_names_keywords_attributes_and_arguments() {
         let src = BLOCKS.replace("terrain.height.at(uv + warp)", "terh|");
         let (t, _) = accept(&src, "terrain.height");
-        assert!(t.contains("let lit  = terrain.height\n"), "{t}");
+        assert!(t.contains("let lit = terrain.height\n"), "{t}");
         assert!(!compiled(&t).has_errors());
         let (t, sel) = accept("param a = 1\nl|", "let");
         assert_eq!((t.as_str(), sel), ("param a = 1\nlet ", 16..16));
@@ -1847,7 +1847,7 @@ mod tests {
         // `terrain.` then an output.
         let src = BLOCKS.replace("terrain.height.at(uv + warp)", "terrain.co|");
         let (t, _) = accept(&src, "coast");
-        assert!(t.contains("let lit  = terrain.coast\n"), "{t}");
+        assert!(t.contains("let lit = terrain.coast\n"), "{t}");
         assert!(!compiled(&t).has_errors());
     }
 

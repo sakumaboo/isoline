@@ -1,7 +1,7 @@
 //! `isoline fmt`: canonical formatting (docs/DESIGN.md §5.6).
 //!
-//! - one statement per line; `=` aligned within a block of consecutive statements
-//!   (a blank line or a comment line ends the block);
+//! - one statement per line, with exactly one space on each side of a statement's
+//!   `=` (never aligned across statements);
 //! - single spaces around binary operators and `|>`, `, ` between arguments,
 //!   `name=value` for named arguments;
 //! - a `|>` chain is broken one call per line when the line would exceed
@@ -13,7 +13,7 @@
 //! - each `#[...]` attribute group goes on its own line directly above its
 //!   statement, as `#[name(arg, arg), name]` (empty parens are dropped); stacked
 //!   groups stay separate lines. Attributes belong to their statement, so they do
-//!   not end an `=`-alignment block, and a comment anywhere between the first `#[`
+//!   not end a run (for trailing-comment alignment), and a comment anywhere between the first `#[`
 //!   and the end of the statement keeps the whole thing (attributes included)
 //!   verbatim, like any other comment inside a statement.
 //!
@@ -21,8 +21,8 @@
 //!   `block name(a: T = x, b = y) -> out: T {`, or past [`MAX_WIDTH`] one input
 //!   per line (indented 4, trailing comma) with `) -> outputs {` on its own line,
 //!   the parenthesised output list breaking the same way if still too long. The
-//!   body is indented 4 and laid out like the top level (runs, `=` alignment,
-//!   trailing comments, broken chains); the tail is on its own line, a named tail
+//!   body is indented 4 and laid out like the top level (runs, trailing
+//!   comments, broken chains); the tail is on its own line, a named tail
 //!   on one line or one `name: expr` per line; `}` is alone at column 0. A block
 //!   is set off from neighbouring statements by one blank line (a comment directly
 //!   above it stays attached), and no blank line follows `{` or precedes `}`.
@@ -31,7 +31,7 @@
 //!   comment right after `{` trails the header line.
 //!
 //! - `fn` items (§5.8.7): a one-expression `fn` is one line,
-//!   `fn name(p: T, q: U = d) -> R = expr`, never part of an `=`-alignment run;
+//!   `fn name(p: T, q: U = d) -> R = expr`, never part of a run;
 //!   past [`MAX_WIDTH`] its parameters break one per line and `) -> R = expr`
 //!   follows. A block-body `fn` is laid out like a `block` item. A comment
 //!   inside a one-expression `fn` keeps it verbatim.
@@ -100,7 +100,8 @@ impl Item<'_> {
     fn is_block(&self) -> bool {
         matches!(self, Item::Stmt { stmt, .. } if braced(stmt))
     }
-    /// A statement or tail that can share an `=`-alignment run (not a `fn`).
+    /// A statement or tail that can share a run, whose trailing comments align
+    /// (not a `fn`).
     fn in_run(&self) -> bool {
         match self {
             Item::Stmt { stmt, .. } => !self.is_block() && stmt.kind != StmtKind::Fn,
@@ -293,30 +294,8 @@ impl Printer<'_> {
     }
 
     fn run(&self, items: &[Item], indent: &str, out: &mut String) {
-        let heads: Vec<String> = items
-            .iter()
-            .map(|it| match it {
-                Item::Stmt { stmt, .. } => self.head(stmt),
-                _ => String::new(),
-            })
-            .collect();
-        let width = items
-            .iter()
-            .zip(&heads)
-            .filter(|(it, _)| {
-                matches!(
-                    it,
-                    Item::Stmt {
-                        verbatim: false,
-                        ..
-                    }
-                )
-            })
-            .map(|(_, h)| h.chars().count())
-            .max()
-            .unwrap_or(0);
         let mut lines: Vec<(String, Option<Span>)> = Vec::new();
-        for (it, head) in items.iter().zip(&heads) {
+        for it in items {
             match it {
                 Item::Stmt {
                     stmt,
@@ -331,14 +310,10 @@ impl Printer<'_> {
                         ));
                         continue;
                     }
-                    // Attribute lines sit inside the alignment run: they belong
-                    // to the statement below them, so they neither end the run
-                    // nor count towards its `=` column.
                     for &group in &stmt.attr_groups {
                         lines.push((format!("{indent}{}", self.attr_group(stmt, group)), None));
                     }
-                    let pad = width - head.chars().count();
-                    let prefix = format!("{indent}{head}{} = ", " ".repeat(pad));
+                    let prefix = format!("{indent}{} = ", self.head(stmt));
                     let mut line = self.value(stmt, &prefix, indent);
                     if let Some((lo, hi)) = &stmt.range {
                         line.push_str(&format!(" in {}..{}", self.expr(lo), self.expr(hi)));
@@ -755,11 +730,11 @@ mod tests {
     }
 
     #[test]
-    fn canonical_spacing_and_alignment() {
+    fn canonical_spacing() {
         let src = "param rows:int=8\nparam gap=0.03 in 0.0 .. 0.1\nlet  b=bricks(uv,rows = rows,gap=gap)*2\n\n\n\nout height=b|>invert\n";
         assert_eq!(
             fmt(src),
-            "param rows: int = 8\nparam gap       = 0.03 in 0.0..0.1\nlet b           = bricks(uv, rows=rows, gap=gap) * 2\n\nout height = b |> invert\n"
+            "param rows: int = 8\nparam gap = 0.03 in 0.0..0.1\nlet b = bricks(uv, rows=rows, gap=gap) * 2\n\nout height = b |> invert\n"
         );
     }
 
@@ -774,7 +749,7 @@ mod tests {
         // Trailing comments line up within a block.
         assert_eq!(
             fmt("let a = 1 // x\nlet long = 22 // y\n"),
-            "let a    = 1  // x\nlet long = 22 // y\n"
+            "let a = 1     // x\nlet long = 22 // y\n"
         );
     }
 
@@ -831,11 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn attributes_do_not_break_alignment() {
-        let src = "let a = 1\n#[pos(0, 0)]\nlet long = 2\n#[x]\n\n#[y]\nlet c = 3\n";
+    fn attributes_do_not_break_runs() {
+        // `=` is never aligned; trailing comments still align across a run
+        // with attribute lines inside it.
+        let src = "let a = 1 // a\n#[pos(0, 0)]\nlet long = 2 // b\n#[x]\n\n#[y]\nlet c = 3\n";
         assert_eq!(
             fmt(src),
-            "let a    = 1\n#[pos(0, 0)]\nlet long = 2\n#[x]\n#[y]\nlet c    = 3\n"
+            "let a = 1    // a\n#[pos(0, 0)]\nlet long = 2 // b\n#[x]\n#[y]\nlet c = 3\n"
         );
         // A blank line before the attributes still ends the block.
         assert_eq!(
@@ -851,7 +828,7 @@ mod tests {
         let src = "// about a\n#[pos(1,2)]\nlet a=1 // one\nlet bb=2\n";
         assert_eq!(
             fmt(src),
-            "// about a\n#[pos(1, 2)]\nlet a  = 1 // one\nlet bb = 2\n"
+            "// about a\n#[pos(1, 2)]\nlet a = 1 // one\nlet bb = 2\n"
         );
         // A comment between the attributes and the statement (or inside a group)
         // keeps the whole statement verbatim.
@@ -918,9 +895,7 @@ mod tests {
         let src = "param rows: int=8\nlet aa=1\n#[ pos( 40,80 ) ]\nblock   shape(rows: int=rows,\n   gap = 0.03 ,) -> ( s:sdf ) {\n\n  let b=bricks(uv, rows=rows, gap=gap)\n\n\n  let chip=fbm(uv,freq=16)*0.04\n      let c = b+chip\n    (s: c|>round(0.01))\n\n}\nout o=shape\n";
         assert_fmt(
             src,
-            "param rows: int = 8\nlet aa{0}= 1\n\n#[pos(40, 80)]\nblock shape(rows: int = rows, gap = 0.03) -> (s: sdf) {\n    let b = bricks(uv, rows=rows, gap=gap)\n\n    let chip = fbm(uv, freq=16) * 0.04\n    let c    = b + chip\n    (s: c |> round(0.01))\n}\n\nout o = shape\n"
-                .replace("{0}", &" ".repeat(10))
-                .as_str(),
+            "param rows: int = 8\nlet aa = 1\n\n#[pos(40, 80)]\nblock shape(rows: int = rows, gap = 0.03) -> (s: sdf) {\n    let b = bricks(uv, rows=rows, gap=gap)\n\n    let chip = fbm(uv, freq=16) * 0.04\n    let c = b + chip\n    (s: c |> round(0.01))\n}\n\nout o = shape\n",
         );
         // Plain outputs stay plain; inputs without a type or binding print alone.
         assert_fmt(
@@ -969,7 +944,7 @@ mod tests {
         // Own-line and trailing comments in a body are kept and aligned; a
         // comment after `{` trails the header, one after `}` trails the block.
         let src = "// shape node\nblock s(g = 0.03) -> d { // the shape\n  // bricks first\n  let b=bricks(uv, gap=g) // sdf\n  let chip=fbm(uv, freq=16)*0.04 // noise\n  // the output\n  b+chip\n  // end\n}   // done\nout o = s\n";
-        let want = "// shape node\nblock s(g = 0.03) -> d { // the shape\n    // bricks first\n    let b    = bricks(uv, gap=g)       // sdf\n    let chip = fbm(uv, freq=16) * 0.04 // noise\n    // the output\n    b + chip\n    // end\n} // done\n\nout o = s\n";
+        let want = "// shape node\nblock s(g = 0.03) -> d { // the shape\n    // bricks first\n    let b = bricks(uv, gap=g)          // sdf\n    let chip = fbm(uv, freq=16) * 0.04 // noise\n    // the output\n    b + chip\n    // end\n} // done\n\nout o = s\n";
         assert_fmt(src, want);
         // A comment inside one piece keeps only that piece verbatim.
         let src = "#[pos(1,2)] // node\nblock s(g=0.03,\n  // gap\n  k=2) -> d {\n  let b=f(1, // inside\n     2)\n  let cc=g*k\n  (d: b + // sum\n   cc)\n}\nout o=s\n";
@@ -1004,8 +979,8 @@ mod tests {
 
     #[test]
     fn block_fixtures_are_stable_and_keep_their_program() {
-        let bricks = "param rows: int = 8\nparam cols: int = 4\nparam gap       = 0.03 in 0.0..0.1\n\nset seed = 7\n\n#[pos(40, 80), doc(\"Chipped brick distance field\")]\nblock shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {\n    let b    = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)\n    let chip = fbm(uv, freq=16, octaves=4) * 0.04\n    (b + chip) |> round(0.01)\n}\n\n#[pos(320, 80), preview]\nblock mask(d: sdf = shape, soft: float = 0.004) -> m: float {\n    d |> fill(soft=soft)\n}\n\nlet height = mask * (0.85 + 0.15 * perlin(uv, freq=24))\n\nout height = height\nout orm    = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)\n";
-        let terrain = "param scale: int = 6 in 1..32\n\n#[pos(40, 60), doc(\"Ridged heightfield with a coast mask\")]\nblock terrain(\n    freq: int = scale,\n    sea: float = 0.45,\n    sharp: float = 0.02,\n) -> (height: float, coast: float) {\n    let h = ridged(uv, freq=freq, octaves=5)\n    (height: h, coast: h |> smoothstep(sea - sharp, sea + sharp))\n}\n\nlet warp   = curl(uv, freq=3) * 0.02\nlet warped = terrain.height.at(uv + warp) // re-evaluates terrain at uv + warp\n\nout height = warped\nout coast  = terrain.coast\n";
+        let bricks = "param rows: int = 8\nparam cols: int = 4\nparam gap = 0.03 in 0.0..0.1\n\nset seed = 7\n\n#[pos(40, 80), doc(\"Chipped brick distance field\")]\nblock shape(rows: int = rows, cols: int = cols, gap: float = gap) -> s: sdf {\n    let b = bricks(uv, rows=rows, cols=cols, offset=0.5, gap=gap)\n    let chip = fbm(uv, freq=16, octaves=4) * 0.04\n    (b + chip) |> round(0.01)\n}\n\n#[pos(320, 80), preview]\nblock mask(d: sdf = shape, soft: float = 0.004) -> m: float {\n    d |> fill(soft=soft)\n}\n\nlet height = mask * (0.85 + 0.15 * perlin(uv, freq=24))\n\nout height = height\nout orm = pack(r=1.0 - 0.3 * (1.0 - mask), g=mix(0.9, 0.6, mask), b=0.0)\n";
+        let terrain = "param scale: int = 6 in 1..32\n\n#[pos(40, 60), doc(\"Ridged heightfield with a coast mask\")]\nblock terrain(\n    freq: int = scale,\n    sea: float = 0.45,\n    sharp: float = 0.02,\n) -> (height: float, coast: float) {\n    let h = ridged(uv, freq=freq, octaves=5)\n    (height: h, coast: h |> smoothstep(sea - sharp, sea + sharp))\n}\n\nlet warp = curl(uv, freq=3) * 0.02\nlet warped = terrain.height.at(uv + warp) // re-evaluates terrain at uv + warp\n\nout height = warped\nout coast = terrain.coast\n";
         // Canonical text is left alone.
         for src in [bricks, terrain] {
             assert_fmt(src, src);
