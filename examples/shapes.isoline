@@ -1,0 +1,21 @@
+// examples/shapes.isoline — the shape library and scatter
+param n: int = 5
+
+set seed = 3
+
+let cell    = repeat(uv, 2) // four cells, local coords in uv units
+let ring    = arc(cell, 0.17, 4.4, 0.025)
+let swoosh  = bezier(cell, vec2(-0.12, 0.1), vec2(0.0, -0.2), vec2(0.12, 0.1), 0.02)
+let frame   = union(ring, swoosh)
+let stars   = star(uv, 0.03, 5, 0.45) |> scatter(density=n, jitter=0.7, rotation=0.5)
+let hearts  = heart(uv, 0.022) |> scatter(density=n + 1, jitter=0.7, seed=1)
+let pebbles = ellipse(uv, 0.02, 0.011) |> scatter(density=12, rotation=pi, seed=2)
+let shapes  = union(frame, union(stars, hearts))
+
+let bg   = mix(#1d2b53, #29366f, pebbles |> fill(soft=0.002))
+let gold = mix(bg, #ffcd75, stars |> fill(soft=0.002))
+let red  = mix(gold, #ef7d57, hearts |> fill(soft=0.002))
+
+out mask   = shapes |> fill(soft=0.002)
+out sdf    = shapes
+out albedo = mix(red, #f4f4f4, frame |> fill(soft=0.002))

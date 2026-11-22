@@ -128,7 +128,7 @@ IR, so they are automatically identical in structure on both backends.
 - Strings: `"…"`, with the escapes `\"` and `\\` only and no newlines. Strings
   are only valid as attribute arguments (`#[doc("…")]`); anywhere else the parser
   reports `expected an expression, found string`.
-- Keywords: `param let out set in block`.
+- Keywords: `param let out set in block fn`.
 - Operators: `+ - * / %  |>  .  ,  :  =  ..  ->  ( ) [ ] { }  #[`.
 
 The M6 additions do not change the meaning of any existing program **[default]**:
@@ -139,6 +139,10 @@ value or example uses the identifier `block`. `]` is the existing `RBracket` tok
 `#` followed by a space and `[` stays an invalid colour literal, with the note
 "attributes are written `#[`".
 
+Making `fn` a keyword (#68) is safe for the same reason: no builtin, argument
+name, enum value or example uses the identifier `fn`, so no existing program
+changes meaning.
+
 ### 5.2 Statements
 
 ```text
@@ -148,6 +152,8 @@ out   NAME [: TYPE] = EXPR                // an output texture
 set   NAME = EXPR                         // graph setting: tile, seed
 block NAME(IN [: TYPE] = EXPR, …) -> OUT [: TYPE] { BODY }         // one node (§5.7)
 block NAME(IN [: TYPE] = EXPR, …) -> (OUT [: TYPE], …) { BODY }    // several outputs
+fn    NAME(P: TYPE [= EXPR], …) -> TYPE = EXPR                      // a reusable function (§5.8)
+fn    NAME(P: TYPE [= EXPR], …) -> TYPE { BODY }
 #[ATTR, …]                                // editor metadata before any statement
 ```
 
@@ -157,7 +163,8 @@ wire (`d: sdf = shape`, a reference to another node's output) or to a literal
 (`soft: float = 0.004`, shown on the node as a widget). The body sees only its
 inputs, builtins and the implicit values; its last expression is the output, as in
 Rust. Blocks are *instances*, not reusable functions: each `block` is evaluated once
-per coordinate, exactly like a `let`. A reusable `fn` may come later (§11.2).
+per coordinate, exactly like a `let`. The reusable kind is a **`fn`** (§5.8): a
+template that is not a node, is called like a builtin, and is inlined at every call.
 
 ```text
 #[pos(320, 120), preview]
@@ -233,7 +240,7 @@ item     := attrs stmt
 attrs    := ( "#[" attr ("," attr)* [","] "]" )*
 attr     := IDENT [ "(" [ aarg ("," aarg)* [","] ] ")" ]
 aarg     := expr | STRING
-stmt     := param | let | out | set | block
+stmt     := param | let | out | set | block | fn
 param    := "param" IDENT [ ":" IDENT ] "=" expr [ "in" expr ".." expr ]
 let      := "let" IDENT [ ":" IDENT ] "=" expr
 out      := "out" IDENT [ ":" IDENT ] "=" expr
@@ -245,6 +252,8 @@ output   := IDENT [ ":" IDENT ]
 body     := "{" let* tail "}"
 tail     := named | expr
 named    := "(" IDENT ":" expr ("," IDENT ":" expr)* [","] ")"
+fn       := "fn" IDENT "(" [ fparam ("," fparam)* [","] ] ")" "->" IDENT ( "=" expr | body )
+fparam   := IDENT [ ":" IDENT ] [ "=" expr ]
 ```
 
 Parsing rules that the EBNF alone does not pin down:
@@ -274,6 +283,9 @@ Parsing rules that the EBNF alone does not pin down:
   statement after it, it is error E0102. A body contains only `let`s and the tail:
   `param`, `out`, `set` and nested `block`s are E0101 ("expected `let` or the
   block's output expression").
+- A `fn` (§5.8) has one of two bodies: `= expr`, read like a `let`'s value, or a
+  body read exactly like a block body. For recovery, `fn` is a statement keyword
+  like `block`.
 - **Recovery** (#49). At top level the parser recovers per statement: after an
   error it skips to the next statement start, a statement keyword or `#[` that is
   the first token on its line, outside any `{ }` opened while skipping (a `block`
@@ -303,6 +315,9 @@ Every expression is a **field**: a function of the domain coordinate `uv`
 - domain warping: `fbm(uv, freq=4).at(uv + 0.05 * curl(uv, freq=2))`
 - finite differences: `normal_from_height(h)` samples `h.at(uv ± ε)`
 - wrap-aware SDFs: `wrap(s)` takes `min` over `s.at(uv + k)`, `k ∈ {-1,0,1}²`
+- scatter **[decided, #67]**: `scatter(shape, …)` evaluates the field `shape` with
+  `uv :=` each copy's local coordinate, so a shape is passed as an ordinary
+  expression (`star(uv, 0.03) |> scatter(density=8)`), not as a lambda (§11.3)
 
 The compiler implements `at` by substitution while lowering (re-lowering the
 sub-expression with a different coordinate binding). Hash-consing deduplicates work
@@ -677,6 +692,248 @@ let shifted = mask.at(uv + vec2(0.5 / cols, 0.0))   // half a brick to the right
 `cols` is fine here because this `let` is at top level; inside a body the same
 line would be E0214 for `cols` unless `cols` were an input of that block.
 
+### 5.8 Functions
+
+This section specifies user functions (#68). A **`fn`** **[decided]** is a reusable
+template that you call like a builtin. A `block` is an *instance*: one node,
+evaluated once per coordinate. A `fn` is not a node and has no value of its own.
+Each call inlines the body with the arguments bound to the parameters, so a call
+lowers to exactly the IR of the expression written out by hand (§5.8.5).
+
+```text
+#[doc("A ring of radius r and half-width w")]
+fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = circle(p, r) |> onion(w)
+
+fn tile(p: vec2, n: int) -> vec2 {
+    let q = fract(p * n)
+    q - 0.5
+}
+
+let rings = ring(tile(uv, 4), 0.3) |> fill
+```
+
+#### 5.8.1 Form
+
+- **Two body forms.**
+  - `fn NAME(…) -> TYPE = EXPR` is the one-expression form.
+  - `fn NAME(…) -> TYPE { let…  EXPR }` is the block-body form: zero or more
+    `let`s, then the result expression.
+
+  The block body is parsed exactly like a block body (§5.3): `let`s are greedy, a
+  body with no last expression is E0103, and recovery is the same. The result is
+  one value, so a named tail `(a: …, b: …)` is E0224.
+- **Parameters** are `NAME: TYPE` or `NAME: TYPE = DEFAULT`.
+  - The type is required: a missing type is E0221. The parser accepts the missing
+    type so that the checker can report it clearly.
+  - The types are `int`, `float`, `vec2`, `vec3`, `vec4`, `color` and `sdf`. Any
+    other name is E0213.
+  - A parameter with a default may come before one without, as with builtins,
+    because arguments can be named.
+- **The return type** after `->` is required.
+  - Without it, the parser reports E0101 "expected `->`", with the note "a fn
+    declares its result type: `fn NAME(p: vec2) -> float = …`".
+  - The result expression is checked against it with the `assignable` rules of
+    `let x: T = …` (§6.2). A mismatch is E0301, with the secondary label
+    "expected because of this annotation" on the return type.
+- **No generics** **[default]**. Every type is concrete, so a `fn` that should work
+  on both `float` and `vec3` is written twice, under two names. Generic `T`
+  parameters, like those of builtins, may come later; adding them would not change
+  any valid file.
+- **Attributes.**
+  - `#[doc("…")]` is the function's description in tooltips.
+  - The other attributes parse and are checked as on any statement (§5.7.1). They
+    mean nothing on a `fn`, because a `fn` is not a node, so the editor ignores
+    `pos`, `preview`, `collapsed` and `color` on it.
+
+#### 5.8.2 Scope
+
+- **Closed scope, as for blocks** **[decided]**. A `fn`'s body and its defaults see
+  only:
+  - its parameters;
+  - its own `let`s, define-before-use;
+  - builtins, and the implicit values `uv`, `texel`, `pi`, `tau`, `true`, `false`;
+  - the `fn`s defined above it.
+
+  Top-level params, lets and blocks are not visible:
+  - Using one is E0214, "`X` is not visible inside fn `f`", with the note "add a
+    parameter: `fn f(…, X: TYPE)`".
+  - A default may use the parameters before it (`fn f(a: float, b: float = a * 2)`).
+  - `uv` in a body or a default is the caller's coordinate, as everywhere (§5.4).
+    So `p: vec2 = uv` behaves like a builtin's `p` parameter, which defaults to
+    `uv`.
+- **Calls between functions.** A `fn` may call any `fn` defined *above* it
+  (define-before-use, as for every name).
+  - Calling a later `fn` is E0201 "used before it is defined".
+  - A `fn` that calls itself is E0223.
+  - Only earlier functions can be called, so mutual recursion cannot be written
+    either, and inlining always terminates.
+- **Where calls may appear.** A `fn` can be called everywhere a builtin can:
+  - in top-level `let`s, `out`s and params;
+  - in block input bindings;
+  - in block bodies: a block's closed scope includes the `fn`s above the block,
+    as it includes builtins;
+  - in other `fn`s.
+
+  A param that calls a `fn` folds when the result folds: `param p = half(4.0)`
+  is `2.0`.
+
+#### 5.8.3 Names
+
+- **One top-level namespace.** A `fn`'s name is a top-level name, like the names of
+  params, lets and blocks.
+  - Redefining any of them is E0207.
+  - A `fn` may not take a builtin's name, because `circle(…)` would then be
+    ambiguous. That is E0222, "`circle` is a builtin; a fn cannot take its name",
+    labelled on the name.
+  - An implicit value's name is E0207, as for a `let`.
+- **Not a value.**
+  - A bare `fn` name that is not called is E0211, "`ring` is a function, not a
+    value", as for builtins.
+  - A block output named like a `fn` defined above the block is E0218, because
+    `B.ring` would read as a call to `ring`.
+- **Parameter names** are local, like block inputs.
+  - They may repeat top-level names.
+  - Two parameters with the same name are E0219, "`X` is declared twice in fn `f`".
+  - A parameter named like a builtin or an implicit value is E0207.
+  - A body `let` may not repeat a parameter or an earlier body `let` (E0207).
+
+#### 5.8.4 Calls
+
+A call is written and bound exactly like a builtin call (§5.3, §6.3), and every
+existing argument diagnostic applies, naming the `fn`:
+
+- positional and named arguments, with E0203 (unknown argument), E0204 (missing
+  argument), E0205 (given twice), E0206 (too many) and E0210 (positional after
+  named);
+- the pipe and method forms: `x |> ring(0.3)` and `x.ring(0.3)` both mean
+  `ring(x, 0.3)`;
+- defaults for omitted arguments, checked as above.
+
+Each argument is checked in the *caller's* scope and must be assignable to its
+parameter's type in one implicit step (§6.2). So a `float` splats into a `vec2`
+parameter, and an `sdf` passes as a `float`. A mismatch is E0301, "expected `T` for
+`p` of `f`, found `U`". `stops` and enum identifiers cannot be passed: a gradient
+is E0306, and an enum name is an unknown name (E0201).
+
+**Constness is checked per call, as if the call were written out.** Inside the
+body, an argument keeps the constness it has at the call. `ring(uv, r=0.3)` gives
+the body a constant `r`, and `fbm(uv, octaves=n)` in a body works when the caller
+passes a constant `n`. An `int` parameter's argument is an `int` expression, so it
+always folds (§6.1).
+
+The checker checks the body in two steps:
+
+1. **Once, at the definition.** Each parameter is a non-constant value of its
+   declared type. This step reports name, scope and type errors. It skips the
+   errors that depend on argument values: "must be a compile-time constant"
+   (E0303) and "must be an integer" (E0304).
+2. **At each call, against the real arguments.** This step reports E0303 and
+   E0304. Each is reported where the body needs the constant, with a secondary
+   label "in this call to `f`" on the call.
+
+A `fn` with errors in its definition is poisoned: its calls are silently errors and
+report nothing more.
+
+**A `fn` as an argument is not supported today** (a bare name is E0211). It is not
+needed for scatter (§11.3): its `shape` is a field, so a call works as it is,
+`ring(uv, 0.03) |> scatter(density=6)`. The inlined call is re-evaluated for each copy
+with `uv` rebound, exactly like the same expression written out by hand. A later
+`scatter(ring, …)` form would add a builtin parameter kind, *function*, which accepts
+either of:
+
+- the bare name of a `fn` whose first parameter is `p: vec2` and whose result is
+  `sdf` or `float`;
+- a call with that first argument left out, such as `ring(r=0.02)`, which fixes
+  the other parameters.
+
+The builtin would then inline the `fn` once per neighbour cell, with `p` bound to
+the cell-local coordinate. This is the same inlining as a call, done by lowering
+instead of by the checker, and it needs no new syntax.
+
+#### 5.8.5 Lowering
+
+**The checker inlines calls** **[default]**, as it inlines blocks (§5.7.6). At each
+call:
+
+1. The arguments, and any defaults used, become ordinary typed lets.
+2. The body is checked again in the closed scope, with the parameters bound to
+   those lets. Its `let`s become lets too.
+3. The call's value is the result expression, coerced to the return type.
+
+`lower.rs` is unchanged. Lets lower lazily and are memoised per
+`(let, coordinate)`, and hash-consing merges equal IR. So a call lowers to the same
+IR as the body written out with the arguments substituted: `ring(uv - 0.5, 0.3)`
+and `circle(uv - 0.5, 0.3) |> onion(0.01)` give identical `isoline ir` text, and a
+test asserts this. A parameter is a field like any other value, so
+`ring(p, 0.3).at(q)` re-evaluates the whole call at `q`, including `p`.
+
+#### 5.8.6 Diagnostics
+
+| Code | When | Message | Labels and notes |
+|---|---|---|---|
+| E0221 | a parameter has no type | `` parameter `X` of fn `f` needs a type `` | label on the name: "add `: TYPE`"; note: "fn parameters are typed: `X: float`" |
+| E0222 | a `fn` is named like a builtin | `` `X` is a builtin; a fn cannot take its name `` | label: "choose another name" |
+| E0223 | a `fn` calls itself | `` fn `f` cannot call itself `` | label on the call: "recursive call"; note: "a fn is inlined at each call, so recursion would never end" |
+| E0224 | a `fn` body ends in a named tail | `` fn `f` returns one value `` | label on the tail: "a named tail is for blocks with several outputs"; note: "end the body with one expression" |
+
+Existing codes extended to functions:
+
+- E0101: no `->`, or no type after it; a statement other than `let` in a body.
+- E0103: a body with no result expression ("fn `f` has no result expression").
+- E0201: a call to a later `fn`.
+- E0203–E0206 and E0210: argument binding, as for builtins.
+- E0207: a `fn` name, a parameter or a body `let` that redefines a name.
+- E0211: a bare `fn` name used as a value.
+- E0213: an unknown parameter type or return type.
+- E0214: a top-level name used in a body.
+- E0218: a block output named like a `fn`.
+- E0219: two parameters with the same name.
+- E0301: an argument, a default or the result that does not match its type.
+- E0303 and E0304: checked per call, with "in this call to `f`".
+
+#### 5.8.7 Formatting and the editor
+
+**Formatting** **[default]**:
+
+- **One-expression form.** It is printed on one line:
+  `fn ring(p: vec2, r: float, w: float = 0.01) -> sdf = EXPR`.
+  - It is never part of an `=`-alignment run: it does not pad the `let`s around it,
+    and they do not pad it.
+  - Consecutive one-line `fn`s are not separated by blank lines.
+  - Past 90 columns, the parameters break one per line (indented 4, with a
+    trailing comma), and `) -> TYPE = EXPR` goes on its own line. A long `|>` chain
+    in the expression breaks as in a `let`.
+- **Block-body form.** It is printed like a `block` item (§5.6):
+  - the header `fn tile(p: vec2, n: int) -> vec2 {`, broken the same way when long;
+  - the body, indented 4;
+  - `}` alone at column 0;
+  - one blank line between it and its neighbours.
+- **Comments.** A comment inside a one-expression `fn` keeps that `fn` verbatim.
+  Comments in a block-body `fn` are placed as in a block.
+- fmt never converts between the two forms.
+- Tests check idempotence, and identical IR before and after formatting.
+
+**Editor** **[default]**:
+
+- **Canvas.** A `fn` is not a node: the graph skips it, as it skips `set`.
+- **Nodes that call a `fn`.** A `let` or `out` whose value calls a `fn` shows that
+  `fn` as its operation, as for a builtin.
+  - The node's tooltip shows the function's signature and `#[doc]`.
+  - The node's menu has "go to fn `ring`", which selects the definition in the
+    code pane.
+- **Palette.** The add-node palette lists the file's `fn`s under the heading
+  "functions". Choosing one inserts `let ring2 = ring(uv, 0.5)`, with the required
+  arguments filled in by type, as for a builtin. The statement goes after the `fn`,
+  so define-before-use holds.
+- **Autocompletion.** It lists the `fn`s defined above the cursor, with the kind
+  "fn" and the result type, in every scope where builtins are listed. Inside a
+  call, it lists the function's argument names and shows its signature hint.
+- **Help tooltips (#40).** In the code pane and the node editor, hovering a call's
+  name or a `fn`'s own name shows the signature, such as
+  `fn ring(p: vec2, r: float, w: float = 0.01) -> sdf`, then its `#[doc]`.
+- **Go to definition.** In the code pane's NORMAL mode, `gd` jumps to the
+  definition of the name under the cursor: a `fn`, a param, a `let` or a block.
+
 ## 6. Type system
 
 ### 6.1 Types
@@ -903,12 +1160,66 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 
 - 3D: `perlin3`, `worley3`, `simplex3`, tileable 3D noise (all axes wrapped), `field3d`
   slices and volume outputs (v2).
-- Shape library: `ellipse`, `arc`, `bezier`, `star`, `heart`, text glyph SDFs.
-- Scatter: `scatter(shape, density, jitter, rotation)` with neighbour-cell checks.
+- Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
 - Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
 - Image inputs (`image("x.png")`) and texture-to-SDF.
 - Erosion (iterative, multi-pass — needs a pass graph, see open questions).
-- User functions: `fn ring(p: vec2, r: float) -> sdf = abs(circle(p, r)) - 0.01`.
+- User functions: built (§5.8, #68).
+
+### 11.3 Shapes and scatter **[decided, #67]**
+
+All shapes are exact signed distances in uv units, centred at the origin of `p`
+like the MVP primitives, and lower to IR (no new intrinsic). "Up" is −v, the top of
+the image.
+
+| Builtin | Shape | Method |
+|---|---|---|
+| `ellipse(p, rx, ry)` | axis-aligned ellipse, semi-axes `rx`, `ry` | Nearest point by six fixed, trig-free iterations along the evolute (the "0xfaded" method); converges inside and outside and for circles. Within f32 noise of the exact distance (tested to 2e-5 against a brute-force reference) up to an aspect ratio of about 1:13; four steps left 1e-4 errors there. The sign comes from the implicit equation, not from the iteration. |
+| `arc(p, r, angle, width)` | arc of the circle of radius `r`, spanning `angle` radians centred on +x, stroked with full `width` and round caps | Quilez's arc; `angle ≥ tau` is a full ring. |
+| `bezier(p, a, b, c, width)` | quadratic bezier stroke from `a` to `c`, control point `b`, full `width` | Quilez's closed form (the closest parameter solves a cubic). Both branches of the cubic are computed and one is selected. When `b` is on the chord's midpoint the cubic degenerates and the curve is the segment `a..c`, which is used instead. |
+| `star(p, r, points, inner)` | star with `points` (const int) points of radius `r`, one pointing up, inner vertices at `inner * r` | Fold into one sector, signed distance to its single edge. |
+| `heart(p, r)` | upright heart about `2r` tall | Quilez's heart, flipped, centred and scaled. |
+
+**Scatter.** `scatter(shape, density = 8, jitter = 1, rotation = 0, seed = 0, p = uv) -> sdf`
+places copies of `shape` on a grid of `density` cells per axis over `p`. Each cell's
+copy is moved by `(hash − 0.5) · jitter` cells and turned by a random angle in
+±`rotation` radians (`pi` for any angle). The result is the minimum over the 3×3
+neighbour cells, so it is exact while a copy reaches no further than
+`(1 − jitter / 2) / density` from its centre. It tiles: `density` is a frequency
+(rounded to an integer when tiling, with W0001, like a noise's `freq`), cells are
+wrapped by the period before hashing, and positions are not.
+
+How a shape is passed was the open design question. **Decision: a `field sdf`
+argument**, the mechanism `at`, `wrap` and `normal_from_height` already use (§6.3).
+`scatter` evaluates `shape` with `uv :=` each copy's local coordinate (origin at the
+copy's centre, uv units, already rotated). So any expression is a shape:
+`circle(uv, 0.02)`, a `let`, a block's output, and later a `fn` call
+(`ring(uv, 0.03) |> scatter(density=6)`). `shape` comes first so that a shape pipes
+into `scatter`; `p` comes last because it is rarely needed (a warped domain).
+Rejected alternatives:
+
+- a lambda argument: new syntax and a new kind of value, for what a field already
+  expresses;
+- a `fn` or block reference: needs function-typed values, and user functions are
+  specified separately (§11.2);
+- a fixed shape enum: a closed set, and the shapes' own parameters would have to be
+  repeated as scatter parameters.
+
+Kept minimal: no per-copy scale, colour or random value. Masks and colours come from
+the result as usual (`|> fill`). The cost is nine evaluations of `shape` per pixel.
+
+**Text glyphs (deferred).** `glyph(p, "A", size)` needs two things this change does
+not add. First, string arguments to builtins: strings are only valid in attributes
+today (§5.1), so the checker needs a `string` parameter kind; that is checker work and
+is left to land after user functions. Second, an embedded font. The proposed design
+uses no font-rasterising dependency and no bake. A small public-domain stroke font
+(Hershey's simplex set) is stored as a const table of polyline points, and a glyph
+lowers to the minimum of its segments' distances minus half the stroke width. That
+is pure IR, so it tiles, both backends agree, and `"AB"` lays out at compile time. A
+filled outline font could follow the same way: quadratic outlines from a TTF,
+converted offline into a const table, with the distance from `bezier` and the sign
+from a select-based crossing count. A typical glyph has about 20 curves, so this
+costs more per pixel.
 
 ## 12. Outputs, formats and channel packing
 
@@ -1442,7 +1753,7 @@ not a literal becomes `#rrggbb`. A slider drag or a picker drag is one undo step
   span that no longer holds a colour literal (a stale graph) is refused.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on
   empty canvas, opens a fuzzy-search palette of builtins (by category) plus "empty
-  block". The inserted item gets a fresh name and a `#[pos]` at the cursor; from a
+  block" and the file's `fn`s under "functions" (§5.8.7). The inserted item gets a fresh name and a `#[pos]` at the cursor; from a
   port, its first input that accepts the port is wired, and it goes right after the
   source's statement.
 - **Params and outs from the palette** (#47): "param int" inserts
@@ -1561,8 +1872,7 @@ Decisions the owner should confirm; the default in **bold** is what is implement
    folds better; may need revisiting for very large graphs in the editor.
 8. **Accent colour** — *confirmed* — for the editor/CLI: **amber `#ffb000`**, or green `#5fd75f`?
 9. **Multi-pass operators** (blur, distance transform, erosion) break the "one
-   function of uv" model. *Decided (#69), specified in §19, with the decisions
-   in §19.12:* an explicit top-level `pass` item that bakes a field to an
+   function of uv" model. — *decided (#69, §19)*: an explicit top-level `pass` item that bakes a field to an
    intermediate texture at a declared resolution and exposes it as a sampled field,
    plus multi-pass builtins that create passes implicitly.
 10. **Editor as subcommand vs separate binary**: MVP ships **`isoline-editor`
@@ -1643,6 +1953,13 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     typing is coalesced, with a **1 s** pause ending a step (§14.3). The history is
     not saved and `:e` clears it. Alternative: span-based diffs instead of snapshots
     if large files make snapshots too costly.
+33. **User functions** (#68, §5.8): calls are **inlined by the checker**, so a call
+    lowers to the IR of its body written out; there are **no generics** (every
+    parameter and the result has a concrete type); a `fn` may call only `fn`s
+    **defined above it**, so recursion is impossible; and constness (E0303/E0304)
+    is checked **per call**, against the real arguments, rather than once at the
+    definition. Alternatives: generic `T` parameters like builtins'; a `const`
+    marker on parameters so constness can be checked once at the definition.
 
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
@@ -1746,7 +2063,7 @@ out flow   = erosion_flow(h, steps=120, seed=3)   // same simulation, shared (§
   whose expression does not depend on `uv` is a warning ("pass `NAME` is constant")
   and compiles to the constant.
 - **Where**: `pass` items are **top-level only** **[decided]**. In a block body
-  they are E0101, like `param` and `out`, and a `fn` body (§5) cannot hold one either.
+  they are E0101, like `param` and `out`, and a `fn` body (§5.8) cannot hold one either.
   Multi-pass *builtins* are allowed everywhere a builtin is: in block bodies, `fn`
   bodies and inside `at()`.
 - **Inside a pass**, `texel` is the pass's texel (`1/R`) **[decided]**, so
@@ -2013,41 +2330,59 @@ Implementation issues to file, in this order:
 
 ### 19.12 Decisions
 
-The owner accepted every recommended default (2026-11-21); alternatives are in §19.10.
+The owner accepted every recommended default (2026-11-21). Each item is **[decided]**;
+the alternatives are kept as notes (see also §19.10).
 
-1. **Construct.** An explicit top-level `pass` item *and* multi-pass builtins that
-   create implicit passes, both (§19.2). **[decided]** Rejected alternative: a
-   `bake()` builtin (§19.10, item 3).
-2. **Settings syntax.** `pass x = EXPR with res=512, addr=clamp`, adding the
-   keywords `pass` and `with`. **[decided]**
-3. **Default resolution.** `auto` (the bake size) for `pass` items, `blur` and
-   `distance_transform`; a fixed **512²** for erosion builtins outside a `pass` item.
-   **[decided]**
-4. **Default addressing.** `wrap` in tiled graphs, `clamp` otherwise, with a warning
-   for `clamp` in a tiled graph. **[decided]**
-5. **Sampling.** Bilinear with `f32` weights computed by hand on both backends, exact
-   aligned reads, and finite differences clamped to one pass texel; bicubic later.
-   **[decided]**
-6. **Storage.** `f32` only: planes on the CPU, `r32float` / `rgba32float` textures on
-   the GPU; no `f16` in v1. **[decided]**
-7. **`texel` inside a pass** is the pass's texel. **[decided]**
-8. **Scope.** `pass` items are top-level only; multi-pass builtins are allowed
-   anywhere, including block and `fn` bodies. **[decided]**
-9. **Distance transform.** An exact separable EDT on both backends, not JFA; signed,
-   negative inside, in uv units. **[decided]**
-10. **Erosion.** Grid-based thermal (gather form) and virtual-pipe hydraulic, no
-    droplets; flow and deposition maps as sibling builtins that share the
-    simulation. **[decided]**
-11. **Blur.** `radius` in uv (σ = radius/3 for Gaussian), host-computed weights,
-    `r_px` capped at 512 in v1, no automatic downsampling yet. **[decided]**
-12. **Cross-check for iterative kernels.** 8-step unit graphs at `max |Δ| ≤ 1e-3`;
-    full examples at mean `≤ 1e-3` and max `≤ 1e-2`. **[decided]**
-13. **Caching.** Pass results are cached in memory in the editor and within one
-    `isoline build` run; no on-disk pass cache in v1. **[decided]**
-14. **GPU submissions.** 16 steps per submission, for the watchdog and for
-    cancelling. **[decided]**
-15. **Canvas.** A `PASS` kind stripe (muted blue), a `▦` mark on nodes that call
-    multi-pass builtins, and a "materialise as pass" toggle. **[decided]**
-16. **Order.** Implement after #66 (uniforms), so operator arguments are uniforms
-    from the start; blur and the distance transform first, erosion second.
-    **[decided]**
+1. **Construct** **[decided]**: an explicit top-level `pass` item *and* multi-pass
+   builtins that create implicit passes (§19.2). Alternatives: a `bake(f, res=…)`
+   builtin (§19.10, item 3); implicit passes only (item 2).
+2. **Settings syntax** **[decided]**: `pass x = EXPR with res=512, addr=clamp`,
+   adding the keywords `pass` and `with`. Alternatives: a call-like header
+   (`pass(res=512) x = …`); settings as attributes, rejected because attributes never
+   change the IR (§19.10, item 4).
+3. **Default resolution** **[decided]**: `auto` (the bake size) for `pass` items,
+   `blur` and `distance_transform`; a fixed **512²** for erosion builtins outside a
+   `pass` item. Alternative: `auto` for erosion too, which makes the preview and the
+   final bake erode differently.
+4. **Default addressing** **[decided]**: `wrap` in tiled graphs, `clamp` otherwise,
+   with a warning for `clamp` in a tiled graph. Alternative: always `clamp` unless
+   asked, which breaks tiling by default.
+5. **Sampling** **[decided]**: bilinear with `f32` weights computed by hand on both
+   backends, exact aligned reads, and finite differences clamped to one pass texel;
+   bicubic later. Alternative: the GPU's hardware sampler (§19.10, item 5).
+6. **Storage** **[decided]**: `f32` only: planes on the CPU, `r32float` /
+   `rgba32float` textures on the GPU; no `f16` in v1. Alternatives: storage buffers
+   on the GPU (capped by `max_storage_buffer_binding_size`); an opt-in `f16` format
+   to save memory.
+7. **`texel` inside a pass** **[decided]** is the pass's texel. Alternative: keep it
+   the bake's texel everywhere.
+8. **Scope** **[decided]**: `pass` items are top-level only; multi-pass builtins are
+   allowed anywhere, including block and `fn` bodies. Alternative: `pass` items in
+   block bodies too.
+9. **Distance transform** **[decided]**: an exact separable EDT on both backends;
+   signed, negative inside, in uv units. Alternative: jump flooding (§19.10, item 6).
+10. **Erosion** **[decided]**: grid-based thermal (gather form) and virtual-pipe
+    hydraulic; flow and deposition maps as sibling builtins that share the
+    simulation. Alternatives: droplet erosion (§19.10, item 7); one builtin
+    returning a `vec3` of height, flow and deposition.
+11. **Blur** **[decided]**: `radius` in uv (σ = radius/3 for Gaussian),
+    host-computed weights, `r_px` capped at 512 in v1, no automatic downsampling
+    yet. Alternatives: radius in pixels; weights computed in the shader (they would
+    differ slightly between backends).
+12. **Cross-check for iterative kernels** **[decided]**: 8-step unit graphs at
+    `max |Δ| ≤ 1e-3`; full examples at mean `≤ 1e-3` and max `≤ 1e-2`. Alternative:
+    the usual `max |Δ| ≤ 1e-3` everywhere, which long simulations are unlikely to
+    meet.
+13. **Caching** **[decided]**: pass results are cached in memory in the editor and
+    within one `isoline build` run; no on-disk pass cache in v1. Alternative: an
+    on-disk cache (`<out_dir>/.isoline/passes/`) keyed by the pass hash.
+14. **GPU submissions** **[decided]**: 16 steps per submission, for the watchdog and
+    for cancelling. Alternative: one submission per pass, which risks the watchdog
+    on large simulations.
+15. **Canvas** **[decided]**: a `PASS` kind stripe (muted blue), a `▦` mark on nodes
+    that call multi-pass builtins, and a "materialise as pass" toggle. Alternative:
+    no distinct node kind, with passes shown as plain `let` nodes.
+16. **Order** **[decided]**: implement after #66 (uniforms), so operator arguments
+    are uniforms from the start; blur and the distance transform first, erosion
+    second. Alternative: implement before #66, with operator arguments as
+    compile-time constants at first.

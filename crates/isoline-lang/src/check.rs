@@ -205,9 +205,11 @@ struct BlockScope {
     outputs: Vec<(String, Binding)>,
 }
 
-/// Set while checking a block body (the closed scope, §5.7.3).
+/// Set while checking a block or `fn` body (the closed scope, §5.7.3, §5.8.2).
 struct BodyCtx {
     block: String,
+    /// The body is a `fn`'s (for messages).
+    is_fn: bool,
     /// The top-level scope, restored after the body.
     outer: HashMap<String, Def>,
     /// Every body `let`, for "used before it is defined".
@@ -229,6 +231,20 @@ enum Binding {
     },
     /// A `block`: index into `Checker::blocks`.
     Block(usize),
+    /// A `fn` (its definition is in `Checker::fns`). Not a value (E0211).
+    Fn,
+}
+
+/// A checked `fn` definition (docs/DESIGN.md §5.8).
+struct FnScope<'a> {
+    name: String,
+    stmt: usize,
+    def: &'a FnDef,
+    /// Each parameter's declared type (`None` if missing or unknown).
+    params: Vec<Option<Type>>,
+    ret: Option<Type>,
+    /// The definition has errors: calls are silently errors.
+    poisoned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +258,15 @@ const IMPLICIT: &[&str] = &["uv", "texel", "pi", "tau", "true", "false"];
 
 struct Checker<'a> {
     diags: Vec<Diagnostic>,
+    /// Every `fn` checked so far, in source order.
+    fns: Vec<FnScope<'a>>,
+    /// `fn` name → index into `fns`, for the ones checked so far.
+    fn_names: HashMap<String, usize>,
+    /// Every `fn` in the file: name → statement index.
+    fn_stmts: HashMap<String, usize>,
+    /// Non-zero while checking a `fn` definition (not a call): parameters
+    /// are not constant, so constness errors are left to the calls (§5.8.4).
+    defining: usize,
     scope: HashMap<String, Def>,
     /// Index of the statement being checked (for define-before-use).
     current: usize,
@@ -256,9 +281,16 @@ struct Checker<'a> {
 
 /// Check a parsed file. `overrides` replace param values (e.g. from
 /// `--param`): one number per component, see [`ParamInfo::value`].
-pub fn check(file: &File, overrides: &[(String, Vec<f64>)]) -> (Checked, Vec<Diagnostic>) {
+pub fn check<'a>(
+    file: &'a File,
+    overrides: &'a [(String, Vec<f64>)],
+) -> (Checked, Vec<Diagnostic>) {
     let mut c = Checker {
         diags: Vec::new(),
+        fns: Vec::new(),
+        fn_names: HashMap::new(),
+        fn_stmts: HashMap::new(),
+        defining: 0,
         scope: HashMap::new(),
         current: 0,
         tile: true,
@@ -275,18 +307,26 @@ pub fn check(file: &File, overrides: &[(String, Vec<f64>)]) -> (Checked, Vec<Dia
         c.attributes(s);
     }
     for (i, s) in file.stmts.iter().enumerate() {
-        if matches!(s.kind, StmtKind::Param | StmtKind::Let | StmtKind::Block) {
+        if matches!(
+            s.kind,
+            StmtKind::Param | StmtKind::Let | StmtKind::Block | StmtKind::Fn
+        ) {
             c.all_defs
                 .entry(s.name.name.clone())
                 .or_insert((i, s.name.span));
         }
+        if s.kind == StmtKind::Fn {
+            c.fn_stmts.entry(s.name.name.clone()).or_insert(i);
+        }
     }
-    // Phase 1: params and settings (constants; may only reference earlier params).
+    // Phase 1: functions, params and settings (constants; may only reference
+    // earlier params and functions).
     for (i, s) in file.stmts.iter().enumerate() {
         c.current = i;
         match s.kind {
             StmtKind::Param => c.param(s),
             StmtKind::Set => c.setting(s),
+            StmtKind::Fn => c.fn_stmt(s, i),
             _ => {}
         }
     }
@@ -309,7 +349,10 @@ pub fn check(file: &File, overrides: &[(String, Vec<f64>)]) -> (Checked, Vec<Dia
     for (i, s) in file.stmts.iter().enumerate() {
         c.current = i;
         match s.kind {
-            StmtKind::Let => c.let_stmt(s, i),
+            StmtKind::Let => c.let_stmt(s, Some(i)),
+            StmtKind::Fn => {
+                c.define(&s.name, Binding::Fn);
+            }
             StmtKind::Block => c.block_stmt(s, i),
             StmtKind::Out => {
                 if let Some(prev) = out_names.get(&s.name.name) {
@@ -803,13 +846,16 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn let_stmt(&mut self, s: &Stmt, i: usize) {
+    /// A `let`; its type is recorded in `let_types` under statement `record`.
+    fn let_stmt(&mut self, s: &Stmt, record: Option<usize>) {
         let errors = self.diags.iter().filter(|d| d.is_error()).count();
         let mut e = self.expr(&s.value);
         if let Some(t) = &s.ty {
             e = self.annotate(e, t);
         }
-        if self.diags.iter().filter(|d| d.is_error()).count() == errors {
+        if let Some(i) = record
+            && self.diags.iter().filter(|d| d.is_error()).count() == errors
+        {
             self.out.let_types.push((i, e.ty));
         }
         let idx = self.out.lets.len();
@@ -889,7 +935,7 @@ impl<'a> Checker<'a> {
                 wire,
             });
             if let Some(&first) = seen.get(inp.name.name.as_str()) {
-                self.declared_twice(&inp.name, first, &bname);
+                self.declared_twice(&inp.name, first, &format!("block `{bname}`"));
                 continue;
             }
             seen.insert(&inp.name.name, inp.name.span);
@@ -925,6 +971,10 @@ impl<'a> Checker<'a> {
                 Some(format!(
                     "`{bname}.{n}` would read as a call to the builtin `{n}`"
                 ))
+            } else if self.fn_above(n) {
+                Some(format!(
+                    "`{bname}.{n}` would read as a call to the fn `{n}`"
+                ))
             } else {
                 None
             };
@@ -936,7 +986,7 @@ impl<'a> Checker<'a> {
                 );
             }
             if let Some(&first) = seen.get(n) {
-                self.declared_twice(&o.name, first, &bname);
+                self.declared_twice(&o.name, first, &format!("block `{bname}`"));
             } else {
                 seen.insert(n, o.name.span);
             }
@@ -951,6 +1001,7 @@ impl<'a> Checker<'a> {
         }
         self.body = Some(BodyCtx {
             block: bname.clone(),
+            is_fn: false,
             outer,
             lets,
         });
@@ -958,7 +1009,7 @@ impl<'a> Checker<'a> {
             self.define(&name, binding);
         }
         for l in &b.lets {
-            self.let_stmt(l, i);
+            self.let_stmt(l, Some(i));
             if let Some(body) = &mut self.body {
                 body.lets.remove(&l.name.name);
             }
@@ -1096,12 +1147,260 @@ impl<'a> Checker<'a> {
         });
     }
 
-    /// E0219: two inputs or two outputs of one block share a name.
-    fn declared_twice(&mut self, name: &Ident, first: Span, block: &str) {
+    /// Is `name` a `fn` defined above the statement being checked?
+    fn fn_above(&self, name: &str) -> bool {
+        self.fn_names
+            .get(name)
+            .is_some_and(|&fi| self.fns[fi].stmt < self.current)
+    }
+
+    fn error_count(&self) -> usize {
+        self.diags.iter().filter(|d| d.is_error()).count()
+    }
+
+    /// A `fn` item (docs/DESIGN.md §5.8): its header, then its body once, with
+    /// every parameter a non-constant value of its declared type. A `fn` with
+    /// errors is poisoned: its calls are silently errors.
+    fn fn_stmt(&mut self, s: &'a Stmt, i: usize) {
+        let def: &'a FnDef = s
+            .func
+            .as_deref()
+            .expect("a fn statement carries its definition");
+        let fname = s.name.name.clone();
+        let errors = self.error_count();
+        let builtin = !builtins::lookup(&fname).is_empty();
+        if builtin {
+            self.err(
+                Diagnostic::error(
+                    "E0222",
+                    format!("`{fname}` is a builtin; a fn cannot take its name"),
+                )
+                .at(s.name.span, "choose another name"),
+            );
+        }
+        let mut params = Vec::new();
+        let mut seen: HashMap<&str, Span> = HashMap::new();
+        for p in &def.params {
+            let n = p.name.name.as_str();
+            let ty = match &p.ty {
+                Some(t) => self.resolve_type(t),
+                None => {
+                    self.err(
+                        Diagnostic::error(
+                            "E0221",
+                            format!("parameter `{n}` of fn `{fname}` needs a type"),
+                        )
+                        .at(p.name.span, "add `: TYPE`")
+                        .note(format!("fn parameters are typed: `{n}: float`")),
+                    );
+                    None
+                }
+            };
+            if let Some(&first) = seen.get(n) {
+                self.declared_twice(&p.name, first, &format!("fn `{fname}`"));
+            } else {
+                seen.insert(n, p.name.span);
+            }
+            if !builtins::lookup(n).is_empty() {
+                self.err(
+                    Diagnostic::error(
+                        "E0207",
+                        format!("`{n}` is a builtin name and cannot be redefined"),
+                    )
+                    .at(p.name.span, "choose another name"),
+                );
+            }
+            params.push(ty);
+        }
+        let ret = self.resolve_type(&def.ret);
+        let fi = self.fns.len();
+        self.fns.push(FnScope {
+            name: fname.clone(),
+            stmt: i,
+            def,
+            params,
+            ret,
+            poisoned: false,
+        });
+        self.defining += 1;
+        self.fn_body(fi, None, s.name.span);
+        self.defining -= 1;
+        self.fns[fi].poisoned = self.error_count() > errors;
+        // Calls resolve from here on (params, phase 1, may call earlier
+        // `fn`s); the name is defined in source order in phase 2.
+        if !builtin {
+            self.fn_names.entry(fname).or_insert(fi);
+        }
+    }
+
+    /// Check `fn` `fi`'s body in its closed scope (§5.8.2) and return its
+    /// result, coerced to the return type and spanning `span`. `args` has one
+    /// entry per parameter for a call (`None` takes the default); `None`
+    /// checks the definition instead, with placeholder parameters.
+    fn fn_body(&mut self, fi: usize, mut args: Option<Vec<Option<TExpr>>>, span: Span) -> TExpr {
+        let def = self.fns[fi].def;
+        let fname = self.fns[fi].name.clone();
+        let types = self.fns[fi].params.clone();
+        let ret = self.fns[fi].ret;
+        let is_def = args.is_none();
+
+        let outer_scope = std::mem::take(&mut self.scope);
+        let mut lets = HashMap::new();
+        for l in &def.lets {
+            lets.entry(l.name.name.clone()).or_insert(l.name.span);
+        }
+        let outer_body = self.body.replace(BodyCtx {
+            block: fname.clone(),
+            is_fn: true,
+            outer: HashMap::new(),
+            lets,
+        });
+        let outer_current = std::mem::replace(&mut self.current, self.fns[fi].stmt);
+
+        for (k, p) in def.params.iter().enumerate() {
+            let given = args.as_mut().and_then(|a| a[k].take());
+            let value = match (given, &p.default) {
+                (Some(v), _) => Some(v),
+                // A default is checked in the fn's scope, after the
+                // parameters before it.
+                (None, Some(d)) => {
+                    let e = self.expr(d);
+                    Some(match (&p.ty, types[k]) {
+                        (Some(t), Some(ty)) => self.coerce(e, ty, t),
+                        _ => e,
+                    })
+                }
+                (None, None) => None,
+            };
+            let lname = format!("{fname}({})", p.name.name);
+            let binding = match (is_def, value, types[k]) {
+                // The definition: a value of the declared type, not constant.
+                (true, _, Some(ty)) => self.push_let(
+                    TExpr {
+                        ty,
+                        kind: TKind::Error,
+                        span: p.span,
+                        konst: None,
+                    },
+                    lname,
+                ),
+                (false, Some(e), _) if !e.is_error() => self.push_let(e, lname),
+                _ => Binding::Poisoned,
+            };
+            // A repeated parameter (E0219) is bound once.
+            if !self.scope.contains_key(&p.name.name) {
+                self.define(&p.name, binding);
+            }
+        }
+        for l in &def.lets {
+            self.let_stmt(l, None);
+            if let Some(body) = &mut self.body {
+                body.lets.remove(&l.name.name);
+            }
+        }
+        let result = match &def.tail.kind {
+            TailKind::Expr(e) => self.expr(e),
+            TailKind::Named(_) => {
+                self.err(
+                    Diagnostic::error("E0224", format!("fn `{fname}` returns one value"))
+                        .at(
+                            def.tail.span,
+                            "a named tail is for blocks with several outputs",
+                        )
+                        .note("end the body with one expression"),
+                );
+                TExpr::error(def.tail.span)
+            }
+            TailKind::Error => TExpr::error(def.tail.span),
+        };
+        let result = match ret {
+            Some(ty) => self.coerce(result, ty, &def.ret),
+            None => TExpr::error(span),
+        };
+
+        self.body = outer_body;
+        self.scope = outer_scope;
+        self.current = outer_current;
+        TExpr { span, ..result }
+    }
+
+    /// A call to `fn` `fi` (§5.8.4): bind and type the arguments in the
+    /// caller's scope, then inline the body.
+    fn call_fn(&mut self, fi: usize, func: &Ident, args: &[Arg], span: Span) -> TExpr {
+        let def = self.fns[fi].def;
+        let fname = self.fns[fi].name.clone();
+        let names: Vec<&str> = def.params.iter().map(|p| p.name.name.as_str()).collect();
+        let required: Vec<bool> = def.params.iter().map(|p| p.default.is_none()).collect();
+        let sig = fn_signature(&fname, def);
+        let (slots, mut ok) = self.slots(&fname, &names, &required, &sig, func, args, span);
+        let mut values: Vec<Option<TExpr>> = Vec::with_capacity(names.len());
+        for (k, p) in def.params.iter().enumerate() {
+            let Some(a) = slots[k] else {
+                values.push(None);
+                continue;
+            };
+            if let ExprKind::Stops(_) = a.value.kind {
+                self.err(
+                    Diagnostic::error(
+                        "E0306",
+                        format!("`{}` of `{fname}` does not take a gradient", p.name.name),
+                    )
+                    .at(a.value.span, "not allowed here"),
+                );
+                ok = false;
+                values.push(None);
+                continue;
+            }
+            let t = self.expr(&a.value);
+            let value = match self.fns[fi].params[k] {
+                _ if t.is_error() => None,
+                Some(ty) if assignable(t.ty, ty) => Some(cast(t, ty)),
+                Some(ty) => {
+                    let mut d = Diagnostic::error(
+                        "E0301",
+                        format!(
+                            "expected `{ty}` for `{}` of `{fname}`, found `{}`",
+                            p.name.name, t.ty
+                        ),
+                    )
+                    .at(t.span, format!("this is `{}`", t.ty));
+                    if let Some(pt) = &p.ty {
+                        d = d.with(pt.span, "parameter declared here");
+                    }
+                    if ty == Type::Sdf && t.ty.is_scalar() {
+                        d = d.note("use `as_sdf(x)` to treat a number as a distance");
+                    }
+                    self.err(d);
+                    None
+                }
+                None => None,
+            };
+            ok &= value.is_some();
+            values.push(value);
+        }
+        if !ok || self.fns[fi].poisoned {
+            return TExpr::error(span);
+        }
+        // Errors that depend on these arguments (E0303, E0304) point into the
+        // body; say which call they come from.
+        let n = self.diags.len();
+        let result = self.fn_body(fi, Some(values), span);
+        let new: Vec<Diagnostic> = self
+            .diags
+            .drain(n..)
+            .map(|d| d.with(span, format!("in this call to `{fname}`")))
+            .collect();
+        self.diags.extend(new);
+        result
+    }
+
+    /// E0219: two inputs or two outputs of one block (or two parameters of
+    /// one `fn`) share a name. `owner` is "block `B`" or "fn `f`".
+    fn declared_twice(&mut self, name: &Ident, first: Span, owner: &str) {
         self.err(
             Diagnostic::error(
                 "E0219",
-                format!("`{}` is declared twice in block `{block}`", name.name),
+                format!("`{}` is declared twice in {owner}", name.name),
             )
             .at(name.span, "declared again here")
             .with(first, "first declared here"),
@@ -1278,8 +1577,12 @@ impl<'a> Checker<'a> {
             }
             return match def.binding {
                 Binding::Block(bi) => self.bare_block(bi, span),
+                Binding::Fn => self.fn_value(id),
                 b => self.use_binding(b, span),
             };
+        }
+        if self.fn_stmts.contains_key(&id.name) {
+            return self.fn_value(id);
         }
         if let Some(body) = &self.body {
             if let Some(&def_span) = body.lets.get(&id.name) {
@@ -1301,7 +1604,16 @@ impl<'a> Checker<'a> {
                 .or_else(|| self.all_defs.get(&id.name).map(|d| d.1));
             if let Some(def_span) = outer {
                 let b = body.block.clone();
-                self.err(
+                let d = if body.is_fn {
+                    Diagnostic::error(
+                        "E0214",
+                        format!("`{}` is not visible inside fn `{b}`", id.name),
+                    )
+                    .at(span, "defined outside this fn")
+                    .with(def_span, "defined here")
+                    .note("a fn body sees only its parameters, builtins, earlier fns and `uv`, `texel`, `pi`, `tau`")
+                    .note(format!("add a parameter: `fn {b}(…, {}: TYPE)`", id.name))
+                } else {
                     Diagnostic::error(
                         "E0214",
                         format!("`{}` is not visible inside block `{b}`", id.name),
@@ -1309,8 +1621,9 @@ impl<'a> Checker<'a> {
                     .at(span, "defined outside this block")
                     .with(def_span, "defined here")
                     .note("a block body sees only its inputs, builtins and `uv`, `texel`, `pi`, `tau`")
-                    .note(format!("add an input: `block {b}(…, {0} = {0})`", id.name)),
-                );
+                    .note(format!("add an input: `block {b}(…, {0} = {0})`", id.name))
+                };
+                self.err(d);
                 return TExpr::error(span);
             }
         } else if let Some(&(stmt, def_span)) = self.all_defs.get(&id.name)
@@ -1368,7 +1681,22 @@ impl<'a> Checker<'a> {
                 konst,
             },
             Binding::Block(bi) => self.bare_block(bi, span),
+            // Handled by the callers, which have the name.
+            Binding::Fn => TExpr::error(span),
         }
+    }
+
+    /// E0211: a `fn`'s name used as a value.
+    fn fn_value(&mut self, id: &Ident) -> TExpr {
+        self.err(
+            Diagnostic::error("E0211", format!("`{}` is a function, not a value", id.name))
+                .at(id.span, "call it with arguments")
+                .note(format!(
+                    "for example `{0}(uv)`, or pipe into it: `x |> {0}`",
+                    id.name
+                )),
+        );
+        TExpr::error(id.span)
     }
 
     /// A block referenced by its name alone: its only output, or E0216.
@@ -1398,7 +1726,7 @@ impl<'a> Checker<'a> {
             let out = out.clone();
             return Some(self.use_binding(out, span));
         }
-        if !builtins::lookup(&func.name).is_empty() {
+        if !builtins::lookup(&func.name).is_empty() || self.fn_above(&func.name) {
             return None;
         }
         let names: Vec<&str> = b.outputs.iter().map(|(o, _)| o.as_str()).collect();
@@ -1595,6 +1923,34 @@ impl<'a> Checker<'a> {
     }
 
     fn call(&mut self, func: &Ident, args: &[Arg], span: Span) -> TExpr {
+        if let Some(&fi) = self.fn_names.get(&func.name)
+            && self.fns[fi].stmt < self.current
+        {
+            return self.call_fn(fi, func, args, span);
+        }
+        if let Some(&at) = self.fn_stmts.get(&func.name) {
+            // A `fn` not checked yet: this one (recursion) or a later one.
+            let d = if at == self.current {
+                Diagnostic::error("E0223", format!("fn `{}` cannot call itself", func.name))
+                    .at(func.span, "recursive call")
+                    .note("a fn is inlined at each call, so recursion would never end")
+            } else if at > self.current {
+                let def = self.all_defs.get(&func.name).map_or(func.span, |d| d.1);
+                Diagnostic::error(
+                    "E0201",
+                    format!("`{}` is used before it is defined", func.name),
+                )
+                .at(func.span, "used here")
+                .with(def, "defined later here")
+                .note("names must be defined before they are used")
+            } else {
+                // An earlier `fn` that failed to register (E0207/E0222):
+                // already reported.
+                return self.check_args_only(args, span);
+            };
+            self.err(d);
+            return self.check_args_only(args, span);
+        }
         let cands = builtins::lookup(&func.name);
         if cands.is_empty() {
             let mut d = Diagnostic::error("E0202", format!("unknown function `{}`", func.name))
@@ -1626,13 +1982,7 @@ impl<'a> Checker<'a> {
                 d = d.note(format!("`{}` is a value, not a function", func.name));
             }
             self.err(d);
-            // Still check arguments for errors.
-            for a in args {
-                if !matches!(a.value.kind, ExprKind::Stops(_)) {
-                    self.expr(&a.value);
-                }
-            }
-            return TExpr::error(span);
+            return self.check_args_only(args, span);
         }
         // Overloads: choose the first candidate whose first parameter accepts the first argument.
         let b: &'static Builtin = if cands.len() == 1 {
@@ -1651,6 +2001,16 @@ impl<'a> Checker<'a> {
         self.bind(b, func, args, span)
     }
 
+    /// Still check a failed call's arguments for errors.
+    fn check_args_only(&mut self, args: &[Arg], span: Span) -> TExpr {
+        for a in args {
+            if !matches!(a.value.kind, ExprKind::Stops(_)) {
+                self.expr(&a.value);
+            }
+        }
+        TExpr::error(span)
+    }
+
     /// Type of an expression without reporting diagnostics (for overload resolution).
     fn peek_type(&mut self, e: &Expr) -> Option<Type> {
         let n = self.diags.len();
@@ -1659,8 +2019,22 @@ impl<'a> Checker<'a> {
         if t.is_error() { None } else { Some(t.ty) }
     }
 
-    fn bind(&mut self, b: &'static Builtin, func: &Ident, args: &[Arg], span: Span) -> TExpr {
-        let np = b.params.len();
+    /// Bind `args` to the parameters `names` of function `fname` (positional,
+    /// then named), reporting E0203–E0206 and E0210. `required[i]` says
+    /// whether parameter `i` has no default. Returns one slot per parameter
+    /// and whether binding succeeded.
+    #[allow(clippy::too_many_arguments)]
+    fn slots<'e>(
+        &mut self,
+        fname: &str,
+        names: &[&str],
+        required: &[bool],
+        signature: &str,
+        func: &Ident,
+        args: &'e [Arg],
+        span: Span,
+    ) -> (Vec<Option<&'e Arg>>, bool) {
+        let np = names.len();
         let mut slots: Vec<Option<&Arg>> = vec![None; np];
         let mut ok = true;
         let mut seen_named = false;
@@ -1683,10 +2057,10 @@ impl<'a> Checker<'a> {
                         self.err(
                             Diagnostic::error(
                                 "E0206",
-                                format!("too many arguments for `{}`", b.name),
+                                format!("too many arguments for `{}`", fname),
                             )
                             .at(a.value.span, "unexpected argument")
-                            .note(format!("signature: {}", b.signature())),
+                            .note(format!("signature: {}", signature)),
                         );
                         ok = false;
                         continue;
@@ -1696,7 +2070,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(n) => {
                     seen_named = true;
-                    match b.params.iter().position(|p| p.name == n.name) {
+                    match names.iter().position(|p| *p == n.name) {
                         Some(i) => {
                             if slots[i].is_some() {
                                 self.err(
@@ -1714,13 +2088,13 @@ impl<'a> Checker<'a> {
                         None => {
                             let mut d = Diagnostic::error(
                                 "E0203",
-                                format!("unknown argument `{}` for `{}`", n.name, b.name),
+                                format!("unknown argument `{}` for `{}`", n.name, fname),
                             );
-                            d = match suggest(&n.name, b.params.iter().map(|p| p.name)) {
+                            d = match suggest(&n.name, names.iter().copied()) {
                                 Some(s) => d.at(n.span, format!("did you mean `{s}`?")),
                                 None => d
                                     .at(n.span, "unknown argument")
-                                    .note(format!("signature: {}", b.signature())),
+                                    .note(format!("signature: {}", signature)),
                             };
                             self.err(d);
                             ok = false;
@@ -1729,19 +2103,29 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        for (i, p) in b.params.iter().enumerate() {
-            if slots[i].is_none() && matches!(p.default, Dflt::Required) {
+        for (i, p) in names.iter().enumerate() {
+            if slots[i].is_none() && required[i] {
                 self.err(
-                    Diagnostic::error(
-                        "E0204",
-                        format!("missing argument `{}` for `{}`", p.name, b.name),
-                    )
-                    .at(func.span.to(span), format!("`{}` is required", p.name))
-                    .note(format!("signature: {}", b.signature())),
+                    Diagnostic::error("E0204", format!("missing argument `{}` for `{}`", p, fname))
+                        .at(func.span.to(span), format!("`{p}` is required"))
+                        .note(format!("signature: {}", signature)),
                 );
                 ok = false;
             }
         }
+        (slots, ok)
+    }
+
+    fn bind(&mut self, b: &'static Builtin, func: &Ident, args: &[Arg], span: Span) -> TExpr {
+        let np = b.params.len();
+        let names: Vec<&str> = b.params.iter().map(|p| p.name).collect();
+        let required: Vec<bool> = b
+            .params
+            .iter()
+            .map(|p| matches!(p.default, Dflt::Required))
+            .collect();
+        let sig = b.signature();
+        let (slots, mut ok) = self.slots(b.name, &names, &required, &sig, func, args, span);
         // Type each argument.
         let mut targs: Vec<Option<TArg>> = Vec::with_capacity(np);
         let mut t: Option<Type> = None;
@@ -1967,6 +2351,10 @@ impl<'a> Checker<'a> {
                     return Some(TArg::Expr(TExpr::error(t.span)));
                 }
                 match p.kind {
+                    // In a `fn` definition, parameters are not constant yet:
+                    // each call checks constness against its arguments (§5.8.4).
+                    Kind::ConstInt | Kind::ConstFloat | Kind::Freq
+                        if self.defining > 0 && t.konst.is_none() => {}
                     Kind::ConstInt | Kind::ConstFloat => match t.konst {
                         Some(v) if p.kind == Kind::ConstFloat || is_integral(v) => {}
                         Some(v) => {
@@ -2012,7 +2400,46 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// "`a`", "`a` or `b`", "`a`, `b` or `c`".
+/// `fn ring(p: vec2, r: float, w: float = 0.01) -> sdf`, for notes. A
+/// default that is not a literal or a name is shown as `…`.
+pub fn fn_signature(name: &str, def: &FnDef) -> String {
+    let lit = |e: &Expr| match &e.kind {
+        ExprKind::Number { value, is_int } => Some(number_text(*value, *is_int)),
+        ExprKind::Neg(x) => match &x.kind {
+            ExprKind::Number { value, is_int } => {
+                Some(format!("-{}", number_text(*value, *is_int)))
+            }
+            _ => None,
+        },
+        ExprKind::Name(id) => Some(id.name.clone()),
+        _ => None,
+    };
+    let params: Vec<String> = def
+        .params
+        .iter()
+        .map(|p| {
+            let mut s = p.name.name.clone();
+            if let Some(t) = &p.ty {
+                s += &format!(": {}", t.name);
+            }
+            if let Some(d) = &p.default {
+                s += &format!(" = {}", lit(d).unwrap_or_else(|| "…".into()));
+            }
+            s
+        })
+        .collect();
+    format!("fn {name}({}) -> {}", params.join(", "), def.ret.name)
+}
+
+fn number_text(v: f64, is_int: bool) -> String {
+    let s = format!("{v}");
+    if is_int || s.contains(['.', 'e', 'i', 'N']) {
+        s
+    } else {
+        s + ".0"
+    }
+}
+
 /// The single bare name in `preview(name)`, if the attribute has that form.
 fn preview_arg(a: &Attr) -> Option<&Ident> {
     match a.args.as_slice() {

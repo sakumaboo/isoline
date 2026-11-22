@@ -280,7 +280,7 @@ pub fn pins(file: &File) -> HashMap<NodeKey, Pos2> {
     let stmts = file
         .stmts
         .iter()
-        .filter(|s| s.kind != StmtKind::Set)
+        .filter(|s| !matches!(s.kind, StmtKind::Set | StmtKind::Fn))
         .filter_map(|s| {
             let (x, y) = placement::read_pos(s)?;
             let k = NodeKey {
@@ -311,7 +311,9 @@ pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
             .map(|j| file.stmts.len() + j);
     }
     file.stmts.iter().position(|s| {
-        s.kind != StmtKind::Set && s.name.name == k.name && s.kind.keyword() == k.kind
+        !matches!(s.kind, StmtKind::Set | StmtKind::Fn)
+            && s.name.name == k.name
+            && s.kind.keyword() == k.kind
     })
 }
 
@@ -1055,6 +1057,8 @@ impl Canvas {
         self.parse_ok = crate::graph::parses(text, compiled) || crate::graph::recovered(compiled);
         if self.parse_ok {
             self.pins = pins(&compiled.file);
+            // The palette lists the file's `fn`s (#68).
+            self.items = palette::items_for(&compiled.file, text);
         }
     }
 
@@ -2077,6 +2081,13 @@ impl Canvas {
             {
                 out.select = Some(s);
                 ui.close();
+            }
+            // The `fn`s it calls (#68), which are not nodes.
+            for (name, s) in crate::graph::called_fns(graph, i) {
+                if ui.button(format!("go to fn {name}")).clicked() {
+                    out.select = Some(s);
+                    ui.close();
+                }
             }
             // The whole statement, a block's header and body included (#47).
             if n.stmt.is_some() && ui.button("edit").clicked() {

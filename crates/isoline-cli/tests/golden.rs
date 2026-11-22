@@ -2,7 +2,9 @@
 //!
 //! Every example is baked at 128² by the CPU backend and each output's PNG is
 //! compared byte-for-byte with `tests/golden/{graph}_{output}.png`.
-//! Regenerate with `ISOLINE_BLESS=1 cargo test -p isoline-cli --test golden`.
+//! Regenerate with `ISOLINE_BLESS=1 cargo test -p isoline-cli --test golden`,
+//! or only some graphs' goldens with their names, `ISOLINE_BLESS=rings,tiles`
+//! (the others are still compared).
 //!
 //! A block-form example `X_blocks.isoline` must render exactly like its flat
 //! sibling `X.isoline` (blocks are inlined, docs/DESIGN.md §5.7.6), so it has
@@ -57,7 +59,14 @@ fn program(path: &Path) -> isoline_core::Program {
 
 #[test]
 fn golden_images() {
-    let bless = std::env::var_os("ISOLINE_BLESS").is_some_and(|v| v != "0");
+    let bless_var = std::env::var("ISOLINE_BLESS").unwrap_or_default();
+    // `1` blesses every graph; a comma-separated list blesses those graphs.
+    let bless_graph = |graph: &str| match bless_var.as_str() {
+        "" | "0" => false,
+        "1" => true,
+        list => list.split(',').any(|g| g.trim() == graph),
+    };
+    let bless = !matches!(bless_var.as_str(), "" | "0");
     let dir = root().join("tests/golden");
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
@@ -70,7 +79,7 @@ fn golden_images() {
         for o in &baked.outputs {
             let bytes = encode(&baked, o, Format::Png, None).unwrap();
             let golden = dir.join(output_file_name(&golden_graph, &o.name, Format::Png));
-            if bless && !shared {
+            if bless_graph(&graph) && !shared {
                 std::fs::write(&golden, &bytes).unwrap();
                 continue;
             }

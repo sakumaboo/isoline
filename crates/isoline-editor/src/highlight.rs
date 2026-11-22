@@ -24,7 +24,7 @@ pub fn classify(src: &str) -> Vec<(Range<usize>, Class)> {
     for t in &lexed.tokens {
         let class = match t.tok {
             Tok::Eof => continue,
-            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::In => Class::Keyword,
+            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::In | Tok::Fn => Class::Keyword,
             Tok::Int | Tok::Float => Class::Number,
             Tok::Color => Class::Color,
             Tok::Ident => {
@@ -80,6 +80,8 @@ mod tests {
         assert_eq!(class_of("fbm"), Class::Builtin);
         assert_eq!(class_of("uv"), Class::Text);
         assert_eq!(class_of("#fff"), Class::Color);
+        let f = "fn half(x: float) -> float = x * 0.5";
+        assert_eq!(classify(f)[0], (0..2, Class::Keyword));
         // Spans tile the source exactly.
         let mut at = 0;
         for (r, _) in &spans {

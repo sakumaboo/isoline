@@ -10,8 +10,8 @@ argument can be piped (`h |> invert`) or used as a method receiver (`f.at(q)`).
 
 - **domain**: [`at`](#at) · [`warp`](#warp) · [`repeat`](#repeat) · [`cell_id`](#cell_id) · [`rotate`](#rotate)
 - **noise**: [`value`](#value) · [`perlin`](#perlin) · [`simplex`](#simplex) · [`worley`](#worley) · [`worley_f2`](#worley_f2) · [`worley_edge`](#worley_edge) · [`rand`](#rand) · [`curl`](#curl) · [`fbm`](#fbm) · [`ridged`](#ridged) · [`billow`](#billow)
-- **pattern**: [`checker`](#checker) · [`bricks`](#bricks) · [`gradient_linear`](#gradient_linear) · [`gradient_radial`](#gradient_radial)
-- **sdf primitive**: [`circle`](#circle) · [`box`](#box) · [`segment`](#segment) · [`ngon`](#ngon)
+- **pattern**: [`checker`](#checker) · [`bricks`](#bricks) · [`gradient_linear`](#gradient_linear) · [`gradient_radial`](#gradient_radial) · [`scatter`](#scatter)
+- **sdf primitive**: [`circle`](#circle) · [`box`](#box) · [`segment`](#segment) · [`ngon`](#ngon) · [`ellipse`](#ellipse) · [`arc`](#arc) · [`bezier`](#bezier) · [`star`](#star) · [`heart`](#heart)
 - **sdf operator**: [`union`](#union) · [`intersect`](#intersect) · [`subtract`](#subtract) · [`smooth_union`](#smooth_union) · [`smooth_intersect`](#smooth_intersect) · [`smooth_subtract`](#smooth_subtract) · [`round`](#round) · [`onion`](#onion) · [`wrap`](#wrap) · [`as_sdf`](#as_sdf)
 - **sdf → mask**: [`fill`](#fill) · [`outline`](#outline)
 - **adjust**: [`remap`](#remap) · [`invert`](#invert) · [`posterize`](#posterize) · [`levels`](#levels) · [`blend`](#blend) · [`gradient_map`](#gradient_map) · [`grayscale`](#grayscale) · [`saturate`](#saturate)
@@ -187,6 +187,14 @@ gradient_radial(p: vec2 = uv, center: vec2 = 0.5, radius: float = 0.5) -> float
 
 Radial ramp: 0 at `center`, 1 at `radius` and beyond.
 
+### `scatter`
+
+```text
+scatter(shape: field sdf, density: float = 8, jitter: float = 1, rotation: float = 0, seed: int = 0, p: vec2 = uv) -> sdf
+```
+
+Copies of `shape` on a jittered grid of `density` cells per axis: `star(uv, 0.03) |> scatter(density=8, jitter=0.8)`. `shape` is a field evaluated with `uv` set to each copy's local coordinates (origin at its centre, uv units), turned by a random angle in ±`rotation` radians. The 3×3 neighbour cells are checked, so the result is exact while a copy reaches no further than `(1 - jitter / 2) / density` from its centre. Tiles when tiling is on (`density` rounds to an integer).
+
 
 ## sdf primitive
 
@@ -221,6 +229,46 @@ ngon(p: vec2, r: float = 0.25, n: int = 6) -> sdf
 ```
 
 Regular polygon with `n` sides and circumradius `r`, centred at the origin of `p`.
+
+### `ellipse`
+
+```text
+ellipse(p: vec2, rx: float = 0.3, ry: float = 0.2) -> sdf
+```
+
+Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at the origin of `p`. Exact distance: the nearest point is found by six trig-free iterations.
+
+### `arc`
+
+```text
+arc(p: vec2, r: float = 0.25, angle: float = 2, width: float = 0.02) -> sdf
+```
+
+Arc of the circle of radius `r` centred at the origin of `p`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.
+
+### `bezier`
+
+```text
+bezier(p: vec2, a: vec2, b: vec2, c: vec2, width: float = 0.02) -> sdf
+```
+
+Quadratic bezier stroke from `a` to `c` with control point `b`, of full `width`. Exact distance (closed-form cubic).
+
+### `star`
+
+```text
+star(p: vec2, r: float = 0.25, points: int = 5, inner: float = 0.5) -> sdf
+```
+
+Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at the origin of `p`. Exact distance.
+
+### `heart`
+
+```text
+heart(p: vec2, r: float = 0.25) -> sdf
+```
+
+Upright heart about `2r` tall, centred at the origin of `p`. Exact distance (Inigo Quilez's heart).
 
 
 ## sdf operator

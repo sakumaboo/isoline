@@ -227,6 +227,47 @@ pub struct Graph {
     /// statements recovered around it: nodes can be moved, deleted, renamed
     /// and edited, but not wired or added.
     pub recovered: bool,
+    /// The file's `fn`s (#68), which are not nodes: name and statement index.
+    pub fns: Vec<(String, usize)>,
+    /// `(node, fn)`: node `node` calls `fns[fn]`, in its value, a block's
+    /// bindings or its body.
+    pub calls: Vec<(usize, usize)>,
+}
+
+/// The `fn`s node `i` calls: name and statement index, in order of first
+/// call (for "go to fn" in its menu).
+pub fn called_fns(g: &Graph, i: usize) -> Vec<(&str, usize)> {
+    g.calls
+        .iter()
+        .filter(|(n, _)| *n == i)
+        .filter_map(|&(_, f)| g.fns.get(f).map(|(name, s)| (name.as_str(), *s)))
+        .collect()
+}
+
+/// The indices into `fns` of the `fn`s that statement `s` calls.
+fn fn_calls(s: &Stmt, fns: &[(String, usize)]) -> Vec<usize> {
+    let mut exprs: Vec<&Expr> = vec![&s.value];
+    if let Some(b) = &s.block {
+        exprs.extend(b.inputs.iter().filter_map(|i| i.binding.as_ref()));
+        exprs.extend(b.lets.iter().map(|l| &l.value));
+        match &b.tail.kind {
+            isoline_lang::ast::TailKind::Expr(e) => exprs.push(e),
+            isoline_lang::ast::TailKind::Named(es) => exprs.extend(es.iter().map(|e| &e.value)),
+            isoline_lang::ast::TailKind::Error => {}
+        }
+    }
+    let mut out = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x| {
+            if let ExprKind::Call { func, .. } = &x.kind
+                && let Some(f) = fns.iter().position(|(n, _)| *n == func.name)
+                && !out.contains(&f)
+            {
+                out.push(f);
+            }
+        });
+    }
+    out
 }
 
 /// Whether `text` parses. A compile without errors parses; otherwise the
@@ -406,7 +447,16 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
     let text = |s: Span| src.get(s.range()).unwrap_or("").trim().to_string();
     let tokens = isoline_lang::lexer::lex(src).tokens;
 
-    let mut g = Graph::default();
+    let mut g = Graph {
+        fns: file
+            .stmts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == StmtKind::Fn)
+            .map(|(i, s)| (s.name.name.clone(), i))
+            .collect(),
+        ..Graph::default()
+    };
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut implicit: HashMap<&str, usize> = HashMap::new();
     // The node and output port that `name` (or `name.output`) refers to,
@@ -502,7 +552,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         let Some(s) = file.stmts.get(i) else {
             break;
         };
-        if s.kind == StmtKind::Set {
+        // A `fn` is a template, not a node (docs/DESIGN.md §5.8.7).
+        if matches!(s.kind, StmtKind::Set | StmtKind::Fn) {
             continue;
         }
         let mut node = Node {
@@ -634,6 +685,9 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             .map(|&d| g.nodes[d].layer + 1)
             .max()
             .unwrap_or(0);
+        for f in fn_calls(s, &g.fns) {
+            g.calls.push((me, f));
+        }
         g.nodes.push(node);
         g.edges.extend(unique);
         if s.kind != StmtKind::Out {
@@ -1117,5 +1171,51 @@ out albedo = shade.c
             3,
             "outputs align in the last layer"
         );
+    }
+
+    // ---- functions (#68) ----
+
+    pub(crate) const FNS: &str = "#[doc(\"A ring of radius r\")]
+fn ring(p: vec2, r: float, w: float = 0.02) -> sdf = circle(p, r) |> onion(w)
+
+fn tile(p: vec2, n: int) -> vec2 {
+    let q = fract(p * n)
+    q - 0.5
+}
+
+let shape = ring(tile(uv, 4), 0.3)
+let m     = shape |> fill
+out o     = m
+";
+
+    #[test]
+    fn fns_are_not_nodes_and_their_calls_are_operations() {
+        let g = graph(FNS);
+        assert!(g.nodes.iter().all(|n| n.name != "ring" && n.name != "tile"));
+        assert_eq!(
+            g.fns,
+            vec![("ring".to_string(), 0), ("tile".to_string(), 1)]
+        );
+        let (i, shape) = find(&g, "shape", Some(StmtKind::Let));
+        assert_eq!(shape.op, "ring");
+        assert!(!shape.error);
+        // Both fns it calls, for "go to fn" in its menu; `m` calls none.
+        assert_eq!(called_fns(&g, i), vec![("ring", 0), ("tile", 1)]);
+        let (m, _) = find(&g, "m", Some(StmtKind::Let));
+        assert!(called_fns(&g, m).is_empty());
+        // `shape` is still wired from `uv`, an argument of the call.
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| e.to == i && g.nodes[e.from].name == "uv")
+        );
+    }
+
+    #[test]
+    fn fns_called_in_a_block_body() {
+        let src = "fn half(x: float) -> float = x * 0.5\nblock b(v: float = 1.0) -> o: float {\n    half(v)\n}\nout o = b";
+        let g = graph(src);
+        let (i, _) = find(&g, "b", Some(StmtKind::Block));
+        assert_eq!(called_fns(&g, i), vec![("half", 0)]);
     }
 }

@@ -1,0 +1,23 @@
+// examples/rings.isoline — double rings on a grid, written with user functions (fn)
+param count: int = 4 in 1..8
+param radius     = 0.32 in 0.1..0.45
+
+#[doc("Coordinates local to a cell of an n×n grid, centred on 0")]
+fn cell(p: vec2, n: int) -> vec2 = fract(p * n) - 0.5
+
+#[doc("A ring of radius r and half-width w")]
+fn ring(p: vec2, r: float, w: float = 0.04) -> sdf = circle(p, r) |> onion(w)
+
+#[doc("An outer and an inner ring, blended")]
+fn rings(p: vec2, r: float) -> sdf {
+    let outer = ring(p, r, w=0.07)
+    let inner = ring(p, r * 0.55)
+    smooth_union(outer, inner, k=0.02)
+}
+
+let shape  = rings(cell(uv, count), radius)
+let ripple = (fbm(uv, freq=8, octaves=3) - 0.5) * 0.03
+
+out mask   = shape + ripple |> fill(soft=0.004)
+out sdf    = shape
+out albedo = mix(#1d2b53, #ffa300, shape + ripple |> fill(soft=0.004))
