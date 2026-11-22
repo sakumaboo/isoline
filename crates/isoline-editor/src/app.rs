@@ -369,6 +369,7 @@ impl App {
         self.remember_good();
         let was_stale = self.graph.stale;
         self.graph.sync(&self.doc.text, &self.doc.compiled);
+        self.graph.set_transients(self.canvas.transients());
         if self.graph.stale && !was_stale {
             self.note_stale();
         }
@@ -1718,6 +1719,8 @@ impl App {
             return graph::broken_subtitle(b);
         }
         match n.kind {
+            // Placed from the palette, not in the text yet (#97).
+            None if n.transient.is_some() => instances::TRANSIENT_HINT.into(),
             None => "input".into(),
             Some(StmtKind::Param) => {
                 ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
@@ -1797,8 +1800,11 @@ impl App {
         if let Some(s) = out.select {
             self.select_stmt(s);
         }
+        if out.transients {
+            self.graph.set_transients(self.canvas.transients());
+        }
         if let Some(w) = out.wire {
-            self.wire(w);
+            self.wire(w, out.adopt);
         }
         if let Some(why) = out.refused {
             self.message = Some((why, WARNING));
@@ -2689,8 +2695,10 @@ impl App {
         self.message = Some((format!("{label} · u to undo"), OK));
     }
 
-    /// Apply a graph wiring edit as a text edit (undo with `u`).
-    fn wire(&mut self, w: Wire) {
+    /// Apply a graph wiring edit as a text edit (undo with `u`). With
+    /// `adopt`, the wired `uv` / `texel` node becomes the consumer's own
+    /// instance in the same edit (#97).
+    fn wire(&mut self, w: Wire, adopt: Option<canvas::Adopt>) {
         self.flush();
         if self.graph.stale || self.graph.recovered {
             self.message = Some(("fix the parse error to wire nodes".into(), WARNING));
@@ -2873,6 +2881,19 @@ impl App {
                 }
                 _ => Err("no such input".into()),
             },
+            // A fresh `uv` / `texel` node from the palette opened on an
+            // input (#97); `adopt` gives the consumer its own node.
+            Wire::Implicit { name: v, to, input } => {
+                match (nodes[to].stmt, args::row(&nodes[to], input)) {
+                    (Some(s), Some(row)) => {
+                        let ty = nodes[to].inputs.get(input).and_then(|p| p.ty);
+                        let target = port_name(to, input);
+                        instances::connect_new(text, &self.doc.compiled, v, s, &row, ty)
+                            .map(|t| (t, format!("connected {v} → {target}"), String::new()))
+                    }
+                    _ => Err("no such input".into()),
+                }
+            }
             Wire::Bypass { node, inside } => match nodes[inside].stmt {
                 Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
                     let label = format!("bypassed {} in {}", name(node), name(inside));
@@ -2886,7 +2907,15 @@ impl App {
                 if let Some((key, lit)) = record {
                     self.replaced.insert(key, lit);
                 }
+                let new = match &adopt {
+                    Some(a) => instances::apply(&new, std::slice::from_ref(&a.change)),
+                    None => new,
+                };
+                if let Some(id) = adopt.and_then(|a| a.transient) {
+                    self.canvas.remove_transient(id);
+                }
                 self.replace_text_labeled(new, Some(label.clone()));
+                self.graph.set_transients(self.canvas.transients());
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
             }
             Err(e) => self.message = Some((e, WARNING)),
@@ -4033,7 +4062,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click + on a port",
-                "add a node or an out wired from that output (hover the port)",
+                "add a node or an out wired from that output (hover the port); on a vec2 input, a uv or texel node of its own wired into it",
+            ),
+            (
+                "click uv or texel in the list",
+                "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved",
             ),
             (
                 "↑ / ↓ / Enter / Esc",
@@ -4085,7 +4118,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag input to port",
-                "wire from an input: drop it on an output (type feedback as from an output)",
+                "wire from an input: drop it on an output (type feedback as from an output); a vec2 input dropped on empty canvas offers uv / texel",
             ),
             (
                 "drag wired input to empty",

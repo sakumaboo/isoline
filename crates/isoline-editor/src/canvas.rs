@@ -145,6 +145,14 @@ pub enum Wire {
     },
     /// Replace references to `node` inside `inside` by `node`'s input.
     Bypass { node: usize, inside: usize },
+    /// Write implicit value `name` (`uv`, `texel`) into input `input` of
+    /// node `to`, from the palette opened on that input (#97). It comes with
+    /// an [`Adopt`] that gives `to` its own node of it.
+    Implicit {
+        name: &'static str,
+        to: usize,
+        input: usize,
+    },
 }
 
 /// The edit that removes wire `e` (#56): a block input or call row reverts
@@ -296,7 +304,18 @@ pub struct NodeKey {
 /// The [`NodeKey::kind`] of an error node (#49).
 pub const ERROR_KIND: &str = "error";
 
+/// The key of transient node `id` of implicit value `name` (#97).
+pub fn transient_key(name: &str, id: u32) -> NodeKey {
+    NodeKey {
+        name: format!("{name} ~{id}"),
+        kind: "uv",
+    }
+}
+
 pub fn key(n: &Node) -> NodeKey {
+    if let Some(id) = n.transient {
+        return transient_key(&n.name, id);
+    }
     // An implicit value's own node of one consumer (#94): keyed by its owner,
     // so it is selected and placed by itself.
     if let Some(inst) = &n.instance {
@@ -622,8 +641,9 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
         .iter()
         .map(|n| {
             let at = pos2(x[n.layer], y[n.layer]);
-            // Instances sit by their owners (#94): they take no room here.
-            if n.instance.is_none() {
+            // Instances sit by their owners (#94), transient nodes where
+            // they were placed (#97): they take no room here.
+            if n.instance.is_none() && n.transient.is_none() {
                 y[n.layer] += node_size(n, ch).y - NODE_H + ROW_PITCH;
             }
             at
@@ -1085,6 +1105,12 @@ pub struct Output {
     /// Edits of implicit-value instances (#94): moved, duplicated or
     /// deleted `uv` nodes; with `place`, one edit.
     pub instances: Vec<crate::instances::Change>,
+    /// With `wire`: save the wired implicit node as the consumer's own
+    /// instance (#97), in the same edit; a transient node goes once it is.
+    pub adopt: Option<Adopt>,
+    /// The transient nodes changed (#97): the app puts
+    /// [`Canvas::transients`] into the graph.
+    pub transients: bool,
     /// Set `#[preview]` on this block statement: off, or showing an output
     /// (#14, #33).
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
@@ -1100,6 +1126,42 @@ pub struct Output {
     pub expand: Option<(usize, Expand)>,
     /// Each node's box on screen, by graph index.
     pub screen: Vec<Rect>,
+}
+
+/// The [`Adopt`] for a wire from node `from` into node `to` (`rects` in
+/// canvas units): when `from` is a transient node (#97), it becomes `to`'s
+/// own instance where it stands.
+pub fn adopt(nodes: &[Node], rects: &[Rect], from: usize, to: usize) -> Option<Adopt> {
+    let id = nodes.get(from)?.transient?;
+    let owner = nodes.get(to)?.stmt?;
+    Some(Adopt {
+        transient: Some(id),
+        change: crate::instances::Change::Set {
+            owner,
+            name: nodes[from].name.clone(),
+            at: crate::instances::offset(rects.get(from)?.min, rects.get(to)?.min),
+        },
+    })
+}
+
+/// Whether input `k` of `n` may take a fresh `uv` / `texel` node (#97): a
+/// vec2 row of a node with a statement, not wired yet.
+pub fn takes_implicit(n: &Node, k: usize) -> bool {
+    n.stmt.is_some()
+        && n.broken.is_none()
+        && crate::args::row(n, k).is_some()
+        && n.inputs
+            .get(k)
+            .is_some_and(|p| p.ty == Some(isoline_core::Type::Vec2) && p.binding != Binding::Wire)
+}
+
+/// A wire from an implicit value saved as its consumer's own instance (#97).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adopt {
+    /// The transient node wired, dropped once the edit is made; `None` for a
+    /// fresh node from the palette opened on an input.
+    pub transient: Option<u32>,
+    pub change: crate::instances::Change,
 }
 
 /// Which code a node editor opens on (#15).
@@ -1156,6 +1218,13 @@ pub struct Canvas {
     /// The output port showing a `+`: it was hovered, and the pointer has
     /// not left the port or the `+` since.
     plus: Option<(NodeKey, usize)>,
+    /// The input port showing a `+` (#97): a vec2 input, hovered, not wired.
+    plus_in: Option<(NodeKey, usize)>,
+    /// The transient `uv` / `texel` nodes (#97), as `(id, name)`: placed from
+    /// the palette, not in the text until wired. The app adds them to the
+    /// graph after every build ([`crate::graph::Graph::set_transients`]).
+    transients: Vec<(u32, String)>,
+    next_transient: u32,
     /// The node whose name is being edited (#17).
     renaming: Option<Renaming>,
     /// Whether node keys (F2, Ctrl+D, Del) may act this frame: the app is in
@@ -1192,6 +1261,9 @@ impl Default for Canvas {
             items: palette::items(),
             text: String::new(),
             plus: None,
+            plus_in: None,
+            transients: Vec::new(),
+            next_transient: 0,
             renaming: None,
             keys: false,
             colours: Vec::new(),
@@ -1205,9 +1277,38 @@ impl Canvas {
         self.fit = true;
     }
 
-    /// Forget positions (another file was opened).
+    /// Forget positions (another file was opened). Transient nodes go too.
     pub fn reset(&mut self) {
         *self = Canvas::default();
+    }
+
+    /// The transient `uv` / `texel` nodes (#97), as `(id, name)`.
+    pub fn transients(&self) -> &[(u32, String)] {
+        &self.transients
+    }
+
+    /// Place a new transient `name` node (`uv` or `texel`) with its corner
+    /// at canvas point `at` (#97), selected. The graph gets it once the app
+    /// calls [`crate::graph::Graph::set_transients`].
+    pub fn add_transient(&mut self, name: &str, at: Pos2) -> u32 {
+        let id = self.next_transient;
+        self.next_transient += 1;
+        self.transients.push((id, name.to_string()));
+        let k = transient_key(name, id);
+        self.positions.insert(k.clone(), at);
+        self.selection.clear();
+        self.selection.insert(k);
+        id
+    }
+
+    /// Drop transient node `id`: deleted, or saved as an instance once wired.
+    pub fn remove_transient(&mut self, id: u32) {
+        if let Some(j) = self.transients.iter().position(|(t, _)| *t == id) {
+            let (_, name) = self.transients.remove(j);
+            let k = transient_key(&name, id);
+            self.positions.remove(&k);
+            self.selection.remove(&k);
+        }
     }
 
     /// Read node positions from a fresh compile of `text`, also after a parse
@@ -1564,6 +1665,15 @@ impl Canvas {
                     outputs,
                 }) if node < nodes.len() => {
                     let over = pointer.and_then(|p| hit_at(&self.view, p, &rects));
+                    // On empty canvas, from a vec2 input (#97): the palette
+                    // of the implicit values, `uv` first, wired into it.
+                    if over.is_none()
+                        && takes_implicit(&nodes[node], input)
+                        && let Some(p) = pointer.filter(|p| rect.contains(*p))
+                    {
+                        let at = self.view.to_canvas(origin, p);
+                        self.open_palette_into(nodes, rects[node].min, p, at, (node, input));
+                    }
                     if let Some((from, k)) = over.and_then(|h| output_of(nodes, h)) {
                         match outputs.get(&(from, k)) {
                             Some(Ok(())) if nodes[node].has_rows() => {
@@ -1599,6 +1709,11 @@ impl Canvas {
                     box_select(&mut self.selection, touched, mode);
                 }
                 _ => {}
+            }
+            // A wire from a transient node saves it as the consumer's own
+            // instance, where it stands (#97).
+            if let Some(Wire::Port { from, to, .. } | Wire::Connect { from, to, .. }) = out.wire {
+                out.adopt = adopt(nodes, &rects, from, to);
             }
         }
 
@@ -2400,7 +2515,21 @@ impl Canvas {
             }
             // An implicit value's node (#94): duplicating gives a reader its
             // own; an instance can be deleted.
-            if n.kind.is_none() && n.broken.is_none() {
+            // A transient one (#97) is the canvas's own: duplicated and
+            // deleted here.
+            if let Some(id) = n.transient {
+                if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
+                    let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
+                    self.add_transient(&n.name, at);
+                    out.transients = true;
+                    ui.close();
+                }
+                if ui.button(format!("{:<17}Del", "delete")).clicked() {
+                    self.remove_transient(id);
+                    out.transients = true;
+                    ui.close();
+                }
+            } else if n.kind.is_none() && n.broken.is_none() {
                 if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
                     match crate::instances::duplicate(graph, &rects, i) {
                         Ok(c) => out.instances = vec![c],
@@ -2514,6 +2643,60 @@ impl Canvas {
                 }
             }
         }
+        // The `+` on a hovered vec2 input that takes a fresh `uv` (#97), left
+        // of the port: the palette of the implicit values, wired into it.
+        let plus_in_at = |i: usize, k: usize| {
+            in_port(&nodes[i], screen[i], k, z) - vec2((PORT_R * z).max(2.0) + PLUS_R + 5.0, 0.0)
+        };
+        let keep_in = self.plus_in.take().filter(|(nk, k)| {
+            index(nk).is_some_and(|i| {
+                takes_implicit(&nodes[i], *k)
+                    && (near(plus_in_at(i, *k), PLUS_R + 6.0)
+                        || near(in_port(&nodes[i], screen[i], *k, z), PLUS_R + 6.0))
+            })
+        });
+        self.plus_in = if self.drag.is_some() || self.palette.is_some() || open.is_some() {
+            None
+        } else {
+            match hover {
+                Some(Hit::Input(i, k)) if takes_implicit(&nodes[i], k) => Some((key(&nodes[i]), k)),
+                _ => keep_in,
+            }
+        };
+        let mut open_in: Option<(Pos2, (usize, usize))> = None;
+        if let Some((nk, k)) = &self.plus_in
+            && let Some(i) = index(nk)
+        {
+            let c = plus_in_at(i, *k);
+            if clip.contains(c) {
+                let r = ui.interact(
+                    Rect::from_center_size(c, Vec2::splat(PLUS_R * 2.0 + 4.0)),
+                    Id::unique("isoline-plus-in"),
+                    Sense::click(),
+                );
+                let painter = ui.painter_at(clip);
+                let color = if r.hovered() { ACCENT } else { DIM };
+                painter.circle(c, PLUS_R, NODE_FILL, Stroke::new(1.5, color));
+                let arm = PLUS_R * 0.55;
+                for d in [vec2(arm, 0.0), vec2(0.0, arm)] {
+                    painter.line_segment([c - d, c + d], Stroke::new(1.5, color));
+                }
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    r.clone()
+                        .on_hover_text("a uv node of its own, wired into this input");
+                }
+                if r.clicked() {
+                    open_in = Some((c, (i, *k)));
+                }
+            }
+        }
+        if let Some((c, (i, k))) = open_in {
+            // The new node goes left of the `+`.
+            let at = view.to_canvas(origin, c) + vec2(-130.0, -10.0);
+            let corner = view.to_canvas(origin, screen[i].min);
+            self.open_palette_into(nodes, corner, c, at, (i, k));
+        }
         // Double-click or Tab on empty canvas (Tab only while no text field
         // has the keyboard).
         if self.palette.is_none()
@@ -2556,7 +2739,10 @@ impl Canvas {
             return;
         };
         // The live check of a quick expression, once per query (#87).
-        if palette::quick_row(&st.query) && st.quick.as_ref().is_none_or(|p| p.query != st.query) {
+        if st.into.is_none()
+            && palette::quick_row(&st.query)
+            && st.quick.as_ref().is_none_or(|p| p.query != st.query)
+        {
             let from = st.from.and_then(|(i, k)| {
                 Some(palette::From {
                     src: crate::ports::source(nodes, i, k),
@@ -2569,6 +2755,41 @@ impl Canvas {
         match palette::show(ui, st, &self.items, clip) {
             palette::Action::Stay => {}
             palette::Action::Close => self.palette = None,
+            // An implicit value (#97): from an input, a fresh node wired
+            // into it and saved as its own; else a transient node.
+            palette::Action::Choose(i)
+                if matches!(self.items[i].entry, palette::Entry::Input(_)) =>
+            {
+                let palette::Entry::Input(name) = self.items[i].entry else {
+                    return;
+                };
+                let snapped = pos2(at.0 as f32, at.1 as f32);
+                let into = st.into;
+                match into {
+                    Some(t) => {
+                        if let Some(owner) = nodes.get(t.node).and_then(|n| n.stmt) {
+                            out.wire = Some(Wire::Implicit {
+                                name,
+                                to: t.node,
+                                input: t.input,
+                            });
+                            out.adopt = Some(Adopt {
+                                transient: None,
+                                change: crate::instances::Change::Set {
+                                    owner,
+                                    name: name.into(),
+                                    at: crate::instances::offset(snapped, t.corner),
+                                },
+                            });
+                        }
+                    }
+                    None => {
+                        self.add_transient(name, snapped);
+                        out.transients = true;
+                    }
+                }
+                self.palette = None;
+            }
             palette::Action::Choose(i) => {
                 out.add = Some(AddNode {
                     entry: self.items[i].entry,
@@ -2596,6 +2817,29 @@ impl Canvas {
     fn open_palette(&mut self, nodes: &[Node], p: Pos2, at: Pos2, from: Option<(usize, usize)>) {
         let mut st = palette::State::new(p + vec2(8.0, 8.0), at, from);
         st.from_ty = from.and_then(|(i, k)| nodes.get(i)?.outputs.get(k)?.ty);
+        self.palette = Some(st);
+        self.lit_type = None;
+        self.picker = None;
+    }
+
+    /// Open the palette on input `into` of a node (#97), with its popup at
+    /// screen point `p`, placing at canvas point `at`: it lists the implicit
+    /// values, `uv` first.
+    fn open_palette_into(
+        &mut self,
+        nodes: &[Node],
+        corner: Pos2,
+        p: Pos2,
+        at: Pos2,
+        into: (usize, usize),
+    ) {
+        let mut st = palette::State::new(p + vec2(8.0, 8.0), at, None);
+        st.from_ty = nodes.get(into.0).and_then(|n| n.inputs.get(into.1)?.ty);
+        st.into = Some(palette::Target {
+            node: into.0,
+            input: into.1,
+            corner,
+        });
         self.palette = Some(st);
         self.lit_type = None;
         self.picker = None;
@@ -2738,6 +2982,22 @@ impl Canvas {
                 i.consume_key(Modifiers::NONE, Key::Delete),
             )
         });
+        // Transient nodes (#97) are the canvas's own.
+        let (transient, picked): (Vec<usize>, Vec<usize>) = picked
+            .into_iter()
+            .partition(|&i| nodes[i].transient.is_some());
+        if (dup || del) && !transient.is_empty() {
+            for &i in &transient {
+                let n = &nodes[i];
+                if dup {
+                    let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
+                    self.add_transient(&n.name, at);
+                } else if let Some(id) = n.transient {
+                    self.remove_transient(id);
+                }
+            }
+            out.transients = true;
+        }
         let made: Vec<Result<crate::instances::Change, String>> = if dup {
             picked
                 .iter()

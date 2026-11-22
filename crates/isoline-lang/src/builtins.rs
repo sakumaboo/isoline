@@ -22,7 +22,8 @@ pub enum Category {
     Derived,
     Output,
     Math,
-    Input,
+    /// Outside data read from files: `image` (#70, #97).
+    Image,
 }
 
 impl Category {
@@ -38,7 +39,7 @@ impl Category {
             Category::Derived => "derived",
             Category::Output => "output",
             Category::Math => "math",
-            Category::Input => "input",
+            Category::Image => "image",
         }
     }
 
@@ -53,7 +54,7 @@ impl Category {
         Category::Derived,
         Category::Output,
         Category::Math,
-        Category::Input,
+        Category::Image,
     ];
 }
 
@@ -2031,10 +2032,10 @@ fn catalogue() -> Vec<Builtin> {
                 V::from_slice(&r)
             },
         ),
-        // ---------------------------------------------------------- input
+        // ---------------------------------------------------------- image
         b(
             "image",
-            Input,
+            Image,
             "An image file as a colour field (PNG 8/16-bit or OpenEXR), sampled bilinearly at `p`. `path` is relative to the graph. `space`: `srgb` decodes colour, `linear` keeps data as stored, `auto` is linear for EXR and greyscale PNG, else sRGB. `addr`: `wrap` (the image is assumed to tile) or `clamp`; `auto` wraps when the graph tiles. Alpha is the 4th channel (`.a`).",
             vec![
                 req("path", K::Path),

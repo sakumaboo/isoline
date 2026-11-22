@@ -60,13 +60,16 @@ pub enum Entry {
     Fn(usize),
     /// An expression preset: index into [`crate::args::PRESETS`] (#85).
     Expr(usize),
+    /// An implicit value's node, `uv` or `texel` (#97): placed as a transient
+    /// node, saved once wired; from an input, wired into it.
+    Input(&'static str),
 }
 
 impl Entry {
     /// Whether the entry can take a wire from an output port: a param
     /// cannot, so it is hidden from a palette opened from a port.
     pub fn takes_wire(self) -> bool {
-        !matches!(self, Entry::Param(_))
+        !matches!(self, Entry::Param(_) | Entry::Input(_))
     }
 
     /// Whether the entry has an input a wire of type `ty` may go into, for a
@@ -77,7 +80,7 @@ impl Entry {
     /// wire. Only a filter: [`insert`] still checks the wiring.
     pub fn takes(self, ty: Option<Type>) -> bool {
         match (self, ty) {
-            (Entry::Param(_), _) => false,
+            (Entry::Param(_) | Entry::Input(_), _) => false,
             (Entry::Builtin(b), Some(t)) => b.params.iter().any(|p| kind_takes(p.kind, t)),
             _ => true,
         }
@@ -116,6 +119,8 @@ pub const BLOCK_GROUP: &str = "block";
 pub const IO_GROUP: &str = "param / out";
 /// The heading of the file's `fn`s.
 pub const FN_GROUP: &str = "functions";
+/// The heading of the implicit values `uv` and `texel` (#97).
+pub const INPUT_GROUP: &str = "input";
 /// The heading of "expression" and the arithmetic presets (#85).
 pub const EXPR_GROUP: &str = "expression";
 /// The name "empty block" derives node names from.
@@ -163,8 +168,9 @@ pub const IO_ENTRIES: [(&str, Entry); 7] = [
 ];
 
 /// Every entry, in palette order: "empty block", the param and out
-/// entries, then the builtins by category (in the catalogue's category
-/// order), one per name.
+/// entries, the expression presets, the builtins by category (in the
+/// catalogue's category order), one per name, then `uv` and `texel` under
+/// "input" (#97).
 pub fn items() -> Vec<Item> {
     let mut v = vec![Item {
         name: "empty block".into(),
@@ -218,6 +224,16 @@ pub fn items() -> Vec<Item> {
                 entry: Entry::Builtin(b),
             });
         }
+    }
+    for (name, _) in crate::graph::IMPLICIT {
+        v.push(Item {
+            name: name.into(),
+            group: INPUT_GROUP,
+            doc: format!(
+                "A {name} node of its own. Wire it into an input to keep it: it is saved on that node as #[{name}(dx, dy)]; unwired, it is gone on reload."
+            ),
+            entry: Entry::Input(name),
+        });
     }
     v
 }
@@ -314,6 +330,15 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
         .collect();
     hits.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), i));
     hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The matches of a palette opened on an input taking `ty` (#97): the
+/// implicit values it takes, `uv` first.
+pub fn visible_into(items: &[Item], query: &str, ty: Option<Type>) -> Vec<usize> {
+    search(items, query)
+        .into_iter()
+        .filter(|&i| matches!(items[i].entry, Entry::Input(_)) && ty == Some(Type::Vec2))
+        .collect()
 }
 
 /// The matches the popup lists: [`search`]; opened from a port of type
@@ -550,6 +575,11 @@ pub fn insert(
     at: (i64, i64),
     from: Option<&From>,
 ) -> Result<Inserted, String> {
+    // An implicit value has no statement of its own (#97): the canvas
+    // places it.
+    if let Entry::Input(n) = entry {
+        return Err(format!("{n} is placed on the canvas, not inserted"));
+    }
     // A `fn` entry: the definition it calls, which must still be there.
     let func = match entry {
         Entry::Fn(i) => {
@@ -573,6 +603,7 @@ pub fn insert(
         Entry::Out => OUT_BASE,
         Entry::Fn(_) => func.map_or("call", |f| f.1),
         Entry::Expr(j) => crate::args::PRESETS.get(j).ok_or("no such preset")?.0,
+        Entry::Input(n) => n,
     };
     let name = unique_name(file, base);
     // A param takes no wire.
@@ -590,7 +621,7 @@ pub fn insert(
     };
     let src = from.map(|f| f.src.text());
     let kind = match entry {
-        Entry::Builtin(_) | Entry::Fn(_) | Entry::Expr(_) => StmtKind::Let,
+        Entry::Builtin(_) | Entry::Fn(_) | Entry::Expr(_) | Entry::Input(_) => StmtKind::Let,
         Entry::EmptyBlock => StmtKind::Block,
         Entry::Param(_) => StmtKind::Param,
         Entry::Out => StmtKind::Out,
@@ -635,6 +666,7 @@ pub fn insert(
             "out {name} = {}",
             src.as_deref().unwrap_or(OUT_PLACEHOLDER)
         )],
+        Entry::Input(_) => Vec::new(),
     };
     let mut first_error = None;
     for body in &bodies {
@@ -653,6 +685,7 @@ pub fn insert(
         Entry::Param(_) => "a param",
         Entry::Out => "an out",
         Entry::Expr(j) => crate::args::PRESETS[j].0,
+        Entry::Input(n) => n,
     };
     Err(match src {
         Some(s) => format!("can't connect {s} to {what}: no input takes it"),
@@ -677,8 +710,11 @@ pub struct State {
     /// The output port it was opened from: `(node, output)`.
     pub from: Option<(usize, usize)>,
     /// That port's type: only entries with an input taking it are listed
-    /// (#86). `None` for an untyped port.
+    /// (#86). `None` for an untyped port. Opened on an input, its type.
     pub from_ty: Option<Type>,
+    /// The input it was opened on (#97): it lists the implicit values that
+    /// input takes, and the one chosen is wired into it.
+    pub into: Option<Target>,
     /// Opened this frame.
     pub fresh: bool,
     /// The live check of the query as a quick expression (#87), computed by
@@ -699,11 +735,37 @@ impl State {
             at,
             from,
             from_ty: None,
+            into: None,
             fresh: true,
             quick: None,
             scroll: false,
             held: Vec::new(),
         }
+    }
+}
+
+/// The input a palette was opened on (#97).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub node: usize,
+    pub input: usize,
+    /// The node's top-left corner (canvas units), for the new node's offset.
+    pub corner: Pos2,
+}
+
+impl State {
+    /// The rows listed: [`visible`], or [`visible_into`] on an input.
+    pub fn matches(&self, items: &[Item]) -> Vec<usize> {
+        match self.into {
+            Some(_) => visible_into(items, &self.query, self.from_ty),
+            None => visible(items, &self.query, self.from.map(|_| self.from_ty)),
+        }
+    }
+
+    /// The query as [`pick`] reads it: on an input there is no quick
+    /// expression (#97), so none.
+    fn pick_query(&self) -> &str {
+        if self.into.is_some() { "" } else { &self.query }
     }
 }
 
@@ -840,8 +902,8 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     if !state.held.is_empty() {
         ctx.request_repaint();
     }
-    let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
-    let extra = usize::from(quick_row(&state.query));
+    let matches = state.matches(items);
+    let extra = usize::from(quick_row(state.pick_query()));
     // Keys first, before the text field sees them.
     let (down, up, enter, esc) = ui.ctx().input_mut(|i| {
         (
@@ -858,7 +920,12 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
     state.scroll |= down || up;
     let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     if enter {
-        match pick(&state.query, state.quick.as_ref(), state.selected, &matches) {
+        match pick(
+            state.pick_query(),
+            state.quick.as_ref(),
+            state.selected,
+            &matches,
+        ) {
             // A quick expression that doesn't compile: Enter does nothing.
             Action::Stay => {}
             a => return a,
@@ -885,7 +952,9 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut state.query)
                                 .frame(egui::Frame::NONE)
-                                .hint_text(if state.from.is_some() {
+                                .hint_text(if state.into.is_some() {
+                                    "a node of its own, wired into this input"
+                                } else if state.from.is_some() {
                                     "add a node wired from this port, or type _ * 2"
                                 } else {
                                     "add a node, or type an expression"
@@ -900,8 +969,8 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                         }
                     });
                     ui.colored_label(BORDER, "─".repeat(46));
-                    let matches = visible(items, &state.query, state.from.map(|_| state.from_ty));
-                    let extra = usize::from(quick_row(&state.query));
+                    let matches = state.matches(items);
+                    let extra = usize::from(quick_row(state.pick_query()));
                     if matches.is_empty() && extra == 0 {
                         ui.colored_label(DIM, "no match");
                     }
@@ -1024,7 +1093,11 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                     }
                     ui.colored_label(
                         DIM,
-                        "type to filter, or an expression (_ is the source) · ↑↓ · Enter adds · Esc closes",
+                        if state.into.is_some() {
+                            "type to filter · ↑↓ · Enter wires it in · Esc closes"
+                        } else {
+                            "type to filter, or an expression (_ is the source) · ↑↓ · Enter adds · Esc closes"
+                        },
                     );
                 });
         });
@@ -1200,7 +1273,67 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         let presets = crate::args::PRESETS.len();
-        assert_eq!(items.len(), distinct.len() + 1 + IO_ENTRIES.len() + presets);
+        let implicit = crate::graph::IMPLICIT.len();
+        assert_eq!(
+            items.len(),
+            distinct.len() + 1 + IO_ENTRIES.len() + presets + implicit
+        );
+    }
+
+    /// #97: `image` has its own category; "input" holds only the implicit
+    /// values, `uv` then `texel`, and comes last.
+    #[test]
+    fn image_and_input_categories() {
+        let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
+        assert!(
+            names.contains(&"image") && !names.contains(&"input"),
+            "{names:?}"
+        );
+        assert_eq!(builtins::lookup("image")[0].category, Category::Image);
+        let items = items();
+        let group = |g: &str| -> Vec<&str> {
+            items
+                .iter()
+                .filter(|it| it.group == g)
+                .map(|it| it.name.as_str())
+                .collect()
+        };
+        assert_eq!(group("image"), ["image"]);
+        assert_eq!(group(INPUT_GROUP), ["uv", "texel"]);
+        assert_eq!(items.last().map(|it| it.group), Some(INPUT_GROUP));
+        let uv = items.iter().position(|it| it.name == "uv").unwrap();
+        assert!(matches!(items[uv].entry, Entry::Input("uv")));
+        assert!(!items[uv].entry.takes_wire());
+        // A palette from an output lists no implicit value: they take no
+        // wire.
+        for ty in [None, Some(Type::Vec2), Some(Type::Float)] {
+            let shown = visible(&items, "", Some(ty));
+            assert!(
+                shown
+                    .iter()
+                    .all(|&i| !matches!(items[i].entry, Entry::Input(_)))
+            );
+        }
+        // One opened on a vec2 input lists them, `uv` first; on any other
+        // input, none.
+        let into = visible_into(&items, "", Some(Type::Vec2));
+        let into: Vec<&str> = into.iter().map(|&i| items[i].name.as_str()).collect();
+        assert_eq!(into, ["uv", "texel"]);
+        assert_eq!(visible_into(&items, "tex", Some(Type::Vec2)).len(), 1);
+        assert!(visible_into(&items, "", Some(Type::Float)).is_empty());
+        // No statement of their own: the canvas places them.
+        let f = compiled("out o = 1").file;
+        assert!(insert("out o = 1", &f, items[uv].entry, (0, 0), None).is_err());
+        // The quick-expression row is off on an input.
+        let mut st = State::new(Pos2::ZERO, Pos2::ZERO, None);
+        st.query = "_ * 2".into();
+        assert!(quick_row(st.pick_query()));
+        st.into = Some(Target {
+            node: 0,
+            input: 0,
+            corner: Pos2::ZERO,
+        });
+        assert!(!quick_row(st.pick_query()));
     }
 
     #[test]
@@ -1249,7 +1382,8 @@ mod tests {
     fn every_builtin_inserts_compiling_fmt_clean_text() {
         let t = example();
         let file = compiled(&t).file;
-        for it in items() {
+        // Implicit values have no statement of their own (#97).
+        for it in items().into_iter().filter(|it| it.group != INPUT_GROUP) {
             let r = insert(&t, &file, it.entry, (40, 600), None)
                 .unwrap_or_else(|e| panic!("{}: {e}", it.name));
             clean(&r.text);
@@ -1568,10 +1702,10 @@ mod tests {
             Entry::Builtin(b) => b.params.iter().any(|p| kind_takes(p.kind, Type::Sdf)),
             _ => true,
         }));
-        // An untyped port only hides the params.
+        // An untyped port only hides the params and the implicit values.
         assert_eq!(
             visible(&items, "", Some(None)).len(),
-            visible(&items, "", None).len() - IO_ENTRIES.len() + 1
+            visible(&items, "", None).len() - IO_ENTRIES.len() + 1 - crate::graph::IMPLICIT.len()
         );
     }
 
