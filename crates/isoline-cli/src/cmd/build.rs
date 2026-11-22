@@ -417,30 +417,52 @@ struct Planned {
 /// What a `--only` name bakes (#100).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    /// An `out` of the graph: an output of its program.
-    Out,
+    /// The `out` of this (bare) name: an output of the graph's program.
+    Out(String),
     /// A `let`, a param or a block output: an output of the extra program
     /// ([`isoline_lang::compile_with_extra_outputs`]).
     Value(ExtraTarget),
 }
 
-/// What `name` in `--only` names in a graph: an `out` first, then a block
-/// output (`terrain.height`, or a block with one output by its own name), a
-/// top-level `let`, a param. `None` when it names none of these.
+/// The prefixes that say which kind of item a `--only` name is, for when an
+/// `out`, a `let` and a param share a name: `out:height`, `let:height`,
+/// `param:height`.
+pub const ONLY_PREFIXES: [&str; 3] = ["out", "let", "param"];
+
+/// What `name` in `--only` names in a graph. With a prefix (`let:NAME`,
+/// [`ONLY_PREFIXES`]) only that kind is looked up. Without one: an `out`
+/// first, then a block output (`terrain.height`, or a block with one output
+/// by its own name), a top-level `let`, a param. `None` when it names none
+/// of these.
 pub fn pick(name: &str, file: &ast::File, blocks: &[BlockInfo]) -> Option<Pick> {
-    let has = |k: StmtKind| {
+    let has = |k: StmtKind, name: &str| {
         file.stmts
             .iter()
             .any(|s| s.kind == k && s.name.name == name)
     };
+    if let Some((prefix, bare)) = name.split_once(':') {
+        let (kind, pick) = match prefix {
+            "out" => (StmtKind::Out, Pick::Out(bare.to_string())),
+            "let" => (
+                StmtKind::Let,
+                Pick::Value(ExtraTarget::Let(bare.to_string())),
+            ),
+            "param" => (
+                StmtKind::Param,
+                Pick::Value(ExtraTarget::Param(bare.to_string())),
+            ),
+            _ => return None,
+        };
+        return has(kind, bare).then_some(pick);
+    }
     let block_output = |block: &str, output: &str| {
         Pick::Value(ExtraTarget::BlockOutput {
             block: block.to_string(),
             output: output.to_string(),
         })
     };
-    if has(StmtKind::Out) {
-        return Some(Pick::Out);
+    if has(StmtKind::Out, name) {
+        return Some(Pick::Out(name.to_string()));
     }
     if let Some((block, output)) = name.split_once('.') {
         let b = blocks.iter().find(|b| b.name == block)?;
@@ -456,18 +478,18 @@ pub fn pick(name: &str, file: &ast::File, blocks: &[BlockInfo]) -> Option<Pick> 
             _ => None,
         };
     }
-    if has(StmtKind::Let) {
+    if has(StmtKind::Let, name) {
         return Some(Pick::Value(ExtraTarget::Let(name.to_string())));
     }
-    if has(StmtKind::Param) {
+    if has(StmtKind::Param, name) {
         return Some(Pick::Value(ExtraTarget::Param(name.to_string())));
     }
     None
 }
 
-/// Every name `--only` accepts in a graph, grouped:
-/// `outputs: a, b; lets: c; params: d; block outputs: e.f`.
-pub fn only_names(file: &ast::File, blocks: &[BlockInfo]) -> String {
+/// Every name `--only` accepts in a graph, by group: `outputs`, `lets`,
+/// `params`, `block_outputs` (`block.output`), each in source order.
+pub fn only_names(file: &ast::File, blocks: &[BlockInfo]) -> Vec<(&'static str, Vec<String>)> {
     let of = |k: StmtKind| {
         let mut v: Vec<String> = Vec::new();
         for s in file.stmts.iter().filter(|s| s.kind == k) {
@@ -485,17 +507,53 @@ pub fn only_names(file: &ast::File, blocks: &[BlockInfo]) -> String {
                 .map(move |o| format!("{}.{}", b.name, o.name))
         })
         .collect();
-    [
+    vec![
         ("outputs", of(StmtKind::Out)),
         ("lets", of(StmtKind::Let)),
         ("params", of(StmtKind::Param)),
-        ("block outputs", block_outputs),
+        ("block_outputs", block_outputs),
     ]
-    .into_iter()
-    .filter(|(_, v)| !v.is_empty())
-    .map(|(what, v)| format!("{what}: {}", v.join(", ")))
-    .collect::<Vec<_>>()
-    .join("; ")
+}
+
+/// [`only_names`] as text: `outputs: a, b; lets: c; block outputs: e.f`
+/// (empty groups left out).
+fn only_names_text(groups: &[(&str, Vec<String>)]) -> String {
+    groups
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(what, v)| format!("{}: {}", what.replace('_', " "), v.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `--only` names no `out`, `let`, param or block output (exit 2).
+pub const E_ONLY_UNKNOWN: &str = "E0901";
+/// `--only` names a value that reads a computed pass (exit 2).
+pub const E_ONLY_READS_PASS: &str = "E0902";
+
+/// Report a `--only` name that cannot be baked: an error line, and in JSON
+/// mode a diagnostic with `code`, the name and every valid name (#100).
+fn only_error(term: &Term, l: &super::Loaded, code: &str, name: &str, message: String) -> u8 {
+    let groups = only_names(&l.compiled.file, &l.compiled.blocks);
+    let text = format!("{}: {message} ({})", l.display, only_names_text(&groups));
+    term.verb("error", &text);
+    let valid: serde_json::Map<String, serde_json::Value> = groups
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), json!(v)))
+        .collect();
+    term.emit(json!({
+        "type": "diagnostic", "severity": "error", "code": code,
+        "message": message, "file": l.display, "name": name,
+        "valid_names": valid, "primary": null, "secondary": [], "notes": [],
+        "rendered": format!("error[{code}]: {text}\n"),
+    }));
+    EXIT_USAGE
+}
+
+/// The file-name part of an output called `name`: `let:height` →
+/// `let-height` (`:` is not allowed in Windows file names).
+fn file_part(name: &str) -> String {
+    name.replace(':', "-")
 }
 
 fn build_one(
@@ -524,7 +582,7 @@ fn build_one(
         let file = isoline_lang::parser::parse(src).file;
         only.iter()
             .filter_map(|n| match pick(n, &file, blocks)? {
-                Pick::Out => None,
+                Pick::Out(_) => None,
                 Pick::Value(target) => Some(ExtraOutput {
                     name: n.to_string(),
                     target,
@@ -551,39 +609,43 @@ fn build_one(
         );
         return EXIT_DIAGNOSTICS;
     };
-    let (mut outs, mut values) = (Vec::new(), Vec::new());
+    let (mut outs, mut values): (Vec<String>, Vec<&str>) = (Vec::new(), Vec::new());
     for &name in &only {
         match pick(name, &l.compiled.file, &l.compiled.blocks) {
-            Some(Pick::Out) => outs.push(name),
+            Some(Pick::Out(out)) => {
+                if !outs.contains(&out) {
+                    outs.push(out);
+                }
+            }
             Some(Pick::Value(_)) => {
                 let lowered = extra
                     .as_ref()
                     .is_some_and(|x| x.program.main.outputs.iter().any(|o| o.name == name));
                 if !lowered {
-                    term.verb(
-                        "error",
+                    return only_error(
+                        term,
+                        &l,
+                        E_ONLY_READS_PASS,
+                        name,
                         format!(
-                            "{}: `{name}` reads a pass, so it cannot be baked on its own; bake an `out` that uses it",
-                            l.display
+                            "`{name}` reads a pass, so it cannot be baked on its own yet (#79); bake an `out` that uses it"
                         ),
                     );
-                    return EXIT_USAGE;
                 }
                 values.push(name);
             }
             None => {
-                term.verb(
-                    "error",
-                    format!(
-                        "{}: no output, let, param or block output named `{name}` ({})",
-                        l.display,
-                        only_names(&l.compiled.file, &l.compiled.blocks)
-                    ),
+                return only_error(
+                    term,
+                    &l,
+                    E_ONLY_UNKNOWN,
+                    name,
+                    format!("no output, let, param or block output named `{name}`"),
                 );
-                return EXIT_USAGE;
             }
         }
     }
+    let outs: Vec<&str> = outs.iter().map(String::as_str).collect();
     // The programs to bake: the graph's outs (all, or those asked for), then
     // the other values asked for.
     let mut bakes: Vec<(Staged, Staged)> = Vec::new();
@@ -645,7 +707,7 @@ fn build_one(
                 .outputs
                 .get(&o.name)
                 .and_then(|s| s.file.clone())
-                .unwrap_or_else(|| output_file_name(&graph_name, &o.name, format));
+                .unwrap_or_else(|| output_file_name(&graph_name, &file_part(&o.name), format));
             Planned {
                 bake,
                 output: o.name.clone(),

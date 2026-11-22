@@ -1455,16 +1455,31 @@ isoline edit [FILE]            launch the editor (execs the isoline-editor binar
 
 `--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
 value of the graph (#100): a top-level `let`, a param, or a block output written
-`block.output` (a block with one output also by its own name). A name is an `out` first,
-then a block output, a `let`, a param. The values that are not `out`s are lowered as a
-second program (`isoline_lang::compile_with_extra_outputs`, the same lowering as the
-editor's thumbnails, #86) at the target's size, seed and params, baked on the same
-backend, and written like outputs: `<graph>_<name>.<ext>` (`bricks_mask.m.png`), with
-`[target.outputs.NAME]` overrides, artefact lines and stamps as for an `out`; a baked
-`let` is the same pixels as an `out` of the same value. An unknown name is a usage error
-listing every valid one (`outputs: …; lets: …; params: …; block outputs: …`). A value
-that reads a computed pass cannot be baked on its own yet (usage error); bake an `out`
-that uses it.
+`block.output` (a block with one output also by its own name). A plain name is an `out`
+first, then a block output, a `let`, a param. When names clash, a prefix picks the kind:
+`out:NAME`, `let:NAME` or `param:NAME` (`--only height,let:height` bakes both the `out`
+and the `let` called `height`). The values that are not `out`s are lowered as a second
+program (`isoline_lang::compile_with_extra_outputs`, the same lowering as the editor's
+thumbnails, #86) at the target's size, seed and params, baked on the same backend, and
+written like outputs: `<graph>_<name>.<ext>`, with `:` written as `-`
+(`bricks_mask.m.png`, `bricks_let-height.png`), with `[target.outputs.NAME]` overrides
+(keyed by the name as given), artefact lines and stamps as for an `out`. A baked `let`
+is the same pixels as an `out` of the same value.
+
+`--only` errors are usage errors (exit 2). They are printed as an error line, and with
+`--message-format json` as a diagnostic: `{"type": "diagnostic", "severity": "error",
+"code", "message", "file", "name", "valid_names": {"outputs", "lets", "params",
+"block_outputs"}, "rendered"}`, where `primary` is `null` because the name comes from
+the command line, not the source. The codes are in a range of their own for the CLI:
+
+| Code | Meaning |
+|---|---|
+| E0901 | `--only` names no `out`, `let`, param or block output (or none of the prefix's kind) |
+| E0902 | `--only` names a value that reads a computed pass |
+
+**Known limitation (pending #79).** A value that reads a computed `pass` cannot be baked
+on its own yet (E0902), because the extra program never runs a pass (§19.9). Bake an
+`out` that uses it instead.
 
 `isoline nodes FILE.isoline` lists the file's `block`s and `fn`s in source order, each
 with its signature and `#[doc("…")]`; `isoline nodes FILE NAME` shows one, with its

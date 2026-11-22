@@ -707,3 +707,92 @@ fn build_tile_writes_contact_sheets() {
     let (code, _, _) = run(bin().args(["build", "--tile", "17"]));
     assert_eq!(code, 2);
 }
+
+/// #100: `let:NAME` / `out:NAME` / `param:NAME` pick the kind when names
+/// clash; a plain name keeps preferring the `out`. `--only` errors are JSON
+/// diagnostics (code, name, valid names) in JSON mode, and exit 2.
+#[test]
+fn build_only_prefixes_and_json_errors() {
+    let out = scratch("only-prefix");
+    let graph = root().join("examples/bricks_blocks.isoline");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "16", "--backend", "cpu"])
+        .args(["--only", "height,let:height,out:height,param:gap", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    let names: Vec<String> = {
+        let mut v: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        names,
+        [
+            "bricks_blocks_height.png",
+            "bricks_blocks_let-height.png",
+            "bricks_blocks_param-gap.png"
+        ]
+    );
+    // Where the out and the let differ, each prefix bakes its own.
+    let clash = out.join("clash.isoline");
+    std::fs::write(
+        &clash,
+        "let v = fbm(uv, freq=4)
+out v = 1.0 - v
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&clash)
+        .args(["--size", "16", "--backend", "cpu"])
+        .args(["--only", "v,let:v", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(
+        std::fs::read(out.join("clash_v.png")).unwrap(),
+        std::fs::read(out.join("clash_let-v.png")).unwrap(),
+    );
+    let json_err = |g: &Path, only: &str| {
+        let (code, stdout, _) = run(bin()
+            .arg("build")
+            .arg(g)
+            .args(["--size", "16", "--backend", "cpu", "--only", only])
+            .args(["--message-format", "json", "--out"])
+            .arg(&out));
+        assert_eq!(code, 2, "{stdout}");
+        let d: serde_json::Value = stdout
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["type"] == "diagnostic")
+            .unwrap_or_else(|| panic!("no diagnostic: {stdout}"));
+        assert_eq!(d["severity"], "error");
+        d
+    };
+    for only in ["nope", "let:normal", "out:shape"] {
+        let d = json_err(&graph, only);
+        assert_eq!(d["code"], "E0901");
+        assert_eq!(d["name"], only);
+        assert_eq!(d["valid_names"]["lets"], serde_json::json!(["height"]));
+        assert_eq!(
+            d["valid_names"]["block_outputs"],
+            serde_json::json!(["shape.s", "mask.m"])
+        );
+    }
+    let pass = out.join("pass.isoline");
+    std::fs::write(
+        &pass,
+        "pass h = fbm(uv, freq=4)\nlet b = h * 0.5\nout o = b\n",
+    )
+    .unwrap();
+    let d = json_err(&pass, "b");
+    assert_eq!(d["code"], "E0902");
+    assert_eq!(d["valid_names"]["outputs"], serde_json::json!(["o"]));
+}
