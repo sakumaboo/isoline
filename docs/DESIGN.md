@@ -2157,6 +2157,32 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   (`Ctrl+D`; fresh name, `#[pos]` two grid cells away), delete (`Del`; inputs wired
   to it reset), toggle `#[collapsed]`; all also in the context menu, and duplicate
   and delete act on the whole selection.
+- **Copy, cut and paste** (#105) **[built]** (`clip.rs`). On the canvas, `Ctrl+C`
+  copies the selected nodes to the system clipboard as plain isoline text: each
+  statement with its attribute lines (`pos`, `uv` instances, `preview`,
+  `collapsed`, `color`, `doc`) in source order, a node without `#[pos]` given one
+  at its corner, plus the `fn`s they call. `Ctrl+X` copies, then deletes: `uv`
+  nodes by #108's rules, the rest by #17's, one undo step. When a text field has
+  the keyboard (the code pane, a node editor), the keys keep their text meaning
+  (#44). `Ctrl+V` parses the clipboard as statements ("clipboard isn't isoline"
+  otherwise, nothing changes) and pastes them as one undo step:
+  - **At the cursor, layout kept**: every `#[pos]` moves by one offset, so the
+    group's top-left corner lands on the mouse (snapped; the view's centre when
+    the mouse is off the canvas, the click point for the canvas menu's paste).
+    `#[uv]` offsets are relative to their node and are kept.
+  - **Names**: a name the file already has gets a fresh one (`a` → `a2`), and
+    references among the pasted statements follow it, so the group stays wired
+    to itself; a `let` and an `out` of one name keep sharing it. A `fn` the file
+    has word for word is not pasted again; one with other text is renamed with
+    its calls.
+  - **Outside references**: a name the file has stays, and the paste is wired to
+    it; one it lacks is unwired: the parameter's default (`freq=k` → `freq=4`) or a
+    typed placeholder (`half(0.0)`; `t.h` as a whole), the first that compiles.
+    The status line names them ("1 input unwired: k").
+  - **Where**: the group goes after the last statement of the file it uses,
+    else at the end, in its own order. The pasted nodes become the selection;
+    pasting again pastes again, with new names. The result compiles with no more
+    errors than before, or nothing changes and the error shows.
 - **Input instances** (#94, #108) **[decided]**. Every node of an implicit value
   (`uv`, `texel`) is an *instance* belonging to one consumer, the statement that
   reads it, so no source fans out long wires. **There is no shared node.** The

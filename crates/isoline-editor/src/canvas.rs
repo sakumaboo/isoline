@@ -1103,6 +1103,18 @@ pub enum NodeOp {
     Delete(Vec<usize>),
     /// Turn `#[collapsed]` on or off (#17).
     Collapse { stmt: usize, on: bool },
+    /// Copy items to the clipboard as isoline text, each with its node's
+    /// top-left corner (snapped) for one without a `#[pos]` (#105).
+    Copy(Vec<(usize, (i64, i64))>),
+    /// Copy, then delete in one edit: the items by the #17 rules, selected
+    /// `uv` / `texel` nodes by #108's ([`crate::instances::target`]s).
+    Cut {
+        items: Vec<(usize, (i64, i64))>,
+        implicit: Vec<(usize, String)>,
+    },
+    /// Paste clipboard text with the group's top-left corner at `at`
+    /// (canvas units, snapped) (#105).
+    Paste { text: String, at: (i64, i64) },
 }
 
 /// What the user asked for this frame.
@@ -1222,6 +1234,9 @@ pub struct Canvas {
     /// Where the context menu was opened (canvas units), for the nodes its
     /// empty-canvas entries add (#47).
     menu_at: Pos2,
+    /// Where a paste asked for from the menu goes (#105): the clipboard's
+    /// text arrives as a paste event on a later frame.
+    paste_at: Option<Pos2>,
     fit: bool,
     lit_press: Option<LitPress>,
     lit_type: Option<LitType>,
@@ -1272,6 +1287,7 @@ impl Default for Canvas {
             menu_open: false,
             attr_edit: None,
             menu_at: Pos2::ZERO,
+            paste_at: None,
             fit: true,
             lit_press: None,
             lit_type: None,
@@ -2343,6 +2359,7 @@ impl Canvas {
             &mut out,
         );
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
+        self.clip_keys(ui, graph, &rects, rect, pointer, &mut out);
         self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
         self.attr_ui(ui, nodes, &screen, &name_font, &mut out);
@@ -2409,6 +2426,13 @@ impl Canvas {
             let Some(i) = menu else {
                 if ui.button("fit view           f").clicked() {
                     fit = true;
+                    ui.close();
+                }
+                // Paste here (#105): the clipboard comes as a paste event.
+                if ui.button(format!("{:<17}Ctrl+V", "paste")).clicked() {
+                    self.paste_at = Some(self.menu_at);
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.close();
                 }
                 // Every thumbnail at once: a view setting (#86).
@@ -2554,6 +2578,18 @@ impl Canvas {
                         .clicked()
                 {
                     out.op = Some(NodeOp::Duplicate(group.clone()));
+                    ui.close();
+                }
+                // As text on the clipboard (#105).
+                if whole && ui.button(format!("{:<17}Ctrl+C", what("copy"))).clicked() {
+                    out.op = Some(NodeOp::Copy(group.clone()));
+                    ui.close();
+                }
+                if whole && ui.button(format!("{:<17}Ctrl+X", what("cut"))).clicked() {
+                    out.op = Some(NodeOp::Cut {
+                        items: group.clone(),
+                        implicit: Vec::new(),
+                    });
                     ui.close();
                 }
                 if ui.button(format!("{:<17}Del", what("delete"))).clicked() {
@@ -2934,6 +2970,83 @@ impl Canvas {
             self.lit_type = None;
             self.picker = None;
             self.palette = None;
+        }
+    }
+
+    /// The nodes to select after a paste (#105).
+    pub fn select_keys(&mut self, keys: Vec<NodeKey>) {
+        self.selection = keys.into_iter().collect();
+    }
+
+    /// Ctrl+C, Ctrl+X and Ctrl+V on the canvas (#105): copy or cut the
+    /// selected nodes as isoline text, paste text at the cursor (or where the
+    /// menu's paste was asked for, else the view's centre). A text field
+    /// with the keyboard keeps them (#44).
+    fn clip_keys(
+        &mut self,
+        ui: &mut Ui,
+        graph: &Graph,
+        rects: &[Rect],
+        clip: Rect,
+        pointer: Option<Pos2>,
+        out: &mut Output,
+    ) {
+        let menu_paste = self.paste_at.is_some();
+        if !menu_paste && (!self.keys || self.wants_keys() || out.op.is_some()) {
+            return;
+        }
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        if typing && !menu_paste {
+            return;
+        }
+        let nodes = graph.nodes.as_slice();
+        let Some(ev) = ui.input_mut(|i| {
+            let k = i.events.iter().position(|e| {
+                matches!(
+                    e,
+                    egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
+                )
+            })?;
+            Some(i.events.remove(k))
+        }) else {
+            return;
+        };
+        match ev {
+            egui::Event::Paste(text) => {
+                let at = self.paste_at.take().unwrap_or_else(|| {
+                    let s = pointer
+                        .filter(|p| clip.contains(*p))
+                        .unwrap_or(clip.center());
+                    self.view.to_canvas(clip.min, s)
+                });
+                out.op = Some(NodeOp::Paste {
+                    text,
+                    at: (placement::snap(at.x), placement::snap(at.y)),
+                });
+            }
+            ev => {
+                let items = self.targets(nodes, rects, None);
+                let implicit: Vec<(usize, String)> = (0..nodes.len())
+                    .filter(|&i| {
+                        let n = &nodes[i];
+                        n.instance.is_some() && self.selection.contains(&key(n))
+                    })
+                    .filter_map(|i| crate::instances::target(graph, i))
+                    .collect();
+                let cut = matches!(ev, egui::Event::Cut);
+                out.op = match (items.is_empty(), cut) {
+                    (true, false) => {
+                        out.refused = Some("select nodes to copy".into());
+                        None
+                    }
+                    (true, true) if implicit.is_empty() => {
+                        out.refused = Some("select nodes to cut".into());
+                        None
+                    }
+                    (_, false) => Some(NodeOp::Copy(items)),
+                    (_, true) => Some(NodeOp::Cut { items, implicit }),
+                };
+            }
         }
     }
 

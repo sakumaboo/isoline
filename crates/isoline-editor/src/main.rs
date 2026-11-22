@@ -4,6 +4,7 @@
 mod app;
 mod args;
 mod canvas;
+mod clip;
 mod colorpick;
 mod commands;
 mod complete;

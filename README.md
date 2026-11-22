@@ -131,6 +131,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | type a formula in the add-node list: `(_ + 7) / 4`, `fbm(_, 5, 7)`, `*3+2` | add it as a `let` (`let expr = (add + 7) / 4`, `let fbm2 = fbm(add, 5, 7)`): `_` is the output the list was opened from, a leading operator puts it first, and on empty canvas `_` is a placeholder of the right type, selected in the node editor; the top entry shows the type (`→ float`) or the error, and `Enter` adds it only once it compiles |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
+| `Ctrl+C` · `Ctrl+X` · `Ctrl+V` on the canvas (or the node / canvas menu) | copy · cut the selected nodes to the clipboard as isoline text · paste it under the mouse, keeping the layout: names the file has get fresh ones (the pasted nodes stay wired to each other), names it lacks are unwired; one undo step |
 | `p`, or right-click empty canvas | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
 | right-click a node | edit, show / hide preview (any block, `let`, `out` or vector / colour `param`), set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
 | hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
