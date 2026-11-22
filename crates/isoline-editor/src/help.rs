@@ -131,7 +131,8 @@ fn binding(g: &Graph, i: usize, k: usize) -> Option<String> {
             .iter()
             .find(|e| e.to == i && e.input == k)
             .map(|e| crate::canvas::source_label(&g.nodes, e)),
-        Binding::Expr(t) => Some(squash(t, 40)),
+        Binding::Expr(t) | Binding::Chip(t) => Some(squash(t, 40)),
+        Binding::Default(t) => Some(format!("{} (default)", squash(t, 40))),
         Binding::None => None,
     }
 }
@@ -210,7 +211,10 @@ pub fn node(g: &Graph, i: usize, file: &File, src: &str) -> Option<String> {
             head += &format!(" in {}..{}", lo.trim(), hi.trim());
         }
         parts.push(head);
-        if let Some(b) = builtin(&n.op).or_else(|| user_fn(file, src, &n.op)) {
+        // The function its value calls last (an expression node's subtitle
+        // is `expression`, #85).
+        let op = stmt.map_or_else(|| n.op.clone(), |s| crate::graph::op_of(&s.value));
+        if let Some(b) = builtin(&op).or_else(|| user_fn(file, src, &op)) {
             parts.push(b);
         }
     }

@@ -19,7 +19,13 @@
 //!   `param tint: color = #ffffff` (#50); all go
 //!   after the last param (#47);
 //! - "out" becomes `out output = uv.x`, or `out output = SOURCE` when opened
-//!   from an output port, at the end of the file (#47).
+//!   from an output port, at the end of the file (#47);
+//! - "expression" and the arithmetic presets under it (`add`, `subtract`,
+//!   `multiply`, `divide`, `mod`, `negate`, `min`, `max`, `mix`) become
+//!   `let add = 0.0 + 0.0`-style text with `0.0` placeholders, so it
+//!   compiles; opened from a port, the first placeholder is the source
+//!   (#85, [`crate::args::PRESETS`]). The app then opens the node editor on
+//!   it.
 //!
 //! Started from an output port, the new node's first input that takes the
 //! port is wired from it: each input is tried in turn and the first one the
@@ -47,6 +53,8 @@ pub enum Entry {
     Out,
     /// A call to the `fn` defined by statement `.0` of the file (#68).
     Fn(usize),
+    /// An expression preset: index into [`crate::args::PRESETS`] (#85).
+    Expr(usize),
 }
 
 impl Entry {
@@ -73,6 +81,8 @@ pub const BLOCK_GROUP: &str = "block";
 pub const IO_GROUP: &str = "param / out";
 /// The heading of the file's `fn`s.
 pub const FN_GROUP: &str = "functions";
+/// The heading of "expression" and the arithmetic presets (#85).
+pub const EXPR_GROUP: &str = "expression";
 /// The name "empty block" derives node names from.
 const BLOCK_BASE: &str = "node";
 /// The names new params and outs derive from.
@@ -142,6 +152,19 @@ pub fn items() -> Vec<Item> {
             group: IO_GROUP,
             doc: doc.into(),
             entry,
+        });
+    }
+    for (j, (name, value)) in crate::args::PRESETS.iter().enumerate() {
+        let doc = if j == 0 {
+            "A new expression node, opened in its editor to write.".to_string()
+        } else {
+            format!("let {name} = {value}, opened in its editor.")
+        };
+        v.push(Item {
+            name: (*name).into(),
+            group: EXPR_GROUP,
+            doc,
+            entry: Entry::Expr(j),
         });
     }
     // Overloads may sit in different categories: list each name once, under
@@ -312,7 +335,7 @@ fn placeholder(k: Kind) -> String {
 
 /// A default number as source: an integer for integer kinds, else a float
 /// literal (`4` for a frequency, `0.5` for a gain).
-fn number(v: f64, k: Kind) -> String {
+pub(crate) fn number(v: f64, k: Kind) -> String {
     let int = matches!(k, Kind::ConstInt | Kind::Freq) && v.fract() == 0.0;
     if int {
         format!("{}", v as i64)
@@ -505,6 +528,7 @@ pub fn insert(
         Entry::Param(t) => param_base(t),
         Entry::Out => OUT_BASE,
         Entry::Fn(_) => func.map_or("call", |f| f.1),
+        Entry::Expr(j) => crate::args::PRESETS.get(j).ok_or("no such preset")?.0,
     };
     let name = unique_name(file, base);
     // A param takes no wire.
@@ -522,7 +546,7 @@ pub fn insert(
     };
     let src = from.map(|f| f.src.text());
     let kind = match entry {
-        Entry::Builtin(_) | Entry::Fn(_) => StmtKind::Let,
+        Entry::Builtin(_) | Entry::Fn(_) | Entry::Expr(_) => StmtKind::Let,
         Entry::EmptyBlock => StmtKind::Block,
         Entry::Param(_) => StmtKind::Param,
         Entry::Out => StmtKind::Out,
@@ -552,6 +576,16 @@ pub fn insert(
                 Some(s) => (0..f.params.len()).map(|j| call(Some((j, s)))).collect(),
             }
         }
+        Entry::Expr(j) => {
+            let value = crate::args::PRESETS[j].1;
+            vec![format!(
+                "let {name} = {}",
+                match &src {
+                    Some(s) => value.replacen("0.0", s, 1),
+                    None => value.to_string(),
+                }
+            )]
+        }
         Entry::Param(t) => vec![format!("param {name}: {}", param_value(t))],
         Entry::Out => vec![format!(
             "out {name} = {}",
@@ -574,6 +608,7 @@ pub fn insert(
         Entry::EmptyBlock => "an empty block",
         Entry::Param(_) => "a param",
         Entry::Out => "an out",
+        Entry::Expr(j) => crate::args::PRESETS[j].0,
     };
     Err(match src {
         Some(s) => format!("can't connect {s} to {what}: no input takes it"),
@@ -951,6 +986,7 @@ mod tests {
         assert_eq!(groups.len(), distinct.len(), "{groups:?}");
         assert_eq!(groups[0], BLOCK_GROUP);
         assert_eq!(groups[1], IO_GROUP);
+        assert_eq!(groups[2], EXPR_GROUP);
         assert!(groups.contains(&"noise") && groups.contains(&"math"));
         assert!(groups.len() > 5, "{groups:?}");
         // One entry per builtin name.
@@ -960,7 +996,8 @@ mod tests {
         let mut distinct = names.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        assert_eq!(items.len(), distinct.len() + 1 + IO_ENTRIES.len());
+        let presets = crate::args::PRESETS.len();
+        assert_eq!(items.len(), distinct.len() + 1 + IO_ENTRIES.len() + presets);
     }
 
     #[test]

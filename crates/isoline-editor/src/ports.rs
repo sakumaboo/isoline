@@ -195,7 +195,7 @@ fn block_input(file: &File, to: usize, input: usize) -> Result<(&Stmt, &BlockInp
 
 /// A literal widget binding (§5.7.2): a number, a negated number, a colour,
 /// `true` or `false`.
-fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
+pub(crate) fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
     match &e.kind {
         ExprKind::Number { .. } | ExprKind::Color(_) => true,
         ExprKind::Neg(x) => matches!(x.kind, ExprKind::Number { .. }),
@@ -429,23 +429,34 @@ pub(crate) fn errors_in(
         .collect()
 }
 
-/// The block statement called `name`.
-fn block_named<'a>(file: &'a File, name: &str) -> Option<&'a Stmt> {
+/// The statement of kind `kind` called `name`.
+fn stmt_named<'a>(file: &'a File, name: &str, kind: StmtKind) -> Option<&'a Stmt> {
     file.stmts
         .iter()
-        .find(|s| s.kind == StmtKind::Block && s.name.name == name)
+        .find(|s| s.kind == kind && s.name.name == name)
 }
 
 /// Check `new` (an edit of the text `old` was compiled from) the way the
 /// compiler would, and refuse it with the first new error if block `block`
 /// has more errors than before.
 pub fn check_edit(old: &Compiled, new: &str, block: &str) -> Result<(), String> {
+    check_stmt_edit(old, new, block, StmtKind::Block)
+}
+
+/// [`check_edit`] for any statement: `name` of kind `kind` (a block, or a
+/// call or expression node's `let`, #85).
+pub fn check_stmt_edit(
+    old: &Compiled,
+    new: &str,
+    name: &str,
+    kind: StmtKind,
+) -> Result<(), String> {
     let parsed = isoline_lang::parser::parse(new);
     if let Some(d) = parsed.diagnostics.iter().find(|d| d.is_error()) {
         return Err(d.message.clone());
     }
     let (_, diags) = isoline_lang::check::check(&parsed.file, &[]);
-    let span = |f: &File| block_named(f, block).map_or(Span::default(), |s| s.span);
+    let span = |f: &File| stmt_named(f, name, kind).map_or(Span::default(), |s| s.span);
     let before = errors_in(&old.diagnostics, span(&old.file)).len();
     let after = errors_in(&diags, span(&parsed.file));
     if after.len() > before {
