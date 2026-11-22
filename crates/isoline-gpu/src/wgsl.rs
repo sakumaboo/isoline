@@ -129,6 +129,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     Intrinsic::WorleyF2 => write!(s, "n_worley({a}).y"),
                 };
             }
+            // Pass reads need GPU stages and textures (#76); `Gpu::bake`
+            // refuses such programs before generating code.
+            Op::Sample { .. } | Op::Load { .. } => {
+                unimplemented!("WGSL for pass reads (Sample/Load) is not implemented yet")
+            }
         }
         s.push_str(";\n");
     }

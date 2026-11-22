@@ -10,16 +10,31 @@
 //! program's structure, so two programs that differ only in their
 //! [`Program::uniforms`] share one GPU pipeline (docs/DESIGN.md §8.1). The
 //! builder never folds a slot.
+//!
+//! **Stages** (docs/DESIGN.md §19.6). A graph with passes compiles to a
+//! [`Staged`] program: a list of [`Pass`]es in topological order, each
+//! evaluated into a [`Texture`](crate::Texture) on its own grid, then the
+//! `main` program that produces the outputs. Later stages read earlier passes
+//! with [`Op::Sample`] (bilinear) and [`Op::Load`] (exact texel). One
+//! [`Builder`] builds every stage, so CSE and uniform slots are shared; a
+//! pass is registered with [`Builder::eval_pass`] and the whole DAG comes out
+//! of [`Builder::finish_staged`]. A graph without passes is one stage whose
+//! `main` is exactly the [`Program`] that [`Builder::finish`] returns.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use crate::sample::{Addr, Texture};
 use crate::types::Type;
 use crate::{noise, scalar};
 
 /// A register: the index of the op that defines it.
 pub type Reg = u32;
+
+/// A pass: its index in [`Staged::passes`] (or, while building, in the
+/// [`Builder`]'s pass list).
+pub type PassId = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UnOp {
@@ -135,6 +150,23 @@ pub enum Op {
     Tern(TernOp, Reg, Reg, Reg),
     /// Unused trailing argument slots are `0` and ignored.
     Intr(Intrinsic, [Reg; MAX_INTRINSIC_ARGS]),
+    /// Bilinear sample of channel `chan` of `pass` at `(u, v)`, with the
+    /// pass's addressing ([`Texture::sample`]).
+    Sample {
+        pass: PassId,
+        chan: u8,
+        u: Reg,
+        v: Reg,
+    },
+    /// Exact read of channel `chan` of `pass`: the texel that contains the
+    /// current coordinate ([`Texture::load`]). Lowering emits it for aligned
+    /// reads only (§19.4): the coordinate is the stage's own `uv` and the
+    /// pass's grid is the stage's grid, so it reads texel `(x, y)` at pixel
+    /// `(x, y)`.
+    Load {
+        pass: PassId,
+        chan: u8,
+    },
 }
 
 impl Op {
@@ -153,6 +185,19 @@ impl Op {
                 f(c);
             }
             Op::Intr(i, args) => args[..i.arity()].iter().for_each(|&r| f(r)),
+            Op::Sample { u, v, .. } => {
+                f(u);
+                f(v);
+            }
+            Op::Load { .. } => {}
+        }
+    }
+
+    /// The pass this op reads, if it reads one.
+    pub fn pass(&self) -> Option<PassId> {
+        match *self {
+            Op::Sample { pass, .. } | Op::Load { pass, .. } => Some(pass),
+            _ => None,
         }
     }
 
@@ -168,6 +213,13 @@ impl Op {
                 }
                 Op::Intr(i, args)
             }
+            Op::Sample { pass, chan, u, v } => Op::Sample {
+                pass,
+                chan,
+                u: f(u),
+                v: f(v),
+            },
+            Op::Load { .. } => *self,
         }
     }
 }
@@ -185,6 +237,23 @@ impl PartialEq for Op {
                 o1 == o2 && a1 == a2 && b1 == b2 && c1 == c2
             }
             (Op::Intr(i1, a1), Op::Intr(i2, a2)) => i1 == i2 && a1 == a2,
+            (
+                Op::Sample {
+                    pass: p1,
+                    chan: c1,
+                    u: u1,
+                    v: v1,
+                },
+                Op::Sample {
+                    pass: p2,
+                    chan: c2,
+                    u: u2,
+                    v: v2,
+                },
+            ) => p1 == p2 && c1 == c2 && u1 == u2 && v1 == v2,
+            (Op::Load { pass: p1, chan: c1 }, Op::Load { pass: p2, chan: c2 }) => {
+                p1 == p2 && c1 == c2
+            }
             _ => false,
         }
     }
@@ -203,6 +272,8 @@ impl Hash for Op {
             Op::Bin(o, a, b) => (o, a, b).hash(state),
             Op::Tern(o, a, b, c) => (o, a, b, c).hash(state),
             Op::Intr(i, a) => (i, a).hash(state),
+            Op::Sample { pass, chan, u, v } => (pass, chan, u, v).hash(state),
+            Op::Load { pass, chan } => (pass, chan).hash(state),
         }
     }
 }
@@ -250,20 +321,66 @@ impl Program {
     }
 
     /// Evaluate every output at a single coordinate (slow; for tests and tooling).
+    ///
+    /// # Panics
+    /// If the program reads a pass; use [`Self::eval_at_with`].
     pub fn eval_at(&self, u: f32, v: f32) -> Vec<Vec<f32>> {
+        self.eval_at_with(u, v, &[])
+    }
+
+    /// [`Self::eval_at`] for a program that reads passes: `passes[p]` is the
+    /// texture of pass `p`.
+    ///
+    /// # Panics
+    /// If the program reads a pass that `passes` does not hold.
+    pub fn eval_at_with(&self, u: f32, v: f32, passes: &[Option<&Texture>]) -> Vec<Vec<f32>> {
         let mut regs = vec![0f32; self.ops.len()];
         for (i, op) in self.ops.iter().enumerate() {
-            regs[i] = eval_op(op, &regs, &self.uniforms, u, v);
+            regs[i] = eval_op(op, &regs, &self.uniforms, u, v, passes);
         }
         self.outputs
             .iter()
             .map(|o| o.regs.iter().map(|&r| regs[r as usize]).collect())
             .collect()
     }
+
+    /// The passes this program reads, ascending and without duplicates.
+    pub fn passes_read(&self) -> Vec<PassId> {
+        let mut p: Vec<PassId> = self.ops.iter().filter_map(Op::pass).collect();
+        p.sort_unstable();
+        p.dedup();
+        p
+    }
+
+    /// Renumber the passes this program reads.
+    fn map_passes(&mut self, f: impl Fn(PassId) -> PassId) {
+        for op in &mut self.ops {
+            match op {
+                Op::Sample { pass, .. } | Op::Load { pass, .. } => *pass = f(*pass),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The texture of pass `p`, or a panic naming it.
+#[inline(always)]
+pub fn pass_texture<'a>(passes: &[Option<&'a Texture>], p: PassId) -> &'a Texture {
+    match passes.get(p as usize) {
+        Some(Some(t)) => t,
+        _ => panic!("pass {p} is read but its texture is not available"),
+    }
 }
 
 #[inline]
-fn eval_op(op: &Op, regs: &[f32], uniforms: &[f32], u: f32, v: f32) -> f32 {
+fn eval_op(
+    op: &Op,
+    regs: &[f32],
+    uniforms: &[f32],
+    u: f32,
+    v: f32,
+    passes: &[Option<&Texture>],
+) -> f32 {
     let r = |x: Reg| regs[x as usize];
     match *op {
         Op::Const(c) => c,
@@ -280,6 +397,13 @@ fn eval_op(op: &Op, regs: &[f32], uniforms: &[f32], u: f32, v: f32) -> f32 {
             }
             i.eval(&v)
         }
+        Op::Sample {
+            pass,
+            chan,
+            u: su,
+            v: sv,
+        } => pass_texture(passes, pass).sample(chan as usize, r(su), r(sv)),
+        Op::Load { pass, chan } => pass_texture(passes, pass).load(chan as usize, u, v),
     }
 }
 
@@ -289,6 +413,30 @@ pub struct Builder {
     ops: Vec<Op>,
     memo: HashMap<Op, Reg>,
     uniforms: Vec<f32>,
+    passes: Vec<PassDef>,
+    pass_memo: HashMap<PassKey, PassId>,
+}
+
+/// A pass registered with a [`Builder`], before dead-code elimination.
+struct PassDef {
+    name: String,
+    ty: Type,
+    key: PassKey,
+}
+
+/// What identifies a pass (§19.2, "Identity"): the IR of its input, its
+/// kind, resolution and addressing. Its name does not count.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PassKey {
+    kind: DefKind,
+    res: Res,
+    addr: Addr,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DefKind {
+    /// Evaluate these registers at the pass's texel centres.
+    Eval(Vec<Reg>),
 }
 
 impl Builder {
@@ -344,6 +492,93 @@ impl Builder {
 
     pub fn coord_v(&mut self) -> Reg {
         self.intern(Op::CoordV)
+    }
+
+    /// Register a pointwise pass (§19.6, `PassKind::Eval`): `regs` (one per
+    /// component of `ty`, 1–4) evaluated at the texel centres of its grid,
+    /// where `uv` is the pass's own pixel centre. Identical passes (same
+    /// registers, resolution and addressing) are one pass; the first name
+    /// wins. Its registers can only read passes registered before it, so
+    /// passes are in topological order by construction.
+    ///
+    /// # Panics
+    /// If `regs` does not have one register per component of `ty`.
+    pub fn eval_pass(
+        &mut self,
+        name: &str,
+        ty: Type,
+        regs: Vec<Reg>,
+        res: Res,
+        addr: Addr,
+    ) -> PassId {
+        assert_eq!(
+            regs.len(),
+            ty.components(),
+            "pass `{name}`: wrong register count"
+        );
+        let key = PassKey {
+            kind: DefKind::Eval(regs),
+            res,
+            addr,
+        };
+        if let Some(&p) = self.pass_memo.get(&key) {
+            return p;
+        }
+        let p = self.passes.len() as PassId;
+        self.passes.push(PassDef {
+            name: name.to_string(),
+            ty,
+            key: key.clone(),
+        });
+        self.pass_memo.insert(key, p);
+        p
+    }
+
+    /// The resolution of pass `p`.
+    pub fn pass_res(&self, p: PassId) -> Res {
+        self.passes[p as usize].key.res
+    }
+
+    /// Bilinear sample of channel `chan` of pass `p` at `(u, v)`.
+    pub fn sample(&mut self, p: PassId, chan: u8, u: Reg, v: Reg) -> Reg {
+        self.check_chan(p, chan);
+        self.intern(Op::Sample {
+            pass: p,
+            chan,
+            u,
+            v,
+        })
+    }
+
+    /// Exact texel read of channel `chan` of pass `p` at the current pixel.
+    /// Only correct for aligned reads; prefer [`Self::read`].
+    pub fn load(&mut self, p: PassId, chan: u8) -> Reg {
+        self.check_chan(p, chan);
+        self.intern(Op::Load { pass: p, chan })
+    }
+
+    /// Read channel `chan` of pass `p` at `(u, v)` from a stage whose grid
+    /// is `reader`: a [`Self::load`] when the read is aligned (the
+    /// coordinate is the stage's own `uv` and the grids are equal, §19.4),
+    /// else a [`Self::sample`].
+    pub fn read(&mut self, p: PassId, chan: u8, u: Reg, v: Reg, reader: Res) -> Reg {
+        let aligned = self.ops[u as usize] == Op::CoordU
+            && self.ops[v as usize] == Op::CoordV
+            && self.pass_res(p) == reader;
+        if aligned {
+            self.load(p, chan)
+        } else {
+            self.sample(p, chan, u, v)
+        }
+    }
+
+    fn check_chan(&self, p: PassId, chan: u8) {
+        let def = &self.passes[p as usize];
+        assert!(
+            (chan as usize) < def.ty.components(),
+            "pass `{}` has no channel {chan}",
+            def.name
+        );
     }
 
     pub fn un(&mut self, op: UnOp, a: Reg) -> Reg {
@@ -435,8 +670,308 @@ impl Builder {
     }
 
     /// Finish building: keep only ops reachable from `outputs` and renumber densely.
+    ///
+    /// # Panics
+    /// If the outputs read a pass; use [`Self::finish_staged`].
     pub fn finish(self, outputs: Vec<Output>) -> Program {
-        dce(&self.ops, outputs, self.uniforms)
+        let p = dce(&self.ops, outputs, self.uniforms);
+        assert!(
+            p.ops.iter().all(|op| op.pass().is_none()),
+            "the program reads passes; use finish_staged"
+        );
+        p
+    }
+
+    /// Finish building a staged program whose final stage produces
+    /// `outputs`. Dead-code elimination runs over each stage and over the
+    /// stage DAG: only passes that the outputs reach are kept, renumbered
+    /// densely in order. Every stage's program carries the builder's full
+    /// uniform slots, so all stages share one uniform block. Without passes
+    /// this is `Staged::from(self.finish(outputs))`.
+    pub fn finish_staged(self, outputs: Vec<Output>) -> Staged {
+        let mut main = dce(&self.ops, outputs, self.uniforms.clone());
+        let n = self.passes.len();
+        let mut live = vec![false; n];
+        for p in main.passes_read() {
+            live[p as usize] = true;
+        }
+        let mut programs: Vec<Option<Program>> = vec![None; n];
+        // A pass reads only earlier passes, so one backward sweep finds them all.
+        for p in (0..n).rev() {
+            if !live[p] {
+                continue;
+            }
+            let def = &self.passes[p];
+            let DefKind::Eval(regs) = &def.key.kind;
+            let prog = dce(
+                &self.ops,
+                vec![Output {
+                    name: def.name.clone(),
+                    ty: def.ty,
+                    regs: regs.clone(),
+                }],
+                self.uniforms.clone(),
+            );
+            for q in prog.passes_read() {
+                debug_assert!((q as usize) < p, "pass {p} reads a later pass {q}");
+                live[q as usize] = true;
+            }
+            programs[p] = Some(prog);
+        }
+        let mut remap = vec![PassId::MAX; n];
+        let mut passes = Vec::new();
+        for (p, prog) in programs.into_iter().enumerate() {
+            let Some(mut prog) = prog else { continue };
+            remap[p] = passes.len() as PassId;
+            prog.map_passes(|q| remap[q as usize]);
+            let def = &self.passes[p];
+            passes.push(Pass {
+                name: def.name.clone(),
+                res: def.key.res,
+                addr: def.key.addr,
+                channels: def.ty.components() as u8,
+                kind: PassKind::Eval(prog),
+            });
+        }
+        main.map_passes(|q| remap[q as usize]);
+        Staged { passes, main }
+    }
+}
+
+/// The grid of a pass (§19.3, `res`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Res {
+    /// A square `R×R` grid.
+    Fixed(u32),
+    /// The bake size, resolved when baking.
+    Auto,
+}
+
+impl Res {
+    /// The grid size at a bake of `width × height`.
+    pub fn size(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Res::Fixed(r) => (r, r),
+            Res::Auto => (width, height),
+        }
+    }
+}
+
+impl fmt::Display for Res {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Res::Fixed(r) => write!(f, "{r}²"),
+            Res::Auto => f.write_str("auto"),
+        }
+    }
+}
+
+/// One materialised field (§19.2): evaluated once on its own grid, stored as
+/// `channels` planes of `f32`, and read by later stages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pass {
+    /// The `pass` item's name, or the builtin that made it (for `isoline ir`
+    /// and messages).
+    pub name: String,
+    pub res: Res,
+    pub addr: Addr,
+    /// 1–4.
+    pub channels: u8,
+    pub kind: PassKind,
+}
+
+/// How a pass computes its texels. Operator kernels (blur, distance
+/// transform, erosion) join `Eval` in later issues (§19.11).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PassKind {
+    /// Pointwise: the program is evaluated at every texel centre of the
+    /// pass's grid (with `uv` bound to that centre), and its single output
+    /// has `channels` components.
+    Eval(Program),
+}
+
+impl Pass {
+    /// The passes this pass reads.
+    pub fn passes_read(&self) -> Vec<PassId> {
+        match &self.kind {
+            PassKind::Eval(p) => p.passes_read(),
+        }
+    }
+
+    fn program_mut(&mut self) -> &mut Program {
+        match &mut self.kind {
+            PassKind::Eval(p) => p,
+        }
+    }
+}
+
+/// A compiled graph as a stage DAG (§19.6): `passes` in topological order
+/// (each reads only earlier ones), then `main`, which produces the outputs
+/// and may read any pass. Stage `k < passes.len()` is pass `k`; stage
+/// `passes.len()` is `main`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Staged {
+    pub passes: Vec<Pass>,
+    pub main: Program,
+}
+
+impl From<Program> for Staged {
+    /// A graph without passes: one stage, exactly `main`.
+    fn from(main: Program) -> Staged {
+        Staged {
+            passes: Vec::new(),
+            main,
+        }
+    }
+}
+
+impl Staged {
+    /// Has this graph no passes (one stage, today's [`Program`])?
+    pub fn is_single(&self) -> bool {
+        self.passes.is_empty()
+    }
+
+    /// The passes that stage `stage` reads (`passes.len()` is `main`).
+    pub fn stage_reads(&self, stage: usize) -> Vec<PassId> {
+        match self.passes.get(stage) {
+            Some(p) => p.passes_read(),
+            None => self.main.passes_read(),
+        }
+    }
+
+    /// For each pass, the last stage that reads it, after which its
+    /// texture can be freed (liveness over the DAG, §19.7).
+    pub fn last_use(&self) -> Vec<usize> {
+        let mut last = vec![0; self.passes.len()];
+        for stage in 0..=self.passes.len() {
+            for p in self.stage_reads(stage) {
+                last[p as usize] = stage;
+            }
+        }
+        last
+    }
+
+    /// Check the invariants every backend relies on: each stage reads only
+    /// earlier passes, and only channels they have; every pass has 1–4
+    /// channels, a non-empty grid and one output of that many channels;
+    /// every stage has the same uniform slots.
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.passes.len();
+        for stage in 0..=n {
+            let (name, prog) = match self.passes.get(stage) {
+                Some(p) => {
+                    let PassKind::Eval(prog) = &p.kind;
+                    (format!("pass {stage} (`{}`)", p.name), prog)
+                }
+                None => ("main".to_string(), &self.main),
+            };
+            for op in &prog.ops {
+                let (Op::Sample { pass, chan, .. } | Op::Load { pass, chan }) = *op else {
+                    continue;
+                };
+                if pass as usize >= stage {
+                    return Err(format!("{name} reads pass {pass}, which is not earlier"));
+                }
+                if chan >= self.passes[pass as usize].channels {
+                    return Err(format!("{name} reads channel {chan} of pass {pass}"));
+                }
+            }
+            if prog.uniforms != self.main.uniforms {
+                return Err(format!("{name} has different uniform slots from main"));
+            }
+        }
+        for (k, p) in self.passes.iter().enumerate() {
+            if !(1..=4).contains(&p.channels) {
+                return Err(format!("pass {k} has {} channels", p.channels));
+            }
+            if p.res == Res::Fixed(0) {
+                return Err(format!("pass {k} has an empty grid"));
+            }
+            let PassKind::Eval(prog) = &p.kind;
+            if prog.outputs.len() != 1 || prog.channel_count() != p.channels as usize {
+                return Err(format!(
+                    "pass {k} must have one output of {} channels",
+                    p.channels
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restrict the outputs to `names` (in that order), then drop the passes
+    /// they no longer reach (`--only`, thumbnails).
+    pub fn select_outputs(&self, names: &[&str]) -> Staged {
+        Staged {
+            passes: self.passes.clone(),
+            main: self.main.select_outputs(names),
+        }
+        .prune()
+    }
+
+    /// Drop the passes the outputs do not reach and renumber the rest.
+    pub fn prune(mut self) -> Staged {
+        let n = self.passes.len();
+        let mut live = vec![false; n];
+        for p in self.main.passes_read() {
+            live[p as usize] = true;
+        }
+        for k in (0..n).rev() {
+            if live[k] {
+                for q in self.passes[k].passes_read() {
+                    live[q as usize] = true;
+                }
+            }
+        }
+        let mut remap = vec![PassId::MAX; n];
+        let mut passes = Vec::new();
+        for (k, mut pass) in std::mem::take(&mut self.passes).into_iter().enumerate() {
+            if live[k] {
+                remap[k] = passes.len() as PassId;
+                pass.program_mut().map_passes(|q| remap[q as usize]);
+                passes.push(pass);
+            }
+        }
+        self.main.map_passes(|q| remap[q as usize]);
+        self.passes = passes;
+        self
+    }
+
+    /// Set every stage's uniform slots to `values`.
+    pub fn set_uniforms(&mut self, values: &[f32]) {
+        for p in &mut self.passes {
+            p.program_mut().uniforms = values.to_vec();
+        }
+        self.main.uniforms = values.to_vec();
+    }
+}
+
+impl fmt::Display for Staged {
+    /// A graph without passes prints exactly as its [`Program`]. Otherwise
+    /// each pass is a header followed by its program (§19.6), then `main`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_single() {
+            return self.main.fmt(f);
+        }
+        for (k, p) in self.passes.iter().enumerate() {
+            let PassKind::Eval(prog) = &p.kind;
+            write!(
+                f,
+                "pass {k} · {} · {} {} · eval",
+                p.name,
+                p.res,
+                p.addr.name()
+            )?;
+            let reads = p.passes_read();
+            if !reads.is_empty() {
+                let r: Vec<String> = reads.iter().map(|q| format!("pass {q}")).collect();
+                write!(f, " ← {}", r.join(", "))?;
+            }
+            writeln!(f)?;
+            prog.fmt(f)?;
+            writeln!(f)?;
+        }
+        writeln!(f, "main")?;
+        self.main.fmt(f)
     }
 }
 
@@ -529,6 +1064,8 @@ impl fmt::Display for Program {
                         args[..i.arity()].iter().map(|r| format!("r{r}")).collect();
                     writeln!(f, "{}", a.join(", "))?;
                 }
+                Op::Sample { pass, chan, u, v } => writeln!(f, "sample p{pass}.{chan} r{u}, r{v}")?,
+                Op::Load { pass, chan } => writeln!(f, "load p{pass}.{chan}")?,
             }
         }
         for o in &self.outputs {
@@ -628,5 +1165,236 @@ mod tests {
         assert_ne!(p, q);
         assert_eq!(q.eval_at(0.5, 0.0)[0][0], 5.0);
         assert!(p.to_string().contains("uniform u0"), "{p}");
+    }
+
+    fn out(name: &str, ty: Type, regs: Vec<Reg>) -> Output {
+        Output {
+            name: name.into(),
+            ty,
+            regs,
+        }
+    }
+
+    /// `h = sin(u·7) + v` as a pass at `res`; returns the builder, the pass
+    /// and the coordinate registers.
+    fn with_pass(res: Res) -> (Builder, PassId, Reg, Reg) {
+        let mut b = Builder::new();
+        let u = b.coord_u();
+        let v = b.coord_v();
+        let seven = b.constant(7.0);
+        let x = b.bin(BinOp::Mul, u, seven);
+        let s = b.un(UnOp::Sin, x);
+        let h = b.bin(BinOp::Add, s, v);
+        let p = b.eval_pass("h", Type::Float, vec![h], res, Addr::Wrap);
+        (b, p, u, v)
+    }
+
+    #[test]
+    fn single_stage_is_todays_program() {
+        let build = || {
+            let mut b = Builder::new();
+            let u = b.coord_u();
+            let k = b.param(2.0);
+            let x = b.bin(BinOp::Mul, u, k);
+            (b, x)
+        };
+        let (b, x) = build();
+        let p = b.finish(vec![out("o", Type::Float, vec![x])]);
+        let (b, x) = build();
+        let s = b.finish_staged(vec![out("o", Type::Float, vec![x])]);
+        assert!(s.is_single());
+        assert_eq!(s.main, p);
+        assert_eq!(s, Staged::from(p.clone()));
+        assert_eq!(s.to_string(), p.to_string());
+        assert_eq!(s.validate(), Ok(()));
+    }
+
+    #[test]
+    fn passes_are_hash_consed() {
+        let (mut b, p, _, _) = with_pass(Res::Fixed(64));
+        let u = b.coord_u();
+        let v = b.coord_v();
+        let seven = b.constant(7.0);
+        let x = b.bin(BinOp::Mul, seven, u);
+        let s = b.un(UnOp::Sin, x);
+        let h = b.bin(BinOp::Add, v, s);
+        // The same IR, resolution and addressing: the same pass, whatever its name.
+        assert_eq!(
+            b.eval_pass("other", Type::Float, vec![h], Res::Fixed(64), Addr::Wrap),
+            p
+        );
+        // A different grid or addressing is a different pass.
+        assert_ne!(
+            b.eval_pass("h", Type::Float, vec![h], Res::Fixed(32), Addr::Wrap),
+            p
+        );
+        assert_ne!(
+            b.eval_pass("h", Type::Float, vec![h], Res::Fixed(64), Addr::Clamp),
+            p
+        );
+        // Reads are hash-consed like any op.
+        let a = b.sample(p, 0, v, u);
+        assert_eq!(b.sample(p, 0, v, u), a);
+        assert_ne!(b.sample(p, 0, u, v), a);
+        assert_eq!(b.load(p, 0), b.load(p, 0));
+    }
+
+    #[test]
+    fn read_is_a_load_only_when_aligned() {
+        let (mut b, p, u, v) = with_pass(Res::Auto);
+        let l = b.read(p, 0, u, v, Res::Auto);
+        assert_eq!(b.op(l), Op::Load { pass: p, chan: 0 });
+        // Another grid, or another coordinate: a bilinear sample.
+        let s = b.read(p, 0, u, v, Res::Fixed(512));
+        assert!(matches!(b.op(s), Op::Sample { .. }));
+        let half = b.constant(0.5);
+        let q = b.bin(BinOp::Mul, u, half);
+        let s = b.read(p, 0, q, v, Res::Auto);
+        assert_eq!(
+            b.op(s),
+            Op::Sample {
+                pass: p,
+                chan: 0,
+                u: q,
+                v
+            }
+        );
+        // Sampling is never constant-folded, even at a constant coordinate.
+        let c = b.sample(p, 0, half, half);
+        assert!(b.const_value(c).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "finish_staged")]
+    fn finish_refuses_pass_reads() {
+        let (mut b, p, _, _) = with_pass(Res::Auto);
+        let l = b.load(p, 0);
+        b.finish(vec![out("o", Type::Float, vec![l])]);
+    }
+
+    #[test]
+    #[should_panic(expected = "no channel 1")]
+    fn reads_check_the_channel() {
+        let (mut b, p, _, _) = with_pass(Res::Auto);
+        b.load(p, 1);
+    }
+
+    #[test]
+    fn finish_staged_keeps_only_reachable_passes() {
+        let (mut b, p0, u, v) = with_pass(Res::Fixed(32));
+        // A dead pass in between, then a pass reading p0 (vec2), then main.
+        let dead = b.eval_pass("dead", Type::Float, vec![u], Res::Auto, Addr::Clamp);
+        let s0 = b.sample(p0, 0, v, u);
+        let p2 = b.eval_pass("uv_h", Type::Vec2, vec![s0, u], Res::Fixed(16), Addr::Clamp);
+        let a = b.sample(p2, 1, u, v);
+        let c = b.load(p0, 0);
+        let o = b.bin(BinOp::Add, a, c);
+        let _dead_read = b.load(dead, 0);
+        let s = b.finish_staged(vec![out("o", Type::Float, vec![o])]);
+        assert_eq!(s.validate(), Ok(()));
+        assert_eq!(s.passes.len(), 2);
+        assert_eq!(s.passes[0].name, "h");
+        assert_eq!(s.passes[1].name, "uv_h");
+        assert_eq!(s.passes[1].channels, 2);
+        assert_eq!(s.passes[1].res, Res::Fixed(16));
+        assert_eq!(s.passes[1].addr, Addr::Clamp);
+        // `uv_h` was pass 2 in the builder and is pass 1 now.
+        assert_eq!(s.stage_reads(1), vec![0]);
+        assert_eq!(s.stage_reads(2), vec![0, 1]);
+        assert_eq!(s.last_use(), vec![2, 2]);
+        let PassKind::Eval(prog) = &s.passes[1].kind;
+        assert_eq!(prog.outputs[0].regs.len(), 2);
+        // Each stage keeps only its own ops: `h`'s sine is not in `main`.
+        assert!(
+            !s.main
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Un(UnOp::Sin, _)))
+        );
+        let text = s.to_string();
+        assert!(text.contains("pass 0 · h · 32² wrap · eval\n"), "{text}");
+        assert!(
+            text.contains("pass 1 · uv_h · 16² clamp · eval ← pass 0\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nmain\n"), "{text}");
+        assert!(text.contains("sample p1.1 r0, r1"), "{text}");
+        assert!(text.contains("load p0.0"), "{text}");
+    }
+
+    #[test]
+    fn select_outputs_prunes_passes() {
+        let (mut b, p0, u, v) = with_pass(Res::Auto);
+        let p1 = b.eval_pass("u", Type::Float, vec![u], Res::Fixed(8), Addr::Wrap);
+        let a = b.load(p0, 0);
+        let c = b.sample(p1, 0, u, v);
+        let s = b.finish_staged(vec![
+            out("a", Type::Float, vec![a]),
+            out("c", Type::Float, vec![c]),
+        ]);
+        assert_eq!(s.passes.len(), 2);
+        let only_c = s.select_outputs(&["c"]);
+        assert_eq!(only_c.passes.len(), 1);
+        assert_eq!(only_c.passes[0].name, "u");
+        assert_eq!(only_c.main.passes_read(), vec![0]);
+        assert_eq!(only_c.validate(), Ok(()));
+        let only_a = s.select_outputs(&["a"]);
+        assert_eq!(only_a.passes.len(), 1);
+        assert_eq!(only_a.passes[0].name, "h");
+    }
+
+    #[test]
+    fn stages_share_uniform_slots() {
+        let mut b = Builder::new();
+        let u = b.coord_u();
+        let k = b.param(3.0);
+        let x = b.bin(BinOp::Mul, u, k);
+        let p = b.eval_pass("x", Type::Float, vec![x], Res::Auto, Addr::Wrap);
+        let j = b.param(0.5);
+        let l = b.load(p, 0);
+        let o = b.bin(BinOp::Add, l, j);
+        let mut s = b.finish_staged(vec![out("o", Type::Float, vec![o])]);
+        let PassKind::Eval(prog) = &s.passes[0].kind;
+        assert_eq!(prog.uniforms, vec![3.0, 0.5]);
+        assert_eq!(s.main.uniforms, vec![3.0, 0.5]);
+        s.set_uniforms(&[4.0, 1.0]);
+        assert_eq!(s.validate(), Ok(()));
+        s.main.uniforms[0] = 9.0;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn validate_catches_bad_dags() {
+        let (mut b, p, _, _) = with_pass(Res::Auto);
+        let l = b.load(p, 0);
+        let good = b.finish_staged(vec![out("o", Type::Float, vec![l])]);
+        assert_eq!(good.validate(), Ok(()));
+        // A pass reading itself.
+        let mut bad = good.clone();
+        let PassKind::Eval(prog) = &mut bad.passes[0].kind;
+        prog.ops.push(Op::Load { pass: 0, chan: 0 });
+        assert!(bad.validate().unwrap_err().contains("not earlier"));
+        // A channel the pass does not have.
+        let mut bad = good.clone();
+        bad.main.ops[0] = Op::Load { pass: 0, chan: 2 };
+        assert!(bad.validate().unwrap_err().contains("channel 2"));
+        // An empty grid.
+        let mut bad = good;
+        bad.passes[0].res = Res::Fixed(0);
+        assert!(bad.validate().unwrap_err().contains("empty grid"));
+    }
+
+    #[test]
+    fn eval_at_with_reads_textures() {
+        let mut b = Builder::new();
+        let u = b.coord_u();
+        let p = b.eval_pass("u", Type::Float, vec![u], Res::Fixed(2), Addr::Clamp);
+        let v = b.coord_v();
+        let s = b.sample(p, 0, u, v);
+        let l = b.load(p, 0);
+        let staged = b.finish_staged(vec![out("o", Type::Vec2, vec![s, l])]);
+        let t = Texture::new(2, 2, 1, Addr::Clamp, vec![1.0, 3.0, 1.0, 3.0]);
+        let r = staged.main.eval_at_with(0.5, 0.5, &[Some(&t)]);
+        assert_eq!(r, vec![vec![2.0, 3.0]]);
     }
 }

@@ -19,7 +19,8 @@
 //! ([`crate::ports`], [`crate::args`]). Dropping on a block input rewrites
 //! its binding, on a call row that argument, on an expression row every
 //! reference to that name; dropping on an expression or `out` node's body
-//! uses the M5 rules ([`crate::wiring`]).
+//! uses the M5 rules ([`crate::wiring`]); dropping on empty canvas opens the
+//! add-node palette from that port, there (#86).
 //!
 //! Wiring from inputs (#46): dragging from an empty input (or a plain node's
 //! input) pulls a new wire out of it; outputs are then ringed or dimmed the
@@ -30,9 +31,11 @@
 //!
 //! Literal inputs (#12, #85): a block input or call argument bound to a
 //! number or `#rrggbb` literal is drawn as an editable widget in its row
-//! ([`crate::widgets`]): a drag-value or a colour swatch; an enum argument
-//! is a dropdown. An omitted argument shows its default the same way,
-//! dimmed. Any other argument is a read-only chip. The widget takes its own input, so using it
+//! ([`crate::widgets`]): a drag-value, a typed `vec2(x, y)` box or a colour
+//! swatch; an enum argument is a dropdown. An omitted argument shows its
+//! default the same way, dimmed. Any other argument is a read-only chip. A
+//! click types into a value and a drag scrubs it; Tab moves to the next
+//! value (#86). The widget takes its own input, so using it
 //! never moves a node or pans; it is still a drop target for wires (the whole
 //! row up to the widget's right edge counts as the port). Below
 //! [`crate::widgets::MIN_ZOOM`] widgets are plain text again.
@@ -94,6 +97,8 @@ const BINDING_CHARS: usize = 12;
 const NUMBER_CHARS: f32 = 9.0;
 /// Width of a colour swatch, in characters.
 const SWATCH_CHARS: f32 = 3.0;
+/// Width of a `vec2(x, y)` widget, in characters (#86).
+const VEC2_CHARS: f32 = 14.0;
 /// Height of a node's swatch strip (its colour literals, #50).
 const STRIP_H: f32 = 18.0;
 /// Width of a swatch in the strip, and the gap after it (canvas units).
@@ -393,6 +398,7 @@ pub fn widget_choice(p: &Port) -> Option<&str> {
 fn widget_chars(lit: Lit) -> f32 {
     match lit {
         Lit::Color(..) => SWATCH_CHARS,
+        Lit::Vec2(..) => VEC2_CHARS,
         _ => NUMBER_CHARS,
     }
 }
@@ -770,6 +776,24 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
     Some(b.with_max_y(b.max.y + 18.0))
 }
 
+/// Whether node `n` can show a thumbnail, so its menu offers one (#86): a
+/// block, a call or expression `let` (#85), an out, or a vector or colour
+/// param; not an error node.
+pub fn can_preview(n: &Node) -> bool {
+    if n.broken.is_some() {
+        return false;
+    }
+    match n.kind {
+        Some(StmtKind::Block | StmtKind::Let | StmtKind::Out) => true,
+        Some(StmtKind::Param) => n
+            .outputs
+            .first()
+            .and_then(|p| p.ty)
+            .is_some_and(crate::thumbs::param_shows),
+        _ => false,
+    }
+}
+
 /// What fitting the view frames: every node rectangle, plus the thumbnail
 /// under each node that `previewed` says shows one (canvas units).
 pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bool) -> Vec<Rect> {
@@ -777,7 +801,7 @@ pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bo
         .iter()
         .zip(rects)
         .filter(|&(n, r)| r.is_positive() && previewed(n))
-        .map(|(_, &r)| crate::thumbs::rect_under(r, 1.0));
+        .map(|(n, &r)| crate::thumbs::rect_for(n, r, 1.0));
     rects.iter().copied().chain(thumbs).collect()
 }
 
@@ -914,17 +938,16 @@ pub fn box_select<K: Clone + Eq + std::hash::Hash>(
     }
 }
 
-/// A sideways drag on a number widget.
-struct LitDrag {
+/// A press on a number or `vec2` widget (#86): released in place it is a
+/// click, which types; moved past [`widgets::CLICK_SLOP`] it scrubs.
+struct LitPress {
     key: NodeKey,
     input: usize,
-    /// The literal when the drag started; steps are scaled to it.
+    /// The literal when the press started; drag steps are scaled to it.
     start: Lit,
-    /// Screen pixels dragged so far.
-    dx: f32,
+    press: widgets::Press,
 }
 
-/// A number widget being typed into, after a double-click.
 /// The inline name editor of a node being renamed (#17).
 struct Renaming {
     key: NodeKey,
@@ -933,12 +956,13 @@ struct Renaming {
     fresh: bool,
 }
 
+/// A widget being typed into (#86): after a click, or reached with Tab.
 struct LitType {
     key: NodeKey,
     input: usize,
     buf: String,
     like: Lit,
-    /// The text field has not had focus yet.
+    /// Focus the field, its text selected, on the next frame.
     fresh: bool,
 }
 
@@ -1041,6 +1065,8 @@ pub struct Output {
     /// Set `#[preview]` on this block statement: off, or showing an output
     /// (#14, #33).
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
+    /// Show or hide every thumbnail (#86).
+    pub toggle_previews: bool,
     /// Insert a node from the add-node palette (#13).
     pub add: Option<AddNode>,
     /// A node operation (#16, #17).
@@ -1092,7 +1118,7 @@ pub struct Canvas {
     /// empty-canvas entries add (#47).
     menu_at: Pos2,
     fit: bool,
-    lit_drag: Option<LitDrag>,
+    lit_press: Option<LitPress>,
     lit_type: Option<LitType>,
     picker: Option<Picker>,
     /// The dropdown of an enum argument, when open (#85).
@@ -1132,7 +1158,7 @@ impl Default for Canvas {
             attr_edit: None,
             menu_at: Pos2::ZERO,
             fit: true,
-            lit_drag: None,
+            lit_press: None,
             lit_type: None,
             picker: None,
             choosing: None,
@@ -1422,6 +1448,14 @@ impl Canvas {
                             }
                             Err(e) => out.refused = Some(e),
                         },
+                        // On empty canvas (#86): the palette, from this
+                        // port, adds a node at the drop point wired from it.
+                        None => {
+                            if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+                                let at = self.view.to_canvas(origin, p);
+                                self.open_palette(nodes, p, at, Some((from, k)));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2169,6 +2203,16 @@ impl Canvas {
                     fit = true;
                     ui.close();
                 }
+                // Every thumbnail at once: a view setting (#86).
+                let all = if crate::thumbs::all_hidden(ui.ctx()) {
+                    "show all previews  p"
+                } else {
+                    "hide all previews  p"
+                };
+                if ui.button(all).clicked() {
+                    out.toggle_previews = true;
+                    ui.close();
+                }
                 // Add a param or an out where the menu was opened (#47).
                 ui.separator();
                 for (name, entry) in palette::IO_ENTRIES {
@@ -2225,7 +2269,8 @@ impl Canvas {
                 out.expand = Some((i, Expand::Whole));
                 ui.close();
             }
-            if n.is_block()
+            // Every node kind that can show a thumbnail (#86).
+            if can_preview(n)
                 && let Some(s) = n.stmt
             {
                 use crate::placement::PreviewAttr;
@@ -2450,9 +2495,7 @@ impl Canvas {
                 Vec2::ZERO
             };
             let at = view.to_canvas(origin, p) + shift;
-            self.palette = Some(palette::State::new(p + vec2(8.0, 8.0), at, from));
-            self.lit_type = None;
-            self.picker = None;
+            self.open_palette(nodes, p, at, from);
         }
         let Some(st) = self.palette.as_mut() else {
             return;
@@ -2469,6 +2512,17 @@ impl Canvas {
                 self.palette = None;
             }
         }
+    }
+
+    /// Open the add-node palette with its popup at screen point `p`, adding
+    /// at canvas point `at`; opened from output `from`, it lists only the
+    /// entries with an input of that port's type (#13, #86).
+    fn open_palette(&mut self, nodes: &[Node], p: Pos2, at: Pos2, from: Option<(usize, usize)>) {
+        let mut st = palette::State::new(p + vec2(8.0, 8.0), at, from);
+        st.from_ty = from.and_then(|(i, k)| nodes.get(i)?.outputs.get(k)?.ty);
+        self.palette = Some(st);
+        self.lit_type = None;
+        self.picker = None;
     }
 
     /// The nodes a node operation acts on, with their top-left corners
@@ -2754,6 +2808,9 @@ impl Canvas {
         let mut picker_at: Option<(usize, usize, Lit, Pos2)> = None;
         let mut choice_at: Option<(usize, usize, Rect)> = None;
         let mut typing_seen = false;
+        // Tab / Shift+Tab out of a typed widget: from (node, slot), back.
+        let mut tab_from: Option<((usize, usize), bool)> = None;
+        let ch = font.size * 0.6;
         for &(i, k, wr) in list {
             let n = &nodes[i];
             // An omitted argument shows its default, dimmed (#85).
@@ -2831,30 +2888,90 @@ impl Canvas {
                 input: k,
                 text,
             };
-            // Typing a value after a double-click.
+            // Typing a value (#86): after a click, or reached with Tab.
             if let Some(ty) = self.lit_type.as_mut().filter(|s| mine(&s.key, s.input)) {
                 typing_seen = true;
+                let field_id = Id::unique(("isoline-lit-field", &nk.name, nk.kind, k));
+                // Tab moves on and ↑ / ↓ nudge: the field must not see them.
+                let focused = ui.memory(|m| m.has_focus(field_id));
+                let (tab, steps, scale) = if focused {
+                    ui.input_mut(|i| {
+                        let back = i.consume_key(Modifiers::SHIFT, Key::Tab);
+                        let fwd = i.consume_key(Modifiers::NONE, Key::Tab);
+                        let m = i.modifiers;
+                        let up = i.consume_key(m, Key::ArrowUp);
+                        let down = i.consume_key(m, Key::ArrowDown);
+                        let tab = (back || fwd).then_some(back);
+                        let steps = f64::from(i8::from(up) - i8::from(down));
+                        (tab, steps, widgets::nudge_scale(m.shift, m.command))
+                    })
+                } else {
+                    (None, 0.0, 1.0)
+                };
+                if steps != 0.0
+                    && let Some(text) = widgets::checked(&ty.buf, ty.like)
+                        .ok()
+                        .and_then(|s| widgets::parse(&s, None))
+                        .and_then(|l| widgets::nudged(l, steps, scale))
+                {
+                    ty.buf = text.clone();
+                    if text != *t {
+                        out.literal = Some(change(text));
+                    }
+                }
+                let valid = widgets::checked(&ty.buf, ty.like);
+                let w = wr.width().max(NUMBER_CHARS * ch);
+                let field = Rect::from_center_size(wr.center(), vec2(w, wr.height()))
+                    .expand2(vec2(8.0, 2.0));
                 let r = ui.put(
-                    wr.expand2(vec2(8.0, 2.0)),
+                    field,
                     egui::TextEdit::singleline(&mut ty.buf)
+                        .id(field_id)
                         .font(font.clone())
+                        .text_color(if valid.is_ok() { TEXT } else { ERROR })
                         .align(Align2::CENTER_CENTER)
                         .margin(vec2(2.0, 0.0)),
                 );
                 if std::mem::take(&mut ty.fresh) {
                     r.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+                        let all = egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(ty.buf.chars().count()),
+                        );
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), r.id);
+                    }
                     continue;
                 }
-                let (enter, esc) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::Enter),
-                        i.key_pressed(egui::Key::Escape),
-                    )
-                });
+                // An invalid value is shown under the field, not committed.
+                if let Err(e) = &valid {
+                    let g = painter.layout_no_wrap(e.clone(), font.clone(), ERROR);
+                    let at = field.left_bottom() + vec2(0.0, 3.0);
+                    let bg = Rect::from_min_size(at, g.size()).expand(3.0);
+                    painter.rect_filled(bg, radius, PANEL);
+                    painter.rect_stroke(bg, radius, Stroke::new(1.0, ERROR), StrokeKind::Inside);
+                    painter.galley(at, g, ERROR);
+                }
+                let (enter, esc) =
+                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
                 if esc {
                     self.lit_type = None;
-                } else if enter || !r.has_focus() {
-                    if let Some(text) = widgets::typed(&ty.buf, ty.like)
+                } else if enter || tab.is_some() {
+                    match valid {
+                        Ok(text) => {
+                            if text != *t {
+                                out.literal = Some(change(text));
+                            }
+                            self.lit_type = None;
+                            tab_from = tab.map(|back| ((i, k), back));
+                        }
+                        // Stay, so the value can be fixed.
+                        Err(_) => r.request_focus(),
+                    }
+                } else if !r.has_focus() {
+                    // Clicked away: a valid value is kept, else dropped.
+                    if let Ok(text) = valid
                         && text != *t
                     {
                         out.literal = Some(change(text));
@@ -2894,36 +3011,60 @@ impl Canvas {
                         picker_at = Some((i, k, lit, wr.left_bottom()));
                     }
                 }
-                Lit::Int(_) | Lit::Float(_) => {
+                Lit::Int(_) | Lit::Float(_) | Lit::Vec2(_) => {
+                    let scrubs = !matches!(lit, Lit::Vec2(_));
                     let resp = ui.interact(vis, id, Sense::click_and_drag());
-                    if resp.drag_started() {
-                        self.lit_drag = Some(LitDrag {
+                    let (pos, down, origin, fine) = ui.input(|i| {
+                        (
+                            i.pointer.interact_pos(),
+                            i.pointer.primary_down(),
+                            i.pointer.press_origin(),
+                            i.modifiers.shift,
+                        )
+                    });
+                    let pressed_here = self
+                        .lit_press
+                        .as_ref()
+                        .is_some_and(|d| mine(&d.key, d.input));
+                    if resp.is_pointer_button_down_on()
+                        && !pressed_here
+                        && let Some(o) = origin
+                    {
+                        self.lit_press = Some(LitPress {
                             key: nk.clone(),
                             input: k,
                             start: lit,
-                            dx: 0.0,
+                            press: widgets::Press::new(o),
                         });
                     }
-                    let dragging = self
-                        .lit_drag
-                        .as_ref()
-                        .is_some_and(|d| mine(&d.key, d.input));
-                    if dragging && resp.dragged() {
-                        let fine = ui.input(|i| i.modifiers.shift);
-                        if let Some(d) = self.lit_drag.as_mut() {
-                            d.dx += resp.drag_delta().x;
-                            if let Some(text) = widgets::dragged(d.start, d.dx, fine)
-                                && text != *t
+                    let mut dragging = false;
+                    let mut types = false;
+                    if let Some(d) = self.lit_press.as_mut().filter(|d| mine(&d.key, d.input)) {
+                        if down {
+                            if let Some(p) = pos
+                                && d.press.moved(p)
                             {
-                                out.literal = Some(change(text));
+                                dragging = scrubs;
+                                if let Some(text) = widgets::dragged(d.start, d.press.dx(p), fine)
+                                    && text != *t
+                                {
+                                    out.literal = Some(change(text));
+                                }
                             }
+                        } else {
+                            // Released: in place it was a click, which types.
+                            types = !d.press.is_drag();
+                            self.lit_press = None;
                         }
+                    } else {
+                        // A press and release within one frame never shows
+                        // the button down: egui's click stands in.
+                        types = resp.clicked();
                     }
-                    if resp.drag_stopped() {
-                        self.lit_drag = None;
-                    }
-                    if resp.double_clicked() {
-                        self.lit_drag = None;
+                    if types {
+                        // Typing starts now: not a widget that went away.
+                        typing_seen = true;
+                        self.picker = None;
                         self.lit_type = Some(LitType {
                             key: nk.clone(),
                             input: k,
@@ -2934,7 +3075,11 @@ impl Canvas {
                     }
                     let hot = resp.hovered() || dragging;
                     if hot {
-                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        ui.ctx().set_cursor_icon(if scrubs {
+                            CursorIcon::ResizeHorizontal
+                        } else {
+                            CursorIcon::Text
+                        });
                     }
                     painter.rect(
                         wr,
@@ -2943,7 +3088,7 @@ impl Canvas {
                         Stroke::new(1.0, if hot { ACCENT } else { NODE_BORDER }),
                         StrokeKind::Inside,
                     );
-                    let fits = (wr.width() / (font.size * 0.6)).floor() as usize;
+                    let fits = (wr.width() / ch).floor() as usize;
                     painter.text(
                         wr.center(),
                         Align2::CENTER_CENTER,
@@ -2957,7 +3102,7 @@ impl Canvas {
                             TEXT
                         },
                     );
-                    if hot {
+                    if hot && scrubs {
                         let arrow = |at: Pos2, a: Align2, s: &str| {
                             painter.text(at, a, s, font.clone(), DIM);
                         };
@@ -2974,6 +3119,31 @@ impl Canvas {
         if !typing_seen {
             // The widget scrolled away, zoomed out or lost its literal.
             self.lit_type = None;
+        }
+        // Tab: type into the next (Shift: previous) widget on screen, in
+        // node order and then slot order (#86); enum dropdowns are skipped
+        // (#85).
+        if let Some((cur, back)) = tab_from {
+            let mut order: Vec<(usize, usize)> = list
+                .iter()
+                .filter(|(_, _, wr)| wr.intersect(clip).is_positive())
+                .map(|&(i, k, _)| (i, k))
+                .filter(|&(i, k)| slot_lit(&nodes[i], k).is_some())
+                .collect();
+            order.sort_unstable();
+            order.dedup();
+            if let Some((i, k)) = widgets::tab_target(&order, cur, back)
+                && let Some((t, like)) = slot_lit(&nodes[i], k)
+            {
+                self.picker = None;
+                self.lit_type = Some(LitType {
+                    key: key(&nodes[i]),
+                    input: k,
+                    buf: t,
+                    like,
+                    fresh: true,
+                });
+            }
         }
         self.choice_ui(ui, nodes, choice_at, font, out);
         // The colour picker, under its swatch.
@@ -3336,6 +3506,29 @@ mod tests {
 
     fn sample() -> Vec<Node> {
         nodes_of("param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout b = b\nout y = a")
+    }
+
+    /// Every node kind with a value to show offers a preview (#86); scalar
+    /// params, `uv` and error nodes do not.
+    #[test]
+    fn previews_are_offered_on_every_kind_with_a_picture() {
+        let nodes = nodes_of(
+            "param k = 2\nparam off: vec2 = vec2(0.5, 0.5) in -1.0..1.0\nparam tint: color = #fc8\nlet a = fbm(uv + off, freq=k)\nblock m(v: float = a) -> o: float {\n    v\n}\nout y = m.o * tint\n",
+        );
+        let offered: Vec<&str> = nodes
+            .iter()
+            .filter(|n| can_preview(n))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(offered, ["off", "tint", "a", "m", "y"]);
+        // Call and expression nodes (#85) both offer one.
+        let lets = nodes_of("let c = fbm(uv)\nlet e = c * 2.0\nout y = e\n");
+        let c = lets.iter().find(|n| n.name == "c").unwrap();
+        let e = lets.iter().find(|n| n.name == "e").unwrap();
+        assert!(matches!(c.form, Form::Call { .. }) && can_preview(c));
+        assert!(matches!(e.form, Form::Expr(_)) && can_preview(e));
+        let broken = nodes_of("let a = fbm(uv\nout y = uv.x\n");
+        assert!(broken.iter().all(|n| n.broken.is_none() || !can_preview(n)));
     }
 
     #[test]

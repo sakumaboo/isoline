@@ -6,12 +6,23 @@
 //! - **numbers** (`float` / `int` literals, negatives included): a drag-value.
 //!   Dragging sideways scrubs it, in steps scaled to the value's magnitude
 //!   when the drag started ([`quantum`]; ints step by 1); Shift makes the
-//!   steps ten times finer. A double-click types a value.
+//!   steps ten times finer.
+//! - **`vec2(x, y)`** with number components: a box that is typed into
+//!   (it does not scrub).
 //! - **colours** (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`): a swatch that
 //!   opens a colour picker. Picking rewrites the literal in its own form
 //!   ([`Hex::write`]). Colour literals that are not a whole input binding
 //!   (`gradient_map` stops, a colour param, a colour in an expression) get a
 //!   swatch in the node's strip instead (#50).
+//!
+//! **Keyboard** (#86). A single click on a number or `vec2` widget focuses
+//! it for typing with its text selected; a press that moves more than
+//! [`CLICK_SLOP`] pixels is a drag instead ([`Press`]). Enter commits, Esc
+//! cancels, Tab / Shift+Tab commit and move to the next / previous widget of
+//! the node, then of the next node ([`tab_target`]); ↑ / ↓ nudge by one step
+//! (Shift ×0.1, Ctrl ×10, [`nudged`]). Typed text is checked against the
+//! input's kind ([`checked`]): an invalid value is shown inline and not
+//! committed. Each commit is one undo step.
 //!
 //! Block inputs have no enum type, so there is no dropdown: the enum-valued
 //! arguments of builtins (`basis=`, `mode=`) only appear inside expressions.
@@ -119,19 +130,13 @@ pub enum Lit {
     Float(f64),
     /// A colour literal, in any of its forms.
     Color(Hex),
+    /// `vec2(x, y)` with number components (#86): typed, not scrubbed.
+    Vec2([f64; 2]),
 }
 
-/// The widget literal in `text` (a binding's source), for an input of type
-/// `ty`: a number for a `float`, `int` or untyped input, a colour literal
-/// for a `color`, `vec4` or untyped input. `None` for anything else.
-pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
-    let t = text.trim();
-    if t.starts_with('#') {
-        if !matches!(ty, None | Some(Type::Color | Type::Vec4)) {
-            return None;
-        }
-        return Hex::parse(t).map(Lit::Color);
-    }
+/// A plain number literal (`3`, `-0.5`, `.25`): its value and whether it is
+/// written as an int. No exponents, no space after the sign.
+fn number(t: &str) -> Option<(f64, bool)> {
     let digits = t.strip_prefix('-').unwrap_or(t);
     if digits.is_empty()
         || !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
@@ -140,7 +145,36 @@ pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
         return None;
     }
     let v: f64 = t.parse().ok()?;
-    let int = !digits.contains('.');
+    Some((v, !digits.contains('.')))
+}
+
+/// The two components of `vec2(x, y)` (spaces allowed), each a plain number.
+fn vec2_parts(t: &str) -> Option<[f64; 2]> {
+    let inner = t.trim().strip_prefix("vec2")?.trim_start();
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?;
+    let (x, y) = inner.split_once(',')?;
+    Some([number(x.trim())?.0, number(y.trim())?.0])
+}
+
+/// The widget literal in `text` (a binding's source), for an input of type
+/// `ty`: a number for a `float`, `int` or untyped input, a colour literal
+/// for a `color`, `vec4` or untyped input, `vec2(x, y)` for a `vec2` or
+/// untyped input. `None` for anything else.
+pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
+    let t = text.trim();
+    if t.starts_with("vec2") {
+        if !matches!(ty, None | Some(Type::Vec2)) {
+            return None;
+        }
+        return vec2_parts(t).map(Lit::Vec2);
+    }
+    if t.starts_with('#') {
+        if !matches!(ty, None | Some(Type::Color | Type::Vec4)) {
+            return None;
+        }
+        return Hex::parse(t).map(Lit::Color);
+    }
+    let (v, int) = number(t)?;
     match ty {
         Some(Type::Int) if int => t.parse().ok().map(Lit::Int),
         Some(Type::Float) => Some(Lit::Float(v)),
@@ -156,6 +190,7 @@ pub fn text(lit: Lit) -> String {
         Lit::Int(i) => i.to_string(),
         Lit::Float(v) => shortest(v),
         Lit::Color(h) => h.write(h.rgba),
+        Lit::Vec2([x, y]) => format!("vec2({}, {})", shortest(x), shortest(y)),
     }
 }
 
@@ -211,22 +246,138 @@ pub fn dragged(start: Lit, dx: f32, fine: bool) -> Option<String> {
             let q = quantum(v) / if fine { 10.0 } else { 1.0 };
             Some(format_float(v + dx as f64 * q, q))
         }
-        Lit::Color(..) => None,
+        Lit::Color(..) | Lit::Vec2(..) => None,
     }
 }
 
-/// The text for a typed value, in the kind of `like`: ints round, floats are
-/// written shortest. `None` if `typed` is not a finite number.
-pub fn typed(typed: &str, like: Lit) -> Option<String> {
-    let v: f64 = typed.trim().parse().ok()?;
-    if !v.is_finite() {
-        return None;
-    }
+/// The literal text for `typed`, checked against the kind of `like` (#86):
+/// an int takes a whole number, a float any finite number (written with a
+/// decimal point), a colour a hex literal (as typed), a `vec2` `vec2(x, y)`
+/// or `x, y`. `Err` says what was expected; nothing is committed then.
+pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
+    let t = typed.trim();
+    let num = |t: &str| {
+        t.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("`{t}` is not a number"))
+    };
     match like {
-        Lit::Int(_) => Some((v.round() as i64).to_string()),
-        Lit::Float(_) => Some(shortest(v)),
-        Lit::Color(..) => None,
+        Lit::Int(_) => {
+            let v = num(t)?;
+            if v.fract() != 0.0 || v.abs() > 9.0e15 {
+                return Err(format!("`{t}` is not a whole number (int)"));
+            }
+            Ok((v as i64).to_string())
+        }
+        Lit::Float(_) => Ok(shortest(num(t)?)),
+        Lit::Color(_) => match Hex::parse(t) {
+            Some(_) => Ok(t.to_string()),
+            None => Err(format!(
+                "`{t}` is not a colour (#rgb, #rgba, #rrggbb or #rrggbbaa)"
+            )),
+        },
+        Lit::Vec2(_) => {
+            let inner = match t.strip_prefix("vec2") {
+                Some(r) => r
+                    .trim()
+                    .strip_prefix('(')
+                    .and_then(|r| r.strip_suffix(')'))
+                    .unwrap_or(""),
+                None => t,
+            };
+            let bad = || format!("`{t}` is not a vec2: write vec2(x, y) or x, y");
+            let (x, y) = inner.split_once(',').ok_or_else(bad)?;
+            let x = num(x.trim()).map_err(|_| bad())?;
+            let y = num(y.trim()).map_err(|_| bad())?;
+            Ok(text(Lit::Vec2([x, y])))
+        }
     }
+}
+
+/// The text of number literal `lit` nudged by `steps` steps (#86, ↑ / ↓ on
+/// a focused widget): a float steps by [`quantum`] of its value, an int by
+/// 1; `scale` multiplies the step (Shift 0.1, Ctrl 10; an int never steps
+/// by less than 1). `None` for a colour or `vec2`.
+pub fn nudged(lit: Lit, steps: f64, scale: f64) -> Option<String> {
+    match lit {
+        Lit::Int(i) => {
+            let step = scale.round().max(1.0) as i64;
+            Some((i + steps as i64 * step).to_string())
+        }
+        Lit::Float(v) => {
+            let q = quantum(v) * scale;
+            Some(format_float(v + steps * q, q))
+        }
+        Lit::Color(..) | Lit::Vec2(..) => None,
+    }
+}
+
+/// The step multiplier of a nudge with these modifiers: Ctrl (Cmd on
+/// macOS) 10, Shift 0.1, else 1.
+pub fn nudge_scale(shift: bool, ctrl: bool) -> f64 {
+    if ctrl {
+        10.0
+    } else if shift {
+        0.1
+    } else {
+        1.0
+    }
+}
+
+/// Screen pixels a press may move and still be a click (#86).
+pub const CLICK_SLOP: f32 = 4.0;
+
+/// A press on a number widget (#86): a click if it is released within
+/// [`CLICK_SLOP`] of where it started, else a drag (a scrub) from the moment
+/// it first goes further, even if it comes back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub origin: egui::Pos2,
+    dragging: bool,
+}
+
+impl Press {
+    pub fn new(origin: egui::Pos2) -> Press {
+        Press {
+            origin,
+            dragging: false,
+        }
+    }
+
+    /// The pointer is at `to`; whether the press is now a drag.
+    pub fn moved(&mut self, to: egui::Pos2) -> bool {
+        self.dragging |= to.distance(self.origin) > CLICK_SLOP;
+        self.dragging
+    }
+
+    /// Whether the press has become a drag.
+    pub fn is_drag(&self) -> bool {
+        self.dragging
+    }
+
+    /// Sideways screen pixels from the press to `to`, once it is a drag.
+    pub fn dx(&self, to: egui::Pos2) -> f32 {
+        if self.dragging {
+            to.x - self.origin.x
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The widget Tab (or Shift+Tab, `back`) moves to from `cur` (#86): the
+/// next (previous) one in `order` (each node's widgets in order, then the
+/// next node's), wrapping around. `None` when `order` has no other widget.
+pub fn tab_target<T: PartialEq + Copy>(order: &[T], cur: T, back: bool) -> Option<T> {
+    let n = order.len();
+    let next = match (order.iter().position(|&t| t == cur), back) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, false) => 0,
+        (None, true) => n.checked_sub(1)?,
+    };
+    order.get(next).copied().filter(|&t| t != cur)
 }
 
 /// `text` with the binding of input `input` of the block at statement `stmt`
@@ -359,7 +510,8 @@ mod tests {
         );
         for no in [
             "#ffff0",
-            "vec2(0.5, 0.5)",
+            "vec2(0.5, gap)",
+            "vec2(0.5)",
             "gap",
             "sea * 2",
             "1e3",
@@ -381,6 +533,12 @@ mod tests {
         }
         assert_eq!(parse("#fff", Some(Vec3)), None);
         assert_eq!(parse("as_sdf(1.0)", Some(Sdf)), None);
+        assert_eq!(
+            parse("vec2(0.5, -1)", Some(Vec2)),
+            Some(Lit::Vec2([0.5, -1.0]))
+        );
+        assert_eq!(parse(" vec2( 2 ,3.5 ) ", None), Some(Lit::Vec2([2.0, 3.5])));
+        assert_eq!(parse("vec2(0.5, 0.5)", Some(Float)), None);
     }
 
     #[test]
@@ -446,13 +604,37 @@ mod tests {
     }
 
     #[test]
-    fn typed_values_keep_the_literal_kind() {
-        assert_eq!(typed(" 0.25 ", Lit::Float(0.0)).as_deref(), Some("0.25"));
-        assert_eq!(typed("2", Lit::Float(0.0)).as_deref(), Some("2.0"));
-        assert_eq!(typed("-0", Lit::Float(0.0)).as_deref(), Some("0.0"));
-        assert_eq!(typed("2.6", Lit::Int(0)).as_deref(), Some("3"));
-        assert_eq!(typed("abc", Lit::Int(0)), None);
-        assert_eq!(typed("inf", Lit::Float(0.0)), None);
+    fn typed_values_are_checked_against_the_kind() {
+        let ok = |t: &str, like| checked(t, like).unwrap();
+        assert_eq!(ok(" 0.25 ", Lit::Float(0.0)), "0.25");
+        assert_eq!(ok("2", Lit::Float(0.0)), "2.0");
+        assert_eq!(ok("-0", Lit::Float(0.0)), "0.0");
+        assert_eq!(ok("1e-3", Lit::Float(0.0)), "0.001");
+        assert_eq!(ok("12", Lit::Int(0)), "12");
+        assert_eq!(ok("-3.0", Lit::Int(0)), "-3");
+        for (bad, like) in [
+            ("2.6", Lit::Int(0)),
+            ("abc", Lit::Int(0)),
+            ("", Lit::Float(0.0)),
+            ("inf", Lit::Float(0.0)),
+            ("NaN", Lit::Float(0.0)),
+            ("1 + 2", Lit::Float(0.0)),
+            ("#ffcd7", Lit::Color(Hex::default())),
+            ("red", Lit::Color(Hex::default())),
+            ("vec2(1)", Lit::Vec2([0.0; 2])),
+            ("vec2(1, x)", Lit::Vec2([0.0; 2])),
+            ("vec2 1, 2", Lit::Vec2([0.0; 2])),
+            ("0.5", Lit::Vec2([0.0; 2])),
+        ] {
+            assert!(checked(bad, like).is_err(), "{bad:?} is refused");
+        }
+        let hex = Lit::Color(Hex::parse("#abcdef").unwrap());
+        assert_eq!(ok(" #FC8 ", hex), "#FC8");
+        assert_eq!(ok("#10a0ff80", hex), "#10a0ff80");
+        let v = Lit::Vec2([0.0; 2]);
+        assert_eq!(ok("vec2(1, -0.5)", v), "vec2(1.0, -0.5)");
+        assert_eq!(ok(" 0.25 ,2 ", v), "vec2(0.25, 2.0)");
+        assert_eq!(text(Lit::Vec2([0.5, 3.0])), "vec2(0.5, 3.0)");
         assert_eq!(
             text(Lit::Color(Hex::parse("#2b1d14").unwrap())),
             "#2b1d14".to_string()
@@ -469,6 +651,74 @@ mod tests {
             .iter()
             .position(|s| s.name.name == name && s.kind == StmtKind::Block)
             .unwrap()
+    }
+
+    #[test]
+    fn nudges_step_like_a_drag() {
+        let f = |v, steps, scale| nudged(Lit::Float(v), steps, scale).unwrap();
+        assert_eq!(f(0.5, 1.0, 1.0), "0.501");
+        assert_eq!(f(0.5, -1.0, 1.0), "0.499");
+        assert_eq!(f(0.5, 1.0, 0.1), "0.5001");
+        assert_eq!(f(0.5, 1.0, 10.0), "0.51");
+        assert_eq!(f(3.0, 1.0, 1.0), "3.01");
+        assert_eq!(f(0.0, -1.0, 1.0), "-0.01");
+        let i = |v, steps, scale| nudged(Lit::Int(v), steps, scale).unwrap();
+        assert_eq!(i(8, 1.0, 1.0), "9");
+        assert_eq!(i(8, -1.0, 10.0), "-2");
+        assert_eq!(i(8, 1.0, 0.1), "9", "an int steps by at least 1");
+        assert_eq!(nudged(Lit::Vec2([0.0; 2]), 1.0, 1.0), None);
+        assert_eq!(nudged(Lit::Color(Hex::default()), 1.0, 1.0), None);
+        assert_eq!(nudge_scale(false, false), 1.0);
+        assert_eq!(nudge_scale(true, false), 0.1);
+        assert_eq!(nudge_scale(true, true), 10.0);
+    }
+
+    #[test]
+    fn a_press_is_a_click_until_it_moves_past_the_slop() {
+        let o = egui::pos2(100.0, 50.0);
+        let mut p = Press::new(o);
+        assert!(!p.moved(o));
+        assert!(!p.moved(o + egui::vec2(CLICK_SLOP, 0.0)));
+        assert!(!p.moved(o + egui::vec2(2.0, -2.0)));
+        assert!(!p.is_drag(), "a release now is a click");
+        assert_eq!(p.dx(o + egui::vec2(3.0, 0.0)), 0.0, "a click never scrubs");
+        assert!(p.moved(o + egui::vec2(CLICK_SLOP + 0.5, 0.0)));
+        // Back near the start, it stays a drag, scrubbing from the press.
+        assert!(p.moved(o + egui::vec2(1.0, 0.0)));
+        assert!(p.is_drag());
+        assert_eq!(p.dx(o + egui::vec2(-12.0, 30.0)), -12.0);
+        // A vertical move counts too.
+        let mut p = Press::new(o);
+        assert!(p.moved(o + egui::vec2(0.0, CLICK_SLOP + 1.0)));
+    }
+
+    #[test]
+    fn tab_moves_through_a_node_then_the_next() {
+        // (node, widget) in order.
+        let order = [(0, 0), (0, 2), (3, 1), (4, 0)];
+        assert_eq!(tab_target(&order, (0, 0), false), Some((0, 2)));
+        assert_eq!(tab_target(&order, (0, 2), false), Some((3, 1)));
+        assert_eq!(tab_target(&order, (4, 0), false), Some((0, 0)), "wraps");
+        assert_eq!(tab_target(&order, (0, 0), true), Some((4, 0)), "wraps back");
+        assert_eq!(tab_target(&order, (3, 1), true), Some((0, 2)));
+        // A widget no longer listed starts from the ends.
+        assert_eq!(tab_target(&order, (9, 9), false), Some((0, 0)));
+        assert_eq!(tab_target(&order, (9, 9), true), Some((4, 0)));
+        // Alone, or with nothing, Tab goes nowhere.
+        assert_eq!(tab_target(&[(1, 1)], (1, 1), false), None);
+        assert_eq!(tab_target::<(usize, usize)>(&[], (1, 1), true), None);
+    }
+
+    /// Typed values written into the file compile and stay fmt-clean.
+    #[test]
+    fn typed_values_compile() {
+        let t = example();
+        let file = compiled(&t).file;
+        let mask = block(&t, "mask");
+        for typed in ["0.25", "2", "-1e-2", " .5 "] {
+            let lit = checked(typed, Lit::Float(0.004)).unwrap();
+            clean(&set_literal(&t, &file, mask, 1, &lit).unwrap());
+        }
     }
 
     #[test]

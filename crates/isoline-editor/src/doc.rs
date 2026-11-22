@@ -45,6 +45,8 @@ pub struct Document {
     pub generation: u64,
     /// The node thumbnail program (#14), from the same compile.
     pub thumbs: Option<isoline_lang::Extra>,
+    /// Every thumbnail hidden (#86): no thumbnail program is built.
+    pub thumbs_hidden: bool,
 }
 
 impl Document {
@@ -74,9 +76,10 @@ impl Document {
     }
 
     fn with_text(path: Option<PathBuf>, text: String, saved: String, size: u32) -> Document {
-        let (compiled, thumbs) = crate::thumbs::compile(&text, size);
+        let (compiled, thumbs) = crate::thumbs::compile(&text, size, true);
         Document {
             thumbs,
+            thumbs_hidden: false,
             path,
             text,
             saved,
@@ -100,7 +103,8 @@ impl Document {
 
     /// Recompile after the text (or size) changed.
     pub fn changed(&mut self) {
-        (self.compiled, self.thumbs) = crate::thumbs::compile(&self.text, self.size);
+        (self.compiled, self.thumbs) =
+            crate::thumbs::compile(&self.text, self.size, !self.thumbs_hidden);
         self.generation += 1;
     }
 
