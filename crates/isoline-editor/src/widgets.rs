@@ -34,16 +34,163 @@
 
 use isoline_core::Type;
 use isoline_lang::ast::{File, StmtKind};
+use isoline_lang::color::{self, Ctor};
 
 use crate::history::{History, Snapshot};
 
-/// A colour literal as written: its sRGBA bytes, how many hex digits it has
-/// (3, 4, 6 or 8) and whether they are upper case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A colour as written: its sRGBA bytes and its form. A colour literal
+/// has 3, 4, 6 or 8 hex digits, upper or lower case; a colour constructor
+/// call with literal arguments (#98: `rgb8(255, 136, 0)`, `hsv(…)`,
+/// `hex("#f80")`, …) also has `call`, and is written back as that call.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hex {
     pub rgba: [u8; 4],
+    /// The hex digits of the literal (inside `hex("…")` for a `hex` call).
     pub digits: u8,
     pub upper: bool,
+    pub call: Option<Call>,
+}
+
+/// A colour constructor call's form (#98).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Call {
+    pub ctor: Ctor,
+    /// The `…a` form: alpha is written.
+    pub alpha: bool,
+    /// The colour arguments as written (up to three), so a grey keeps the
+    /// hue and saturation it had ([`Ctor::from_srgb`]).
+    pub args: [f64; 3],
+}
+
+/// How an argument of a colour call is written.
+#[derive(Clone, Debug, PartialEq)]
+enum CallArg {
+    Num(f64),
+    Str(String),
+    /// Anything else: a name (a wire), an expression.
+    Other,
+}
+
+/// The constructor of call text `t` (`hsv(0.1, 0.5, x)`), whether it takes
+/// alpha, and its arguments in parameter order; `None` unless `t` is one
+/// whole call of a colour constructor with the right number of arguments
+/// (named ones by their parameter names).
+fn ctor_call(t: &str) -> Option<(Ctor, bool, Vec<CallArg>)> {
+    let t = t.trim();
+    let open = t.find('(')?;
+    let (ctor, alpha) = color::ctor(t[..open].trim())?;
+    let inner = t[open + 1..].strip_suffix(')')?;
+    // Split at top-level commas, outside brackets and strings.
+    let mut parts = Vec::new();
+    let (mut depth, mut quoted, mut from) = (0i32, false, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' | '[' if !quoted => depth += 1,
+            ')' | ']' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                parts.push(&inner[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 || quoted {
+        return None;
+    }
+    let last = inner[from..].trim();
+    if !last.is_empty() || !parts.is_empty() {
+        parts.push(&inner[from..]);
+    }
+    let mut names: Vec<&str> = ctor.params().to_vec();
+    if alpha {
+        names.push("a");
+    }
+    let mut args: Vec<Option<CallArg>> = vec![None; names.len()];
+    for (k, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        let (slot, value) = match part.split_once('=') {
+            Some((n, v)) if names.contains(&n.trim()) => {
+                (names.iter().position(|x| *x == n.trim())?, v.trim())
+            }
+            _ => (k, part),
+        };
+        let value = if let Some(sv) = value.strip_prefix('"') {
+            CallArg::Str(sv.strip_suffix('"')?.to_string())
+        } else if let Some((v, _)) = number(value) {
+            CallArg::Num(v)
+        } else {
+            CallArg::Other
+        };
+        let place = args.get_mut(slot)?;
+        if place.is_some() {
+            return None;
+        }
+        *place = Some(value);
+    }
+    let args: Option<Vec<CallArg>> = args.into_iter().collect();
+    Some((ctor, alpha, args?))
+}
+
+/// Call text `t` as a colour: `Ok` with every argument a literal, `Err(())`
+/// when it is a colour constructor call with a computed (wired) argument,
+/// `None` when it is not one.
+fn parse_call(t: &str) -> Option<Result<Hex, ()>> {
+    let (ctor, alpha, args) = ctor_call(t)?;
+    if ctor == Ctor::Hex {
+        let CallArg::Str(lit) = &args[0] else {
+            return Some(Err(()));
+        };
+        let mut h = Hex::parse_literal(lit)?;
+        h.call = Some(Call {
+            ctor,
+            alpha: false,
+            args: [0.0; 3],
+        });
+        return Some(Ok(h));
+    }
+    let nums: Option<Vec<f64>> = args
+        .iter()
+        .map(|a| match a {
+            CallArg::Num(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    let Some(nums) = nums else {
+        return Some(Err(()));
+    };
+    let n = ctor.params().len();
+    let byte = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let rgb = ctor.to_srgb(&nums[..n]).map(byte);
+    let a = match (alpha, ctor) {
+        (false, _) => 255,
+        (true, Ctor::Rgb8) => nums[n].clamp(0.0, 255.0).round() as u8,
+        (true, _) => byte(nums[n]),
+    };
+    let mut kept = [0.0; 3];
+    kept[..n].copy_from_slice(&nums[..n]);
+    Some(Ok(Hex {
+        rgba: [rgb[0], rgb[1], rgb[2], a],
+        digits: 6,
+        upper: false,
+        call: Some(Call {
+            ctor,
+            alpha,
+            args: kept,
+        }),
+    }))
+}
+
+/// `x` as a float argument: at most 4 decimals, always with a decimal point.
+fn decimals(x: f64) -> String {
+    let mut s = format!("{:.4}", x);
+    while s.ends_with('0') && !s.ends_with(".0") {
+        s.pop();
+    }
+    if s == "-0.0" { "0.0".into() } else { s }
 }
 
 impl Default for Hex {
@@ -53,13 +200,32 @@ impl Default for Hex {
             rgba: [0, 0, 0, 255],
             digits: 6,
             upper: false,
+            call: None,
         }
     }
 }
 
 impl Hex {
-    /// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+    /// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, or a colour constructor
+    /// call whose arguments are all literals (#98).
     pub fn parse(text: &str) -> Option<Hex> {
+        if text.trim().starts_with('#') {
+            return Hex::parse_literal(text);
+        }
+        parse_call(text)?.ok()
+    }
+
+    /// Whether the picker edits alpha: the literal has alpha digits, or the
+    /// call is an `…a` form.
+    pub fn alpha(self) -> bool {
+        match self.call {
+            Some(c) if c.ctor != Ctor::Hex => c.alpha,
+            _ => self.digits.is_multiple_of(4),
+        }
+    }
+
+    /// A colour literal only: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+    pub fn parse_literal(text: &str) -> Option<Hex> {
         let hex = text.trim().strip_prefix('#')?;
         let digits = hex.len();
         if !matches!(digits, 3 | 4 | 6 | 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -76,6 +242,7 @@ impl Hex {
             rgba,
             digits: digits as u8,
             upper: hex.chars().any(|c| c.is_ascii_uppercase()),
+            call: None,
         })
     }
 
@@ -83,7 +250,39 @@ impl Hex {
     /// if the colour fits it (every byte `0xNN` with equal nibbles), else the
     /// long one; alpha digits if the literal had them or `rgba` is
     /// translucent; the same letter case.
+    ///
+    /// A call is written as the same call, keeping its argument style
+    /// (#98): `rgb8` ints, the others floats with at most 4 decimals, hue
+    /// kept on a grey, alpha only in an `…a` form; `hex("…")` keeps its
+    /// literal's form inside the string.
     pub fn write(self, rgba: [u8; 4]) -> String {
+        let Some(c) = self.call else {
+            return self.write_literal(rgba);
+        };
+        if c.ctor == Ctor::Hex {
+            let inner = Hex { call: None, ..self }.write_literal(rgba);
+            return format!("hex(\"{inner}\")");
+        }
+        let n = c.ctor.params().len();
+        let srgb = [rgba[0], rgba[1], rgba[2]].map(|b| f64::from(b) / 255.0);
+        let args = c.ctor.from_srgb(srgb, &c.args[..n]);
+        let mut out: Vec<String> = args
+            .iter()
+            .map(|&x| match c.ctor {
+                Ctor::Rgb8 => format!("{}", x.round() as i64),
+                _ => decimals(x),
+            })
+            .collect();
+        if c.alpha {
+            out.push(match c.ctor {
+                Ctor::Rgb8 => rgba[3].to_string(),
+                _ => decimals(f64::from(rgba[3]) / 255.0),
+            });
+        }
+        format!("{}({})", c.ctor.name(c.alpha), out.join(", "))
+    }
+
+    fn write_literal(self, rgba: [u8; 4]) -> String {
         let alpha = self.digits == 4 || self.digits == 8 || rgba[3] != 255;
         let used = if alpha { &rgba[..] } else { &rgba[..3] };
         let short = self.digits <= 4 && used.iter().all(|b| b % 17 == 0);
@@ -168,7 +367,7 @@ pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
         }
         return vec2_parts(t).map(Lit::Vec2);
     }
-    if t.starts_with('#') {
+    if t.starts_with('#') || parse_call(t).is_some() {
         if !matches!(ty, None | Some(Type::Color | Type::Vec4)) {
             return None;
         }
@@ -274,7 +473,7 @@ pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
         Lit::Color(_) => match Hex::parse(t) {
             Some(_) => Ok(t.to_string()),
             None => Err(format!(
-                "`{t}` is not a colour (#rgb, #rgba, #rrggbb or #rrggbbaa)"
+                "`{t}` is not a colour (#rgb, #rgba, #rrggbb or #rrggbbaa, or a colour call such as rgb8(255, 136, 0))"
             )),
         },
         Lit::Vec2(_) => {
@@ -420,15 +619,60 @@ pub fn set_span(text: &str, span: isoline_lang::Span, lit: &str) -> Result<Strin
 }
 
 /// The colour literals of `text` (`#` and 3, 4, 6 or 8 hex digits, as the
-/// lexer reads them, attributes included), with their spans: every swatch of
-/// the code pane (#50).
+/// lexer reads them, attributes included) and its colour constructor calls
+/// with literal arguments (#98), with their spans: every swatch of the code
+/// pane (#50).
 pub fn color_literals(text: &str) -> Vec<(isoline_lang::Span, Hex)> {
-    isoline_lang::lexer::lex(text)
-        .tokens
-        .iter()
-        .filter(|t| t.tok == isoline_lang::lexer::Tok::Color)
-        .filter_map(|t| Some((t.span, Hex::parse(text.get(t.span.range())?)?)))
+    colours(text)
+        .into_iter()
+        .filter_map(|(s, h)| Some((s, h?)))
         .collect()
+}
+
+/// [`color_literals`], plus the colour constructor calls with a computed
+/// argument (`None`), in text order (#98). A call's span runs from its name
+/// to its `)`; a method call (`x.hsv(…)`) does not count.
+pub fn colours(text: &str) -> Vec<(isoline_lang::Span, Option<Hex>)> {
+    use isoline_lang::lexer::Tok;
+    let toks = isoline_lang::lexer::lex(text).tokens;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let Some(word) = text.get(t.span.range()) else {
+            continue;
+        };
+        if t.tok == Tok::Color {
+            if let Some(h) = Hex::parse_literal(word) {
+                out.push((t.span, Some(h)));
+            }
+            continue;
+        }
+        let call = t.tok == Tok::Ident
+            && color::ctor(word).is_some()
+            && toks.get(i + 1).is_some_and(|n| n.tok == Tok::LParen)
+            && (i == 0 || toks[i - 1].tok != Tok::Dot);
+        if !call {
+            continue;
+        }
+        let mut depth = 0;
+        let close = toks[i + 1..].iter().find(|n| {
+            match n.tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(close) = close.filter(|n| n.tok == Tok::RParen) else {
+            continue;
+        };
+        let span = isoline_lang::Span::new(t.span.start as usize, close.span.end as usize);
+        match text.get(span.range()).and_then(parse_call) {
+            Some(Ok(h)) => out.push((span, Some(h))),
+            Some(Err(())) => out.push((span, None)),
+            None => {}
+        }
+    }
+    out
 }
 
 /// Coalesces the edits of one gesture (a press-drag-release on a widget)
@@ -473,6 +717,98 @@ pub fn menu_keys(ui: &egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #98: colour constructor calls are colours too, written back in
+    /// their own form.
+    #[test]
+    fn colour_calls_read_and_write_in_their_own_form() {
+        let orange = [255, 136, 0, 255];
+        for t in [
+            "rgb8(255, 136, 0)",
+            "srgb(1.0, 0.5333, 0.0)",
+            "hsv(0.0889, 1.0, 1.0)",
+            "hsl(0.0889, 1.0, 0.5)",
+            "hex(\"#ff8800\")",
+            "hex(\"#F80\")",
+            "rgb(1.0, 0.2462, 0.0)",
+        ] {
+            let h = Hex::parse(t).unwrap_or_else(|| panic!("{t}"));
+            assert_eq!(h.rgba, orange, "{t}");
+            assert!(!h.alpha(), "{t}");
+            // Unchanged, it reads back the same colour.
+            assert_eq!(Hex::parse(&h.write(h.rgba)).unwrap().rgba, orange, "{t}");
+        }
+        let w = |t: &str, rgba: [u8; 4]| Hex::parse(t).unwrap().write(rgba);
+        assert_eq!(w("rgb8(1, 2, 3)", [255, 136, 0, 255]), "rgb8(255, 136, 0)");
+        assert_eq!(
+            w("rgba8(1, 2, 3, 4)", [255, 136, 0, 51]),
+            "rgba8(255, 136, 0, 51)"
+        );
+        assert_eq!(
+            w("srgb(0.0, 0.0, 0.0)", [255, 128, 0, 255]),
+            "srgb(1.0, 0.502, 0.0)"
+        );
+        assert_eq!(
+            w("srgba(0, 0, 0, 1)", [255, 255, 255, 51]),
+            "srgba(1.0, 1.0, 1.0, 0.2)"
+        );
+        assert_eq!(w("gray(0.1)", [128, 128, 128, 255]), "gray(0.502)");
+        assert_eq!(w("hex(\"#F80\")", [0, 255, 0, 255]), "hex(\"#0F0\")");
+        // Alpha is written only in an `…a` form.
+        assert_eq!(
+            w("hsv(0.5, 0.5, 0.5)", [255, 0, 0, 128]),
+            "hsv(0.0, 1.0, 1.0)"
+        );
+        assert!(Hex::parse("hsva(0.5, 0.5, 0.5, 1)").unwrap().alpha());
+        // A grey keeps the hue (and black the saturation).
+        assert_eq!(
+            w("hsv(0.3, 0.8, 0.9)", [128, 128, 128, 255]),
+            "hsv(0.3, 0.0, 0.502)"
+        );
+        assert_eq!(
+            w("hsv(0.3, 0.8, 0.9)", [0, 0, 0, 255]),
+            "hsv(0.3, 0.8, 0.0)"
+        );
+        // Named arguments, and calls that are not colours or not literal.
+        assert_eq!(Hex::parse("rgb8(b=0, g=136, r=255)").unwrap().rgba, orange);
+        assert!(Hex::parse("rgb8(k, 136, 0)").is_none());
+        assert!(Hex::parse("rgb8(255, 136)").is_none());
+        assert!(Hex::parse("fbm(uv)").is_none());
+        // In text: literal calls and literals, then the computed ones.
+        let t = "let a = mix(hsv(0.1, 0.5, 0.5), #fff, x.rgb8(1, 2, 3)) * rgb8(k, 0, 0)";
+        let found: Vec<(&str, bool)> = colours(t)
+            .iter()
+            .map(|(s, h)| (&t[s.range()], h.is_some()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("hsv(0.1, 0.5, 0.5)", true),
+                ("#fff", true),
+                ("rgb8(k, 0, 0)", false)
+            ]
+        );
+        assert_eq!(color_literals(t).len(), 2);
+    }
+
+    /// Picking writes text that compiles and is fmt-stable, in every form.
+    #[test]
+    fn picked_colour_calls_compile() {
+        for t in [
+            "rgb8(1, 2, 3)",
+            "hsla(0.2, 0.3, 0.4, 0.5)",
+            "hex(\"#123\")",
+            "graya(0.2, 1.0)",
+            "rgba(0.1, 0.2, 0.3, 1.0)",
+        ] {
+            let new = Hex::parse(t).unwrap().write([200, 40, 90, 255]);
+            let src = format!(
+                "out o = {new}
+"
+            );
+            clean(&src);
+        }
+    }
 
     fn example() -> String {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");

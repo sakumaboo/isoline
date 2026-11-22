@@ -16,7 +16,8 @@ argument can be piped (`h |> invert`) or used as a method receiver (`f.at(q)`).
 - **sdf → mask**: [`fill`](#fill) · [`outline`](#outline)
 - **adjust**: [`remap`](#remap) · [`invert`](#invert) · [`posterize`](#posterize) · [`levels`](#levels) · [`blend`](#blend) · [`gradient_map`](#gradient_map) · [`grayscale`](#grayscale) · [`saturate`](#saturate)
 - **derived**: [`normal_from_height`](#normal_from_height) · [`curvature`](#curvature) · [`ao_from_height`](#ao_from_height)
-- **output**: [`pack`](#pack) · [`rgb`](#rgb) · [`rgba`](#rgba)
+- **color**: [`rgb`](#rgb) · [`rgba`](#rgba) · [`srgb`](#srgb) · [`srgba`](#srgba) · [`rgb8`](#rgb8) · [`rgba8`](#rgba8) · [`hsv`](#hsv) · [`hsva`](#hsva) · [`hsl`](#hsl) · [`hsla`](#hsla) · [`gray`](#gray) · [`graya`](#graya) · [`hex`](#hex)
+- **output**: [`pack`](#pack)
 - **math**: [`round`](#round-1) · [`abs`](#abs) · [`floor`](#floor) · [`ceil`](#ceil) · [`fract`](#fract) · [`sqrt`](#sqrt) · [`sin`](#sin) · [`cos`](#cos) · [`tan`](#tan) · [`exp`](#exp) · [`log`](#log) · [`sign`](#sign) · [`min`](#min) · [`max`](#max) · [`clamp`](#clamp) · [`mix`](#mix) · [`smoothstep`](#smoothstep) · [`step`](#step) · [`pow`](#pow) · [`atan2`](#atan2) · [`mod`](#mod) · [`length`](#length) · [`distance`](#distance) · [`dot`](#dot) · [`normalize`](#normalize) · [`vec2`](#vec2) · [`vec3`](#vec3) · [`vec4`](#vec4)
 - **image**: [`image`](#image)
 
@@ -468,6 +469,113 @@ ao_from_height(h: field float, radius: float = 0.02, strength: float = 1) -> flo
 Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are.
 
 
+## color
+
+### `rgb`
+
+```text
+rgb(r: float, g: float, b: float) -> color
+```
+
+A colour from **linear** red, green and blue in 0..1, not converted (alpha 1).
+
+### `rgba`
+
+```text
+rgba(r: float, g: float, b: float, a: float) -> color
+```
+
+A colour from **linear** red, green, blue and alpha in 0..1, not converted.
+
+### `srgb`
+
+```text
+srgb(r: float, g: float, b: float) -> color
+```
+
+A colour from **sRGB-encoded** red, green and blue in 0..1, as a colour picker shows them; decoded to linear (alpha 1).
+
+### `srgba`
+
+```text
+srgba(r: float, g: float, b: float, a: float) -> color
+```
+
+A colour from **sRGB-encoded** red, green and blue in 0..1, decoded to linear, and linear alpha `a`.
+
+### `rgb8`
+
+```text
+rgb8(r: float, g: float, b: float) -> color
+```
+
+A colour from sRGB 8-bit red, green and blue in 0..255, as in CSS: `rgb8(255, 136, 0)` is `#ff8800` (alpha 1).
+
+### `rgba8`
+
+```text
+rgba8(r: float, g: float, b: float, a: float) -> color
+```
+
+A colour from sRGB 8-bit red, green, blue and alpha in 0..255, as in CSS; alpha is `a / 255`.
+
+### `hsv`
+
+```text
+hsv(h: float, s: float, v: float) -> color
+```
+
+A colour from hue, saturation and value in sRGB space, decoded to linear (alpha 1). Hue is in **turns**: 0..1 goes once round the wheel (red, yellow at 1/6, green at 1/3, cyan, blue, magenta) and wraps.
+
+### `hsva`
+
+```text
+hsva(h: float, s: float, v: float, a: float) -> color
+```
+
+A colour from hue (in turns, wrapping), saturation and value in sRGB space, decoded to linear, and linear alpha `a`.
+
+### `hsl`
+
+```text
+hsl(h: float, s: float, l: float) -> color
+```
+
+A colour from hue, saturation and lightness in sRGB space, as CSS `hsl`, decoded to linear (alpha 1). Hue is in **turns**: 0..1 goes once round the wheel and wraps.
+
+### `hsla`
+
+```text
+hsla(h: float, s: float, l: float, a: float) -> color
+```
+
+A colour from hue (in turns, wrapping), saturation and lightness in sRGB space, decoded to linear, and linear alpha `a`.
+
+### `gray`
+
+```text
+gray(v: float) -> color
+```
+
+An sRGB grey: `gray(v)` is `srgb(v, v, v)` (alpha 1).
+
+### `graya`
+
+```text
+graya(v: float, a: float) -> color
+```
+
+An sRGB grey with linear alpha: `graya(v, a)` is `srgba(v, v, v, a)`.
+
+### `hex`
+
+```text
+hex(text: string) -> color
+```
+
+A colour from a colour literal written as a string: `hex("#ff8800")` is `#ff8800` (`#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, sRGB). There so a colour has a call form too.
+
+
 ## output
 
 ### `pack`
@@ -477,22 +585,6 @@ pack(r: float = 0, g: float = 0, b: float = 0, a: float = 1) -> vec4
 ```
 
 Channel packing: four scalar fields into an RGBA (linear) output. Missing channels are 0 (alpha 1).
-
-### `rgb`
-
-```text
-rgb(r: float, g: float, b: float) -> color
-```
-
-A colour from linear red, green and blue (alpha 1).
-
-### `rgba`
-
-```text
-rgba(r: float, g: float, b: float, a: float) -> color
-```
-
-A colour from linear red, green, blue and alpha.
 
 
 ## math

@@ -588,6 +588,10 @@ pub fn slot_lit(n: &Node, k: usize) -> Option<(String, Lit)> {
         Some(p) => Some((value_text(p)?.to_string(), widget_lit(p)?)),
         None => {
             let s = n.swatches.get(k - n.inputs.len())?;
+            // A computed constructor call has no picker (#98).
+            if s.computed {
+                return None;
+            }
             Some((widgets::text(Lit::Color(s.hex)), Lit::Color(s.hex)))
         }
     }
@@ -2192,7 +2196,38 @@ impl Canvas {
                     break;
                 };
                 let w = view.rect_to_screen(origin, w);
-                if live {
+                if s.computed {
+                    // A constructor with a wired argument (#98): computed,
+                    // no picker.
+                    painter.rect(
+                        w,
+                        1.0,
+                        NODE_FILL,
+                        Stroke::new(1.0, NODE_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    if z >= 0.5 {
+                        painter.text(
+                            w.center(),
+                            Align2::CENTER_CENTER,
+                            "computed",
+                            FontId::monospace((9.0 * z).max(6.0)),
+                            DIM,
+                        );
+                    }
+                    if live && pointer.is_some_and(|p| w.contains(p)) && ui.rect_contains_pointer(w)
+                    {
+                        egui::Tooltip::always_open(
+                            ui.ctx().clone(),
+                            ui.layer_id(),
+                            Id::unique(("isoline-computed", i, j)),
+                            egui::PopupAnchor::Pointer,
+                        )
+                        .show(|ui| {
+                            ui.label("computed: an argument is wired, so the picker is off; edit the literal rows");
+                        });
+                    }
+                } else if live {
                     lit_widgets.push((i, swatch_slot(n, j), w));
                 } else {
                     painter.rect_filled(w, 1.0, rgba_color(s.hex.rgba));
@@ -3560,7 +3595,7 @@ impl Canvas {
             at + vec2(0.0, 4.0),
             &title,
             &mut rgba,
-            h.digits % 4 == 0,
+            h.alpha(),
             &self.colours,
             fresh,
         );

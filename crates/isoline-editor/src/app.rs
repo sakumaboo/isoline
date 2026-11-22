@@ -1632,7 +1632,7 @@ impl App {
             at + vec2(0.0, 4.0),
             &format!("{title}{ln}:{col}"),
             &mut rgba,
-            hex.digits % 4 == 0,
+            hex.alpha(),
             &colorpick::palette(&self.doc.text),
             fresh,
         );
@@ -3083,7 +3083,7 @@ impl App {
                 let p = &self.doc.compiled.params[i];
                 let rgba = self.doc.param_rgba(i)?;
                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
-                let alpha = widgets::Hex::parse(text).is_some_and(|h| h.digits % 4 == 0);
+                let alpha = widgets::Hex::parse(text).is_some_and(|h| h.alpha());
                 Some((rgba, alpha))
             })
             .collect();
@@ -4156,7 +4156,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click a swatch",
-                "pick a colour: any colour literal, on its node, in the params or in code",
+                "pick a colour: any colour literal or colour call (rgb8, hsv, …, written back in its own form), on its node, in the params or in code",
             ),
             ("click a dropdown", "pick an enum argument (basis, mode, …)"),
             (
@@ -4517,6 +4517,16 @@ fn code_layout(
         .flat_map(|(r, _, _)| [r.start, r.end])
         .collect();
     cuts.sort_unstable();
+    // Where a swatch goes: before each colour literal and each colour
+    // constructor call with literal arguments (#98).
+    let swatches: Vec<usize> = if swatch > 0.0 {
+        widgets::color_literals(text)
+            .iter()
+            .map(|(s, _)| s.start as usize)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (range, class) in classify_at(text, cursor) {
         let color = match class {
             Class::Attr => theme::ATTR,
@@ -4529,10 +4539,7 @@ fn code_layout(
             Class::Punct => Color32::from_rgb(0x9a, 0x9a, 0x9a),
             Class::Text => TEXT,
         };
-        let lead = if swatch > 0.0
-            && class == Class::Color
-            && widgets::Hex::parse(&text[range.clone()]).is_some()
-        {
+        let lead = if swatches.contains(&range.start) {
             swatch
         } else {
             0.0

@@ -103,7 +103,10 @@ pub fn user_fn(file: &File, src: &str, name: &str) -> Option<String> {
 /// is its signature and `#[doc]`).
 pub fn palette(item: &crate::palette::Item) -> String {
     match item.entry {
-        crate::palette::Entry::Builtin(b) => builtin(b.name).unwrap_or_else(|| item.doc.clone()),
+        // The `hex` entry inserts a literal, not the call (#98).
+        crate::palette::Entry::Builtin(b) if b.name != "hex" => {
+            builtin(b.name).unwrap_or_else(|| item.doc.clone())
+        }
         _ => item.doc.clone(),
     }
 }

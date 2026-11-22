@@ -1,0 +1,27 @@
+// examples/swatches.isoline — the colour constructors (#98). The top half is
+// a row of eight swatches: the same orange written seven ways, then a grey.
+// The bottom half is a hue wheel computed per pixel, so its constructors
+// take wired (field) arguments.
+param band = 0.5 in 0.1..0.9
+
+let p = fract(uv)
+let col = floor(p.x * 8)
+let lit = #ff8800
+let a = hex("#ff8800")
+let b = rgb8(255, 136, 0)
+let c = srgb(1.0, 0.5333, 0.0)
+let d = rgb(1.0, 0.2462, 0.0)
+let e = hsv(0.0889, 1.0, 1.0)
+let f = hsl(0.0889, 1.0, 0.5)
+let g = gray(0.5333)
+let left = mix(mix(lit, a, step(col, 1)), mix(b, c, step(col, 3)), step(col, 2))
+let right = mix(mix(d, e, step(col, 5)), mix(f, g, step(col, 7)), step(col, 6))
+let row = mix(left, right, step(col, 4))
+
+// Hue from x (it wraps), lightness from a wave in y.
+let wave = 0.5 + 0.25 * sin(p.y * tau)
+let wheel = hsla(p.x, 0.8, wave, 1.0)
+let soft = rgba8(40, 60, 120, 255) * 0.4 + hsva(p.x + 0.5, 0.6, 0.9, 1.0) * 0.6
+
+out albedo = mix(row, mix(wheel, soft, step(p.y, 0.8)), step(p.y, band))
+out height = wave * graya(0.5, 1.0).r

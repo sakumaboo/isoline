@@ -551,8 +551,13 @@ out o = t
         assert!(d.text.contains("= #122233\n"), "{}", d.text);
         assert!(d.set_param_color(1, [0xab, 0xcd, 0xef, 0x80]));
         assert!(d.text.contains("param b: color = #ABCDEF80\n"));
+        // A constructor call keeps its form (#98): linear floats for `rgb`.
         assert!(d.set_param_color(2, [0, 0x80, 0, 0xff]));
-        assert!(d.text.contains("param c: color = #008000\n"));
+        assert!(
+            d.text.contains("param c: color = rgb(0.0, 0.2159, 0.0)\n"),
+            "{}",
+            d.text
+        );
         assert!(!d.set_param_color(2, [0, 0x80, 0, 0xff]), "no change");
         assert!(!d.set_param_component(2, 0, 0.5), "colours are picked");
         clean(&d.text);

@@ -782,7 +782,7 @@ impl<'a> Lowerer<'a> {
                                 *step = (step.0.max(t.0), step.1.max(t.1));
                             }
                         }
-                        TArg::Enum(..) | TArg::Path(..) => {}
+                        TArg::Enum(..) | TArg::Path(..) | TArg::Hex(..) => {}
                     }
                 }
             }
