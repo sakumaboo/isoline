@@ -1,6 +1,7 @@
 pub mod build;
 pub mod check;
 pub mod fmt;
+pub mod graph;
 pub mod init;
 pub mod ir;
 pub mod nodes;

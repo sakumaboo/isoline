@@ -76,6 +76,8 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline nodes FILE [NAME] [--json]` | a graph's blocks and `fn`s, with signatures and `#[doc]` |
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
+| `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
+| `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`); `graph apply FILE edits.json` runs several, all or nothing |
 
 Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
 (`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
@@ -91,6 +93,41 @@ form with alpha (`rgba8`, `hsva`, …). Arguments can be fields.
 
 Every command takes `--message-format json` where it reports results, and exits with
 0 (ok), 1 (diagnostics), 2 (usage) or 3 (I/O / GPU).
+
+### Agents and scripts
+
+`isoline graph` does what the editor does to a graph, from the command line: it
+runs the editor's own edit code, so a script or an AI agent never has to rewrite the
+text by hand or drive the GUI. Every edit writes formatted text that compiles, or
+fails and writes nothing. A loop for an agent:
+
+```console
+# 1. inspect: nodes, input rows (wired / value / default), wires, diagnostics
+$ isoline graph show bricks.isoline --json
+$ isoline graph node bricks.isoline mask --json      # one node: code, span, help
+$ isoline graph deps bricks.isoline out:albedo --depth 2
+$ isoline graph doc bricks.isoline worley            # what the editor's hover shows
+
+# 2. edit: preview the change as a diff, then make it
+$ isoline graph add bricks.isoline fbm --from mask --name detail --dry-run
+$ isoline graph add bricks.isoline fbm --from mask --name detail
+$ isoline graph set bricks.isoline detail.octaves 6
+$ isoline graph wire bricks.isoline detail out:height
+$ isoline graph apply bricks.isoline edits.json      # several edits, all or nothing
+
+# 3. check
+$ isoline check bricks.isoline --message-format json
+
+# 4. bake any node, not only outputs, and 5. look at the PNG
+$ isoline build bricks.isoline --only detail,mask --size 512 --out out/
+$ open out/bricks_detail.png
+```
+
+Nodes are named as in the text (`out:NAME` for an `out` that shares a `let`'s name,
+`uv@NODE` for a node's own `uv`), ports as `NODE.PORT`. With `--json` every result is
+one JSON object with `"schema": 1`, and every failure `{"ok": false, "type": "error",
+"message": …}`; [DESIGN §14.4](docs/DESIGN.md) documents the schema and the edit list
+format.
 
 ## Editor
 

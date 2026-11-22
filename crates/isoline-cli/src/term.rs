@@ -60,8 +60,14 @@ impl Term {
     }
 
     /// `    compiled  cells.isoline   3 outputs · 212 ops  (4.1 ms)`
+    /// In JSON mode only an error is reported, as
+    /// `{"type": "error", "message": …}` on stdout, so a failure (a missing
+    /// file, a bad argument) is never silent there.
     pub fn verb(&self, verb: &str, msg: impl AsRef<str>) {
         if self.json {
+            if verb == "error" {
+                self.emit(json!({ "type": "error", "message": msg.as_ref() }));
+            }
             return;
         }
         let style = match verb {
