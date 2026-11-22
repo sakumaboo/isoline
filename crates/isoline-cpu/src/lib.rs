@@ -15,7 +15,7 @@ pub const LANES: usize = 64;
 
 type Lanes = [f32; LANES];
 
-/// Per-thread register file with constants pre-filled.
+/// Per-thread register file with constants and uniform slots pre-filled.
 struct Regs {
     r: Vec<Lanes>,
 }
@@ -24,8 +24,10 @@ impl Regs {
     fn new(p: &Program) -> Regs {
         let mut r = vec![[0.0; LANES]; p.ops.len()];
         for (i, op) in p.ops.iter().enumerate() {
-            if let Op::Const(c) = op {
-                r[i] = [*c; LANES];
+            match op {
+                Op::Const(c) => r[i] = [*c; LANES],
+                Op::Param(k) => r[i] = [p.uniforms[*k as usize]; LANES],
+                _ => {}
             }
         }
         Regs { r }
@@ -37,7 +39,7 @@ impl Regs {
             let (lo, hi) = self.r.split_at_mut(i);
             let dst = &mut hi[0];
             match *op {
-                Op::Const(_) => {}
+                Op::Const(_) | Op::Param(_) => {}
                 Op::CoordU => *dst = *u,
                 Op::CoordV => *dst = *v,
                 Op::Un(o, a) => {

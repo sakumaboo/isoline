@@ -237,7 +237,7 @@ impl App {
             channel: Channel::Rgb,
             param: 0,
             param_comp: 0,
-            backend: PreviewBackend::Cpu,
+            backend: PreviewBackend::Auto,
             cursor: 0,
             jump: None,
             pending_g: false,
@@ -344,11 +344,12 @@ impl App {
         if self.submitted == self.doc.generation {
             return;
         }
-        if let Some(p) = &self.doc.compiled.program {
+        if let (Some(p), Some(g)) = (&self.doc.compiled.program, &self.doc.compiled.gpu_program) {
             self.submitted = self.doc.generation;
             self.preview.submit(Job {
                 generation: self.doc.generation,
                 program: Arc::new(p.clone()),
+                gpu_program: Arc::new(g.clone()),
                 size: self.doc.size,
                 backend: self.backend,
                 thumbs: self.doc.thumbs.clone().map(Arc::new),
@@ -2831,6 +2832,9 @@ impl App {
                             if label.clicked() {
                                 select = Some((i, k));
                             }
+                            if let Some(note) = doc::structural_note(p) {
+                                label.on_hover_text(note);
+                            }
                             if let Some((rgba, alpha)) = colors[i] {
                                 // A colour: its literal, and a swatch that opens the picker.
                                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
@@ -2895,7 +2899,12 @@ impl App {
                             if r.clicked() || r.drag_started() {
                                 select = Some((i, k));
                             }
-                            ui.colored_label(DIM, if k == 0 { ty } else { "" });
+                            let tag = match (k, doc::structural_note(p)) {
+                                (0, Some(_)) => format!("{ty}{}", doc::STRUCTURAL_MARK),
+                                (0, None) => ty.to_string(),
+                                _ => String::new(),
+                            };
+                            ui.colored_label(DIM, tag);
                         });
                     }
                 }
@@ -3567,7 +3576,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (":q / :q! / :wq / :x", "quit"),
             (":fmt", "format the graph (also done on save)"),
             (":size N", "preview size"),
-            (":backend cpu|gpu", "preview backend"),
+            (
+                ":backend cpu|gpu|auto",
+                "preview backend (auto: GPU if available)",
+            ),
             (":tile 1|2|3", "tile view"),
             (":help", "this help"),
         ],
@@ -4012,7 +4024,7 @@ mod help_tests {
                 .replace(" [N]", "")
                 .replace("FILE", "a.isoline")
                 .replace(" N", " 512")
-                .replace("cpu|gpu", "cpu")
+                .replace("cpu|gpu|auto", "cpu")
                 .replace("1|2|3", "2");
             assert!(
                 commands::parse(&line).is_ok(),

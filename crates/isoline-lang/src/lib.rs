@@ -87,7 +87,14 @@ pub struct Compiled {
     pub file: ast::File,
     /// `None` if there were errors.
     pub program: Option<Program>,
+    /// `program` with every non-structural param loaded from a uniform slot
+    /// instead of folded (docs/DESIGN.md §5.2): what the GPU bakes, so a
+    /// change to such a param keeps the pipeline. It computes the same
+    /// values; `program` stays the canonical, bit-identical reference.
+    /// `None` if there were errors.
+    pub gpu_program: Option<Program>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Every param; [`ParamInfo::structural`] says which ones shape the program.
     pub params: Vec<ParamInfo>,
     /// Declared outputs `(name, type)`, available even when lowering failed.
     pub outputs: Vec<(String, Type)>,
@@ -124,6 +131,14 @@ pub fn compile(src: &str, opts: &Options) -> Compiled {
     compile_with_extra_outputs(src, opts, (0, 0), |_| Vec::new()).0
 }
 
+/// The extra program of [`compile_with_extra_outputs`], in both forms (see
+/// [`Compiled::program`] and [`Compiled::gpu_program`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extra {
+    pub program: Program,
+    pub gpu_program: Program,
+}
+
 /// Parse, check and lower `src` like [`compile`], and also lower the block
 /// outputs that `select` picks as a second program at `extra_size` (the
 /// editor's node thumbnails, #14). The two share the parse and the check; the
@@ -134,13 +149,14 @@ pub fn compile_with_extra_outputs(
     opts: &Options,
     extra_size: (u32, u32),
     select: impl FnOnce(&[BlockInfo]) -> Vec<ExtraOutput>,
-) -> (Compiled, Option<Program>) {
+) -> (Compiled, Option<Extra>) {
     let mut extra = None;
     let parsed = parser::parse(src);
     let mut diagnostics = parsed.diagnostics;
     let mut out = Compiled {
         file: parsed.file,
         program: None,
+        gpu_program: None,
         diagnostics: Vec::new(),
         params: Vec::new(),
         outputs: Vec::new(),
@@ -169,8 +185,23 @@ pub fn compile_with_extra_outputs(
     if !diagnostics.iter().any(|d| d.is_error()) {
         let (program, lower_diags) = lower::lower(&checked, opts.width, opts.height, opts.seed);
         diagnostics.extend(lower_diags);
+        let lets = extra_lets(&checked, select);
+        let (gpu_program, gpu_extra, structural) = lower::lower_uniform(
+            &checked,
+            opts.width,
+            opts.height,
+            opts.seed,
+            (!lets.is_empty()).then_some((lets.as_slice(), extra_size.0, extra_size.1)),
+        );
+        for (p, s) in out.params.iter_mut().zip(structural) {
+            p.structural = s;
+        }
         out.program = Some(program);
-        extra = lower_extra(&checked, opts, extra_size, select);
+        out.gpu_program = Some(gpu_program);
+        extra = gpu_extra.map(|gpu_program| Extra {
+            program: lower::lower_lets(&checked, &lets, extra_size.0, extra_size.1, opts.seed),
+            gpu_program,
+        });
     }
     out.diagnostics = diagnostics;
     (out, extra)
@@ -185,23 +216,18 @@ pub struct ExtraOutput {
     pub output: String,
 }
 
-fn lower_extra(
+/// The lets (named, by index) of the block outputs `select` picks.
+fn extra_lets(
     checked: &check::Checked,
-    opts: &Options,
-    (width, height): (u32, u32),
     select: impl FnOnce(&[BlockInfo]) -> Vec<ExtraOutput>,
-) -> Option<Program> {
+) -> Vec<(String, usize)> {
     // The checker names a block output's let `block.output`.
-    let lets: Vec<(String, usize)> = select(&checked.blocks)
+    select(&checked.blocks)
         .into_iter()
         .filter_map(|x| {
             let full = format!("{}.{}", x.block, x.output);
             let i = checked.let_names.iter().rposition(|n| *n == full)?;
             Some((x.name, i))
         })
-        .collect();
-    if lets.is_empty() {
-        return None;
-    }
-    Some(lower::lower_lets(checked, &lets, width, height, opts.seed))
+        .collect()
 }

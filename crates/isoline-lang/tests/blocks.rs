@@ -849,7 +849,32 @@ fn extra_outputs_leave_the_main_program_unchanged() {
     assert_eq!(c.outputs, main.outputs);
     assert!(c.diagnostics.is_empty());
     let extra = extra.expect("an extra program");
+    // The GPU's thumbnail program loads `gap` and `soft` from uniform slots
+    // instead of folding them, so its structure differs; it has the same
+    // outputs and computes the same values, bit for bit.
+    let (p, g) = (&extra.program, &extra.gpu_program);
+    let sig = |p: &isoline_core::Program| -> Vec<(String, Type)> {
+        p.outputs.iter().map(|o| (o.name.clone(), o.ty)).collect()
+    };
+    assert_eq!(sig(g), sig(p));
+    assert!(p.uniforms.is_empty() && !g.uniforms.is_empty(), "{g}");
+    for (u, v) in [(0.1, 0.2), (0.37, 0.81), (0.9, 0.55)] {
+        let bits = |p: &isoline_core::Program| -> Vec<Vec<u32>> {
+            let vals = p.eval_at(u, v);
+            vals.iter()
+                .map(|o| o.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        assert_eq!(bits(g), bits(p), "at ({u}, {v})");
+    }
+    // Thumbnails leave the main GPU program alone too.
+    assert_eq!(c.gpu_program, main.gpu_program);
+    assert_eq!(
+        sig(c.gpu_program.as_ref().unwrap()),
+        sig(main.program.as_ref().unwrap())
+    );
     let got: Vec<_> = extra
+        .program
         .outputs
         .iter()
         .map(|o| (o.name.as_str(), o.ty))

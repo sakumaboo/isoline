@@ -10,15 +10,48 @@
 //! used, and `at()` re-evaluates a block (inputs included) at the new
 //! coordinate. A block graph and its flat equivalent lower to identical IR
 //! (`tests/blocks.rs`).
+//!
+//! Params lower in one of two ways ([`Mode`]). [`Mode::Folded`] folds every
+//! param into the ops: the canonical program, which the CPU bakes. In
+//! [`Mode::Uniform`] every *non-structural* param is a uniform slot instead
+//! ([`isoline_core::Op::Param`]), so a change to it keeps the program's
+//! structure and the GPU reuses its pipeline (docs/DESIGN.md §5.2, §8.1). A
+//! constant sub-expression of such params (`gap * 0.5`) becomes one slot
+//! holding the value the checker folded, so the slots hold exactly the
+//! constants the folded program has. A param is *structural* when a builtin
+//! needs its value at compile time ([`Lowerer::konst`]); [`lower_uniform`]
+//! finds those by lowering until no new one turns up.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use isoline_core::{BinOp, Builder, Output, Program, Reg, TernOp, Type, UnOp};
 
 use crate::ast::BinaryOp;
 use crate::builtins::{Kind, Param};
-use crate::check::{Checked, TArg, TCall, TExpr, TKind};
+use crate::check::{Checked, TArg, TCall, TExpr, TKind, param_refs};
 use crate::diag::{Diagnostic, Span};
+
+/// How params lower; see the module docs.
+#[derive(Clone, Copy, Debug)]
+pub enum Mode<'s> {
+    /// Every param is folded into the ops.
+    Folded,
+    /// Params not marked in the slice (by param index) are uniform slots.
+    Uniform(&'s [bool]),
+}
+
+/// The compile-time value of a builtin argument that only *may* be constant
+/// ([`Lowerer::konst_opt`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Konst {
+    /// A constant.
+    Const(f64),
+    /// Constant now, but a uniform param: lower it for any value.
+    Uniform,
+    /// Varies over the texture.
+    Dynamic,
+}
 
 /// A scalarised value: `n` registers (1–4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +111,14 @@ pub struct Lowerer<'a> {
     pub texel: (f32, f32),
     pub diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
+    /// `Some(structural)` in [`Mode::Uniform`].
+    structural: Option<&'a [bool]>,
+    /// Uniform slots by the structure of the expression they hold.
+    slots: HashMap<String, Reg>,
+    /// Params whose value a builtin needed at compile time.
+    consumed: RefCell<BTreeSet<usize>>,
+    /// The params each let uses ([`param_refs`]).
+    let_params: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 /// Lower a checked graph to an optimised program.
@@ -87,7 +128,20 @@ pub fn lower(
     height: u32,
     cli_seed: i64,
 ) -> (Program, Vec<Diagnostic>) {
-    let mut lw = Lowerer::new(checked, width, height, cli_seed);
+    let (p, diags, _) = lower_mode(checked, width, height, cli_seed, Mode::Folded);
+    (p, diags)
+}
+
+/// Lower a checked graph with params as `mode` says. Also returns the
+/// params a builtin needed at compile time.
+pub fn lower_mode(
+    checked: &Checked,
+    width: u32,
+    height: u32,
+    cli_seed: i64,
+    mode: Mode,
+) -> (Program, Vec<Diagnostic>, BTreeSet<usize>) {
+    let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for o in &checked.outputs {
         let val = lw.expr(&o.value);
@@ -98,8 +152,67 @@ pub fn lower(
             regs: val.regs().to_vec(),
         });
     }
-    let Lowerer { b, diags, .. } = lw;
-    (b.finish(outputs), diags)
+    let Lowerer {
+        b, diags, consumed, ..
+    } = lw;
+    (b.finish(outputs), diags, consumed.into_inner())
+}
+
+/// Lets to lower as a second program, by name and index into
+/// [`Checked::lets`], with its size ([`lower_lets`]).
+pub type ExtraLets<'l> = (&'l [(String, usize)], u32, u32);
+
+/// Lower with every non-structural param as a uniform slot (the GPU's
+/// program), and the lets in `extra` the same way (as [`lower_lets`]).
+/// Returns the main program, the extra one (when `extra` is given) and, per
+/// param, whether it is structural (docs/DESIGN.md §5.2).
+pub fn lower_uniform(
+    checked: &Checked,
+    width: u32,
+    height: u32,
+    cli_seed: i64,
+    extra: Option<ExtraLets>,
+) -> (Program, Option<Program>, Vec<bool>) {
+    let n = checked.params.len();
+    // Lowering needs the value of the params in `structural`; lower again
+    // until it asks for no other (each round adds one at least, so this ends).
+    let mut structural = vec![false; n];
+    let (main, extra) = loop {
+        let mode = Mode::Uniform(&structural);
+        let (main, _, mut used) = lower_mode(checked, width, height, cli_seed, mode);
+        let extra = extra.map(|(lets, w, h)| {
+            let (p, more) = lower_lets_mode(checked, lets, w, h, cli_seed, mode);
+            used.extend(more);
+            p
+        });
+        let new: Vec<usize> = used.into_iter().filter(|&i| !structural[i]).collect();
+        if new.is_empty() {
+            break (main, extra);
+        }
+        for i in new {
+            structural[i] = true;
+        }
+    };
+    // For the editor's flag: a setting's params, and the params a structural
+    // param's value is computed from, shape the program too.
+    let mut flags = structural;
+    for &i in &checked.setting_params {
+        flags[i] = true;
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if flags[i] {
+                for &d in &checked.param_deps[i] {
+                    changed |= !std::mem::replace(&mut flags[d], true);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (main, extra, flags)
 }
 
 /// Lower the values of some lets (by index into [`Checked::lets`]) as the
@@ -113,7 +226,18 @@ pub fn lower_lets(
     height: u32,
     cli_seed: i64,
 ) -> Program {
-    let mut lw = Lowerer::new(checked, width, height, cli_seed);
+    lower_lets_mode(checked, lets, width, height, cli_seed, Mode::Folded).0
+}
+
+fn lower_lets_mode(
+    checked: &Checked,
+    lets: &[(String, usize)],
+    width: u32,
+    height: u32,
+    cli_seed: i64,
+    mode: Mode,
+) -> (Program, BTreeSet<usize>) {
+    let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for (name, i) in lets {
         let Some(e) = checked.lets.get(*i) else {
@@ -133,11 +257,18 @@ pub fn lower_lets(
             regs: val.regs().to_vec(),
         });
     }
-    lw.b.finish(outputs)
+    let consumed = lw.consumed.take();
+    (lw.b.finish(outputs), consumed)
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(checked: &'a Checked, width: u32, height: u32, cli_seed: i64) -> Lowerer<'a> {
+    fn new(
+        checked: &'a Checked,
+        width: u32,
+        height: u32,
+        cli_seed: i64,
+        mode: Mode<'a>,
+    ) -> Lowerer<'a> {
         let mut b = Builder::new();
         let u = b.coord_u();
         let v = b.coord_v();
@@ -152,7 +283,77 @@ impl<'a> Lowerer<'a> {
             texel: (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32),
             diags: Vec::new(),
             seen: HashSet::new(),
+            structural: match mode {
+                Mode::Folded => None,
+                Mode::Uniform(s) => Some(s),
+            },
+            slots: HashMap::new(),
+            consumed: RefCell::new(BTreeSet::new()),
+            let_params: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The params `e` uses.
+    fn params_of(&self, e: &TExpr) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        param_refs(e, self.lets, &mut self.let_params.borrow_mut(), &mut out);
+        out
+    }
+
+    /// Does `e` use a param that is a uniform slot (never in folded mode)?
+    fn uses_uniform(&self, e: &TExpr) -> bool {
+        match self.structural {
+            None => false,
+            Some(s) => self.params_of(e).iter().any(|&i| !s[i]),
+        }
+    }
+
+    /// A key naming what a constant scalar expression computes, by its
+    /// structure (not its value), so equal expressions share a slot.
+    fn slot_key(e: &TExpr, out: &mut String) {
+        use std::fmt::Write as _;
+        match &e.kind {
+            TKind::Number(x) => {
+                let _ = write!(out, "{:x}", x.to_bits());
+            }
+            TKind::Param { index, .. } => {
+                let _ = write!(out, "p{index}");
+            }
+            TKind::Let(i) => {
+                let _ = write!(out, "l{i}");
+            }
+            TKind::Cast(a) => Self::slot_key(a, out),
+            TKind::Swizzle(a, c) => {
+                Self::slot_key(a, out);
+                let _ = write!(out, ".{c:?}");
+            }
+            TKind::Neg(a) => {
+                out.push_str("(-");
+                Self::slot_key(a, out);
+                out.push(')');
+            }
+            TKind::Arith(op, a, b) => {
+                let _ = write!(out, "({op:?} ");
+                Self::slot_key(a, out);
+                out.push(' ');
+                Self::slot_key(b, out);
+                out.push(')');
+            }
+            // Never constant (the checker gives them no value).
+            _ => {
+                let _ = write!(out, "?{:?}", e.span);
+            }
+        }
+    }
+
+    /// The slot holding `value` under `key`.
+    fn slot(&mut self, key: String, value: f32) -> Reg {
+        if let Some(&r) = self.slots.get(&key) {
+            return r;
+        }
+        let r = self.b.param(value);
+        self.slots.insert(key, r);
+        r
     }
 
     pub fn c(&mut self, x: f32) -> Reg {
@@ -314,6 +515,11 @@ impl<'a> Lowerer<'a> {
         if let Some(k) = e.konst
             && e.ty.is_scalar()
         {
+            if self.uses_uniform(e) {
+                let mut key = String::new();
+                Self::slot_key(e, &mut key);
+                return V::scalar(self.slot(key, k as f32));
+            }
             return V::scalar(self.c(k as f32));
         }
         match &e.kind {
@@ -322,8 +528,19 @@ impl<'a> Lowerer<'a> {
                 let r = [self.c(c[0]), self.c(c[1]), self.c(c[2]), self.c(c[3])];
                 V::from_slice(&r)
             }
-            TKind::Vector(v) => {
-                let r: Vec<Reg> = v.iter().map(|&x| self.c(x as f32)).collect();
+            TKind::Param { index, value } => {
+                let uniform = self.structural.is_some_and(|s| !s[*index]);
+                let r: Vec<Reg> = value
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &x)| {
+                        if uniform {
+                            self.slot(format!("p{index}.{c}"), x as f32)
+                        } else {
+                            self.c(x as f32)
+                        }
+                    })
+                    .collect();
                 V::from_slice(&r)
             }
             TKind::Uv => V::from_slice(&[self.coord.0, self.coord.1]),
@@ -404,12 +621,53 @@ impl<'a> Lowerer<'a> {
         self.arg(call, i).x()
     }
 
-    /// Compile-time value of argument `i`, if it folded.
+    /// Compile-time value of argument `i`, if it folded. For a value the
+    /// lowering *needs* (`octaves`, a seed, a tiling frequency): the params
+    /// it comes from become structural. Use [`Self::konst_opt`] where a
+    /// constant only allows a shortcut.
     pub fn konst(&self, call: &TCall, i: usize) -> Option<f64> {
         match &call.args[i] {
-            TArg::Expr(e) => e.konst,
+            TArg::Expr(e) => {
+                if e.konst.is_some() && self.structural.is_some() {
+                    self.consumed.borrow_mut().extend(self.params_of(e));
+                }
+                e.konst
+            }
             _ => None,
         }
+    }
+
+    /// Compile-time value of argument `i` where a constant only allows a
+    /// shortcut (a hard edge for `soft = 0`): a uniform param is not
+    /// structural, so the lowering must handle any value ([`Konst::Uniform`]).
+    pub fn konst_opt(&self, call: &TCall, i: usize) -> Konst {
+        match &call.args[i] {
+            TArg::Expr(e) => match e.konst {
+                Some(_) if self.uses_uniform(e) => Konst::Uniform,
+                Some(k) => Konst::Const(k),
+                None => Konst::Dynamic,
+            },
+            _ => Konst::Dynamic,
+        }
+    }
+
+    /// For an argument that [`Self::konst_opt`] calls [`Konst::Uniform`]: a
+    /// uniform slot holding its value times `scale`, rounded to `f32` as the
+    /// folded program would (`None` otherwise).
+    pub fn konst_slot(&mut self, call: &TCall, i: usize, scale: f64) -> Option<Reg> {
+        let TArg::Expr(e) = &call.args[i] else {
+            return None;
+        };
+        let k = e.konst?;
+        if !self.uses_uniform(e) {
+            return None;
+        }
+        let mut key = String::new();
+        Self::slot_key(e, &mut key);
+        if scale != 1.0 {
+            key = format!("({key} * {:x})", scale.to_bits());
+        }
+        Some(self.slot(key, (k * scale) as f32))
     }
 
     pub fn enum_arg(&self, call: &TCall, i: usize) -> &'static str {

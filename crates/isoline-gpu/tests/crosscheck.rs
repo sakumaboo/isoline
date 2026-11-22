@@ -226,3 +226,141 @@ fn shapes_and_scatter_agree() {
         assert!(d <= 1e-4, "`{name}` differs by {d}");
     }
 }
+
+// ---- params as uniforms (#66, docs/DESIGN.md §5.2) -------------------------
+
+fn compiled(src: &str, w: u32, h: u32, params: Vec<(String, Vec<f64>)>) -> isoline_lang::Compiled {
+    let c = compile(
+        src,
+        &Options {
+            width: w,
+            height: h,
+            params,
+            ..Options::default()
+        },
+    );
+    assert!(!c.has_errors(), "{src}: {:?}", c.diagnostics);
+    c
+}
+
+/// A small deterministic generator (no dependency).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Random values, away from the defaults, for the non-structural params of
+/// `c`: within the declared range, else 0.5–1.5× the default (an `int` at
+/// least 1, so a count stays a count).
+fn random_params(c: &isoline_lang::Compiled, rng: &mut Lcg) -> Vec<(String, Vec<f64>)> {
+    c.params
+        .iter()
+        .filter(|p| !p.structural)
+        .map(|p| {
+            let v = p
+                .value
+                .iter()
+                .map(|&d| {
+                    let x = match p.range {
+                        Some((lo, hi)) => lo + (hi - lo) * rng.next(),
+                        None => d * (0.5 + rng.next()),
+                    };
+                    if p.ty == isoline_core::Type::Int {
+                        x.round().max(1.0)
+                    } else {
+                        x
+                    }
+                })
+                .collect();
+            (p.name.clone(), v)
+        })
+        .collect()
+}
+
+#[test]
+fn uniform_programs_agree_with_random_params() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "isoline"))
+        .collect();
+    paths.sort();
+    let mut rng = Lcg(0x66);
+    let (w, h) = (96, 80);
+    for path in paths {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let defaults = compiled(&src, w, h, Vec::new());
+        // The defaults first, then params moved away from them.
+        let mut runs = vec![Vec::new()];
+        runs.extend((0..3).map(|_| random_params(&defaults, &mut rng)));
+        for params in runs {
+            let c = compiled(&src, w, h, params.clone());
+            let cpu = isoline_cpu::bake(c.program.as_ref().unwrap(), w, h);
+            let gpu = g
+                .bake(c.gpu_program.as_ref().unwrap(), w, h)
+                .expect("gpu bake");
+            for (name, d) in diff(&cpu, &gpu) {
+                assert!(
+                    d <= 1e-3,
+                    "{} {params:?}: output `{name}` differs by {d}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_structural_param_changes_reuse_the_pipeline() {
+    if gpu().is_none() {
+        return;
+    }
+    // A device of its own, so other tests' pipelines don't count.
+    let g = Gpu::new().unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let src = std::fs::read_to_string(dir.join("bricks_blocks.isoline")).unwrap();
+    let structural: Vec<String> = compiled(&src, 64, 64, Vec::new())
+        .params
+        .iter()
+        .filter(|p| p.structural)
+        .map(|p| p.name.clone())
+        .collect();
+    assert!(!structural.contains(&"gap".to_string()), "{structural:?}");
+    let mut last = None;
+    for gap in [0.03, 0.0, 0.05, 0.09] {
+        let c = compiled(&src, 64, 64, vec![("gap".into(), vec![gap])]);
+        let p = c.gpu_program.unwrap();
+        let baked = g.bake(&p, 64, 64).unwrap();
+        // The new value reached the GPU: the image changed.
+        assert_ne!(Some(&baked), last.as_ref(), "gap = {gap}");
+        last = Some(baked);
+        assert_eq!(g.pipelines_created(), 1, "gap = {gap}");
+    }
+    // Another size is the same structure too.
+    let c = compiled(&src, 64, 64, vec![("gap".into(), vec![0.02])]);
+    g.bake(c.gpu_program.as_ref().unwrap(), 40, 30).unwrap();
+    assert_eq!(g.pipelines_created(), 1);
+
+    // A structural param (`octaves`) builds a new pipeline per value.
+    let s = "param o: int = 3 in 1..8\nparam k = 0.5\nout n = fbm(uv, freq=4, octaves=o) * k";
+    for (o, k, want) in [(3.0, 0.5, 2), (3.0, 0.9, 2), (5.0, 0.9, 3), (3.0, 0.1, 3)] {
+        let c = compiled(
+            s,
+            32,
+            32,
+            vec![("o".into(), vec![o]), ("k".into(), vec![k])],
+        );
+        assert!(c.params[0].structural && !c.params[1].structural);
+        g.bake(c.gpu_program.as_ref().unwrap(), 32, 32).unwrap();
+        assert_eq!(g.pipelines_created(), want, "o = {o}, k = {k}");
+    }
+}

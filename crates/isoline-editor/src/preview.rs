@@ -3,23 +3,33 @@
 //! never queues up stale work. Node thumbnails (#14) are baked on the same
 //! worker right after the main preview, so they never compete with it; while
 //! newer work waits they re-bake at most every [`thumbs::THROTTLE`].
+//!
+//! The CPU bakes the canonical program, the GPU its uniform form
+//! ([`isoline_lang::Compiled::gpu_program`]). The GPU device lives on this
+//! worker for the whole session, so its pipeline cache does too: a param drag
+//! that leaves the program's structure alone (a non-structural param, docs/
+//! DESIGN.md §5.2) only rewrites the uniform buffer and re-dispatches.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use isoline_core::{Baked, Program};
+use isoline_lang::Extra;
 
 use crate::commands::PreviewBackend;
 use crate::thumbs;
 
 pub struct Job {
     pub generation: u64,
+    /// The canonical program (baked on the CPU).
     pub program: Arc<Program>,
+    /// The same with non-structural params as uniforms (baked on the GPU).
+    pub gpu_program: Arc<Program>,
     pub size: u32,
     pub backend: PreviewBackend,
-    /// The thumbnail program, baked at [`thumbs::SIZE`]² after the main one.
-    pub thumbs: Option<Arc<Program>>,
+    /// The thumbnail programs, baked at [`thumbs::SIZE`]² after the main one.
+    pub thumbs: Option<Arc<Extra>>,
 }
 
 /// A finished thumbnail bake.
@@ -74,12 +84,14 @@ impl Preview {
 
 type GpuSlot = Option<Result<isoline_gpu::Gpu, String>>;
 
-/// Bake `program` at `size`² on `backend`, falling back to the CPU. Returns
-/// the result, the backend used and a one-off note (GPU adapter or fallback).
+/// Bake at `size`² on `backend`: `program` on the CPU, `gpu_program` on the
+/// GPU, falling back to the CPU. Returns the result, the backend used and a
+/// one-off note (GPU adapter or fallback).
 fn bake(
     gpu: &mut GpuSlot,
     backend: PreviewBackend,
     program: &Program,
+    gpu_program: &Program,
     size: u32,
 ) -> (Result<Baked, String>, PreviewBackend, Option<String>) {
     let mut note = None;
@@ -89,7 +101,7 @@ fn bake(
             PreviewBackend::Cpu,
             None,
         ),
-        PreviewBackend::Gpu => {
+        PreviewBackend::Gpu | PreviewBackend::Auto => {
             // `None` = not tried yet; `Some(Err)` = unavailable, don't retry.
             let g = gpu.get_or_insert_with(|| {
                 let r = isoline_gpu::Gpu::new().map_err(|e| e.to_string());
@@ -101,7 +113,7 @@ fn bake(
             });
             match g {
                 Ok(g) => (
-                    g.bake(program, size, size).map_err(|e| e.to_string()),
+                    g.bake(gpu_program, size, size).map_err(|e| e.to_string()),
                     PreviewBackend::Gpu,
                     note,
                 ),
@@ -138,7 +150,13 @@ fn worker(
             job = newer;
         }
         let t = Instant::now();
-        let (baked, backend, note) = bake(&mut gpu, job.backend, &job.program, job.size);
+        let (baked, backend, note) = bake(
+            &mut gpu,
+            job.backend,
+            &job.program,
+            &job.gpu_program,
+            job.size,
+        );
         let msg = Done {
             generation: job.generation,
             baked,
@@ -150,7 +168,7 @@ fn worker(
             return;
         }
         wake();
-        let Some(program) = &job.thumbs else {
+        let Some(extra) = &job.thumbs else {
             continue;
         };
         // While newer work waits (a slider drag), keep the main preview first
@@ -160,7 +178,13 @@ fn worker(
             continue;
         }
         let t = Instant::now();
-        let (baked, _, _) = bake(&mut gpu, job.backend, program, thumbs::SIZE);
+        let (baked, _, _) = bake(
+            &mut gpu,
+            job.backend,
+            &extra.program,
+            &extra.gpu_program,
+            thumbs::SIZE,
+        );
         last_thumbs = Some(Instant::now());
         let msg = ThumbsDone {
             baked,
@@ -170,5 +194,71 @@ fn worker(
             return;
         }
         wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compiled(src: &str) -> isoline_lang::Compiled {
+        let c = crate::doc::compile_at(src, 16);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        c
+    }
+
+    /// Two programs with different images, to tell which one was baked.
+    fn pair() -> (Program, Program) {
+        let a = compiled("out o = uv.x").program.unwrap();
+        let b = compiled("out o = uv.y").program.unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn the_cpu_bakes_the_canonical_program() {
+        let (a, b) = pair();
+        let mut gpu: GpuSlot = None;
+        let (baked, used, note) = bake(&mut gpu, PreviewBackend::Cpu, &a, &b, 8);
+        assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
+        assert_eq!(used, PreviewBackend::Cpu);
+        assert!(note.is_none() && gpu.is_none(), "the GPU is never opened");
+    }
+
+    #[test]
+    fn auto_falls_back_to_the_cpu_without_a_gpu() {
+        let (a, b) = pair();
+        for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
+            let mut gpu: GpuSlot = Some(Err("none".into()));
+            let (baked, used, _) = bake(&mut gpu, backend, &a, &b, 8);
+            assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
+            assert_eq!(used, PreviewBackend::Cpu);
+        }
+    }
+
+    /// On a GPU (skipped without one): `auto` bakes the uniform program, and
+    /// a non-structural param change re-dispatches on the same pipeline.
+    #[test]
+    fn auto_reuses_the_gpu_pipeline_across_param_changes() {
+        let src = |gap: f64| {
+            format!(
+                "param gap = {gap} in 0.0..0.1\nout m = bricks(uv, rows=4, cols=2, gap=gap) |> fill(soft=0.004)\n"
+            )
+        };
+        let mut gpu: GpuSlot = None;
+        let mut images = Vec::new();
+        for gap in [0.02, 0.06, 0.09] {
+            let c = compiled(&src(gap));
+            let (p, g) = (c.program.unwrap(), c.gpu_program.unwrap());
+            let (baked, used, _) = bake(&mut gpu, PreviewBackend::Auto, &p, &g, 32);
+            if used == PreviewBackend::Cpu {
+                eprintln!("auto_reuses_the_gpu_pipeline: SKIPPED, no GPU");
+                return;
+            }
+            let baked = baked.unwrap();
+            assert_ne!(images.last(), Some(&baked), "gap = {gap}");
+            images.push(baked);
+            let Some(Ok(dev)) = &gpu else { unreachable!() };
+            assert_eq!(dev.pipelines_created(), 1, "gap = {gap}");
+        }
     }
 }
