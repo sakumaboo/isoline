@@ -1475,6 +1475,11 @@ image input by its content hash (§11.4), so a changed image rebakes the graphs 
 read it. Stamps live in
 `<out_dir>/.isoline/<graph>.stamp`; a failed write removes the stamp.
 
+The editor's File → Export… can write a graph's target ("remember settings", §14.3),
+creating `isoline.toml` next to the graph when there is none, so `isoline build`
+reproduces an export from the editor. It writes per-output settings as dotted keys
+(`outputs.height.format = "exr"`), which read the same as `[target.outputs.height]`.
+
 ### 13.2 Watch mode
 
 `isoline watch` watches graph files and the manifest, debounces 100 ms, rebuilds only
@@ -1705,7 +1710,7 @@ stacked on the right, above a full-width status line.
   (rgb/r/g/b/a), `j`/`k` select a param row (one per vector component), `h`/`l` decrement/increment
   (`H`/`L` ×10; arrow keys mirror these), `gg`/`G` first/last param, `Space` force
   re-bake, `f` fit the canvas, `e` show/hide the code pane, `?` help. In any mode:
-  `Ctrl+S` save, `F5` bake, `Ctrl+E` show/hide the code pane.
+  `Ctrl+S` save, `F5` bake, `Ctrl+Shift+E` export, `Ctrl+E` show/hide the code pane.
 - **`Ctrl+`` ` (or `Ctrl+~`) toggles INSERT and NORMAL** (#44). From NORMAL it enters
   INSERT at the last cursor: in the code pane (shown if hidden), or in the node
   editor when one is open. In INSERT it leaves like `Esc`, except that a node editor
@@ -1765,8 +1770,36 @@ stacked on the right, above a full-width status line.
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
   a unit test checks it against the key handlers (#20).
 - **Commands:** `:w`, `:e FILE`, `:q`, `:wq`, `:x`, `:q!`, `:e!`, `:bake [size]` (full-res
-  bake to disk via the same code path as the CLI), `:size N`, `:backend cpu|gpu|auto`,
-  `:tile N`, `:fmt`, `:help`.
+  bake to disk via the same code path as the CLI), `:export` (File → Export…, below),
+  `:size N`, `:backend cpu|gpu|auto`, `:tile N`, `:fmt`, `:help`.
+
+**File → Export… (#64).** `Ctrl+Shift+E`, the File menu or `:export` opens a dialog:
+the folder (typed, or a native picker; empty means the graph's folder, and a relative
+path is relative to it), the size (256–4096 or a typed `N` / `WxH`; default the
+preview size), the backend (default the preview's), and a row per `out`: a checkbox
+(all on), PNG or EXR, the bit depth (8/16 for PNG, 16/32 for EXR, starting at the
+CLI's default for the output's type) and the file name (default `<graph>_<out>.<ext>`,
+which follows a format change). Params are exported with the graph's values. The
+export is `isoline build GRAPH --out DIR --size … --backend … --force` with the
+manifest `isoline build` would find (for `[defaults]` such as `seed`), the dialog's
+per-output choices applied to the resolved target as `--only` and
+`[target.outputs]` entries, run by `isoline_cli::cmd::build` on a worker thread, so
+its files are byte-identical to the CLI's (a test checks this for the starter
+graph, a graph with passes and one reading images). A dirty or untitled buffer is
+saved first ("Save and export"), as `:bake` bakes the saved file. The status line
+shows progress, then the files, total size, time and folder, with an "open folder"
+button; the diagnostics pane lists each file, or the build's errors. The export
+cannot be cancelled once started (one bake is one call). **Remember settings** writes
+the choices as the graph's `[[target]]` in the nearest `isoline.toml` from the
+graph's folder up, or a new one next to the graph (§13.1): `size`, `backend`,
+`out_dir`, `only`, and an `outputs.NAME.format` per output (with `bits` and `file`
+only when they are not the defaults). An existing target for the graph is updated in
+place (comments and other targets kept) and its `format`, `bits` and `params` are
+removed, as the dialog's values replace them; the dialog says so when the target
+overrides params. When the graph has a target, the dialog starts from it; later in
+the session it starts from the last export of that graph. Enter exports and Esc
+cancels (Enter in a text field too); a button focused with Tab takes Enter and
+Space instead (#58).
 
 `isoline-editor` is its own binary (eframe/egui 0.37, wgpu renderer). The CLI is also
 a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process with a

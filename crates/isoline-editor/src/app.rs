@@ -22,6 +22,7 @@ use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::complete;
 use crate::doc::{self, Document};
+use crate::export;
 use crate::files::{self, Choice, Op};
 use crate::graph;
 use crate::help;
@@ -220,6 +221,19 @@ pub struct App {
     complete: complete::Popup,
     /// Frame timing behind `ISOLINE_PROFILE=1` (#41).
     profile: Profile,
+    /// The File → Export… dialog while it is up (#64).
+    export: Option<export::Dialog>,
+    /// The running export: its result, when it started, what it does.
+    export_job: Option<(Receiver<export::Outcome>, Instant, String)>,
+    /// The dialog's last settings for each graph this session.
+    export_memory: std::collections::HashMap<Option<PathBuf>, export::Settings>,
+    /// The folder of the last good export and its status message: "open
+    /// folder" shows while that message does.
+    exported: Option<(PathBuf, String)>,
+    /// Run the export, or the dialog's folder picker, at the end of the
+    /// frame (a native dialog blocks).
+    export_go: bool,
+    export_browse: bool,
 }
 
 impl App {
@@ -296,6 +310,12 @@ impl App {
             line_clip: None,
             complete: complete::Popup::default(),
             profile: Profile::from_env(),
+            export: None,
+            export_job: None,
+            export_memory: std::collections::HashMap::new(),
+            exported: None,
+            export_go: false,
+            export_browse: false,
         };
         if cc
             .storage
@@ -442,6 +462,7 @@ impl App {
             });
             self.log = lines;
         }
+        self.receive_export();
     }
 
     fn output_names(&self) -> Vec<(String, Type)> {
@@ -669,6 +690,7 @@ impl App {
                 }
             }
             Command::Bake(size) => self.bake(size),
+            Command::Export => self.open_export(ctx),
             Command::Size(n) => {
                 self.doc.set_size(n);
                 self.pending = None;
@@ -797,6 +819,7 @@ impl App {
             Op::SaveAs => {
                 self.save_as();
             }
+            Op::Export => self.open_export(ctx),
             Op::Exit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -935,6 +958,47 @@ impl App {
             });
             if let Some(c) = pressed.into_iter().find_map(|k| files::key_choice(k, on)) {
                 self.confirm_key = Some(c);
+            }
+            return;
+        }
+        // The Export dialog takes the keyboard while it is up: Enter
+        // exports and Esc cancels; the rest of the keys and text are
+        // held back from the panes and handed to the dialog (#64).
+        if let Some(d) = &mut self.export {
+            let focus = match ctx.memory(|m| m.focused()) {
+                None => export::Focus::Nothing,
+                Some(id) if d.text_ids.contains(&id) => export::Focus::Text,
+                Some(_) => export::Focus::Button,
+            };
+            let keys = ctx.input_mut(|i| {
+                let (keys, rest) = std::mem::take(&mut i.events).into_iter().partition(|e| {
+                    matches!(
+                        e,
+                        Event::Key { .. }
+                            | Event::Text(_)
+                            | Event::Paste(_)
+                            | Event::Copy
+                            | Event::Cut
+                            | Event::Ime(_)
+                    )
+                });
+                i.events = rest;
+                keys
+            });
+            for e in keys {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = &e
+                    && modifiers.is_none()
+                    && let Some(a) = export::key_action(*key, focus)
+                {
+                    d.action = Some(a);
+                    continue;
+                }
+                d.input.push(e);
             }
             return;
         }
@@ -3341,6 +3405,13 @@ impl App {
                 Some((m, color)) => ui.colored_label(*color, m),
                 None => ui.colored_label(DIM, ":help"),
             };
+            if let Some((dir, msg)) = &self.exported
+                && self.message.as_ref().is_some_and(|(m, _)| m == msg)
+                && ui.small_button("open folder").clicked()
+                && let Err(e) = export::open_folder(dir)
+            {
+                self.message = Some((format!("{}: {e}", dir.display()), ERROR));
+            }
         });
     }
 
@@ -3394,6 +3465,350 @@ impl App {
                 self.layout.drag(b, p, r);
             }
         }
+    }
+
+    // ---- File → Export… (#64) ---------------------------------------------
+
+    /// Put up the Export dialog: this session's last settings for the graph,
+    /// else its manifest target, else the defaults.
+    fn open_export(&mut self, ctx: &egui::Context) {
+        let outputs = self.output_names();
+        if outputs.is_empty() {
+            self.message = Some(("nothing to export: the graph has no outputs".into(), ERROR));
+            return;
+        }
+        let graph = self.doc.path.as_deref().map(export::absolute);
+        let stem = graph
+            .as_deref()
+            .map_or_else(|| "untitled".to_string(), export::stem_of);
+        let settings = match self.export_memory.get(&graph) {
+            Some(s) => {
+                let mut s = s.clone();
+                s.sync(&stem, &outputs);
+                s
+            }
+            None => {
+                let target = graph.as_deref().and_then(|g| {
+                    let m = isoline_io::Manifest::load(&export::find_manifest(g)?).ok()?;
+                    export::existing_target(&m, g)
+                });
+                match target {
+                    Some(t) => export::Settings::from_target(&stem, &outputs, &t),
+                    None => {
+                        let backend = match self.backend {
+                            PreviewBackend::Cpu => export::BACKENDS[0],
+                            PreviewBackend::Gpu => export::BACKENDS[1],
+                            PreviewBackend::Auto => export::BACKENDS[2],
+                        };
+                        export::Settings::fresh(&stem, &outputs, self.doc.size, backend)
+                    }
+                }
+            }
+        };
+        self.export = Some(export::Dialog::new(settings, stem, graph.as_deref()));
+        self.overlay = Overlay::None;
+        self.insert = false;
+        self.history.end_typing();
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+    }
+
+    /// The dialog's folder picker, starting in the folder it names.
+    fn browse_export_folder(&mut self) {
+        let Some(d) = &mut self.export else { return };
+        let base = d
+            .graph_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let start = match d.settings.folder.trim() {
+            "" => base.clone(),
+            f => base.join(f),
+        };
+        let start = if start.is_dir() { start } else { base };
+        if let Some(p) = export::pick_folder(&start) {
+            d.settings.folder = p.to_string_lossy().into_owned();
+        }
+    }
+
+    /// Export: check the settings, save a dirty or untitled graph (the CLI
+    /// bakes the saved file, as `:bake` does), and run `isoline build` on a
+    /// worker thread.
+    fn start_export(&mut self) {
+        let Some(mut d) = self.export.take() else {
+            return;
+        };
+        if let Err(e) = d.parse_size().and_then(|()| d.settings.check()) {
+            d.error = Some(e);
+            self.export = Some(d);
+            return;
+        }
+        if self.export_job.is_some() {
+            d.error = Some("an export is already running".into());
+            self.export = Some(d);
+            return;
+        }
+        if self.doc.dirty() || self.doc.path.is_none() {
+            if !self.save_file() {
+                d.error = Some("not saved, so not exported (Export bakes the saved file)".into());
+                self.export = Some(d);
+                return;
+            }
+            if let Some(p) = &self.doc.path {
+                let stem = export::stem_of(p);
+                d.settings.restem(&d.stem, &stem);
+            }
+        }
+        let Some(path) = self.doc.path.clone() else {
+            return;
+        };
+        let graph = export::absolute(&path);
+        self.export_memory
+            .insert(Some(graph.clone()), d.settings.clone());
+        let job = export::Job::new(&graph, d.settings);
+        let n = job.settings.rows.iter().filter(|r| r.on).count();
+        let what = format!(
+            "exporting {n} output(s) of {} at {}",
+            self.doc.name(),
+            export::size_text(job.settings.size).replace('x', "×")
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(export::run(&job));
+        });
+        self.export_job = Some((rx, Instant::now(), what));
+        self.exported = None;
+    }
+
+    /// The running export's progress, then its result.
+    fn receive_export(&mut self) {
+        let Some((rx, t0, what)) = &self.export_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(o) => {
+                let summary = o.summary();
+                let color = match (&o.code, &o.remembered) {
+                    (0, Some(Err(_))) => WARNING,
+                    (0, _) => OK,
+                    _ => ERROR,
+                };
+                if o.code == 0 {
+                    self.exported = Some((o.out_dir.clone(), summary.clone()));
+                }
+                self.log = o.log();
+                self.message = Some((summary, color));
+                self.export_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.message = Some((
+                    format!("{what} … {:.1} s", t0.elapsed().as_secs_f64()),
+                    ACCENT,
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.message = Some(("export failed: the worker stopped".into(), ERROR));
+                self.export_job = None;
+            }
+        }
+    }
+
+    /// The File → Export… dialog (#64).
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.export.take() else {
+            return;
+        };
+        // The keys `handle_keys` held back from the panes.
+        let input = std::mem::take(&mut d.input);
+        if !input.is_empty() {
+            ctx.input_mut(|i| i.events.extend(input));
+        }
+        let size_error = d.parse_size().err();
+        let mut action = d.action.take();
+        let mut browse = false;
+        let untitled = self.doc.path.is_none();
+        let dirty = self.doc.dirty();
+        let running = self.export_job.is_some();
+        let r = egui::Modal::new(Id::unique("isoline-export"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .inner_margin(12.0),
+            )
+            .show(ctx, |ui| {
+                let mut text_ids = Vec::new();
+                ui.colored_label(ACCENT, "export textures");
+                ui.colored_label(BORDER, "─".repeat(72));
+                let export::Dialog {
+                    settings: s,
+                    size_text,
+                    stem,
+                    graph_dir,
+                    remember_at,
+                    overrides,
+                    error,
+                    ..
+                } = &mut d;
+                egui::Grid::new("isoline-export-settings")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.colored_label(DIM, "folder");
+                        ui.horizontal(|ui| {
+                            let hint = graph_dir
+                                .as_ref()
+                                .map_or("the graph's folder".to_string(), |p| {
+                                    p.display().to_string()
+                                });
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut s.folder)
+                                    .hint_text(hint)
+                                    .desired_width(380.0),
+                            );
+                            text_ids.push(r.id);
+                            if ui.button("Browse…").clicked() {
+                                browse = true;
+                            }
+                        });
+                        ui.end_row();
+                        ui.colored_label(DIM, "size");
+                        ui.horizontal(|ui| {
+                            for n in export::SIZES {
+                                let on = size_text.trim() == n.to_string();
+                                if ui.selectable_label(on, n.to_string()).clicked() {
+                                    *size_text = n.to_string();
+                                    s.size = (n, n);
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(size_text)
+                                    .hint_text("N or WxH")
+                                    .desired_width(90.0),
+                            );
+                            text_ids.push(r.id);
+                            if let Some(e) = &size_error {
+                                ui.colored_label(ERROR, e);
+                            }
+                        });
+                        ui.end_row();
+                        ui.colored_label(DIM, "backend");
+                        ui.horizontal(|ui| {
+                            for b in export::BACKENDS {
+                                if ui.selectable_label(s.backend == b, b.name()).clicked() {
+                                    s.backend = b;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.colored_label(DIM, "outputs");
+                egui::Grid::new("isoline-export-outputs")
+                    .num_columns(5)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for r in &mut s.rows {
+                            let name = r.name.clone();
+                            ui.checkbox(&mut r.on, name);
+                            ui.colored_label(DIM, r.ty.name());
+                            ui.horizontal(|ui| {
+                                for f in export::FORMATS {
+                                    if ui.selectable_label(r.format == f, f.ext()).clicked() {
+                                        r.set_format(stem, f);
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                for b in export::bit_choices(r.format) {
+                                    if ui
+                                        .selectable_label(r.bits == b, format!("{b}-bit"))
+                                        .clicked()
+                                    {
+                                        r.bits = b;
+                                    }
+                                }
+                            });
+                            let t = ui.add_enabled(
+                                r.on,
+                                egui::TextEdit::singleline(&mut r.file).desired_width(240.0),
+                            );
+                            text_ids.push(t.id);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                let where_ = match remember_at {
+                    Some((p, true)) => format!("updates this graph's target in {}", p.display()),
+                    Some((p, false)) => format!("adds a [[target]] to {}", p.display()),
+                    None => "a [[target]] in isoline.toml next to the graph".into(),
+                };
+                ui.checkbox(&mut s.remember, format!("remember settings ({where_})"));
+                if !overrides.is_empty() {
+                    ui.colored_label(
+                        WARNING,
+                        format!(
+                            "the target overrides {}: Export uses the graph's values, and remembering drops the overrides",
+                            overrides.join(", ")
+                        ),
+                    );
+                }
+                if untitled {
+                    ui.colored_label(WARNING, "not saved yet: Export asks for a file name first");
+                } else if dirty {
+                    ui.colored_label(
+                        WARNING,
+                        "unsaved changes: Export saves the graph first (it bakes the saved file)",
+                    );
+                }
+                if let Some(e) = error {
+                    ui.colored_label(ERROR, e.as_str());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let label = if untitled || dirty {
+                        "Save and export"
+                    } else {
+                        "Export"
+                    };
+                    if ui
+                        .add_enabled(!running, egui::Button::new(label))
+                        .clicked()
+                    {
+                        action = Some(export::Action::Export);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(export::Action::Cancel);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.colored_label(
+                    DIM,
+                    "Enter export · Tab, then Enter / Space, presses a button · Esc cancel",
+                );
+                text_ids
+            });
+        d.text_ids = r.inner;
+        self.export_browse |= browse;
+        match action {
+            Some(export::Action::Cancel) => {
+                self.message = Some(("export cancelled".into(), DIM));
+                return;
+            }
+            Some(export::Action::Export) => {
+                if running {
+                    d.error = Some("an export is already running".into());
+                } else {
+                    d.error = None;
+                    self.export_go = true;
+                }
+            }
+            None => {}
+        }
+        self.export = Some(d);
     }
 
     /// "Save changes?" before New, Open or Exit on a dirty buffer (#48).
@@ -3797,7 +4212,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "click File (top bar)",
-                "menu: New, Open…, Save, Save As…, Exit",
+                "menu: New, Open…, Save, Save As…, Export…, Exit",
             ),
             (
                 "Ctrl+N",
@@ -3812,6 +4227,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "save (an untitled graph asks for a name)",
             ),
             ("Ctrl+Shift+S", "save as (native dialog)"),
+            (
+                "Ctrl+Shift+E / :export",
+                "export textures: folder, size, outputs, PNG / EXR and bit depth, backend; \"remember settings\" writes a target to isoline.toml (same path as `isoline build`)",
+            ),
+            (
+                "Enter / Esc",
+                "in Export…: export (saving first) / cancel; a button Tab focused takes Enter instead",
+            ),
             (
                 "Ctrl+Q",
                 "exit (asks first, as above; so does closing the window)",
@@ -4150,7 +4573,7 @@ impl App {
         }
         self.update_texture(&ctx);
         self.thumbs.upload(&ctx);
-        if self.bake_job.is_some() {
+        if self.bake_job.is_some() || self.export_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let title = files::title(&self.doc.name(), self.doc.dirty());
@@ -4227,12 +4650,19 @@ impl App {
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
         self.confirm_dialog(&ctx);
+        self.export_dialog(&ctx);
         theme::hand_cursor(&ctx);
         // Last, so a native dialog blocks after this frame is laid out.
         if let Some(op) = self.file_op.take()
             && self.confirm.is_none()
         {
             self.file(&ctx, op);
+        }
+        if std::mem::take(&mut self.export_browse) {
+            self.browse_export_folder();
+        }
+        if std::mem::take(&mut self.export_go) {
+            self.start_export();
         }
     }
 }
@@ -4253,6 +4683,7 @@ mod help_tests {
     const SOURCES: &[&str] = &[
         include_str!("app.rs"),
         include_str!("files.rs"),
+        include_str!("export.rs"),
         include_str!("canvas.rs"),
         include_str!("keys.rs"),
         include_str!("complete.rs"),

@@ -20,6 +20,10 @@ isoline-cli = { path = "../isoline-cli" }
 eframe = { version = "0.37", features = ["persistence"] }
 egui = "0.37"
 rfd = "0.16"
+toml_edit = "0.25"
+
+[dev-dependencies]
+clap = { version = "4.5", features = ["derive"] }
 
 [lints]
 workspace = true

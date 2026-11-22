@@ -1,0 +1,1195 @@
+//! File → Export… (#64): the dialog's settings, how they map onto
+//! `isoline build`, and the `[[target]]` that "remember settings" writes to
+//! `isoline.toml`. The export runs `isoline_cli::cmd::build` itself (as
+//! `:bake` does), so a file written here and one written by `isoline build`
+//! are the same bytes. The dialog is drawn in `App`.
+
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::Key;
+use isoline_cli::cmd::build::{self, Backend, BuildArgs, OutputSpec, Target};
+use isoline_core::Type;
+use isoline_io::{Format, MANIFEST_NAME, Manifest, default_bits, output_file_name};
+
+/// The size presets; any other size is typed (`N` or `WxH`).
+pub const SIZES: [u32; 5] = [256, 512, 1024, 2048, 4096];
+/// The backends, in the dialog's order.
+pub const BACKENDS: [Backend; 3] = [Backend::Cpu, Backend::Gpu, Backend::Auto];
+pub const FORMATS: [Format; 2] = [Format::Png, Format::Exr];
+
+/// The bit depths a format takes (`--bits`): 8 or 16 for PNG, 16 or 32 for EXR.
+pub fn bit_choices(f: Format) -> [u8; 2] {
+    match f {
+        Format::Png => [8, 16],
+        Format::Exr => [16, 32],
+    }
+}
+
+/// `1024` for a square size, else `1024x512`.
+pub fn size_text(size: (u32, u32)) -> String {
+    if size.0 == size.1 {
+        size.0.to_string()
+    } else {
+        format!("{}x{}", size.0, size.1)
+    }
+}
+
+/// One `out` of the graph and how it is written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub ty: Type,
+    /// Exported (its checkbox).
+    pub on: bool,
+    pub format: Format,
+    pub bits: u8,
+    /// The file name, relative to the folder.
+    pub file: String,
+}
+
+impl Row {
+    /// A row with the CLI's defaults: PNG at the type's bit depth, named
+    /// `<graph>_<out>.png`.
+    fn new(stem: &str, name: &str, ty: Type) -> Row {
+        Row {
+            name: name.to_string(),
+            ty,
+            on: true,
+            format: Format::Png,
+            bits: default_bits(Format::Png, ty),
+            file: output_file_name(stem, name, Format::Png),
+        }
+    }
+
+    /// Change the format. The bit depth goes back to the format's default
+    /// for the type; a default file name follows the format, and a typed
+    /// one ending in the old extension gets the new one.
+    pub fn set_format(&mut self, stem: &str, f: Format) {
+        if f == self.format {
+            return;
+        }
+        let old = self.format;
+        self.format = f;
+        self.bits = default_bits(f, self.ty);
+        if self.file == output_file_name(stem, &self.name, old) {
+            self.file = output_file_name(stem, &self.name, f);
+        } else if let Some(base) = self.file.strip_suffix(&format!(".{}", old.ext())) {
+            self.file = format!("{base}.{}", f.ext());
+        }
+    }
+}
+
+/// Everything the dialog chooses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// The output folder as typed; empty is the graph's folder, and a
+    /// relative one is relative to it.
+    pub folder: String,
+    pub size: (u32, u32),
+    pub backend: Backend,
+    pub rows: Vec<Row>,
+    /// Write these settings as the graph's `[[target]]` in `isoline.toml`.
+    pub remember: bool,
+}
+
+impl Settings {
+    /// The defaults: the graph's folder, the preview size, the editor's
+    /// backend, every output as a PNG at the CLI's bit depth.
+    pub fn fresh(stem: &str, outputs: &[(String, Type)], size: u32, backend: Backend) -> Settings {
+        Settings {
+            folder: String::new(),
+            size: (size, size),
+            backend,
+            rows: outputs.iter().map(|(n, t)| Row::new(stem, n, *t)).collect(),
+            remember: false,
+        }
+    }
+
+    /// Start from the graph's manifest target, as `isoline build` resolves
+    /// it (defaults merged in).
+    pub fn from_target(stem: &str, outputs: &[(String, Type)], t: &Target) -> Settings {
+        let rows = outputs
+            .iter()
+            .map(|(name, ty)| {
+                let (format, bits) = build::encoding_for(t, name);
+                let file = t
+                    .outputs
+                    .get(name)
+                    .and_then(|o| o.file.clone())
+                    .unwrap_or_else(|| output_file_name(stem, name, format));
+                Row {
+                    name: name.clone(),
+                    ty: *ty,
+                    on: t.only.is_empty() || t.only.contains(name),
+                    format,
+                    bits: bits
+                        .filter(|b| bit_choices(format).contains(b))
+                        .unwrap_or_else(|| default_bits(format, *ty)),
+                    file,
+                }
+            })
+            .collect();
+        Settings {
+            folder: t.out_dir.to_string_lossy().into_owned(),
+            size: t.size,
+            backend: t.backend,
+            rows,
+            remember: true,
+        }
+    }
+
+    /// Follow the graph's outputs: keep the rows of outputs it still has
+    /// (with their type updated), add new ones with the defaults, in the
+    /// graph's order.
+    pub fn sync(&mut self, stem: &str, outputs: &[(String, Type)]) {
+        let mut old = std::mem::take(&mut self.rows);
+        self.rows = outputs
+            .iter()
+            .map(|(n, ty)| match old.iter().position(|r| &r.name == n) {
+                Some(i) => {
+                    let mut r = old.swap_remove(i);
+                    if r.ty != *ty {
+                        r.ty = *ty;
+                        r.bits = default_bits(r.format, *ty);
+                    }
+                    r
+                }
+                None => Row::new(stem, n, *ty),
+            })
+            .collect();
+    }
+
+    /// The graph was renamed (an untitled graph saved): default file names
+    /// follow it.
+    pub fn restem(&mut self, old: &str, new: &str) {
+        for r in &mut self.rows {
+            if r.file == output_file_name(old, &r.name, r.format) {
+                r.file = output_file_name(new, &r.name, r.format);
+            }
+        }
+    }
+
+    /// Something to export, and file names that are set and distinct.
+    pub fn check(&self) -> Result<(), String> {
+        let on: Vec<&Row> = self.rows.iter().filter(|r| r.on).collect();
+        if on.is_empty() {
+            return Err("no outputs selected".into());
+        }
+        for (i, r) in on.iter().enumerate() {
+            if r.file.trim().is_empty() {
+                return Err(format!("`{}` has no file name", r.name));
+            }
+            if let Some(o) = on[..i]
+                .iter()
+                .find(|o| o.file.trim().eq_ignore_ascii_case(r.file.trim()))
+            {
+                return Err(format!(
+                    "`{}` and `{}` are both written to {}",
+                    o.name,
+                    r.name,
+                    r.file.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The folder files go to, for the graph at `graph`.
+    pub fn out_dir(&self, graph: &Path) -> PathBuf {
+        let dir = graph_dir(graph);
+        match self.folder.trim() {
+            "" => dir,
+            f => dir.join(f),
+        }
+    }
+
+    /// `isoline build GRAPH --out DIR --size WxH --backend B --force`, with
+    /// the manifest the CLI would find (for its `[defaults]`, such as `seed`).
+    pub fn build_args(&self, graph: &Path, out_dir: &Path, manifest: Option<&Path>) -> BuildArgs {
+        BuildArgs {
+            paths: vec![graph.to_path_buf()],
+            size: Some(self.size),
+            out: Some(out_dir.to_path_buf()),
+            backend: Some(self.backend),
+            manifest: manifest.map(Path::to_path_buf),
+            force: true,
+            ..BuildArgs::default()
+        }
+    }
+
+    /// The per-output choices on the target the CLI resolved: `--only` the
+    /// checked outputs (none when all are), and each one's format, bits and
+    /// file as a manifest's `[target.outputs]` entry gives them.
+    pub fn apply(&self, t: &mut Target) {
+        t.only = if self.rows.iter().all(|r| r.on) {
+            Vec::new()
+        } else {
+            self.rows
+                .iter()
+                .filter(|r| r.on)
+                .map(|r| r.name.clone())
+                .collect()
+        };
+        t.outputs = self
+            .rows
+            .iter()
+            .filter(|r| r.on)
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    OutputSpec {
+                        format: Some(r.format),
+                        bits: Some(r.bits),
+                        file: Some(r.file.trim().to_string()),
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// The exported files, in output order.
+    pub fn files(&self, out_dir: &Path) -> Vec<PathBuf> {
+        self.rows
+            .iter()
+            .filter(|r| r.on)
+            .map(|r| out_dir.join(r.file.trim()))
+            .collect()
+    }
+}
+
+/// The folder a graph lives in (`.` for a bare file name).
+pub fn graph_dir(graph: &Path) -> PathBuf {
+    match graph.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// An absolute form of `p` (not touching the disk, so no `\\?\` prefix).
+pub fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `p`'s components with `.` dropped and `..` applied; compared without
+/// case on Windows.
+fn normal(p: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in absolute(p).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => {
+                let s = c.as_os_str().to_string_lossy().replace('\\', "/");
+                out.push(if cfg!(windows) { s.to_lowercase() } else { s });
+            }
+        }
+    }
+    out
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    normal(a) == normal(b)
+}
+
+/// `p` relative to `dir`, `/`-separated (`.` for `dir` itself), when it is
+/// inside it; else `p` itself, absolute.
+pub fn relative(p: &Path, dir: &Path) -> String {
+    let (pn, dn) = (normal(p), normal(dir));
+    if pn.starts_with(&dn) {
+        // The original spelling of the remaining components.
+        let abs = absolute(p);
+        let parts: Vec<String> = abs
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let rest = &parts[parts.len().saturating_sub(pn.len() - dn.len())..];
+        if rest.is_empty() {
+            ".".into()
+        } else {
+            rest.join("/")
+        }
+    } else {
+        absolute(p).to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// The manifest for a graph: the nearest `isoline.toml` from its folder up
+/// (the one `isoline build` finds when run there), if any.
+pub fn find_manifest(graph: &Path) -> Option<PathBuf> {
+    isoline_io::find_manifest(&absolute(&graph_dir(graph)))
+}
+
+/// Where "remember settings" writes: the graph's manifest, else a new
+/// `isoline.toml` next to the graph.
+pub fn remember_path(graph: &Path) -> PathBuf {
+    find_manifest(graph).unwrap_or_else(|| absolute(&graph_dir(graph)).join(MANIFEST_NAME))
+}
+
+/// The graph's target in `m`, resolved by the CLI (defaults merged in).
+pub fn existing_target(m: &Manifest, graph: &Path) -> Option<Target> {
+    let targets = build::resolve_targets(&BuildArgs::default(), Some(m)).ok()?;
+    targets.into_iter().find(|t| same_path(&t.graph, graph))
+}
+
+/// Write `s` as the `[[target]]` for `graph` into the manifest `text` (in
+/// `dir`), keeping everything else, comments included. An existing target
+/// for the graph is updated: its size, backend, folder, `only` and
+/// per-output settings are replaced, and its `format`, `bits` and `params`
+/// removed (each output names its own encoding, and params are exported
+/// with the graph's values). Without one, a target is added.
+pub fn remember(
+    text: &str,
+    dir: &Path,
+    graph: &Path,
+    s: &Settings,
+    out_dir: &Path,
+) -> Result<String, String> {
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+    let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    if !doc.contains_key("target") {
+        doc.insert("target", Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+    let targets = doc["target"]
+        .as_array_of_tables_mut()
+        .ok_or("`target` is not an array of tables ([[target]])")?;
+    let at = targets.iter().position(|t| {
+        t.get("graph")
+            .and_then(Item::as_str)
+            .is_some_and(|g| same_path(&dir.join(g), graph))
+    });
+    let t = match at {
+        Some(i) => targets.get_mut(i).expect("found above"),
+        None => {
+            let mut t = Table::new();
+            t["graph"] = value(relative(graph, dir));
+            targets.push(t);
+            targets.iter_mut().last().expect("just pushed")
+        }
+    };
+    t["size"] = if s.size.0 == s.size.1 {
+        value(i64::from(s.size.0))
+    } else {
+        value(size_text(s.size))
+    };
+    t["backend"] = value(s.backend.name());
+    t["out_dir"] = value(relative(out_dir, dir));
+    if s.rows.iter().all(|r| r.on) {
+        t.remove("only");
+    } else {
+        let mut only = toml_edit::Array::new();
+        for r in s.rows.iter().filter(|r| r.on) {
+            only.push(r.name.as_str());
+        }
+        t["only"] = value(only);
+    }
+    for k in ["format", "bits", "params"] {
+        t.remove(k);
+    }
+    // `outputs.height.format = "exr"`: dotted keys stay inside this
+    // `[[target]]`, wherever it is in the file.
+    let mut outputs = Table::new();
+    outputs.set_dotted(true);
+    for r in s.rows.iter().filter(|r| r.on) {
+        let mut o = Table::new();
+        o.set_dotted(true);
+        o["format"] = value(r.format.ext());
+        if r.bits != default_bits(r.format, r.ty) {
+            o["bits"] = value(i64::from(r.bits));
+        }
+        let file = r.file.trim();
+        if file != output_file_name(&stem_of(graph), &r.name, r.format) {
+            o["file"] = value(file);
+        }
+        outputs.insert(&r.name, Item::Table(o));
+    }
+    t.remove("outputs");
+    t.insert("outputs", Item::Table(outputs));
+    let out = doc.to_string();
+    Manifest::parse(&out, dir).map_err(|e| format!("the result does not read back: {e}"))?;
+    Ok(out)
+}
+
+/// The graph's file stem, which default file names start with.
+pub fn stem_of(graph: &Path) -> String {
+    graph
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "graph".into())
+}
+
+/// One export, ready to run on a worker thread.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub graph: PathBuf,
+    pub settings: Settings,
+    pub out_dir: PathBuf,
+    /// The manifest `isoline build` would use, for its defaults.
+    pub manifest: Option<PathBuf>,
+    /// Write the settings as a target into this manifest after a good export.
+    pub remember: Option<PathBuf>,
+}
+
+impl Job {
+    pub fn new(graph: &Path, settings: Settings) -> Job {
+        let graph = absolute(graph);
+        Job {
+            out_dir: settings.out_dir(&graph),
+            manifest: find_manifest(&graph),
+            remember: settings.remember.then(|| remember_path(&graph)),
+            settings,
+            graph,
+        }
+    }
+}
+
+/// What an export did.
+#[derive(Debug)]
+pub struct Outcome {
+    /// `isoline build`'s exit code.
+    pub code: u8,
+    /// Its output, as the terminal would show it.
+    pub lines: Vec<String>,
+    /// The files written and their sizes in bytes.
+    pub files: Vec<(PathBuf, u64)>,
+    pub out_dir: PathBuf,
+    pub size: (u32, u32),
+    pub elapsed: Duration,
+    /// The manifest written, or why not.
+    pub remembered: Option<Result<PathBuf, String>>,
+}
+
+/// Run an export: `isoline build` on the graph with the dialog's settings,
+/// then, if asked and the bake succeeded, write the manifest target.
+pub fn run(job: &Job) -> Outcome {
+    use isoline_cli::term::Term;
+    let t0 = Instant::now();
+    let term = Term::capture();
+    let s = &job.settings;
+    let args = s.build_args(&job.graph, &job.out_dir, job.manifest.as_deref());
+    // Not `build::find_manifest`, which searches from the current folder.
+    let manifest = match &job.manifest {
+        Some(p) => Manifest::load(p)
+            .map(Some)
+            .map_err(|e| (isoline_cli::EXIT_USAGE, e.to_string())),
+        None => Ok(None),
+    };
+    let code = match manifest.and_then(|m| build::resolve_targets(&args, m.as_ref())) {
+        Ok(mut targets) => {
+            for t in &mut targets {
+                s.apply(t);
+            }
+            build::build_targets(&term, &build::Baker::default(), &targets, &args.compile)
+        }
+        Err((code, msg)) => {
+            term.verb("error", msg);
+            code
+        }
+    };
+    let files = if code == 0 {
+        s.files(&job.out_dir)
+            .into_iter()
+            .map(|p| {
+                let n = std::fs::metadata(&p).map_or(0, |m| m.len());
+                (p, n)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let remembered = (code == 0)
+        .then_some(job.remember.as_ref())
+        .flatten()
+        .map(|path| {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            let dir = graph_dir(path);
+            let out = remember(&text, &dir, &job.graph, s, &job.out_dir)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path.clone())
+        });
+    Outcome {
+        code,
+        lines: term.take_lines(),
+        files,
+        out_dir: job.out_dir.clone(),
+        size: s.size,
+        elapsed: t0.elapsed(),
+        remembered,
+    }
+}
+
+/// `2.4 MB`, `310 KB`, `512 B`.
+pub fn fmt_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / f64::from(1 << 20)),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
+}
+
+impl Outcome {
+    /// The status line: what was written, how big, how long, and where.
+    pub fn summary(&self) -> String {
+        if self.code != 0 {
+            return format!("export failed (exit {}); see diagnostics", self.code);
+        }
+        let bytes: u64 = self.files.iter().map(|f| f.1).sum();
+        let mut s = format!(
+            "exported {} file(s) · {}×{} · {} · {:.2} s → {}",
+            self.files.len(),
+            self.size.0,
+            self.size.1,
+            fmt_bytes(bytes),
+            self.elapsed.as_secs_f64(),
+            self.out_dir.display()
+        );
+        match &self.remembered {
+            Some(Ok(_)) => s.push_str(" · settings remembered"),
+            Some(Err(_)) => s.push_str(" · could not remember settings (see diagnostics)"),
+            None => {}
+        }
+        s
+    }
+
+    /// The diagnostics pane: each file with its size, the manifest, then
+    /// the build's own output.
+    pub fn log(&self) -> Vec<String> {
+        let mut log: Vec<String> = self
+            .files
+            .iter()
+            .map(|(p, n)| format!("  exported  {}  ({})", p.display(), fmt_bytes(*n)))
+            .collect();
+        match &self.remembered {
+            Some(Ok(p)) => log.push(format!("remembered  {}", p.display())),
+            Some(Err(e)) => log.push(format!("     error  {e}")),
+            None => {}
+        }
+        log.extend(self.lines.iter().cloned());
+        log
+    }
+}
+
+/// Open a folder in the system's file manager.
+pub fn open_folder(dir: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+}
+
+/// The native folder picker, starting in `dir`. `None` if cancelled.
+pub fn pick_folder(dir: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export to folder")
+        .set_directory(dir)
+        .pick_folder()
+}
+
+/// What has the keyboard in the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Nothing,
+    /// A text field (folder, size, a file name).
+    Text,
+    /// A button or checkbox, focused with Tab.
+    Button,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Export,
+    Cancel,
+}
+
+/// What a key does in the dialog (#58's rule): Esc cancels; Enter exports,
+/// unless Tab put the keyboard on a button or checkbox, which Enter (and
+/// Space) then presses.
+pub fn key_action(key: Key, focus: Focus) -> Option<Action> {
+    match key {
+        Key::Escape => Some(Action::Cancel),
+        Key::Enter if focus != Focus::Button => Some(Action::Export),
+        _ => None,
+    }
+}
+
+/// The dialog while it is open.
+pub struct Dialog {
+    pub settings: Settings,
+    /// The size field's text (`N` or `WxH`).
+    pub size_text: String,
+    /// The graph's file stem (`untitled` before it is saved).
+    pub stem: String,
+    /// The folder an empty folder field means.
+    pub graph_dir: Option<PathBuf>,
+    /// Where "remember settings" writes, and whether that target exists.
+    pub remember_at: Option<(PathBuf, bool)>,
+    /// Params the existing target overrides (exported with the graph's
+    /// values instead; remembering drops the overrides).
+    pub overrides: Vec<String>,
+    pub error: Option<String>,
+    /// The text fields drawn last frame, so Enter in one exports.
+    pub text_ids: Vec<egui::Id>,
+    /// The key and text input of this frame, held back from the panes
+    /// and handed to the dialog.
+    pub input: Vec<egui::Event>,
+    /// Enter or Esc pressed this frame.
+    pub action: Option<Action>,
+}
+
+impl Dialog {
+    pub fn new(settings: Settings, stem: String, graph: Option<&Path>) -> Dialog {
+        let (remember_at, overrides) = match graph {
+            Some(g) => {
+                let path = remember_path(g);
+                let target = path
+                    .is_file()
+                    .then(|| Manifest::load(&path).ok())
+                    .flatten()
+                    .and_then(|m| existing_target(&m, g));
+                let overrides = target
+                    .as_ref()
+                    .map(|t| t.params.iter().map(|(k, _)| k.clone()).collect())
+                    .unwrap_or_default();
+                (Some((path, target.is_some())), overrides)
+            }
+            None => (None, Vec::new()),
+        };
+        Dialog {
+            size_text: size_text(settings.size),
+            settings,
+            stem,
+            graph_dir: graph.map(|g| absolute(&graph_dir(g))),
+            remember_at,
+            overrides,
+            error: None,
+            text_ids: Vec::new(),
+            input: Vec::new(),
+            action: None,
+        }
+    }
+
+    /// Read the size field; `Err` names the problem.
+    pub fn parse_size(&mut self) -> Result<(), String> {
+        let s = isoline_io::manifest::parse_size(self.size_text.trim())?;
+        self.settings.size = s;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outs() -> Vec<(String, Type)> {
+        vec![
+            ("height".into(), Type::Float),
+            ("normal".into(), Type::Vec3),
+            ("albedo".into(), Type::Color),
+        ]
+    }
+
+    #[test]
+    fn defaults_follow_the_cli() {
+        let s = Settings::fresh("cells", &outs(), 512, Backend::Auto);
+        assert_eq!(s.size, (512, 512));
+        assert_eq!(s.folder, "");
+        let files: Vec<&str> = s.rows.iter().map(|r| r.file.as_str()).collect();
+        assert_eq!(
+            files,
+            ["cells_height.png", "cells_normal.png", "cells_albedo.png"]
+        );
+        for r in &s.rows {
+            assert!(r.on);
+            assert_eq!(r.bits, default_bits(Format::Png, r.ty));
+        }
+        assert_eq!(s.rows[0].bits, 16);
+        assert_eq!(s.rows[2].bits, 8);
+    }
+
+    #[test]
+    fn format_changes_carry_bits_and_names() {
+        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Auto);
+        let r = &mut s.rows[0];
+        r.set_format("cells", Format::Exr);
+        assert_eq!((r.file.as_str(), r.bits), ("cells_height.exr", 32));
+        let r = &mut s.rows[1];
+        r.file = "n.png".into();
+        r.set_format("cells", Format::Exr);
+        assert_eq!(r.file, "n.exr");
+        let r = &mut s.rows[2];
+        r.file = "custom".into();
+        r.set_format("cells", Format::Exr);
+        assert_eq!(r.file, "custom");
+        s.restem("cells", "rock");
+        assert_eq!(s.rows[0].file, "rock_height.exr");
+        assert_eq!(s.rows[1].file, "n.exr");
+    }
+
+    #[test]
+    fn dialog_maps_onto_build_options() {
+        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        s.size = (2048, 1024);
+        s.rows[1].on = false;
+        s.rows[0].set_format("cells", Format::Exr);
+        s.rows[0].bits = 16;
+        s.rows[2].file = "BaseColor.png".into();
+        let graph = Path::new("proj/cells.isoline");
+        let out = s.out_dir(graph);
+        assert_eq!(out, Path::new("proj"));
+        let args = s.build_args(graph, &out, None);
+        assert_eq!(args.paths, [graph]);
+        assert_eq!(args.size, Some((2048, 1024)));
+        assert_eq!(args.out.as_deref(), Some(Path::new("proj")));
+        assert_eq!(args.backend, Some(Backend::Cpu));
+        assert!(args.force);
+        // What `resolve_targets` makes of those flags (the graph need not
+        // exist here).
+        let mut t = Target {
+            graph: graph.into(),
+            size: (2048, 1024),
+            out_dir: out.clone(),
+            backend: Backend::Cpu,
+            format: Format::Png,
+            bits: None,
+            seed: None,
+            params: Vec::new(),
+            only: Vec::new(),
+            outputs: Default::default(),
+            force: true,
+        };
+        let t = &mut t;
+        s.apply(t);
+        assert_eq!(t.only, ["height", "albedo"]);
+        assert_eq!(build::encoding_for(t, "height"), (Format::Exr, Some(16)));
+        assert_eq!(build::encoding_for(t, "albedo"), (Format::Png, Some(8)));
+        assert_eq!(t.outputs["albedo"].file.as_deref(), Some("BaseColor.png"));
+        assert!(!t.outputs.contains_key("normal"));
+        // All on: no `only`.
+        s.rows[1].on = true;
+        s.apply(t);
+        assert!(t.only.is_empty());
+        // A relative folder is relative to the graph's.
+        s.folder = "out".into();
+        assert_eq!(s.out_dir(graph), Path::new("proj").join("out"));
+    }
+
+    #[test]
+    fn check_catches_empty_and_clashing_names() {
+        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        assert!(s.check().is_ok());
+        s.rows[1].file = "CELLS_height.png".into();
+        assert!(s.check().unwrap_err().contains("both written"));
+        s.rows[1].on = false;
+        assert!(s.check().is_ok());
+        s.rows[0].file = " ".into();
+        assert!(s.check().unwrap_err().contains("no file name"));
+        for r in &mut s.rows {
+            r.on = false;
+        }
+        assert_eq!(s.check().unwrap_err(), "no outputs selected");
+    }
+
+    #[test]
+    fn sync_keeps_rows_and_adds_new_outputs() {
+        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        s.rows[0].on = false;
+        s.sync(
+            "cells",
+            &[
+                ("rough".into(), Type::Float),
+                ("height".into(), Type::Float),
+            ],
+        );
+        let names: Vec<_> = s.rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
+        assert_eq!(names, [("rough", true), ("height", false)]);
+    }
+
+    #[test]
+    fn keys() {
+        use Action::*;
+        assert_eq!(key_action(Key::Escape, Focus::Text), Some(Cancel));
+        assert_eq!(key_action(Key::Escape, Focus::Button), Some(Cancel));
+        assert_eq!(key_action(Key::Enter, Focus::Nothing), Some(Export));
+        assert_eq!(key_action(Key::Enter, Focus::Text), Some(Export));
+        // Tab to Cancel, then Enter: the button's.
+        assert_eq!(key_action(Key::Enter, Focus::Button), None);
+        assert_eq!(key_action(Key::Space, Focus::Nothing), None);
+    }
+
+    #[test]
+    fn paths() {
+        let dir = absolute(Path::new("proj"));
+        assert_eq!(relative(&dir.join("a/b.isoline"), &dir), "a/b.isoline");
+        assert_eq!(relative(&dir, &dir), ".");
+        assert_eq!(relative(&dir.join("x/../y"), &dir), "y");
+        let other = absolute(Path::new("elsewhere"));
+        assert!(Path::new(&relative(&other, &dir)).is_absolute());
+        assert!(same_path(&dir.join("a/./b"), &dir.join("a/c/../b")));
+        assert_eq!(size_text((512, 512)), "512");
+        assert_eq!(size_text((512, 256)), "512x256");
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(3 << 20), "3.0 MB");
+    }
+
+    fn remembered(text: &str, s: &Settings) -> (String, Manifest) {
+        let dir = absolute(Path::new("proj"));
+        let graph = dir.join("mat/cells.isoline");
+        let out = remember(text, &dir, &graph, s, &dir.join("tex")).unwrap();
+        let m = Manifest::parse(&out, &dir).unwrap();
+        (out, m)
+    }
+
+    #[test]
+    fn remember_creates_a_target() {
+        let mut s = Settings::fresh("cells", &outs(), 1024, Backend::Cpu);
+        s.rows[0].set_format("cells", Format::Exr);
+        s.rows[0].bits = 16;
+        s.rows[1].on = false;
+        s.rows[2].file = "cells_BaseColor.png".into();
+        let (text, m) = remembered("", &s);
+        assert_eq!(m.targets.len(), 1, "{text}");
+        let t = &m.targets[0];
+        assert_eq!(t.graph, "mat/cells.isoline");
+        assert_eq!(t.size.unwrap().get(), (1024, 1024));
+        assert_eq!(t.backend.as_deref(), Some("cpu"));
+        assert_eq!(t.out_dir.as_deref(), Some("tex"));
+        assert_eq!(t.only, ["height", "albedo"]);
+        assert_eq!(t.outputs["height"].format.as_deref(), Some("exr"));
+        assert_eq!(t.outputs["height"].bits, Some(16));
+        assert_eq!(t.outputs["height"].file, None);
+        assert_eq!(t.outputs["albedo"].bits, None, "default bits are left out");
+        assert_eq!(
+            t.outputs["albedo"].file.as_deref(),
+            Some("cells_BaseColor.png")
+        );
+        // Reading it back gives the same settings.
+        let back = existing_target(&m, &absolute(Path::new("proj/mat/cells.isoline"))).unwrap();
+        let mut again = Settings::from_target("cells", &outs(), &back);
+        again.folder = s.folder.clone();
+        assert_eq!(again.rows, s.rows);
+        assert_eq!(again.size, s.size);
+        assert_eq!(again.backend, s.backend);
+        assert_eq!(back.out_dir, absolute(Path::new("proj")).join("tex"));
+    }
+
+    #[test]
+    fn remember_updates_only_the_graphs_target() {
+        let text = "\
+# my project
+[project]
+out_dir = \"gen\"
+
+[[target]]
+graph = \"mat/cells.isoline\"   # the cells
+size  = 256
+format = \"exr\"
+params = { scale = 3 }
+
+  [target.outputs.height]
+  file = \"h.exr\"
+
+[[target]]
+graph = \"other.isoline\"
+size  = 64
+
+  [target.outputs.albedo]
+  file = \"o.png\"
+";
+        let mut s = Settings::fresh("cells", &outs(), 2048, Backend::Gpu);
+        s.size = (2048, 512);
+        let (out, m) = remembered(text, &s);
+        assert!(out.starts_with("# my project\n[project]"), "{out}");
+        assert!(out.contains("# the cells"), "{out}");
+        assert_eq!(m.targets.len(), 2, "{out}");
+        let t = &m.targets[0];
+        assert_eq!(t.size.unwrap().get(), (2048, 512));
+        assert_eq!(t.format, None);
+        assert!(t.params.is_empty());
+        assert!(t.only.is_empty());
+        assert_eq!(t.outputs.len(), 3);
+        assert_eq!(t.outputs["height"].file, None);
+        assert_eq!(t.outputs["height"].format.as_deref(), Some("png"));
+        let o = &m.targets[1];
+        assert_eq!(o.graph, "other.isoline");
+        assert_eq!(o.size.unwrap().get(), (64, 64));
+        assert_eq!(o.outputs.len(), 1);
+        assert_eq!(o.outputs["albedo"].file.as_deref(), Some("o.png"));
+        // Remembering again changes nothing.
+        let (twice, _) = remembered(&out, &s);
+        assert_eq!(twice, out);
+    }
+
+    #[test]
+    fn remember_rejects_a_broken_manifest() {
+        let s = Settings::fresh("cells", &outs(), 64, Backend::Cpu);
+        let dir = absolute(Path::new("proj"));
+        let g = dir.join("cells.isoline");
+        assert!(remember("[[target]\n", &dir, &g, &s, &dir).is_err());
+        assert!(remember("target = 3\n", &dir, &g, &s, &dir).is_err());
+    }
+
+    // ---- exports against `isoline build` --------------------------------
+
+    /// `isoline build ARGS...`, parsed by the CLI's own flags and run by its
+    /// entry point.
+    fn isoline_build(args: &[&str]) -> u8 {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            build: BuildArgs,
+        }
+        let cli = Cli::try_parse_from(std::iter::once("isoline-build").chain(args.iter().copied()))
+            .expect("flags parse");
+        build::run(&cli.build)
+    }
+
+    /// A fresh folder under the system temp folder.
+    fn temp(name: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d =
+            std::env::temp_dir().join(format!("isoline-export-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn repo() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+
+    fn outputs_of(graph: &Path) -> Vec<(String, Type)> {
+        let src = std::fs::read_to_string(graph).unwrap();
+        let c = isoline_lang::compile(
+            &src,
+            &isoline_lang::Options {
+                images: isoline_cli::images_for(Some(graph)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(c.error_count(), 0, "{:?}", c.diagnostics);
+        c.outputs.clone()
+    }
+
+    /// Export `graph` with `s` into `<root>/editor`, build it with the
+    /// equivalent `isoline build` flags into `<root>/cli`, and compare.
+    fn export_matches_cli(root: &Path, graph: &Path, mut s: Settings, flags: &[&str]) {
+        let ed = root.join("editor");
+        s.folder = ed.to_string_lossy().into_owned();
+        let job = Job::new(graph, s.clone());
+        assert_eq!(
+            job.manifest, None,
+            "no stray isoline.toml above the temp dir"
+        );
+        let o = run(&job);
+        assert_eq!(o.code, 0, "{:#?}", o.lines);
+        assert_eq!(o.files.len(), s.rows.iter().filter(|r| r.on).count());
+        let cli = root.join("cli");
+        let (g, c) = (graph.to_string_lossy(), cli.to_string_lossy());
+        let mut args = vec![g.as_ref(), "--out", c.as_ref()];
+        args.extend_from_slice(flags);
+        assert_eq!(isoline_build(&args), 0);
+        let mut names: Vec<_> = std::fs::read_dir(&cli)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), o.files.len(), "{names:?}");
+        for (p, n) in &o.files {
+            let name = p.file_name().unwrap();
+            let a = std::fs::read(p).unwrap();
+            let b = std::fs::read(cli.join(name)).unwrap();
+            assert_eq!(a.len() as u64, *n);
+            assert!(a == b, "{} differs from isoline build's", name.display());
+        }
+    }
+
+    /// The starter graph, at a non-preset size, with a subset of outputs,
+    /// EXR and non-default bit depths: the same bytes as `isoline build`.
+    #[test]
+    fn export_matches_isoline_build() {
+        let root = temp("starter");
+        let graph = root.join("starter.isoline");
+        std::fs::write(&graph, crate::doc::STARTER).unwrap();
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        s.size = (96, 48);
+        s.rows[0].set_format("starter", Format::Exr); // height: exr 32
+        s.rows[1].on = false; // normal
+        s.rows[2].bits = 16; // albedo: png 16
+        // The same with the CLI: one call per encoding, as flags are per run.
+        export_matches_cli(
+            &root.join("a"),
+            &graph,
+            {
+                let mut s = s.clone();
+                s.rows[2].on = false;
+                s
+            },
+            &[
+                "--size",
+                "96x48",
+                "--backend",
+                "cpu",
+                "--only",
+                "height",
+                "--format",
+                "exr",
+            ],
+        );
+        export_matches_cli(
+            &root.join("b"),
+            &graph,
+            {
+                let mut s = s.clone();
+                s.rows[0].on = false;
+                s
+            },
+            &[
+                "--size",
+                "96x48",
+                "--backend",
+                "cpu",
+                "--only",
+                "albedo",
+                "--bits",
+                "16",
+            ],
+        );
+        // Everything at the defaults.
+        let s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        export_matches_cli(
+            &root.join("c"),
+            &graph,
+            s,
+            &["--size", "64", "--backend", "cpu"],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A graph with passes (#75/#76) and one reading images (#70), whose
+    /// paths are relative to the graph, not to the current folder.
+    #[test]
+    fn passes_and_images_export_like_isoline_build() {
+        let root = temp("passes");
+        copy_dir(&repo().join("tests/passes"), &root.join("passes"));
+        copy_dir(&repo().join("tests/images"), &root.join("images"));
+        assert!(!root.join("passes/images").exists());
+        for name in ["blur", "image"] {
+            let graph = root.join(format!("passes/{name}.isoline"));
+            let s = Settings::fresh(name, &outputs_of(&graph), 64, Backend::Cpu);
+            export_matches_cli(
+                &root.join(name),
+                &graph,
+                s,
+                &["--size", "64", "--backend", "cpu"],
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "Remember settings" writes a target that `isoline build`, run on the
+    /// manifest alone, turns into the same files.
+    #[test]
+    fn remembered_target_rebuilds_the_export() {
+        let root = temp("remember");
+        let graph = root.join("mat/starter.isoline");
+        std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+        std::fs::write(&graph, crate::doc::STARTER).unwrap();
+        // A manifest above the graph, with a seed default the export uses.
+        let manifest = root.join(MANIFEST_NAME);
+        std::fs::write(&manifest, "[defaults]\nseed = 7\n").unwrap();
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        s.folder = "../tex".into();
+        s.size = (80, 40);
+        s.remember = true;
+        s.rows[0].set_format("starter", Format::Exr);
+        s.rows[1].on = false;
+        s.rows[2].file = "starter_BaseColor.png".into();
+        let job = Job::new(&graph, s.clone());
+        assert!(same_path(job.manifest.as_deref().unwrap(), &manifest));
+        let o = run(&job);
+        assert_eq!(o.code, 0, "{:#?}", o.lines);
+        assert!(matches!(&o.remembered, Some(Ok(p)) if same_path(p, &manifest)));
+        let first: Vec<Vec<u8>> = o
+            .files
+            .iter()
+            .map(|f| std::fs::read(&f.0).unwrap())
+            .collect();
+        for f in &o.files {
+            std::fs::remove_file(&f.0).unwrap();
+        }
+        let m = manifest.to_string_lossy();
+        assert_eq!(isoline_build(&["--manifest", m.as_ref(), "--force"]), 0);
+        for (f, bytes) in o.files.iter().zip(&first) {
+            assert!(
+                std::fs::read(&f.0).unwrap() == *bytes,
+                "{} differs",
+                f.0.display()
+            );
+        }
+        // The manifest is kept as it was, and its seed reached the export
+        // (the CLI used it above, so the bytes would differ otherwise).
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.starts_with("[defaults]\nseed = 7\n"), "{text}");
+        // The dialog starts from the target next time.
+        let mm = Manifest::load(&manifest).unwrap();
+        let t = existing_target(&mm, &graph).unwrap();
+        let back = Settings::from_target("starter", &outputs_of(&graph), &t);
+        assert_eq!(back.rows, s.rows);
+        assert_eq!(back.size, (80, 40));
+        assert!(same_path(&t.out_dir, &root.join("tex")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unwritable folder fails the export with the build's error.
+    #[test]
+    fn errors_come_back() {
+        let root = temp("errors");
+        let graph = root.join("starter.isoline");
+        std::fs::write(&graph, crate::doc::STARTER).unwrap();
+        // A file where the folder should be.
+        let blocker = root.join("blocked");
+        std::fs::write(&blocker, "").unwrap();
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), 32, Backend::Cpu);
+        s.folder = "blocked".into();
+        s.remember = true;
+        let o = run(&Job::new(&graph, s));
+        assert_ne!(o.code, 0);
+        assert!(o.files.is_empty());
+        assert!(o.remembered.is_none(), "nothing remembered after a failure");
+        assert!(!root.join(MANIFEST_NAME).exists());
+        assert!(o.summary().starts_with("export failed"));
+        assert!(
+            o.log().iter().any(|l| l.contains("error")),
+            "{:#?}",
+            o.log()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

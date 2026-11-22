@@ -27,11 +27,21 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn from_name(s: &str) -> Backend {
+    /// The manifest's `backend` value: `cpu`, `gpu`, anything else `auto`.
+    pub fn from_name(s: &str) -> Backend {
         match s {
             "cpu" => Backend::Cpu,
             "gpu" => Backend::Gpu,
             _ => Backend::Auto,
+        }
+    }
+
+    /// The name `from_name` and `--backend` read.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Auto => "auto",
+            Backend::Cpu => "cpu",
+            Backend::Gpu => "gpu",
         }
     }
 }
@@ -599,7 +609,10 @@ pub fn ops_summary(s: &Staged) -> String {
     parts.join(" · ")
 }
 
-fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {
+/// An output's format and requested bit depth (`None`: the default for its
+/// type): its `[target.outputs]` entry, else its file's extension, else the
+/// target's. The editor's Export dialog (#64) starts from the same answer.
+pub fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {
     let spec = t.outputs.get(output);
     let format = spec
         .and_then(|s| s.format)
