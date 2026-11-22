@@ -241,8 +241,6 @@ pub fn run(args: &BuildArgs) -> u8 {
 pub struct Baker {
     gpu: OnceCell<Result<Gpu, String>>,
     warned: std::cell::Cell<bool>,
-    /// The "passes bake on the CPU" note was shown.
-    warned_passes: std::cell::Cell<bool>,
 }
 
 impl Baker {
@@ -280,8 +278,8 @@ impl Baker {
     /// Bake on the requested backend; returns the result and the backend
     /// used. The CPU bakes `program`, the GPU `gpu_program`: the same graph
     /// with its non-structural params as uniforms ([`isoline_lang::Compiled`]).
-    /// A graph with passes bakes on the CPU only, until the GPU backend has
-    /// stages (#76): `auto` uses the CPU and `gpu` is an error.
+    /// A graph with passes runs its stages on either backend (docs/DESIGN.md
+    /// §19.7); one without bakes exactly as a single program.
     pub fn bake(
         &self,
         term: &Term,
@@ -291,35 +289,17 @@ impl Baker {
         backend: Backend,
     ) -> Result<(Baked, &'static str), String> {
         let cpu = || isoline_cpu::bake_staged(program, size.0, size.1);
-        if !gpu_program.is_single() {
-            return match backend {
-                Backend::Gpu => Err(
-                    "this graph has passes, which the GPU backend cannot bake yet; use --backend cpu"
-                        .into(),
-                ),
-                _ => {
-                    if backend == Backend::Auto && !self.warned_passes.replace(true) {
-                        term.verb(
-                            "note",
-                            "graphs with passes bake on the CPU until the GPU backend supports them",
-                        );
-                    }
-                    Ok((cpu(), "cpu"))
-                }
-            };
-        }
-        let gpu_program = &gpu_program.main;
         match backend {
             Backend::Cpu => Ok((cpu(), "cpu")),
             Backend::Gpu => {
                 let g = self.gpu(term).map_err(|e| e.to_string())?;
-                g.bake(gpu_program, size.0, size.1)
+                g.bake_staged(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string())
             }
             Backend::Auto => match self.gpu(term) {
                 Ok(g) => g
-                    .bake(gpu_program, size.0, size.1)
+                    .bake_staged(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string()),
                 Err(e) => {

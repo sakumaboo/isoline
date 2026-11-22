@@ -2,7 +2,7 @@
 //! within tolerance (docs/DESIGN.md §8.3). Skipped with a notice when no GPU
 //! adapter (hardware or software) is available.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use isoline_core::{Baked, Program};
@@ -97,9 +97,8 @@ fn scalar_ops_agree() {
     }
 }
 
-#[test]
-fn examples_agree() {
-    let Some(g) = gpu() else { return };
+/// Every `examples/*.isoline`, sorted.
+fn example_paths() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -108,10 +107,26 @@ fn examples_agree() {
         .collect();
     paths.sort();
     assert!(!paths.is_empty());
-    for path in paths {
+    paths
+}
+
+/// Max |Δ| per output between the CPU and GPU bakes of a compiled graph,
+/// through its stages (a graph without passes is one stage).
+fn compare_compiled(gpu: &Gpu, c: &isoline_lang::Compiled, w: u32, h: u32) -> Vec<(String, f32)> {
+    let a = isoline_cpu::bake_staged(c.staged.as_ref().unwrap(), w, h);
+    let b = gpu
+        .bake_staged(c.gpu_staged.as_ref().unwrap(), w, h)
+        .expect("gpu bake");
+    diff(&a, &b)
+}
+
+#[test]
+fn examples_agree() {
+    let Some(g) = gpu() else { return };
+    for path in example_paths() {
         let src = std::fs::read_to_string(&path).unwrap();
-        let p = program(&src, 96, 80);
-        for (name, d) in compare(g, &p, 96, 80) {
+        let c = compiled(&src, 96, 80, Vec::new());
+        for (name, d) in compare_compiled(g, &c, 96, 80) {
             // SDF outputs are distances in uv units, not normalised; same bound applies.
             assert!(
                 d <= 1e-3,
@@ -287,16 +302,9 @@ fn random_params(c: &isoline_lang::Compiled, rng: &mut Lcg) -> Vec<(String, Vec<
 #[test]
 fn uniform_programs_agree_with_random_params() {
     let Some(g) = gpu() else { return };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "isoline"))
-        .collect();
-    paths.sort();
     let mut rng = Lcg(0x66);
     let (w, h) = (96, 80);
-    for path in paths {
+    for path in example_paths() {
         let src = std::fs::read_to_string(&path).unwrap();
         let defaults = compiled(&src, w, h, Vec::new());
         // The defaults first, then params moved away from them.
@@ -304,11 +312,7 @@ fn uniform_programs_agree_with_random_params() {
         runs.extend((0..3).map(|_| random_params(&defaults, &mut rng)));
         for params in runs {
             let c = compiled(&src, w, h, params.clone());
-            let cpu = isoline_cpu::bake(c.program.as_ref().unwrap(), w, h);
-            let gpu = g
-                .bake(c.gpu_program.as_ref().unwrap(), w, h)
-                .expect("gpu bake");
-            for (name, d) in diff(&cpu, &gpu) {
+            for (name, d) in compare_compiled(g, &c, w, h) {
                 assert!(
                     d <= 1e-3,
                     "{} {params:?}: output `{name}` differs by {d}",
@@ -362,5 +366,32 @@ fn non_structural_param_changes_reuse_the_pipeline() {
         assert!(c.params[0].structural && !c.params[1].structural);
         g.bake(c.gpu_program.as_ref().unwrap(), 32, 32).unwrap();
         assert_eq!(g.pipelines_created(), want, "o = {o}, k = {k}");
+    }
+}
+
+/// The pass graph (`tests/passes/blur.isoline`, docs/DESIGN.md §19): a pass at
+/// a fixed 256² grid, two `auto` passes that sample it, and outputs that load
+/// and sample them, at sizes where the `auto` passes differ.
+#[test]
+fn pass_example_agrees() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    let src = std::fs::read_to_string(dir.join("blur.isoline")).unwrap();
+    for (w, h) in [(96, 80), (128, 128), (37, 53)] {
+        let c = compiled(&src, w, h, Vec::new());
+        assert_eq!(c.gpu_staged.as_ref().unwrap().passes.len(), 3);
+        for (name, d) in compare_compiled(g, &c, w, h) {
+            assert!(d <= 1e-3, "blur {w}×{h}: output `{name}` differs by {d}");
+        }
+    }
+    // A param change re-runs every stage on the same pipelines.
+    let fresh = Gpu::new().unwrap();
+    for radius in [0.012, 0.03, 0.0] {
+        let params = vec![("radius".to_string(), vec![radius])];
+        let c = compiled(&src, 64, 64, params);
+        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+            assert!(d <= 1e-3, "blur radius={radius}: `{name}` differs by {d}");
+        }
+        assert_eq!(fresh.pipelines_created(), 4, "radius = {radius}");
     }
 }

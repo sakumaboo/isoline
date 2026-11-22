@@ -2257,12 +2257,13 @@ and `curvature` take their step as at least one texel of every pass the field re
 (§19.4). `Compiled::staged` and `gpu_staged` hold the stage DAG; `program` and
 `gpu_program` stay its `main`, so a graph without passes compiles exactly as before
 (same IR, same text for `isoline ir`, same stamps). `isoline build` and the editor's
-preview bake graphs with passes on the CPU (`isoline_cpu::bake_staged`) until the
-GPU stages land (#76): `--backend auto` notes that once, `--backend gpu` is an
-error, and `isoline ir --emit wgsl` refuses them. Thumbnails leave out a block
-output that reads a pass. Graphs with passes live in `tests/passes/` (with goldens
-in `tests/golden/`) until #76, because the GPU cross-check reads every file in
-`examples/`.
+preview bake graphs with passes through their stages on either backend
+(`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
+prints one shader per stage. Thumbnails leave out a block output that reads a pass.
+Graphs with passes live in `tests/passes/` (with goldens in `tests/golden/`); the GPU
+cross-check bakes them too (`pass_example_agrees`). Moving them to `examples/` needs
+the example-wide tests that assume single-stage graphs (in `isoline-lang` among
+others) to accept staged ones first.
 
 ### 19.4 Semantics
 

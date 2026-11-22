@@ -13,8 +13,9 @@
 //!
 //! Graphs with passes (docs/DESIGN.md §19) live in `tests/passes/` for now,
 //! with goldens named by the file (`tests/passes/blur.isoline` →
-//! `blur_*.png`). They move to `examples/` when the GPU backend bakes passes
-//! (#76), since the GPU cross-check reads every graph there. Every graph is
+//! `blur_*.png`). They move to `examples/` once the example-wide tests that
+//! assume single-stage graphs accept staged ones (the GPU bakes them since
+//! #76). Every graph is
 //! baked by the CPU stage runner; one without passes is a single stage,
 //! baked exactly as before.
 
@@ -141,7 +142,7 @@ fn pass_examples_have_passes() {
         assert_eq!(
             !program(&path).is_single(),
             in_passes,
-            "{}: graphs with passes go in tests/passes/ until #76",
+            "{}: graphs with passes go in tests/passes/ for now",
             path.display()
         );
     }

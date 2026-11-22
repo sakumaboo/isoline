@@ -8,7 +8,7 @@ pub enum Emit {
     /// The optimised scalar SSA IR
     #[default]
     Ir,
-    /// The generated WGSL compute shader
+    /// The generated WGSL compute shader (one per stage for a graph with passes)
     Wgsl,
 }
 
@@ -27,18 +27,27 @@ pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 
     match emit {
         // A graph with passes prints each pass, then `main` (§19.6).
         Emit::Ir => print!("{program}"),
-        Emit::Wgsl if !gpu_program.is_single() => {
-            term.verb(
-                "error",
-                format!(
-                    "{}: this graph has passes, which the GPU backend cannot compile yet; `--emit ir` shows its stages",
-                    l.display
-                ),
-            );
-            return EXIT_DIAGNOSTICS;
-        }
         // What the GPU bakes: non-structural params read from uniform slots.
-        Emit::Wgsl => print!("{}", isoline_gpu::wgsl::generate(&gpu_program.main)),
+        Emit::Wgsl if gpu_program.is_single() => {
+            print!("{}", isoline_gpu::wgsl::generate(&gpu_program.main))
+        }
+        // One shader per stage (§19.6): each pass, then `main`.
+        Emit::Wgsl => {
+            let n = gpu_program.passes.len();
+            for (k, src) in isoline_gpu::wgsl::generate_staged(gpu_program)
+                .iter()
+                .enumerate()
+            {
+                match gpu_program.passes.get(k) {
+                    Some(p) => println!("// ==== pass {k} · {} ====", p.name),
+                    None => println!("// ==== main ===="),
+                }
+                print!("{src}");
+                if k < n {
+                    println!();
+                }
+            }
+        }
     }
     0
 }
