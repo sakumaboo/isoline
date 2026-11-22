@@ -34,7 +34,7 @@ use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::profile::Profile;
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{palette, placement, ports, refactor, thumbs, widgets, wiring};
+use crate::{args, palette, placement, ports, refactor, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -101,6 +101,17 @@ struct NodeEdit {
     /// Back in NORMAL with Ctrl+` (#44): the panel stays open but leaves
     /// the keyboard to NORMAL until `i` (or Ctrl+`) resumes it.
     paused: bool,
+}
+
+/// A params-pane value being typed into after a click (#86): component
+/// `comp` of param `param`, checked like a node's value widget.
+struct ParamTyping {
+    param: usize,
+    comp: usize,
+    buf: String,
+    like: widgets::Lit,
+    /// Focus the field, its text selected, on the next frame.
+    fresh: bool,
 }
 
 struct LastBake {
@@ -172,6 +183,8 @@ pub struct App {
     /// The colour picker open on a colour param: its index, and whether it
     /// opened this frame (#50).
     param_picker: Option<(usize, bool)>,
+    /// A params-pane value being typed into (#86).
+    param_typing: Option<ParamTyping>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -261,6 +274,7 @@ impl App {
             literal_run: widgets::Run::default(),
             code_picker: None,
             param_picker: None,
+            param_typing: None,
             node_edit: None,
             mirror: None,
             layout: cc
@@ -278,6 +292,15 @@ impl App {
             complete: complete::Popup::default(),
             profile: Profile::from_env(),
         };
+        if cc
+            .storage
+            .and_then(|s| s.get_string(thumbs::STORAGE_KEY))
+            .is_some_and(|s| thumbs::decode(&s))
+        {
+            app.thumbs.set_hidden(true);
+            app.doc.thumbs_hidden = true;
+            app.doc.changed();
+        }
         app.remember_good();
         if app.graph.stale {
             app.note_stale();
@@ -931,6 +954,7 @@ impl App {
         }
         if !matches!(self.overlay, Overlay::None)
             || self.canvas.wants_keys()
+            || self.param_typing.is_some()
             || colorpick::has_keyboard(ctx)
         {
             return;
@@ -1137,6 +1161,25 @@ impl App {
     }
 
     /// Show or hide the code pane; hiding it leaves INSERT.
+    /// Show or hide every node thumbnail (#86): a view setting, kept across
+    /// runs with the pane sizes. Hidden thumbnails are not baked.
+    fn set_thumbs_hidden(&mut self, hidden: bool) {
+        self.thumbs.set_hidden(hidden);
+        if self.doc.thumbs_hidden != hidden {
+            self.doc.thumbs_hidden = hidden;
+            self.doc.changed();
+            self.after_compile();
+        }
+    }
+
+    fn toggle_thumbs(&mut self) {
+        self.flush();
+        let hidden = !self.thumbs.hidden();
+        self.set_thumbs_hidden(hidden);
+        let what = if hidden { "hid" } else { "showed" };
+        self.message = Some((format!("{what} all previews · p toggles"), OK));
+    }
+
     fn toggle_code(&mut self) {
         self.code_open = !self.code_open;
         if !self.code_open {
@@ -1170,6 +1213,7 @@ impl App {
             'd' if g => self.goto_definition(),
             'u' => self.undo(),
             'f' => self.canvas.request_fit(),
+            'p' => self.toggle_thumbs(),
             'e' => self.toggle_code(),
             'G' => self.select_param_row(usize::MAX),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
@@ -1638,22 +1682,23 @@ impl App {
             });
         }
         let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
-        // Whether a wire may go into a block input: the edit is made on a
+        // Whether a wire may go into an input row (a block input, a call
+        // argument or an expression's name, #85): the edit is made on a
         // scratch copy and checked (docs/DESIGN.md §14.3).
         let (doc, g) = (&self.doc, &self.graph);
         let mut check = |from: usize, out: usize, to: usize, input: usize| {
             if g.stale || g.recovered {
                 return Err("fix the parse error to wire nodes".to_string());
             }
-            let Some(stmt) = g.nodes[to].stmt else {
-                return Err("no such block".to_string());
+            let (Some(stmt), Some(row)) = (g.nodes[to].stmt, args::row(&g.nodes[to], input)) else {
+                return Err("no such input".to_string());
             };
             let src = ports::source(&g.nodes, from, out);
             let types = (
                 g.nodes[from].outputs.get(out).and_then(|p| p.ty),
                 g.nodes[to].inputs.get(input).and_then(|p| p.ty),
             );
-            ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
+            args::try_connect_row(&doc.text, &doc.compiled, &src, stmt, &row, types).map(|_| ())
         };
         self.canvas.keys = !self.insert
             && self.node_edit.is_none()
@@ -1693,6 +1738,9 @@ impl App {
         }
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
+        }
+        if out.toggle_previews {
+            self.toggle_thumbs();
         }
         if let Some(a) = out.add {
             self.add_node(a);
@@ -2232,6 +2280,17 @@ impl App {
                     self.canvas.start_rename(n);
                 }
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
+                // An expression preset opens in the node editor, to write
+                // its expression (#85).
+                if matches!(a.entry, palette::Entry::Expr(_))
+                    && let Some(i) = self
+                        .graph
+                        .nodes
+                        .iter()
+                        .position(|n| n.name == r.name && n.kind == Some(StmtKind::Let))
+                {
+                    self.open_node_edit(i, Expand::Code);
+                }
             }
             Err(e) => self.message = Some((e, WARNING)),
         }
@@ -2344,6 +2403,12 @@ impl App {
         };
         let file = &self.doc.compiled.file;
         let (label, result) = match n.inputs.get(c.input) {
+            // A call argument (#85): written by name when it was omitted,
+            // removed when set back to its default.
+            Some(p) if matches!(n.form, graph::Form::Call { .. }) => (
+                format!("set {}.{}", n.name, p.name),
+                args::set_value(&self.doc.text, file, stmt, c.input, &c.text),
+            ),
             Some(p) => (
                 format!("set {}.{}", n.name, p.name),
                 widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
@@ -2510,15 +2575,16 @@ impl App {
                 out,
                 to,
                 input,
-            } => match nodes[to].stmt {
-                Some(s) => {
+            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
+                (Some(s), Some(row)) => {
                     let src = ports::source(nodes, from, out);
                     let types = (
                         nodes[from].outputs.get(out).and_then(|p| p.ty),
                         nodes[to].inputs.get(input).and_then(|p| p.ty),
                     );
                     let target = port_name(to, input);
-                    ports::try_connect(text, &self.doc.compiled, &src, s, input, types).map(|r| {
+                    let compiled = &self.doc.compiled;
+                    args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
                         let key = (name(to), nodes[to].inputs[input].name.clone());
                         record = r.replaced.map(|lit| (key, lit));
                         let note = r
@@ -2528,22 +2594,53 @@ impl App {
                         (r.text, format!("connected {} → {target}", src.text()), note)
                     })
                 }
-                None => Err("no such block".into()),
+                _ => Err("no such input".into()),
             },
-            Wire::Disconnect { node, input } => match nodes[node].stmt {
-                Some(s) => {
-                    let key = (name(node), nodes[node].inputs[input].name.clone());
-                    let ty = nodes[node].inputs[input].ty;
-                    let recorded = self.replaced.get(&key).map(String::as_str);
-                    let default = ports::default_for(text, file, s, input, ty, recorded);
-                    let note = match &default {
-                        Some(d) => format!(" · = {d}"),
-                        None => " · now unconnected".to_string(),
-                    };
-                    ports::disconnect(text, file, s, input, default.as_deref())
-                        .map(|t| (t, format!("disconnected {}", port_name(node, input)), note))
+            // A block input or a call row reverts (#11, #85); an expression
+            // row's references become a literal (#56).
+            Wire::Disconnect { node, input } => {
+                let edge = self
+                    .graph
+                    .edges
+                    .iter()
+                    .find(|e| e.to == node && e.input == input);
+                match (nodes[node].stmt, args::row(&nodes[node], input), edge) {
+                    (Some(s), Some(row), Some(e)) => {
+                        let src = ports::source(nodes, e.from, e.out);
+                        let key = (name(node), nodes[node].inputs[input].name.clone());
+                        let ty = nodes[node].inputs[input].ty;
+                        let recorded = self.replaced.get(&key).map(String::as_str);
+                        let compiled = &self.doc.compiled;
+                        args::disconnect_row(text, compiled, s, &row, &src, ty, recorded).map(
+                            |(t, note)| {
+                                let label = format!("disconnected {}", port_name(node, input));
+                                (t, label, format!(" · {note}"))
+                            },
+                        )
+                    }
+                    _ => Err(format!("{} is not connected", port_name(node, input))),
                 }
-                None => Err("no such block".into()),
+            }
+            // One wire into a call argument's expression chip (#85).
+            Wire::UnplugRow {
+                from,
+                out,
+                to,
+                input,
+            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
+                (Some(s), Some(row)) => {
+                    let src = ports::source(nodes, from, out);
+                    let ty = nodes[to].inputs[input].ty;
+                    let compiled = &self.doc.compiled;
+                    args::disconnect_row(text, compiled, s, &row, &src, ty, None).map(
+                        |(t, note)| {
+                            let label =
+                                format!("disconnected {} → {}", src.text(), port_name(to, input));
+                            (t, label, format!(" · {note}"))
+                        },
+                    )
+                }
+                _ => Err("no such input".into()),
             },
             // A plain `let` / `out` input (#56): the reference becomes a
             // literal, as when its source is deleted (#17).
@@ -2569,8 +2666,13 @@ impl App {
                 input,
                 to,
                 to_input,
-            } => match (nodes[node].stmt, nodes[to].stmt) {
-                (Some(s), Some(t)) => {
+            } => match (
+                nodes[node].stmt,
+                nodes[to].stmt,
+                args::row(&nodes[node], input),
+                args::row(&nodes[to], to_input),
+            ) {
+                (Some(s), Some(t), Some(old_row), Some(row)) => {
                     let edge = self
                         .graph
                         .edges
@@ -2587,13 +2689,13 @@ impl App {
                             let old_ty = nodes[node].inputs[input].ty;
                             let recorded = self.replaced.get(&key).map(String::as_str);
                             let target = port_name(to, to_input);
-                            ports::rewire(
+                            args::rewire_row(
                                 text,
                                 &self.doc.compiled,
                                 &src,
-                                (s, input),
+                                (s, &old_row),
                                 t,
-                                to_input,
+                                &row,
                                 types,
                                 (old_ty, recorded),
                             )
@@ -2615,7 +2717,7 @@ impl App {
                         None => Err(format!("{} is not connected", port_name(node, input))),
                     }
                 }
-                _ => Err("no such block".into()),
+                _ => Err("no such input".into()),
             },
             Wire::Bypass { node, inside } => match nodes[inside].stmt {
                 Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
@@ -2806,6 +2908,7 @@ impl App {
         let mut pick: Option<(usize, [u8; 4])> = None;
         let mut picker_at: Option<(usize, [u8; 4], bool, egui::Pos2)> = None;
         let mut select = None;
+        let mut typing = self.param_typing.take();
         egui::ScrollArea::vertical()
             .id_salt("params-scroll")
             .auto_shrink([false, false])
@@ -2838,7 +2941,20 @@ impl App {
                             if let Some((rgba, alpha)) = colors[i] {
                                 // A colour: its literal, and a swatch that opens the picker.
                                 let text = self.doc.text.get(p.value_span.range()).unwrap_or("");
-                                ui.colored_label(TEXT, format!("{text:>10}"));
+                                let like = widgets::Lit::Color(
+                                    widgets::Hex::parse(text).unwrap_or_default(),
+                                );
+                                if let Some(typed) = param_value(
+                                    ui,
+                                    &mut typing,
+                                    (i, 0),
+                                    &format!("{text:>10}"),
+                                    text,
+                                    like,
+                                ) && let Some(h) = widgets::Hex::parse(&typed)
+                                {
+                                    pick = Some((i, h.rgba));
+                                }
                                 let h = theme::row_height(ui);
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(h * 1.6, h), Sense::click());
@@ -2875,7 +2991,23 @@ impl App {
                                 (1, _) => String::new(),
                                 (_, k) => format!("{} ", ["x", "y", "z", "w"][k.min(3)]),
                             };
-                            ui.colored_label(TEXT, format!("{comp:>2}{shown:>8}"));
+                            ui.colored_label(TEXT, format!("{comp:>2}"));
+                            let like = if p.ty == Type::Int {
+                                widgets::Lit::Int(v0.round() as i64)
+                            } else {
+                                widgets::Lit::Float(v0)
+                            };
+                            if let Some(typed) = param_value(
+                                ui,
+                                &mut typing,
+                                (i, k),
+                                &format!("{shown:>8}"),
+                                &shown,
+                                like,
+                            ) && let Ok(v) = typed.parse::<f64>()
+                            {
+                                change = Some((i, k, v));
+                            }
                             let (lo, hi) = ranges[i];
                             let mut v = v0;
                             let ty = match p.ty {
@@ -2909,6 +3041,13 @@ impl App {
                     }
                 }
             });
+        // A value whose param is gone takes no more keys.
+        let params = &self.doc.compiled.params;
+        self.param_typing = typing.filter(|t| {
+            params
+                .get(t.param)
+                .is_some_and(|p| t.comp == 0 || t.comp < p.value.len())
+        });
         if let Some((i, k)) = select {
             self.param = i;
             self.param_comp = k;
@@ -3373,11 +3512,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Tab / dbl-click empty",
-                "add a node, a param or an out at the cursor",
+                "add a node, a param, an out or an expression (add, multiply, mix, …) at the cursor",
             ),
             (
                 "right-click empty",
-                "menu: fit view, add a param (int, float, vec2/3/4, color) or an out",
+                "menu: fit view, show / hide all previews, add a param (int, float, vec2/3/4, color) or an out",
+            ),
+            (
+                "p",
+                "show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked)",
             ),
             (
                 "click + on a port",
@@ -3408,7 +3551,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), preview, rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
             ),
             (
                 "dbl-click red error node",
@@ -3421,11 +3564,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "drag port to input",
-                "wire an output into a block input (rewrites its binding)",
+                "wire an output into an input row: a block input's binding, one call argument, or an expression's name",
             ),
             (
                 "drag port to node",
-                "connect an output as a let / out's source input",
+                "connect an output as an expression / out's source input",
+            ),
+            (
+                "drag port to empty",
+                "add a node there, wired from the port: the palette lists the nodes that take it (Esc cancels)",
             ),
             (
                 "drag input to port",
@@ -3433,7 +3580,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to empty",
-                "unplug it: a block input reverts to its default, a let / out reference to a literal",
+                "unplug it: a block input or argument reverts to its literal or default, an expression / out reference to a literal",
             ),
             (
                 "click a wire",
@@ -3446,7 +3593,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to input",
-                "move the wire to another block input",
+                "move the wire to another input row",
             ),
             ("Esc", "while dragging a wire: cancel it"),
             (
@@ -3454,12 +3601,29 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "scrub a literal input (Shift: finer); one undo step",
             ),
             (
-                "dbl-click a value",
-                "type a literal input (Enter sets, Esc cancels)",
+                "click a value",
+                "type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); also in the params pane",
+            ),
+            (
+                "Tab / Shift+Tab",
+                "while typing a value: set it and type the next / previous value of the node, then the next node",
+            ),
+            (
+                "↑ / ↓",
+                "while typing a number: nudge it one step (Shift ×0.1, Ctrl ×10); each is one undo step",
             ),
             (
                 "click a swatch",
                 "pick a colour: any colour literal, on its node, in the params or in code",
+            ),
+            ("click a dropdown", "pick an enum argument (basis, mode, …)"),
+            (
+                "click / drag a dimmed value",
+                "an omitted argument's default: typing or scrubbing writes it (freq=8); setting the default again removes it; Tab skips dropdowns",
+            ),
+            (
+                "dbl-click a chip",
+                "an argument that is an expression: edit it in the node editor",
             ),
         ],
     ),
@@ -3674,6 +3838,83 @@ fn paint_diags(
     }
 }
 
+/// One value of the params pane (#86): a label, `shown`, that a click turns
+/// into a text field holding `raw`. Enter (or clicking away) gives the typed
+/// text once [`widgets::checked`] accepts it as `like`; an invalid value
+/// stays in the field in red with the reason on hover. Esc cancels.
+fn param_value(
+    ui: &mut Ui,
+    typing: &mut Option<ParamTyping>,
+    (param, comp): (usize, usize),
+    shown: &str,
+    raw: &str,
+    like: widgets::Lit,
+) -> Option<String> {
+    let Some(ty) = typing
+        .as_mut()
+        .filter(|t| (t.param, t.comp) == (param, comp))
+    else {
+        let r =
+            ui.add(egui::Label::new(egui::RichText::new(shown).color(TEXT)).sense(Sense::click()));
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if r.clicked() {
+            *typing = Some(ParamTyping {
+                param,
+                comp,
+                buf: raw.trim().to_string(),
+                like,
+                fresh: true,
+            });
+        }
+        return None;
+    };
+    let valid = widgets::checked(&ty.buf, ty.like);
+    let w = theme::char_width(ui) * shown.chars().count().max(8) as f32;
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut ty.buf)
+            .desired_width(w)
+            .text_color(if valid.is_ok() { TEXT } else { ERROR }),
+    );
+    if std::mem::take(&mut ty.fresh) {
+        r.request_focus();
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(ty.buf.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), r.id);
+        }
+        return None;
+    }
+    if let Err(e) = &valid {
+        ui.colored_label(ERROR, "✗").on_hover_text(e);
+    }
+    let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+    if esc {
+        *typing = None;
+        None
+    } else if enter {
+        match valid {
+            Ok(text) => {
+                *typing = None;
+                Some(text)
+            }
+            Err(_) => {
+                r.request_focus();
+                None
+            }
+        }
+    } else if !r.has_focus() {
+        *typing = None;
+        valid.ok()
+    } else {
+        None
+    }
+}
+
 /// The text field a code swatch belongs to (#50).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SwatchHost {
@@ -3759,6 +4000,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(layout::STORAGE_KEY, self.layout.encode());
+        storage.set_string(thumbs::STORAGE_KEY, thumbs::encode(self.thumbs.hidden()));
     }
 
     /// Only the pane sizes (and eframe's window size) persist, not egui's

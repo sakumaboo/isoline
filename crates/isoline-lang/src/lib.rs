@@ -226,27 +226,74 @@ pub fn compile_with_extra_outputs(
     (out, extra)
 }
 
-/// One extra output for [`compile_with_extra_outputs`]: output `output` of
-/// block `block`, named `name` in the extra program.
+/// One extra output for [`compile_with_extra_outputs`]: the value of
+/// `target`, named `name` in the extra program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraOutput {
     pub name: String,
-    pub block: String,
-    pub output: String,
+    pub target: ExtraTarget,
 }
 
-/// The lets (named, by index) of the block outputs `select` picks.
+/// What an [`ExtraOutput`] shows (#14, #86). A target that does not exist
+/// is skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtraTarget {
+    /// Output `output` of block `block`.
+    BlockOutput { block: String, output: String },
+    /// The top-level `let` of this name.
+    Let(String),
+    /// The param of this name, at its current value.
+    Param(String),
+    /// The `out` of this name.
+    Out(String),
+}
+
+/// The values (named) of the targets `select` picks, as expressions of the
+/// checked tree.
 fn extra_lets(
     checked: &check::Checked,
     select: impl FnOnce(&[BlockInfo]) -> Vec<ExtraOutput>,
-) -> Vec<(String, usize)> {
-    // The checker names a block output's let `block.output`.
+) -> Vec<(String, check::TExpr)> {
+    let let_expr = |i: usize| {
+        let e = &checked.lets[i];
+        check::TExpr {
+            kind: check::TKind::Let(i),
+            ty: e.ty,
+            span: e.span,
+            konst: None,
+        }
+    };
+    let find_let = |name: &str| checked.let_names.iter().rposition(|n| n == name);
     select(&checked.blocks)
         .into_iter()
         .filter_map(|x| {
-            let full = format!("{}.{}", x.block, x.output);
-            let i = checked.let_names.iter().rposition(|n| *n == full)?;
-            Some((x.name, i))
+            let e = match &x.target {
+                // The checker names a block output's let `block.output`.
+                ExtraTarget::BlockOutput { block, output } => {
+                    let_expr(find_let(&format!("{block}.{output}"))?)
+                }
+                ExtraTarget::Let(name) => let_expr(find_let(name)?),
+                ExtraTarget::Param(name) => {
+                    let index = checked.params.iter().position(|p| p.name == *name)?;
+                    let p = &checked.params[index];
+                    check::TExpr {
+                        kind: check::TKind::Param {
+                            index,
+                            value: p.value.clone(),
+                        },
+                        ty: p.ty,
+                        span: p.stmt_span,
+                        konst: p.ty.is_scalar().then(|| p.value[0]),
+                    }
+                }
+                ExtraTarget::Out(name) => checked
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == *name)?
+                    .value
+                    .clone(),
+            };
+            Some((x.name, e))
         })
         .collect()
 }

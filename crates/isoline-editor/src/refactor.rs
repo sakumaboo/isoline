@@ -826,6 +826,19 @@ pub fn unplug(
     name: &str,
     output: Option<&str>,
 ) -> Result<Unplugged, String> {
+    unplug_in(text, compiled, stmt, name, output, None)
+}
+
+/// [`unplug`], only for the references inside `within` (a call argument's
+/// expression chip, #85) when it is given.
+pub fn unplug_in(
+    text: &str,
+    compiled: &Compiled,
+    stmt: usize,
+    name: &str,
+    output: Option<&str>,
+    within: Option<Span>,
+) -> Result<Unplugged, String> {
     let typed_view;
     let compiled = match typed(text, compiled) {
         Some(c) => {
@@ -859,7 +872,9 @@ pub fn unplug(
     let edits: Vec<Edit> = refs(file, name)
         .into_iter()
         .filter(|r| {
-            r.stmt == stmt && output.is_none_or(|o| r.output.as_ref().is_some_and(|(x, _)| x == o))
+            r.stmt == stmt
+                && output.is_none_or(|o| r.output.as_ref().is_some_and(|(x, _)| x == o))
+                && within.is_none_or(|w| w.start <= r.name.start && r.span().end <= w.end)
         })
         .map(|r| (r.span().range(), wrap(&literal, r.ctx)))
         .collect();

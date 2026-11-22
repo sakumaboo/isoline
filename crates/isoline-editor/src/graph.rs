@@ -4,8 +4,12 @@
 //!
 //! - **block**: one input port per declared input and one output port per
 //!   declared output, typed by the checker ([`isoline_lang::BlockInfo`]);
-//! - **plain `let`**: a compact expression node with one output; every name it
-//!   references feeds its single input;
+//! - **call `let`** (#85): a `let` whose value is one builtin or `fn` call
+//!   (or a single pipe): one input row per parameter of the callee
+//!   ([`Form::Call`], [`crate::args`]), wired, holding a value widget or the
+//!   parameter's default, or a read-only expression chip;
+//! - **expression `let`** (#85): any other `let`: one input row per distinct
+//!   name its value reads, each wired to its source ([`Form::Expr`]);
 //! - **`param`**: a source, one output (and an input if it references other
 //!   params);
 //! - **`out`**: a sink, one input;
@@ -40,6 +44,13 @@ pub enum Binding {
     Wire,
     /// A literal or an expression, with its source text (no edge).
     Expr(String),
+    /// An omitted call argument: the parameter's default, as source text
+    /// (#85). Drawn dimmed; editing it writes a named argument.
+    Default(String),
+    /// A call argument that is neither a single name nor a literal
+    /// (`uv + offset`): a read-only chip, with an edge from every name it
+    /// reads (#85).
+    Chip(String),
     /// Nothing: an unconnected block input (E0220), or a plain node's input.
     None,
 }
@@ -50,6 +61,8 @@ pub struct Port {
     /// The checker's type; `None` when it is not known.
     pub ty: Option<Type>,
     pub binding: Binding,
+    /// An enum parameter's choices, shown as a dropdown (#85).
+    pub options: &'static [&'static str],
 }
 
 impl Port {
@@ -58,8 +71,30 @@ impl Port {
             name: name.into(),
             ty,
             binding: Binding::None,
+            options: &[],
         }
     }
+}
+
+/// How a node shows its inputs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Form {
+    /// `param`, `out`, implicit values and error nodes: a small box with at
+    /// most one input port and one output port.
+    #[default]
+    Compact,
+    /// A block: a header and one row per input and output.
+    Block,
+    /// A call `let` (#85): one row per parameter, `func` named in the
+    /// subtitle. `slots[k]` is the argument row `k` takes, by index into the
+    /// call's arguments (the piped value is argument 0), if one is written.
+    Call {
+        func: String,
+        slots: Vec<Option<usize>>,
+    },
+    /// An expression `let` (#85): one row per distinct name its value
+    /// reads, `name` or `(block, output)` for `block.output`.
+    Expr(Vec<(String, Option<String>)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,8 +107,11 @@ pub struct Node {
     pub stmt: Option<usize>,
     /// The statement, from its keyword to its end (a block's closing `}`).
     pub span: Span,
-    /// What the node computes, e.g. `fbm` or `*` (empty for blocks).
+    /// What the node computes: the function of a call node (`fbm`),
+    /// `expression` for an expression node, empty for blocks (#85).
     pub op: String,
+    /// How it shows its inputs (#85).
+    pub form: Form,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
     /// Source nodes, each once, in first-reference order.
@@ -105,6 +143,19 @@ pub struct Swatch {
 impl Node {
     pub fn is_block(&self) -> bool {
         self.kind == Some(StmtKind::Block)
+    }
+
+    /// Whether the node has a header and a row per port: a block, a call
+    /// node or an expression node (#85).
+    pub fn has_rows(&self) -> bool {
+        self.form != Form::Compact
+    }
+
+    /// Whether wires go into the node's input rows one by one, never onto
+    /// its body: a block or a call node. An expression node also takes a
+    /// wire on its body, as its source input (the M5 rule).
+    pub fn per_port(&self) -> bool {
+        matches!(self.form, Form::Block | Form::Call { .. })
     }
 }
 
@@ -387,7 +438,7 @@ fn refs(e: &Expr, blocks: &HashMap<&str, &BlockInfo>, out: &mut Vec<(String, Opt
     }
 }
 
-fn op_of(e: &Expr) -> String {
+pub(crate) fn op_of(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Call { func, .. } => func.name.clone(),
         ExprKind::Binary { op, .. } => op.symbol().to_string(),
@@ -398,26 +449,39 @@ fn op_of(e: &Expr) -> String {
 }
 
 /// The colour literals of statement `s` (attributes not included) that a
-/// node shows in its swatch strip: every one whose block input does not
-/// already have its own swatch widget (`inputs`, in header order), such as
+/// node shows in its swatch strip: every one whose block input or call
+/// argument does not already have its own swatch widget (`inputs`, in row
+/// order; `form` maps a call node's rows to its arguments), such as
 /// `gradient_map` stops, a colour param's value or a colour in an expression.
 fn swatches(
     src: &str,
     tokens: &[isoline_lang::lexer::Token],
     s: &isoline_lang::ast::Stmt,
     inputs: &[Port],
+    form: &Form,
 ) -> Vec<Swatch> {
-    let widgets: Vec<Span> = s
+    let is_swatch = |port: &Port| {
+        matches!(&port.binding, Binding::Expr(t)
+            if matches!(widgets::parse(t, port.ty), Some(widgets::Lit::Color(_))))
+    };
+    let mut widgets: Vec<Span> = s
         .block
         .iter()
         .flat_map(|b| b.inputs.iter().zip(inputs))
         .filter_map(|(inp, port)| {
             let x = inp.binding.as_ref()?;
-            matches!(&port.binding, Binding::Expr(t)
-                if matches!(widgets::parse(t, port.ty), Some(widgets::Lit::Color(_))))
-            .then_some(x.span)
+            is_swatch(port).then_some(x.span)
         })
         .collect();
+    if let (Form::Call { slots, .. }, ExprKind::Call { args, .. }) = (form, &s.value.kind) {
+        for (port, slot) in inputs.iter().zip(slots) {
+            if let Some(a) = slot.and_then(|a| args.get(a))
+                && is_swatch(port)
+            {
+                widgets.push(a.value.span);
+            }
+        }
+    }
     tokens
         .iter()
         .filter(|t| {
@@ -433,6 +497,115 @@ fn swatches(
             })
         })
         .collect()
+}
+
+/// Resolves a name (or `name.output`) to its node and output port.
+type Resolve<'a> = dyn FnMut(&str, Option<&str>) -> Option<(usize, usize)> + 'a;
+
+/// The rows of a call node (#85): one per parameter `ps` of the callee,
+/// argument `slots[k]` of `args` feeding row `k`. A single name (or
+/// `block.output`) that resolves (`source`) is a wire; a literal, or an
+/// enum choice, a value widget; an omitted argument the parameter's
+/// default; anything else a chip, with an edge from every name it reads.
+fn call_rows(
+    ps: &[crate::args::Param],
+    slots: &[Option<usize>],
+    args: &[isoline_lang::ast::Arg],
+    text: &dyn Fn(Span) -> String,
+    blocks: &HashMap<&str, &BlockInfo>,
+    edges: &mut Vec<Edge>,
+    source: &mut Resolve<'_>,
+) -> Vec<Port> {
+    let mut rows: Vec<Port> = ps
+        .iter()
+        .map(|p| {
+            let mut port = Port::new(&p.name, p.ty);
+            port.options = p.options;
+            port.binding = p.default.clone().map_or(Binding::None, Binding::Default);
+            port
+        })
+        .collect();
+    // Arguments in source order, so edges (and deps) come in
+    // first-reference order.
+    for (a, arg) in args.iter().enumerate() {
+        let Some(k) = slots.iter().position(|&x| x == Some(a)) else {
+            continue;
+        };
+        let v = &arg.value;
+        let vt = text(v.span);
+        let mut names = Vec::new();
+        refs(v, blocks, &mut names);
+        let single = match &v.kind {
+            ExprKind::Name(_) => true,
+            ExprKind::Call {
+                style: CallStyle::Method { parens: false },
+                ..
+            } => names.len() == 1 && names[0].1.is_some(),
+            _ => false,
+        };
+        let wired: Vec<(usize, usize)> = names
+            .iter()
+            .filter_map(|(n, o)| source(n, o.as_deref()))
+            .collect();
+        rows[k].binding = if single && wired.len() == 1 {
+            Binding::Wire
+        } else if crate::ports::is_literal(v)
+            || (matches!(v.kind, ExprKind::Name(_)) && rows[k].options.contains(&vt.as_str()))
+        {
+            Binding::Expr(vt)
+        } else {
+            Binding::Chip(vt)
+        };
+        for (from, out) in wired {
+            edges.push(Edge {
+                from,
+                out,
+                to: 0,
+                input: k,
+            });
+        }
+    }
+    rows
+}
+
+/// Make `node` an expression node (#85): one row per distinct name the
+/// value of `s` reads that resolves to a node (`source`), each wired to it.
+fn expr_node(
+    node: &mut Node,
+    s: &Stmt,
+    blocks: &HashMap<&str, &BlockInfo>,
+    edges: &mut Vec<Edge>,
+    source: &mut Resolve<'_>,
+) {
+    node.op = "expression".into();
+    let outputs = |b: &str| {
+        blocks
+            .get(b)
+            .map(|b| b.outputs.iter().map(|o| o.name.clone()).collect())
+            .unwrap_or_default()
+    };
+    let mut names = Vec::new();
+    crate::args::reads(&s.value, &outputs, &mut names);
+    let mut rows = Vec::new();
+    for (name, output) in names {
+        let Some((from, out)) = source(&name, output.as_deref()) else {
+            continue;
+        };
+        let label = output
+            .as_ref()
+            .map_or(name.clone(), |o| format!("{name}.{o}"));
+        let mut port = Port::new(label, None);
+        port.binding = Binding::Wire;
+        edges.push(Edge {
+            from,
+            out,
+            to: 0,
+            input: node.inputs.len(),
+        });
+        node.inputs.push(port);
+        rows.push((name, output));
+    }
+    node.form = Form::Expr(rows);
 }
 
 /// Build the graph from a compile of `src`; after a parse error, from the
@@ -474,6 +647,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                     stmt: None,
                     span: Span::default(),
                     op: String::new(),
+                    form: Form::Compact,
                     inputs: Vec::new(),
                     outputs: vec![Port::new(iname, Some(ty))],
                     deps: Vec::new(),
@@ -522,6 +696,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 stmt: Some(n_stmts + j),
                 span: e.span,
                 op: String::new(),
+                form: Form::Compact,
                 inputs: Vec::new(),
                 outputs: if defines {
                     vec![Port::new(&name, None)]
@@ -562,6 +737,11 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             stmt: Some(i),
             span: s.span,
             op: String::new(),
+            form: if s.kind == StmtKind::Block {
+                Form::Block
+            } else {
+                Form::Compact
+            },
             inputs: Vec::new(),
             outputs: Vec::new(),
             deps: Vec::new(),
@@ -626,6 +806,32 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                         .collect();
                 }
             }
+            StmtKind::Let => {
+                // A call node (#85): a row per parameter of the callee; any
+                // other `let` is an expression node.
+                let mut source = |n: &str, o: Option<&str>| source(&mut g.nodes, &by_name, n, o);
+                let call = crate::args::call_of(s).and_then(|call| {
+                    let ExprKind::Call { func, args, .. } = &call.kind else {
+                        return None;
+                    };
+                    let ps = crate::args::params(file, src, &func.name, args)?;
+                    Some((func, args, crate::args::bind(&ps, args)?, ps))
+                });
+                match call {
+                    Some((func, args, slots, ps)) => {
+                        node.op = func.name.clone();
+                        node.inputs =
+                            call_rows(&ps, &slots, args, &text, &blocks, &mut edges, &mut source);
+                        node.form = Form::Call {
+                            func: func.name.clone(),
+                            slots,
+                        };
+                    }
+                    None => expr_node(&mut node, s, &blocks, &mut edges, &mut source),
+                }
+                node.outputs
+                    .push(Port::new(&s.name.name, lets.get(&i).copied()));
+            }
             kind => {
                 let ty = match kind {
                     StmtKind::Param => types
@@ -665,7 +871,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 }
             }
         }
-        node.swatches = swatches(src, &tokens, s, &node.inputs);
+        node.swatches = swatches(src, &tokens, s, &node.inputs, &node.form);
         // Implicit nodes may have been added while resolving inputs, so this
         // node's index is only known now.
         let me = g.nodes.len();
@@ -837,9 +1043,11 @@ out albedo = shade.c
 
         let (warp, wn) = find(&g, "warp", Some(StmtKind::Let));
         assert_eq!(wn.outputs[0].ty, Some(Type::Vec2));
-        assert_eq!(wn.op, "*");
+        // Operators make expression nodes (#85), a row per name read.
+        assert_eq!(wn.op, "expression");
         let (lit, ln) = find(&g, "lit", Some(StmtKind::Let));
-        assert_eq!(ln.inputs.len(), 1);
+        let rows: Vec<&str> = ln.inputs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(rows, ["terrain.height", "uv", "warp"]);
         assert_eq!(ln.outputs[0].ty, Some(Type::Float));
         let (o_h, ohn) = find(&g, "height", Some(StmtKind::Out));
         assert!(ohn.outputs.is_empty());
@@ -863,8 +1071,8 @@ out albedo = shade.c
             e(uv, 0, sh, 2),
             e(uv, 0, warp, 0),
             e(t, 0, lit, 0),
-            e(uv, 0, lit, 0),
-            e(warp, 0, lit, 0),
+            e(uv, 0, lit, 1),
+            e(warp, 0, lit, 2),
             e(lit, 0, o_h, 0),
             e(t, 1, o_c, 0),
             e(sh, 0, o_a, 0),
@@ -1137,26 +1345,35 @@ out albedo = shade.c
             let src = std::fs::read_to_string(format!("{dir}/{name}.isoline")).unwrap();
             let c = compile(&src);
             let g = build(&src, &c);
-            let now: Vec<_> = g
-                .nodes
-                .iter()
-                .map(|n| {
-                    (
-                        n.name.clone(),
-                        n.kind,
-                        n.stmt,
-                        n.op.clone(),
-                        n.deps.clone(),
-                        n.layer,
-                        n.row,
-                    )
-                })
-                .collect();
-            assert_eq!(now, legacy(&c.file), "{name}");
-            // One edge per dependency, into the single input.
-            let deps: usize = g.nodes.iter().map(|n| n.deps.len()).sum();
-            assert_eq!(g.edges.len(), deps, "{name}");
-            assert!(g.edges.iter().all(|e| e.out == 0 && e.input == 0));
+            let old = legacy(&c.file);
+            assert_eq!(g.nodes.len(), old.len(), "{name}");
+            for (n, (oname, kind, stmt, op, deps, layer, row)) in g.nodes.iter().zip(old) {
+                assert_eq!(
+                    (&n.name, n.kind, n.stmt, &n.deps, n.layer, n.row),
+                    (&oname, kind, stmt, &deps, layer, row),
+                    "{name}"
+                );
+                // A `let` is a call node named by its function, or an
+                // expression node (#85); the rest keep their operation.
+                match &n.form {
+                    Form::Call { func, .. } => assert_eq!((func, &n.op), (&op, &op)),
+                    Form::Expr(_) => assert_eq!(n.op, "expression"),
+                    _ => assert_eq!(n.op, op),
+                }
+            }
+            // Every dependency comes in as an edge; a call node may take
+            // one source in two rows.
+            for (i, n) in g.nodes.iter().enumerate() {
+                let mut from: Vec<usize> = Vec::new();
+                for e in g.edges.iter().filter(|e| e.to == i) {
+                    assert!(e.input < n.inputs.len().max(1), "{name}: {}", n.name);
+                    if !from.contains(&e.from) {
+                        from.push(e.from);
+                    }
+                }
+                assert_eq!(from, n.deps, "{name}: {}", n.name);
+            }
+            assert!(g.edges.iter().all(|e| e.out == 0));
             assert!(g.nodes.iter().all(|n| !n.error));
             // Every let, param and out is typed.
             for n in &g.nodes {
@@ -1224,6 +1441,115 @@ out o     = m
                 .iter()
                 .any(|e| e.to == i && g.nodes[e.from].name == "uv")
         );
+    }
+
+    // ---- call and expression nodes (#85) ----
+
+    const CALLS: &str = "\
+param k = 3
+let cells = worley(uv, freq=4)
+let add = fbm(uv)
+let height = mix(cells, 1.0, add)
+let soft = cells |> smoothstep(0.0, 0.6)
+let chain = cells |> smoothstep(0.0, 0.6) |> invert
+let n = fbm(uv + 0.5, freq=k, basis=simplex)
+let d = add % 5.0 + 7.0
+out o = height + soft + chain + n + d
+";
+
+    fn names(ps: &[Port]) -> Vec<&str> {
+        ps.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn call_nodes_have_a_row_per_parameter() {
+        let c = compile(CALLS);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let g = build(CALLS, &c);
+        let (cells, _) = find(&g, "cells", Some(StmtKind::Let));
+        let (add, _) = find(&g, "add", Some(StmtKind::Let));
+        let (k, _) = find(&g, "k", Some(StmtKind::Param));
+        let (uv, _) = find(&g, "uv", None);
+        let into = |to: usize, input: usize| -> Vec<usize> {
+            g.edges
+                .iter()
+                .filter(|e| e.to == to && e.input == input)
+                .map(|e| e.from)
+                .collect()
+        };
+        // `mix(cells, 1.0, add)`: a, b, t; wires and a value.
+        let (h, hn) = find(&g, "height", Some(StmtKind::Let));
+        assert_eq!(hn.op, "mix");
+        assert!(matches!(&hn.form, Form::Call { func, .. } if func == "mix"));
+        assert_eq!(names(&hn.inputs), ["a", "b", "t"]);
+        assert_eq!(hn.inputs[0].binding, Binding::Wire);
+        assert_eq!(hn.inputs[1].binding, Binding::Expr("1.0".into()));
+        assert_eq!(hn.inputs[2].binding, Binding::Wire);
+        assert_eq!(
+            (into(h, 0), into(h, 1), into(h, 2)),
+            (vec![cells], vec![], vec![add])
+        );
+        assert!(hn.has_rows() && hn.per_port());
+        // A pipe: the piped value is the first parameter.
+        let (s, sn) = find(&g, "soft", Some(StmtKind::Let));
+        assert_eq!(names(&sn.inputs), ["x", "e0", "e1"]);
+        assert_eq!(into(s, 0), vec![cells]);
+        assert_eq!(sn.inputs[2].binding, Binding::Expr("0.6".into()));
+        // Every parameter shows: omitted ones with their default.
+        let (_, an) = find(&g, "add", Some(StmtKind::Let));
+        assert_eq!(an.inputs[0].binding, Binding::Wire);
+        assert_eq!(an.inputs[1].name, "freq");
+        assert!(matches!(&an.inputs[1].binding, Binding::Default(d) if d == "4"));
+        let (nn_i, nn) = find(&g, "n", Some(StmtKind::Let));
+        assert_eq!(nn.inputs.len(), an.inputs.len());
+        // An expression argument is a chip, wired from what it reads.
+        assert_eq!(nn.inputs[0].binding, Binding::Chip("uv + 0.5".into()));
+        assert_eq!(into(nn_i, 0), vec![uv]);
+        assert_eq!(into(nn_i, 1), vec![k]);
+        // An enum argument is a value with its choices.
+        let basis = nn.inputs.iter().find(|p| p.name == "basis").unwrap();
+        assert_eq!(basis.binding, Binding::Expr("simplex".into()));
+        assert!(basis.options.contains(&"perlin"));
+        // A pipe chain and operators are expressions, subtitled so.
+        let (ch, chn) = find(&g, "chain", Some(StmtKind::Let));
+        assert_eq!(chn.op, "expression");
+        assert_eq!(names(&chn.inputs), ["cells"]);
+        assert_eq!(into(ch, 0), vec![cells]);
+        assert!(chn.has_rows() && !chn.per_port());
+        let (d, dn) = find(&g, "d", Some(StmtKind::Let));
+        assert_eq!(dn.op, "expression");
+        assert_eq!(dn.form, Form::Expr(vec![("add".into(), None)]));
+        assert_eq!(into(d, 0), vec![add]);
+        // `param` and `out` stay compact.
+        let (_, o) = find(&g, "o", Some(StmtKind::Out));
+        assert!(!o.has_rows() && o.inputs.len() == 1);
+        assert!(!find(&g, "k", Some(StmtKind::Param)).1.has_rows());
+    }
+
+    #[test]
+    fn fn_calls_are_call_nodes() {
+        let g = graph(FNS);
+        let (_, shape) = find(&g, "shape", Some(StmtKind::Let));
+        assert_eq!(names(&shape.inputs), ["p", "r", "w"]);
+        assert_eq!(shape.inputs[0].ty, Some(Type::Vec2));
+        assert_eq!(shape.inputs[0].binding, Binding::Chip("tile(uv, 4)".into()));
+        assert_eq!(shape.inputs[1].binding, Binding::Expr("0.3".into()));
+        assert_eq!(shape.inputs[2].binding, Binding::Default("0.02".into()));
+        let (_, m) = find(&g, "m", Some(StmtKind::Let));
+        assert_eq!(m.op, "fill");
+        assert_eq!(m.inputs[0].binding, Binding::Wire);
+    }
+
+    #[test]
+    fn colour_arguments_are_widgets_not_strip_swatches() {
+        let src = "let a = fbm(uv)\nlet c = mix(#000000, #ff0000, a)\nlet e = a * #00ff00\nout o = c + e\n";
+        let g = graph(src);
+        let (_, c) = find(&g, "c", Some(StmtKind::Let));
+        assert_eq!(c.inputs[0].binding, Binding::Expr("#000000".into()));
+        assert!(c.swatches.is_empty(), "{:?}", c.swatches);
+        // A colour in an expression keeps its strip swatch.
+        let (_, e) = find(&g, "e", Some(StmtKind::Let));
+        assert_eq!(e.swatches.len(), 1);
     }
 
     #[test]
