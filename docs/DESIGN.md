@@ -1424,6 +1424,7 @@ Colours are the constants in `crates/isoline-editor/src/theme.rs`:
 | `BORDER` | `#3a3a3a` | pane borders |
 | `TEXT` | `#c8c8c8` | text; the stripe of `let` and `block` nodes |
 | `DIM` | `#6c6c6c` | secondary text, node subtitles; the stripe of the `uv` node |
+| `ATTR` | `#3c3c3c` | `#[...]` attributes in the code pane and node editor, `#[` to the matching `]` (`DIM` at about 50%); on the cursor's line they are drawn in `DIM` (#94) |
 | `ACCENT` | `#ffb000` | selection, focus, text cursor, highlighted wires and ports |
 | `ERROR` | `#ff5f5f` | errors |
 | `WARNING` | `#d7af5f` | warnings; the stripe of `param` nodes |

@@ -25,7 +25,7 @@ use crate::doc::{self, Document};
 use crate::files::{self, Choice, Op};
 use crate::graph;
 use crate::help;
-use crate::highlight::{Class, classify};
+use crate::highlight::{Class, classify_at};
 use crate::history::{self, History, Snapshot};
 use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::layout::{self, Border, Layout};
@@ -1243,11 +1243,12 @@ impl App {
 
     fn code_pane(&mut self, ui: &mut Ui) {
         let diags = self.diag_list();
+        let id = Id::unique(CODE_ID);
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-            let job = code_layout(buf.as_str(), &diags, swatch_space(ui));
+            let text = buf.as_str();
+            let job = code_layout(text, &diags, swatch_space(ui), edit_cursor(ui, id, text));
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
-        let id = Id::unique(CODE_ID);
         if let Some(ch) = self.jump.take() {
             let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
             state
@@ -2130,7 +2131,9 @@ impl App {
                 });
                 ui.colored_label(BORDER, "─".repeat((width / ch) as usize));
                 let mut layouter = |ui: &Ui, b: &dyn egui::TextBuffer, w: f32| {
-                    let mut job = code_layout(b.as_str(), &diags, swatch_space(ui));
+                    let text = b.as_str();
+                    let cursor = edit_cursor(ui, id, text);
+                    let mut job = code_layout(text, &diags, swatch_space(ui), cursor);
                     job.wrap.max_width = w;
                     ui.ctx().fonts_mut(|f| f.layout_job(job))
                 };
@@ -3994,13 +3997,24 @@ fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
 }
 
+/// The byte cursor of the text field `id` over `text`, for
+/// [`code_layout`] (kept while the field is unfocused, so NORMAL mode still
+/// shows the cursor line's attributes readable).
+fn edit_cursor(ui: &Ui, id: Id, text: &str) -> Option<usize> {
+    let state = egui::text_edit::TextEditState::load(ui.ctx(), id)?;
+    let ch = state.cursor.char_range()?.primary.index.into();
+    Some(doc::char_to_byte(text, ch))
+}
+
 /// Syntax-coloured layout of the code, with diagnostics underlined, and
 /// `swatch` points of room before each colour literal for its swatch (0 for
-/// none).
+/// none). `#[...]` attributes are faded, except on the line of the byte
+/// `cursor` (#94).
 fn code_layout(
     text: &str,
     diags: &[(std::ops::Range<usize>, Severity, String)],
     swatch: f32,
+    cursor: Option<usize>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -4010,8 +4024,10 @@ fn code_layout(
         .flat_map(|(r, _, _)| [r.start, r.end])
         .collect();
     cuts.sort_unstable();
-    for (range, class) in classify(text) {
+    for (range, class) in classify_at(text, cursor) {
         let color = match class {
+            Class::Attr => theme::ATTR,
+            Class::AttrActive => DIM,
             Class::Keyword => ACCENT,
             Class::Number => OK,
             Class::Color => WARNING,
@@ -4357,7 +4373,7 @@ mod code_layout_tests {
     #[test]
     fn colour_literals_get_swatch_room() {
         let text = "param t = #fc8\nout o = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #fff]) * t\n";
-        let job = code_layout(text, &[], 12.0);
+        let job = code_layout(text, &[], 12.0, None);
         assert_eq!(job.text, text);
         let spaced: Vec<&str> = job
             .sections
@@ -4366,7 +4382,7 @@ mod code_layout_tests {
             .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(spaced, ["#fc8", "#1a1c2c", "#fff"]);
-        let none = code_layout(text, &[], 0.0);
+        let none = code_layout(text, &[], 0.0, None);
         assert!(none.sections.iter().all(|s| s.leading_space == 0.0));
     }
 }
