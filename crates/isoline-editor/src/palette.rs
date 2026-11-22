@@ -1093,7 +1093,11 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                     }
                     ui.colored_label(
                         DIM,
-                        "type to filter, or an expression (_ is the source) · ↑↓ · Enter adds · Esc closes",
+                        if state.into.is_some() {
+                            "type to filter · ↑↓ · Enter wires it in · Esc closes"
+                        } else {
+                            "type to filter, or an expression (_ is the source) · ↑↓ · Enter adds · Esc closes"
+                        },
                     );
                 });
         });
