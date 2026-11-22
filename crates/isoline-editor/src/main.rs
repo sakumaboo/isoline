@@ -25,7 +25,7 @@ mod widgets;
 
 // The graph model and its text edits (#101), under their old paths.
 use isoline_edit::{
-    args, clip, graph, help, history, lines, pathops, placement, ports, quick, refactor, wiring,
+    args, clip, graph, help, history, lines, pathops, placement, ports, quick, refactor,
 };
 
 use std::path::PathBuf;
