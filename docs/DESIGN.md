@@ -1448,6 +1448,7 @@ isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
 isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
         --json                 JSON instead of text (also for builtins)
+isoline lsp                    the language server on stdin/stdout (§14.5, #102)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
@@ -1858,7 +1859,7 @@ stacked on the right, above a full-width status line.
   list `fb` filters. The list is keyboard-only. The context is classified from the
   tokens (it works while the statement does not parse); scope comes from the AST
   of the current text, types from the last compile (`Compiled::params`,
-  `let_types`, `blocks`). The pure parts are in `complete.rs`.
+  `let_types`, `blocks`). The pure parts are in `isoline_edit::complete` (shared with `isoline lsp`, §14.5).
 - **Canvas keys** (when no text field has the keyboard): `Tab` add a node at the
   cursor, `Enter` open the one selected node's editor, `F2` rename, `Ctrl+D`
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
@@ -2463,6 +2464,44 @@ The editor keeps some session state the CLI does not: the literal a wire replace
 command with none, so unwiring reverts to the default. Transient `uv` nodes (#97) exist
 only in the editor.
 
+### 14.5 Language server (`isoline lsp`, #102)
+
+`isoline lsp` is a Language Server Protocol server on stdin/stdout, so other editors
+(VS Code, Neovim, Zed, …) get what the code pane has. It lives in the `isoline-lsp`
+crate, built on `lsp-server` and `lsp-types` (the scaffold rust-analyzer uses:
+synchronous, with no async runtime). Every answer comes from code the editor and the
+CLI already share. Nothing is reimplemented for the protocol:
+
+| LSP request | From |
+|---|---|
+| `publishDiagnostics` | `isoline_lang::compile`: each diagnostic at its primary span, with its code (`E0213`), the label and notes in the message, and secondary labels as related information |
+| `completion` | `isoline_edit::complete` (#57): the code pane's `site`, `candidates`, `rank` and `insert`. A builtin writes its required arguments, and with snippet support the first one is a tab stop. Each entry's documentation is its help tooltip (`tip`) |
+| `signatureHelp` | `complete::hint`: one signature per overload (or the file's `fn`), with the current parameter |
+| `hover` | `help::ident` (#40), the signature as code |
+| `definition` | the item's own name, or `help::definition` (`gd`) |
+| `references` | `refactor::refs` for a param, `let`, block or pass; a `fn`'s calls by token |
+| `prepareRename`, `rename` | `refactor::rename` (#17), refused with its reason (a taken, keyword, builtin or swizzle name, or new errors); a `fn` renames its calls, with the same checks |
+| `formatting` | `isoline_lang::fmt::format`; a file that does not parse gets no edits |
+| `documentColor`, `colorPresentation` | `literal::colours` (#50, #98): colour literals and colour constructor calls with literal arguments. The picked colour is written back in the same form (`Hex::write`: `rgb8(…)` stays `rgb8(…)`, `#F80` keeps its case and length), with a plain literal as a second choice for a call |
+| `documentSymbol` | the file's items with their kind and type; a block's inputs and outputs as children |
+
+Documents are synced whole (`TextDocumentSyncKind::FULL`) and compiled on every
+change: graphs are small, and a full compile is what the editor does per keystroke.
+`image()` inputs are read relative to the document's folder with the CLI's cached
+loader, so a missing file is a diagnostic. Completion types names from the last text
+that compiled, as the code pane does. Positions are UTF-16 columns, the protocol's
+default. Rename and formatting return one edit for the changed middle of the text (the
+common prefix and suffix are kept), so the client's cursor and folds survive.
+
+The completion logic moved from `isoline-editor` into `isoline_edit::complete` for this
+(a mechanical move). The editor keeps the egui popup, its keys and the hint drawing.
+
+`editors/vscode` is a minimal, unpublished VS Code extension: a TextMate grammar
+(keywords, types, numbers, colour literals, strings, `#[...]` attributes, comments), a
+language configuration (brackets, `//` comments), and a `vscode-languageclient` client
+that starts `isoline lsp` (`isoline.server.path`). Its TypeScript is built with
+`npm run compile` and is not part of the Cargo build or tests.
+
 ## 15. Workspace layout
 
 ```text
@@ -2477,8 +2516,10 @@ isoline/
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
 │  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
 │  │                          the editor and `isoline graph`
-│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
+│  ├─ isoline-lsp/            the language server (`isoline lsp`, §14.5)
+│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
+├─ editors/vscode/            minimal VS Code extension: TextMate grammar + LSP client
 ├─ examples/                  sample graphs (also used by tests)
 ├─ tests/golden/              golden PNGs (CPU backend), regenerated with ISOLINE_BLESS=1
 ├─ docs/DESIGN.md
