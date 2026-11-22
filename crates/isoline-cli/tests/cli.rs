@@ -411,3 +411,64 @@ fn targets_share_a_gpu_pipeline() {
     let b = std::fs::read(dir.join("a2/g_m.png")).unwrap();
     assert_ne!(a, b);
 }
+
+/// Graphs with passes (docs/DESIGN.md §19) bake through their stages on
+/// either backend (`--backend gpu` is skipped without a GPU adapter).
+#[test]
+fn pass_graphs_bake_on_either_backend() {
+    let graph = root().join("tests/passes/blur.isoline");
+    for backend in ["cpu", "auto", "gpu"] {
+        let out = scratch(&format!("passes-{backend}"));
+        let (code, _, err) = run(bin()
+            .arg("build")
+            .arg(&graph)
+            .args(["--size", "32", "--backend", backend, "--out"])
+            .arg(&out));
+        if backend == "gpu" && code != 0 && err.contains("adapter") {
+            eprintln!("pass_graphs_bake_on_either_backend: gpu SKIPPED: {err}");
+            continue;
+        }
+        assert_eq!(code, 0, "{backend}: {err}");
+        assert!(err.contains("3 outputs · 3 passes ·"), "{err}");
+        assert!(!err.contains("cannot bake"), "{err}");
+        if backend == "cpu" {
+            assert!(err.contains("cpu · 32×32"), "{err}");
+        }
+        for o in ["height", "normal", "albedo"] {
+            assert!(out.join(format!("blur_{o}.png")).is_file(), "missing {o}");
+        }
+    }
+}
+
+#[test]
+fn ir_and_check_show_passes() {
+    let graph = root().join("tests/passes/blur.isoline");
+    let (code, out, _) = run(bin().arg("ir").arg(&graph));
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with("pass 0 · mask · 256² wrap · eval\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pass 2 · soft · auto wrap · eval ← pass 1\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nmain\n") && out.contains("load p2.0"),
+        "{out}"
+    );
+    // One shader per stage: three passes, then main.
+    let (code, out, err) = run(bin().arg("ir").arg(&graph).args(["--emit", "wgsl"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.matches("@compute").count(), 4, "{out}");
+    assert!(out.starts_with("// ==== pass 0 · mask ===="), "{out}");
+    assert!(out.contains("// ==== main ===="), "{out}");
+    assert!(out.contains("texture_storage_2d<r32float, write>"), "{out}");
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&graph));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("3 outputs · 3 passes ·"), "{err}");
+    let (code, _, err) = run(bin()
+        .args(["fmt", "--check"])
+        .arg(root().join("tests/passes")));
+    assert_eq!(code, 0, "run `isoline fmt tests/passes`: {err}");
+}

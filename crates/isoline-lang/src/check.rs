@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use isoline_core::Type;
+use isoline_core::{Addr, Res, Type};
 
 use crate::ast::*;
 use crate::builtins::{self, Builtin, Dflt, Kind, Ret};
@@ -36,6 +36,9 @@ pub enum TKind {
     Uv,
     Texel,
     Let(usize),
+    /// A read of pass `index` (into [`Checked::passes`]) at the current
+    /// coordinate (docs/DESIGN.md §19.2).
+    Pass(usize),
     /// Re-typed (splat / vec4↔color / sdf→float) inner expression.
     Cast(Box<TExpr>),
     Neg(Box<TExpr>),
@@ -196,9 +199,28 @@ pub struct BlockOutputInfo {
     pub ty: Option<Type>,
 }
 
+/// A `pass` item (docs/DESIGN.md §19.3), with its settings resolved.
+#[derive(Clone, Debug)]
+pub struct CheckedPass {
+    pub name: String,
+    /// The stored type: the value's (`int` is stored as `float`).
+    pub ty: Type,
+    /// Evaluated with `uv` (and `texel`) bound to the pass's own grid.
+    pub value: TExpr,
+    pub res: Res,
+    pub addr: Addr,
+    /// The item, from `pass` (attributes not included).
+    pub span: Span,
+    /// Index of the item in [`File::stmts`].
+    pub stmt: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Checked {
     pub lets: Vec<TExpr>,
+    /// Every `pass` item whose value varies over `uv`, in source order. A
+    /// constant one is a plain let (W0009).
+    pub passes: Vec<CheckedPass>,
     pub let_names: Vec<String>,
     pub outputs: Vec<CheckedOutput>,
     pub params: Vec<ParamInfo>,
@@ -255,7 +277,14 @@ pub fn param_refs(
                 }
             }
         }
-        TKind::Number(_) | TKind::Color(_) | TKind::Uv | TKind::Texel | TKind::Error => {}
+        // A pass is never a constant, so the params inside it do not reach
+        // its readers' constants.
+        TKind::Number(_)
+        | TKind::Color(_)
+        | TKind::Uv
+        | TKind::Texel
+        | TKind::Pass(_)
+        | TKind::Error => {}
     }
 }
 
@@ -295,6 +324,8 @@ enum Binding {
     Block(usize),
     /// A `fn` (its definition is in `Checker::fns`). Not a value (E0211).
     Fn,
+    /// A `pass` item: index into `Checked::passes`.
+    Pass { idx: usize, ty: Type },
 }
 
 /// A checked `fn` definition (docs/DESIGN.md §5.8).
@@ -371,7 +402,7 @@ pub fn check<'a>(
     for (i, s) in file.stmts.iter().enumerate() {
         if matches!(
             s.kind,
-            StmtKind::Param | StmtKind::Let | StmtKind::Block | StmtKind::Fn
+            StmtKind::Param | StmtKind::Let | StmtKind::Block | StmtKind::Fn | StmtKind::Pass
         ) {
             c.all_defs
                 .entry(s.name.name.clone())
@@ -412,6 +443,7 @@ pub fn check<'a>(
         c.current = i;
         match s.kind {
             StmtKind::Let => c.let_stmt(s, Some(i)),
+            StmtKind::Pass => c.pass_stmt(s, i),
             StmtKind::Fn => {
                 c.define(&s.name, Binding::Fn);
             }
@@ -949,6 +981,194 @@ impl<'a> Checker<'a> {
             self.out.lets.push(e);
             self.out.let_names.push(s.name.name.clone());
         }
+    }
+
+    /// A `pass` item (docs/DESIGN.md §19.3): checked like a `let`, plus its
+    /// settings. Its value sees the same scope as a `let` there; lowering
+    /// binds `uv` and `texel` to the pass's grid.
+    fn pass_stmt(&mut self, s: &Stmt, i: usize) {
+        let errors = self.error_count();
+        let mut e = self.expr(&s.value);
+        if let Some(t) = &s.ty {
+            e = self.annotate(e, t);
+        }
+        if e.ty == Type::Int {
+            e = cast(e, Type::Float);
+        }
+        let settings = self.pass_settings(s);
+        let ok = self.error_count() == errors && !e.is_error();
+        if ok {
+            self.out.let_types.push((i, e.ty));
+        }
+        let constant = ok && fold_const(&e).is_some();
+        if constant {
+            self.diags.push(
+                Diagnostic::warning("W0009", format!("pass `{}` is constant", s.name.name))
+                    .at(s.value.span, "this does not depend on `uv`")
+                    .note(
+                        "it compiles to the constant; a pass stores a field that varies over `uv`",
+                    )
+                    .note(format!("use `let {}` instead", s.name.name)),
+            );
+        }
+        let (res, addr) = match settings {
+            Some(st) if ok && !constant => st,
+            // An error, or a constant: a plain let (no cascade, no pass).
+            _ => {
+                let binding = Binding::Let {
+                    idx: self.out.lets.len(),
+                    ty: e.ty,
+                    konst: e.konst,
+                };
+                if self.define(&s.name, binding) {
+                    self.out.lets.push(e);
+                    self.out.let_names.push(s.name.name.clone());
+                }
+                return;
+            }
+        };
+        let binding = Binding::Pass {
+            idx: self.out.passes.len(),
+            ty: e.ty,
+        };
+        if self.define(&s.name, binding) {
+            self.out.passes.push(CheckedPass {
+                name: s.name.name.clone(),
+                ty: e.ty,
+                value: e,
+                res,
+                addr,
+                span: s.span,
+                stmt: i,
+            });
+        }
+    }
+
+    /// A `pass` item's `with` settings, with the defaults filled in: `res`
+    /// is `auto` and `addr` follows `tile` (§19.3). `None` after an error.
+    fn pass_settings(&mut self, s: &Stmt) -> Option<(Res, Addr)> {
+        let mut res = Res::Auto;
+        let mut addr = None;
+        let mut ok = true;
+        let mut seen: HashMap<&str, Span> = HashMap::new();
+        let settings = s.pass.as_deref().map_or(&[][..], |p| &p.settings[..]);
+        for st in settings {
+            let n = st.name.name.as_str();
+            if let Some(&first) = seen.get(n) {
+                self.err(
+                    Diagnostic::error("E0226", format!("setting `{n}` is given twice"))
+                        .at(st.name.span, "given again here")
+                        .with(first, "first given here"),
+                );
+                ok = false;
+                continue;
+            }
+            seen.insert(n, st.name.span);
+            let word = match &st.value.kind {
+                ExprKind::Name(id) => Some(id.name.as_str()),
+                _ => None,
+            };
+            match n {
+                "res" if word == Some("auto") => res = Res::Auto,
+                "res" => match self.pass_res(st) {
+                    Some(r) => res = Res::Fixed(r),
+                    None => ok = false,
+                },
+                "addr" => match word {
+                    Some("wrap") => addr = Some((Addr::Wrap, st.value.span)),
+                    Some("clamp") => addr = Some((Addr::Clamp, st.value.span)),
+                    _ => {
+                        let mut d = Diagnostic::error("E0310", "`addr` must be `wrap` or `clamp`")
+                            .at(st.value.span, "not an addressing mode");
+                        match word.and_then(|w| suggest(w, ["wrap", "clamp"])) {
+                            Some(sug) => {
+                                d.primary.as_mut().unwrap().message =
+                                    format!("did you mean `{sug}`?");
+                            }
+                            None => {
+                                d = d.note(
+                                    "`wrap` repeats the pass past its edges; `clamp` extends its border texels",
+                                );
+                            }
+                        }
+                        self.err(d);
+                        ok = false;
+                    }
+                },
+                other => {
+                    let mut d = Diagnostic::error(
+                        "E0225",
+                        format!("unknown setting `{other}` for pass `{}`", s.name.name),
+                    )
+                    .at(st.name.span, "not a pass setting");
+                    d = match suggest(other, ["res", "addr"]) {
+                        Some(sug) => d.note(format!("did you mean `{sug}`?")),
+                        None => d.note("pass settings are `res` and `addr`"),
+                    };
+                    self.err(d);
+                    ok = false;
+                }
+            }
+        }
+        let addr = match addr {
+            Some((Addr::Clamp, span)) if self.tile => {
+                self.diags.push(
+                    Diagnostic::warning(
+                        "W0008",
+                        format!(
+                            "pass `{}` uses clamp addressing in a tiled graph; the output may not tile",
+                            s.name.name
+                        ),
+                    )
+                    .at(span, "clamp addressing")
+                    .note("use `addr=wrap`, or `set tile = false` if the graph does not tile"),
+                );
+                Addr::Clamp
+            }
+            Some((a, _)) => a,
+            None if self.tile => Addr::Wrap,
+            None => Addr::Clamp,
+        };
+        ok.then_some((res, addr))
+    }
+
+    /// A pass's `res`: a constant `int` in `16..=16384` (E0309). The params
+    /// it uses are structural, like a setting's.
+    fn pass_res(&mut self, st: &PassSetting) -> Option<u32> {
+        let t = self.expr(&st.value);
+        if t.is_error() {
+            return None;
+        }
+        let mut refs = BTreeSet::new();
+        param_refs(&t, &self.out.lets, &mut HashMap::new(), &mut refs);
+        self.out.setting_params.extend(refs);
+        let bad = |label: String| {
+            Diagnostic::error("E0309", "`res` must be a constant `int` or `auto`")
+                .at(st.value.span, label)
+                .note("for example `res=512` for a 512² grid, or `res=auto` for the bake size")
+        };
+        let Some(v) = t.konst.filter(|_| t.ty.is_scalar()) else {
+            let label = if t.ty.is_scalar() {
+                "this depends on `uv`".to_string()
+            } else {
+                format!("this is `{}`", t.ty)
+            };
+            self.err(bad(label));
+            return None;
+        };
+        if t.ty != Type::Int || !is_integral(v) {
+            self.err(bad(format!("this is `{}`", t.ty)));
+            return None;
+        }
+        if !(16.0..=16384.0).contains(&v) {
+            self.err(
+                Diagnostic::error("E0309", format!("`res` = {v} is out of range"))
+                    .at(st.value.span, "not in 16..=16384")
+                    .note("a pass grid is 16² to 16384²"),
+            );
+            return None;
+        }
+        Some(v as u32)
     }
 
     /// Add a checked value to the let table.
@@ -1759,6 +1979,12 @@ impl<'a> Checker<'a> {
                 kind: TKind::Let(idx),
                 span,
                 konst,
+            },
+            Binding::Pass { idx, ty } => TExpr {
+                ty,
+                kind: TKind::Pass(idx),
+                span,
+                konst: None,
             },
             Binding::Block(bi) => self.bare_block(bi, span),
             // Handled by the callers, which have the name.

@@ -343,6 +343,7 @@ impl Printer<'_> {
                     if let Some((lo, hi)) = &stmt.range {
                         line.push_str(&format!(" in {}..{}", self.expr(lo), self.expr(hi)));
                     }
+                    self.pass_settings(stmt, indent, &mut line);
                     lines.push((line, *trailing));
                 }
                 Item::Tail {
@@ -611,6 +612,29 @@ impl Printer<'_> {
             })
             .collect();
         format!("#[{}]", attrs.join(", "))
+    }
+
+    /// A `pass` item's settings after its value: ` with res=512, addr=clamp`
+    /// on the same line, or on the next one (indented 4) past [`MAX_WIDTH`].
+    fn pass_settings(&self, s: &Stmt, indent: &str, line: &mut String) {
+        let Some(p) = s.pass.as_deref().filter(|p| p.with.is_some()) else {
+            return;
+        };
+        let settings: Vec<String> = p
+            .settings
+            .iter()
+            .map(|st| format!("{}={}", st.name.name, self.expr(&st.value)))
+            .collect();
+        let with = format!("with {}", settings.join(", "));
+        let last = line.rsplit('\n').next().unwrap_or("");
+        if last.chars().count() + 1 + with.chars().count() > MAX_WIDTH {
+            line.push('\n');
+            line.push_str(indent);
+            line.push_str(INDENT);
+        } else {
+            line.push(' ');
+        }
+        line.push_str(&with);
     }
 
     /// `let name`, `param k: int`, …

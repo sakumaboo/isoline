@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use isoline_core::{Baked, Program};
+use isoline_core::{Baked, PassKind, Staged};
 use isoline_gpu::Gpu;
 use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
@@ -278,32 +278,35 @@ impl Baker {
     /// Bake on the requested backend; returns the result and the backend
     /// used. The CPU bakes `program`, the GPU `gpu_program`: the same graph
     /// with its non-structural params as uniforms ([`isoline_lang::Compiled`]).
+    /// A graph with passes runs its stages on either backend (docs/DESIGN.md
+    /// §19.7); one without bakes exactly as a single program.
     pub fn bake(
         &self,
         term: &Term,
-        program: &Program,
-        gpu_program: &Program,
+        program: &Staged,
+        gpu_program: &Staged,
         size: (u32, u32),
         backend: Backend,
     ) -> Result<(Baked, &'static str), String> {
+        let cpu = || isoline_cpu::bake_staged(program, size.0, size.1);
         match backend {
-            Backend::Cpu => Ok((isoline_cpu::bake(program, size.0, size.1), "cpu")),
+            Backend::Cpu => Ok((cpu(), "cpu")),
             Backend::Gpu => {
                 let g = self.gpu(term).map_err(|e| e.to_string())?;
-                g.bake(gpu_program, size.0, size.1)
+                g.bake_staged(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string())
             }
             Backend::Auto => match self.gpu(term) {
                 Ok(g) => g
-                    .bake(gpu_program, size.0, size.1)
+                    .bake_staged(gpu_program, size.0, size.1)
                     .map(|b| (b, "gpu"))
                     .map_err(|e| e.to_string()),
                 Err(e) => {
                     if !self.warned.replace(true) {
                         term.verb("note", format!("{e}; using the CPU backend"));
                     }
-                    Ok((isoline_cpu::bake(program, size.0, size.1), "cpu"))
+                    Ok((cpu(), "cpu"))
                 }
             },
         }
@@ -375,7 +378,7 @@ fn build_one(
             return EXIT_IO;
         }
     };
-    let (Some(program), Some(gpu_program)) = (&l.compiled.program, &l.compiled.gpu_program) else {
+    let (Some(program), Some(gpu_program)) = (&l.compiled.staged, &l.compiled.gpu_staged) else {
         term.verb(
             "error",
             format!(
@@ -387,8 +390,13 @@ fn build_one(
         return EXIT_DIAGNOSTICS;
     };
     for name in &t.only {
-        if !program.outputs.iter().any(|o| &o.name == name) {
-            let names: Vec<&str> = program.outputs.iter().map(|o| o.name.as_str()).collect();
+        if !program.main.outputs.iter().any(|o| &o.name == name) {
+            let names: Vec<&str> = program
+                .main
+                .outputs
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect();
             term.verb(
                 "error",
                 format!(
@@ -410,7 +418,7 @@ fn build_one(
         )
     };
     // Validate encodings before spending time baking.
-    for o in &program.outputs {
+    for o in &program.main.outputs {
         let (format, bits) = encoding_for(t, &o.name);
         if let Some(b) = bits
             && let Err(e) = validate_bits(format, b)
@@ -422,10 +430,10 @@ fn build_one(
     term.verb(
         "compiled",
         format!(
-            "{}   {} outputs · {} ops  {}",
+            "{}   {} outputs · {}  {}",
             l.display,
-            program.outputs.len(),
-            program.ops.len(),
+            program.main.outputs.len(),
+            ops_summary(&program),
             term.dim(&format!("({})", fmt_ms(tc.elapsed())))
         ),
     );
@@ -435,6 +443,7 @@ fn build_one(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
     let plan: Vec<Planned> = program
+        .main
         .outputs
         .iter()
         .map(|o| {
@@ -543,6 +552,23 @@ fn build_one(
         );
     }
     0
+}
+
+/// `N ops`, or `P passes · N ops` (over every stage) for a graph with passes.
+pub fn ops_summary(s: &Staged) -> String {
+    let ops: usize = s
+        .passes
+        .iter()
+        .map(|p| match &p.kind {
+            PassKind::Eval(prog) => prog.ops.len(),
+        })
+        .sum::<usize>()
+        + s.main.ops.len();
+    match s.passes.len() {
+        0 => format!("{ops} ops"),
+        1 => format!("1 pass · {ops} ops"),
+        n => format!("{n} passes · {ops} ops"),
+    }
 }
 
 fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {

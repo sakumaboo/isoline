@@ -1,13 +1,68 @@
 //! WGSL code generation: a fixed prelude plus one compute entry point that
 //! evaluates the whole program per pixel and writes every output channel into
 //! one planar `array<f32>` storage buffer.
+//!
+//! **Stages** (docs/DESIGN.md §19.7). A [`Staged`] program gives one shader
+//! per stage ([`generate_stage`]). A pass stage writes its single output into
+//! a storage texture ([`Target::Texture`]) at every texel of the pass grid;
+//! the main stage writes the output buffer in row bands as above. A stage
+//! that reads passes binds each one as a `texture_2d<f32>` (binding
+//! [`FIRST_TEXTURE`] onwards, in pass order) and reads it with the helpers in
+//! `sample.wgsl`, which mirror [`isoline_core::sample`]. A stage that reads no
+//! pass is generated exactly as a single-stage program is.
 
 use std::fmt::Write as _;
 
 use isoline_core::ir::fmt_f32;
-use isoline_core::{BinOp, Intrinsic, Op, Program, TernOp, UnOp};
+use isoline_core::{
+    Addr, BinOp, Intrinsic, Op, Pass, PassId, PassKind, Program, Staged, TernOp, UnOp,
+};
 
 pub const PRELUDE: &str = include_str!("prelude.wgsl");
+
+/// Helpers for pass reads, appended after the prelude in stages that read one.
+pub const SAMPLE: &str = include_str!("sample.wgsl");
+
+/// The binding of the first sampled pass texture; each further pass read
+/// takes the next binding.
+pub const FIRST_TEXTURE: u32 = 2;
+
+/// Where a stage writes its results (binding 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// The planar output buffer, in row bands (the main stage).
+    Buffer,
+    /// The storage texture of a pass with this many channels (1–4).
+    Texture { channels: u8 },
+}
+
+/// The WGSL texel format of a pass texture with `channels` channels:
+/// `r32float` for one, else `rgba32float` with the unused channels zero
+/// (docs/DESIGN.md §19.7).
+pub fn format_name(channels: u8) -> &'static str {
+    if channels == 1 {
+        "r32float"
+    } else {
+        "rgba32float"
+    }
+}
+
+/// One shader per stage of `staged`: pass `k` at index `k`, then `main`.
+pub fn generate_staged(staged: &Staged) -> Vec<String> {
+    let mut v: Vec<String> = staged
+        .passes
+        .iter()
+        .map(|p| {
+            let PassKind::Eval(prog) = &p.kind;
+            let target = Target::Texture {
+                channels: p.channels,
+            };
+            generate_stage(prog, target, &staged.passes)
+        })
+        .collect();
+    v.push(generate_stage(&staged.main, Target::Buffer, &staged.passes));
+    v
+}
 
 pub const WORKGROUP: u32 = 8;
 
@@ -41,8 +96,30 @@ pub fn params_bytes(program: &Program, width: u32, height: u32, y0: u32, rows: u
 /// program's structure, never on its uniform values, so programs that differ
 /// only in those share one module and one pipeline (docs/DESIGN.md §8.1).
 pub fn generate(program: &Program) -> String {
+    generate_stage(program, Target::Buffer, &[])
+}
+
+/// Generate the WGSL module of one stage: `program` writing to `target`,
+/// where `passes` are the staged program's passes (for the addressing of the
+/// ones it reads). With [`Target::Buffer`] and no pass reads this is exactly
+/// [`generate`]. Like it, the module depends only on structure.
+///
+/// # Panics
+/// If `program` reads a pass that `passes` does not have.
+pub fn generate_stage(program: &Program, target: Target, passes: &[Pass]) -> String {
+    let reads = program.passes_read();
+    let binding = |p: PassId| -> (usize, bool) {
+        let k = reads.binary_search(&p).expect("a pass the program reads");
+        let pass = passes
+            .get(p as usize)
+            .unwrap_or_else(|| panic!("the program reads pass {p}, which is not given"));
+        (k, pass.addr == Addr::Wrap)
+    };
     let mut s = String::with_capacity(PRELUDE.len() + program.ops.len() * 48);
     s.push_str(PRELUDE);
+    if !reads.is_empty() {
+        s.push_str(SAMPLE);
+    }
     s.push_str(
         "
 // ---- generated ---------------------------------------------------------------
@@ -64,12 +141,31 @@ struct Params {
         let _ = writeln!(s, "    // Uniform slots (params), four to a vec4.");
         let _ = writeln!(s, "    u: array<vec4<f32>, {n}>,");
     }
-    s.push_str(
-        "}
-
-@group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read_write> out_buf: array<f32>;
-
+    s.push_str("}\n\n@group(0) @binding(0) var<uniform> P: Params;\n");
+    match target {
+        Target::Buffer => {
+            s.push_str("@group(0) @binding(1) var<storage, read_write> out_buf: array<f32>;\n")
+        }
+        Target::Texture { channels } => {
+            let _ = writeln!(
+                s,
+                "@group(0) @binding(1) var out_tex: texture_storage_2d<{}, write>;",
+                format_name(channels)
+            );
+        }
+    }
+    for (k, p) in reads.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding({}) var t{k}: texture_2d<f32>; // pass {p}",
+            FIRST_TEXTURE as usize + k
+        );
+    }
+    // The stage's entry point, and its pixel-centre coordinates on its grid.
+    let (cu, cv) = match target {
+        Target::Buffer => {
+            s.push_str(
+                "
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= P.width || gid.y >= P.rows) { return; }
@@ -77,7 +173,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let plane = P.width * P.rows;
     let idx = gid.y * P.width + gid.x;
 ",
-    );
+            );
+            (
+                "(f32(gid.x) + 0.5) / f32(P.width)",
+                "(f32(y) + 0.5) / f32(P.height)",
+            )
+        }
+        Target::Texture { .. } => {
+            s.push_str(
+                "
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(out_tex);
+    if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+",
+            );
+            (
+                "(f32(gid.x) + 0.5) / f32(dims.x)",
+                "(f32(gid.y) + 0.5) / f32(dims.y)",
+            )
+        }
+    };
     for (i, op) in program.ops.iter().enumerate() {
         let _ = write!(s, "    let r{i} = ");
         match *op {
@@ -85,8 +201,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             Op::Param(k) => {
                 let _ = write!(s, "P.u[{}u][{}u]", k / 4, k % 4);
             }
-            Op::CoordU => s.push_str("(f32(gid.x) + 0.5) / f32(P.width)"),
-            Op::CoordV => s.push_str("(f32(y) + 0.5) / f32(P.height)"),
+            Op::CoordU => s.push_str(cu),
+            Op::CoordV => s.push_str(cv),
             Op::Un(o, a) => {
                 let _ = match o {
                     UnOp::Neg => write!(s, "-r{a}"),
@@ -129,20 +245,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     Intrinsic::WorleyF2 => write!(s, "n_worley({a}).y"),
                 };
             }
-            // Pass reads need GPU stages and textures (#76); `Gpu::bake`
-            // refuses such programs before generating code.
-            Op::Sample { .. } | Op::Load { .. } => {
-                unimplemented!("WGSL for pass reads (Sample/Load) is not implemented yet")
+            Op::Sample { pass, chan, u, v } => {
+                let (k, wrap) = binding(pass);
+                let _ = write!(s, "s_sample(t{k}, {chan}u, r{u}, r{v}, {wrap})");
+            }
+            Op::Load { pass, chan } => {
+                let (k, wrap) = binding(pass);
+                let _ = write!(s, "s_load(t{k}, {chan}u, {cu}, {cv}, {wrap})");
             }
         }
         s.push_str(";\n");
     }
-    let mut ch = 0;
-    for o in &program.outputs {
-        let _ = writeln!(s, "    // out {}: {}", o.name, o.ty);
-        for r in &o.regs {
-            let _ = writeln!(s, "    out_buf[{ch}u * plane + idx] = r{r};");
-            ch += 1;
+    match target {
+        Target::Buffer => {
+            let mut ch = 0;
+            for o in &program.outputs {
+                let _ = writeln!(s, "    // out {}: {}", o.name, o.ty);
+                for r in &o.regs {
+                    let _ = writeln!(s, "    out_buf[{ch}u * plane + idx] = r{r};");
+                    ch += 1;
+                }
+            }
+        }
+        Target::Texture { .. } => {
+            // A pass has one output; unused texture channels are zero.
+            let texel: Vec<String> = program
+                .outputs
+                .iter()
+                .flat_map(|o| o.regs.iter().map(|r| format!("r{r}")))
+                .chain(std::iter::repeat_n("0.0".to_string(), 4))
+                .take(4)
+                .collect();
+            let _ = writeln!(
+                s,
+                "    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>({}));",
+                texel.join(", ")
+            );
         }
     }
     s.push_str("}\n");

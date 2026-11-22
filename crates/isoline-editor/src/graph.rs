@@ -964,6 +964,21 @@ pub(crate) mod tests {
         (i, &g.nodes[i])
     }
 
+    /// A graph with passes (docs/DESIGN.md §19) builds; a `pass` item is a
+    /// plain node until the canvas shows passes (§19.9).
+    #[test]
+    fn pass_items_are_nodes() {
+        let src = include_str!("../../../tests/passes/blur.isoline");
+        let c = compile(src);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        assert!(c.has_passes());
+        let g = build(src, &c);
+        for name in ["mask", "soft_x", "soft"] {
+            find(&g, name, Some(StmtKind::Pass));
+        }
+        find(&g, "height", Some(StmtKind::Out));
+    }
+
     /// A block-form graph: a two-output block, wires to specific output ports,
     /// a literal binding, an expression binding and an implicit-value wire.
     pub const BLOCKS: &str = "\
