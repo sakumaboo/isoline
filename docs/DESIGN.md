@@ -2092,8 +2092,9 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   ints, the others as floats with at most 4 decimals (exact on 8-bit colours), `hsv`
   / `hsl` keeping their hue on a grey and their saturation on black, alpha only in
   the `…a` forms (the picker shows alpha for those), `hex("…")` keeping its literal's
-  form inside the string. When an argument is wired or computed, the node's swatch
-  reads "computed" and has no picker; the literal rows (#85) stay editable.
+  form inside the string. When an argument is wired or computed, the colour varies
+  per pixel: the node's swatch reads "per-pixel" and has no picker; the literal rows
+  (#85) stay editable.
 - **Colour nodes from the palette** (#98): the builtins are under **color**, and its
   **hex** entry inserts `let color = #ffffff`, a plain colour node with its swatch.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on

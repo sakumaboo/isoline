@@ -150,9 +150,9 @@ pub struct Node {
 pub struct Swatch {
     pub span: Span,
     pub hex: widgets::Hex,
-    /// A constructor call with a wired (computed) argument: the swatch shows
-    /// "computed" and has no picker; `hex` is a placeholder.
-    pub computed: bool,
+    /// A constructor call with a wired (per-pixel) argument: the swatch
+    /// shows "per-pixel" and has no picker; `hex` is a placeholder.
+    pub per_pixel: bool,
 }
 
 impl Node {
@@ -528,7 +528,7 @@ fn swatches(src: &str, s: &isoline_lang::ast::Stmt, inputs: &[Port], form: &Form
         out.push(Swatch {
             span,
             hex: hex.unwrap_or_default(),
-            computed: hex.is_none(),
+            per_pixel: hex.is_none(),
         });
     }
     out
@@ -1666,7 +1666,7 @@ out o = height + soft + chain + n + d
     }
 
     /// #98: a colour constructor call is a strip swatch of its node; one
-    /// with a wired argument is "computed"; one that is a whole colour
+    /// with a wired argument is "per-pixel"; one that is a whole colour
     /// argument is a widget instead.
     #[test]
     fn colour_calls_have_swatches() {
@@ -1679,11 +1679,11 @@ out o = c + d + m
         let g = graph(src);
         let (_, c) = find(&g, "c", Some(StmtKind::Let));
         assert_eq!(c.swatches.len(), 1, "{:?}", c.swatches);
-        assert!(!c.swatches[0].computed);
+        assert!(!c.swatches[0].per_pixel);
         assert_eq!(&src[c.swatches[0].span.range()], "hsv(0.1, 0.8, 0.9)");
         let (_, d) = find(&g, "d", Some(StmtKind::Let));
         assert_eq!(d.swatches.len(), 1);
-        assert!(d.swatches[0].computed);
+        assert!(d.swatches[0].per_pixel);
         // A call nested as an argument is a strip swatch (the literal
         // beside it is a row widget).
         let (_, m) = find(&g, "m", Some(StmtKind::Let));

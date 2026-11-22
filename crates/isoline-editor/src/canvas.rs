@@ -588,8 +588,8 @@ pub fn slot_lit(n: &Node, k: usize) -> Option<(String, Lit)> {
         Some(p) => Some((value_text(p)?.to_string(), widget_lit(p)?)),
         None => {
             let s = n.swatches.get(k - n.inputs.len())?;
-            // A computed constructor call has no picker (#98).
-            if s.computed {
+            // A per-pixel constructor call has no picker (#98).
+            if s.per_pixel {
                 return None;
             }
             Some((widgets::text(Lit::Color(s.hex)), Lit::Color(s.hex)))
@@ -2212,8 +2212,8 @@ impl Canvas {
                     break;
                 };
                 let w = view.rect_to_screen(origin, w);
-                if s.computed {
-                    // A constructor with a wired argument (#98): computed,
+                if s.per_pixel {
+                    // A constructor with a wired argument (#98): per-pixel,
                     // no picker.
                     painter.rect(
                         w,
@@ -2232,7 +2232,7 @@ impl Canvas {
                         painter.text(
                             pos2(w.right() + 3.0 * z, w.center().y),
                             Align2::LEFT_CENTER,
-                            "computed",
+                            "per-pixel",
                             FontId::monospace((9.0 * z).max(6.0)),
                             DIM,
                         );
@@ -2242,11 +2242,11 @@ impl Canvas {
                         egui::Tooltip::always_open(
                             ui.ctx().clone(),
                             ui.layer_id(),
-                            Id::unique(("isoline-computed", i, j)),
+                            Id::unique(("isoline-per-pixel", i, j)),
                             egui::PopupAnchor::Pointer,
                         )
                         .show(|ui| {
-                            ui.label("computed: an argument is wired, so the picker is off; edit the literal rows");
+                            ui.label("per-pixel: an argument is wired, so the colour varies per pixel and the picker is off; edit the literal rows");
                         });
                     }
                 } else if live {
