@@ -128,9 +128,14 @@ pub fn with_ext(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The window title: the file name and `[+]` while there are unsaved changes.
-pub fn title(name: &str, dirty: bool) -> String {
-    format!("isoline — {name}{}", if dirty { " [+]" } else { "" })
+/// The window title: the file name, `[+]` while there are unsaved changes,
+/// and `[deleted on disk]` when the file went away (#103).
+pub fn title(name: &str, dirty: bool, deleted: bool) -> String {
+    format!(
+        "isoline — {name}{}{}",
+        if dirty { " [+]" } else { "" },
+        if deleted { " [deleted on disk]" } else { "" }
+    )
 }
 
 /// The folder a dialog opens in: the open file's.
@@ -274,8 +279,12 @@ mod tests {
         assert_eq!(with_ext("a/b".into()), PathBuf::from("a/b.isoline"));
         assert_eq!(with_ext("a/b.isoline".into()), PathBuf::from("a/b.isoline"));
         assert_eq!(with_ext("a/b.txt".into()), PathBuf::from("a/b.txt"));
-        assert_eq!(title("a.isoline", false), "isoline — a.isoline");
-        assert_eq!(title("a.isoline", true), "isoline — a.isoline [+]");
+        assert_eq!(title("a.isoline", false, false), "isoline — a.isoline");
+        assert_eq!(title("a.isoline", true, false), "isoline — a.isoline [+]");
+        assert_eq!(
+            title("a.isoline", true, true),
+            "isoline — a.isoline [+] [deleted on disk]"
+        );
         assert_eq!(
             dialog_dir(Some(Path::new("x/y.isoline"))),
             Some(PathBuf::from("x"))

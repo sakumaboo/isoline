@@ -28,6 +28,7 @@ mod preview;
 mod profile;
 mod quick;
 mod refactor;
+mod reload;
 #[cfg(test)]
 mod stress;
 mod theme;

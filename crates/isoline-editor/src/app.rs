@@ -38,6 +38,7 @@ use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::profile::Profile;
 use crate::quick;
+use crate::reload::{self, Seen, Watch};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{args, palette, placement, ports, refactor, thumbs, widgets, wiring};
 
@@ -120,6 +121,23 @@ struct ParamTyping {
     like: widgets::Lit,
     /// Focus the field, its text selected, on the next frame.
     fresh: bool,
+}
+
+/// The file changed on disk where the buffer has unsaved edits too (#103).
+struct DiskConflict {
+    /// The disk's text.
+    theirs: String,
+    /// How many places both changed.
+    places: usize,
+    /// "show diff": buffer against disk, while shown.
+    diff: Option<Vec<reload::Line>>,
+}
+
+/// Save found newer text on disk (#103): overwrite, merge or cancel.
+struct SaveWarn {
+    /// The save's target (`None`: the open file).
+    path: Option<PathBuf>,
+    theirs: String,
 }
 
 struct LastBake {
@@ -238,6 +256,12 @@ pub struct App {
     /// frame (a native dialog blocks).
     export_go: bool,
     export_browse: bool,
+    /// The open file on disk, polled for other programs' writes (#103).
+    disk: Watch,
+    /// Overlapping changes on disk and in the buffer, asking what to keep.
+    disk_conflict: Option<DiskConflict>,
+    /// A save that found newer text on disk, asking first.
+    save_warn: Option<SaveWarn>,
 }
 
 impl App {
@@ -256,7 +280,11 @@ impl App {
         };
         let ctx = cc.egui_ctx.clone();
         let preview = Preview::spawn(move || ctx.request_repaint());
+        let disk = Watch::new(doc.path.as_deref(), doc.saved_text());
         let mut app = App {
+            disk,
+            disk_conflict: None,
+            save_warn: None,
             graph: graph::build(&doc.text, &doc.compiled),
             doc,
             preview,
@@ -943,6 +971,9 @@ impl App {
     /// Replace the buffer with `doc` (a new or opened file).
     fn load(&mut self, doc: Document) {
         self.doc = doc;
+        self.disk = Watch::new(self.doc.path.as_deref(), self.doc.saved_text());
+        self.disk_conflict = None;
+        self.save_warn = None;
         self.ranges.clear();
         self.output = 0;
         self.param = 0;
@@ -1063,7 +1094,26 @@ impl App {
     }
 
     /// Save (formatting first, as the design asks, when the buffer parses).
+    /// Newer text on the target file than last loaded or saved asks first
+    /// (#103).
     fn write(&mut self, path: Option<PathBuf>) {
+        let target = path.clone().or_else(|| self.doc.path.clone());
+        let same_file = path.is_none() || path == self.doc.path;
+        if let Some(t) = &target
+            && same_file
+            && let Some(theirs) = self.disk.newer(t)
+            && theirs != self.doc.text
+        {
+            self.save_warn = Some(SaveWarn { path, theirs });
+            self.insert = false;
+            self.history.end_typing();
+            return;
+        }
+        self.write_now(path);
+    }
+
+    /// Save without looking at the disk first.
+    fn write_now(&mut self, path: Option<PathBuf>) {
         let fmt_note = match self.format() {
             Ok(true) => " (formatted)",
             Ok(false) => "",
@@ -1094,9 +1144,260 @@ impl App {
             None => self.doc.save(),
         };
         self.message = Some(match r {
-            Ok(p) => (format!("wrote {}{fmt_note}{rebased}", p.display()), OK),
+            Ok(p) => {
+                // The editor's own write: no reload.
+                self.disk.saw(&p, &self.doc.text);
+                (format!("wrote {}{fmt_note}{rebased}", p.display()), OK)
+            }
             Err(e) => (e.to_string(), ERROR),
         });
+    }
+
+    // ---- the open file changed on disk (#103) -----------------------------
+
+    /// Look at the open file; act on another program's write or delete.
+    fn watch_disk(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.doc.path.clone() else {
+            return;
+        };
+        ctx.request_repaint_after(reload::POLL);
+        if self.disk_conflict.is_some() || self.save_warn.is_some() {
+            return;
+        }
+        match self.disk.poll(&path, Instant::now()) {
+            Seen::Same => {}
+            Seen::Changed(theirs) => self.disk_changed(theirs),
+            Seen::Deleted => {
+                self.message = Some((
+                    format!(
+                        "{} deleted on disk · the buffer is kept; saving recreates it",
+                        self.doc.name()
+                    ),
+                    WARNING,
+                ));
+            }
+            Seen::Back => {
+                self.message = Some((format!("{} is back on disk", self.doc.name()), DIM));
+            }
+        }
+    }
+
+    /// The disk has `theirs`: reload a clean buffer, merge into a dirty
+    /// one, or ask when both changed the same lines.
+    fn disk_changed(&mut self, theirs: String) {
+        self.flush();
+        if theirs == self.doc.text {
+            self.doc.set_saved(theirs);
+            self.message = Some(("changed on disk to match the buffer".into(), DIM));
+            return;
+        }
+        if !self.doc.dirty() {
+            self.apply_external(theirs.clone());
+            self.doc.set_saved(theirs);
+            self.message = Some(("reloaded: changed on disk".into(), OK));
+            return;
+        }
+        let m = reload::merge(self.doc.saved_text(), &self.doc.text, &theirs);
+        if m.conflicts.is_empty() {
+            self.apply_external(m.text);
+            self.doc.set_saved(theirs);
+            self.message = Some((
+                "merged changes from disk into your unsaved edits (Ctrl+Z undoes)".into(),
+                OK,
+            ));
+        } else {
+            self.insert = false;
+            self.history.end_typing();
+            self.disk_conflict = Some(DiskConflict {
+                theirs,
+                places: m.conflicts.len(),
+                diff: None,
+            });
+        }
+    }
+
+    /// Replace the buffer with text from disk as one "external edit" undo
+    /// step, keeping the view, the selection, collapsed nodes, the node
+    /// editor (by name) and the cursor (by line).
+    fn apply_external(&mut self, text: String) {
+        if text == self.doc.text {
+            return;
+        }
+        let old = std::mem::take(&mut self.doc.text);
+        let before = Snapshot {
+            text: old.clone(),
+            cursor: self.cursor,
+        };
+        self.history.record(before, Some(reload::LABEL.into()));
+        self.cursor = reload::map_offset(&old, &text, self.cursor);
+        self.jump = Some(doc::byte_to_char(&text, self.cursor));
+        if let Some(ne) = &mut self.node_edit {
+            ne.region.start = reload::map_offset(&old, &text, ne.region.start);
+            ne.region.end = reload::map_offset(&old, &text, ne.region.end).max(ne.region.start);
+            ne.seen = text.clone();
+            ne.sync_cursor = true;
+        }
+        self.doc.text = text;
+        self.slider_run = None;
+        self.literal_run.end();
+        self.param_typing = None;
+        self.doc.changed();
+        // The node editor follows its node by name where it still exists.
+        if let Some(ne) = &mut self.node_edit
+            && let Some((start, end)) = named_region(&self.doc.text, &self.doc.compiled, ne)
+        {
+            ne.region.start = start;
+            ne.region.end = end;
+        }
+        self.after_compile();
+    }
+
+    /// "keep mine / take disk" in the conflict dialog.
+    fn resolve_conflict(&mut self, take_disk: bool) {
+        let Some(c) = self.disk_conflict.take() else {
+            return;
+        };
+        if take_disk {
+            self.apply_external(c.theirs.clone());
+            self.doc.set_saved(c.theirs);
+            self.message = Some(("took the disk's version (Ctrl+Z undoes)".into(), OK));
+        } else {
+            // The disk's text is the base now: saving overwrites it.
+            self.doc.set_saved(c.theirs);
+            self.message = Some((
+                "kept your edits · saving overwrites the disk's version".into(),
+                WARNING,
+            ));
+        }
+    }
+
+    /// The answer to "changed on disk" before a save.
+    fn resolve_save_warn(&mut self, choice: SaveChoice) {
+        let Some(w) = self.save_warn.take() else {
+            return;
+        };
+        match choice {
+            SaveChoice::Overwrite => self.write_now(w.path),
+            SaveChoice::Merge => {
+                self.disk.accept(&w.theirs);
+                self.disk_changed(w.theirs);
+            }
+            SaveChoice::Cancel => self.message = Some(("not saved".into(), DIM)),
+        }
+    }
+
+    /// The conflict dialog and the save warning (#103).
+    fn disk_dialogs(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::NONE
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, WARNING))
+            .inner_margin(12.0);
+        let name = self.doc.name();
+        if let Some(c) = &mut self.disk_conflict {
+            let mut pick = None;
+            let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+            egui::Modal::new(Id::unique("isoline-disk-conflict"))
+                .frame(frame)
+                .show(ctx, |ui| {
+                    ui.colored_label(WARNING, "changed on disk");
+                    ui.colored_label(BORDER, "─".repeat(52));
+                    ui.colored_label(
+                        TEXT,
+                        format!(
+                            "{name} changed on disk, and your unsaved edits change the same lines ({} place{}).",
+                            c.places,
+                            if c.places == 1 { "" } else { "s" }
+                        ),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("keep mine").clicked() {
+                            pick = Some(false);
+                        }
+                        if ui.button("take disk").clicked() {
+                            pick = Some(true);
+                        }
+                        let label = if c.diff.is_some() { "hide diff" } else { "show diff" };
+                        if ui.button(label).clicked() {
+                            c.diff = match c.diff {
+                                Some(_) => None,
+                                None => Some(reload::diff(&self.doc.text, &c.theirs, 2)),
+                            };
+                        }
+                    });
+                    if let Some(d) = &c.diff {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(ctx.content_rect().height() * 0.5)
+                            .max_width(ctx.content_rect().width() * 0.7)
+                            .show(ui, |ui| {
+                                for l in d {
+                                    let (c, t) = match l {
+                                        reload::Line::Same(t) => (DIM, format!("  {t}")),
+                                        reload::Line::Ours(t) => (ACCENT, format!("- {t}")),
+                                        reload::Line::Theirs(t) => (OK, format!("+ {t}")),
+                                        reload::Line::Skip(n) => (BORDER, format!("  … {n} lines")),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(t).monospace().color(c),
+                                        )
+                                        .extend(),
+                                    );
+                                }
+                            });
+                        ui.colored_label(DIM, "- yours (the buffer) · + the disk's");
+                    }
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        DIM,
+                        "keep mine: saving overwrites the disk · take disk: Ctrl+Z gets yours back",
+                    );
+                });
+            // No silent default: Esc only hides the diff.
+            if esc && let Some(c) = &mut self.disk_conflict {
+                c.diff = None;
+            }
+            if let Some(take) = pick {
+                self.resolve_conflict(take);
+            }
+        }
+        if self.save_warn.is_some() {
+            let mut pick = None;
+            let r = egui::Modal::new(Id::unique("isoline-save-warn"))
+                .frame(frame)
+                .show(ctx, |ui| {
+                    ui.colored_label(WARNING, "newer on disk");
+                    ui.colored_label(BORDER, "─".repeat(52));
+                    ui.colored_label(
+                        TEXT,
+                        format!("{name} changed on disk since it was loaded or saved."),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        for (label, c) in [
+                            ("overwrite", SaveChoice::Overwrite),
+                            ("merge", SaveChoice::Merge),
+                            ("cancel", SaveChoice::Cancel),
+                        ] {
+                            if ui.button(label).clicked() {
+                                pick = Some(c);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        DIM,
+                        "merge: take the disk's changes into the buffer first · Esc cancels",
+                    );
+                });
+            if r.should_close() && pick.is_none() {
+                pick = Some(SaveChoice::Cancel);
+            }
+            if let Some(c) = pick {
+                self.resolve_save_warn(c);
+            }
+        }
     }
 
     /// `:bake` runs `isoline build FILE` in-process (same code path as the CLI).
@@ -4657,11 +4958,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Ctrl+O",
-                "open a file (native dialog; asks first, as above)",
+                "open a file (native dialog; asks first, as above). When another program changes the open file it reloads in place (one undo step, \"external edit\"), merges into unsaved edits, or asks keep mine / take disk / show diff where both changed the same lines",
             ),
             (
                 "Ctrl+S / :w [FILE]",
-                "save (an untitled graph asks for a name)",
+                "save (an untitled graph asks for a name; newer text on disk asks overwrite / merge / cancel first; a file deleted on disk is recreated)",
             ),
             ("Ctrl+Shift+S", "save as (native dialog)"),
             (
@@ -4701,6 +5002,43 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// "undone · connected a → b", or just "undone" when there is no label.
+/// The answer to "changed on disk" before a save (#103).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveChoice {
+    Overwrite,
+    Merge,
+    Cancel,
+}
+
+/// The region a node editor on `ne.key` shows in `text`, found by name
+/// (#103): a block's body, or a statement.
+fn named_region(
+    text: &str,
+    compiled: &isoline_lang::Compiled,
+    ne: &NodeEdit,
+) -> Option<(usize, usize)> {
+    match ne.kind {
+        Kind::Body => compiled
+            .blocks
+            .iter()
+            .find(|b| b.name == ne.key.name)
+            .map(|b| {
+                let r = nodecode::body_region(text, b.body_span);
+                (r.start, r.end)
+            }),
+        Kind::Statement | Kind::Item => compiled
+            .file
+            .stmts
+            .iter()
+            .find(|s| s.name.name == ne.key.name && s.kind.keyword() == ne.key.kind)
+            .map(|s| {
+                let r = stmt_region(s);
+                (r.start, r.end)
+            }),
+        Kind::Broken => None,
+    }
+}
+
 fn with_label(verb: &str, label: Option<String>) -> String {
     match label {
         Some(l) => format!("{verb} · {l}"),
@@ -5015,12 +5353,14 @@ impl App {
         if self.doc.reads_images() {
             ctx.request_repaint_after(crate::doc::IMAGE_POLL);
         }
+        // The open file changed on disk (#103).
+        self.watch_disk(&ctx);
         self.update_texture(&ctx);
         self.thumbs.upload(&ctx);
         if self.bake_job.is_some() || self.export_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        let title = files::title(&self.doc.name(), self.doc.dirty());
+        let title = files::title(&self.doc.name(), self.doc.dirty(), self.disk.deleted());
         if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
@@ -5094,6 +5434,7 @@ impl App {
         self.status_line(&mut status_ui, &ctx);
         self.overlays(&ctx);
         self.confirm_dialog(&ctx);
+        self.disk_dialogs(&ctx);
         self.export_dialog(&ctx);
         theme::hand_cursor(&ctx);
         // Last, so a native dialog blocks after this frame is laid out.
