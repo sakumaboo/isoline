@@ -2048,9 +2048,10 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
-Status: **specified, not implemented.** The owner accepted every default proposed
-in this spec (2026-11-21); they are marked **[decided]** and listed in §19.12.
-Implementation issues follow §19.11. This section answers open question 9.
+Status: **specified, being implemented** (the staged IR and the CPU runner landed in
+#74). The owner accepted every default proposed in this spec (2026-11-21); they are
+marked **[decided]** and listed in §19.12. Implementation issues follow §19.11. This
+section answers open question 9.
 
 ### 19.1 Problem
 
@@ -2271,6 +2272,15 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - `isoline ir` prints each pass as a header (`pass 2 · eroded · 512² wrap ·
   hydraulic(steps=120) ← pass 1`) followed by its program. `--emit wgsl` prints one
   shader per stage.
+- **As implemented (#74).** `isoline_core::ir` has `Staged`, `Pass`, `PassKind::Eval`,
+  `Res` and `Op::Sample` / `Op::Load`; sampling lives in `isoline_core::sample`
+  (`Texture`, `Addr`), which image inputs can reuse. One `Builder` builds every stage:
+  `eval_pass` registers (and hash-conses) a pass, `read` emits a `Load` when the read is
+  aligned and a `Sample` otherwise, and `finish_staged` runs DCE per stage and over the
+  DAG. Every stage's program carries the same uniform slots, so all stages share one
+  uniform block. `Load` reads the texel that contains the coordinate
+  (`floor(u·W)`, with the pass's addressing), which at a pixel centre of the same grid
+  is exactly that pixel. The CPU runner is `isoline_cpu::bake_staged`.
 
 ### 19.7 Backends
 

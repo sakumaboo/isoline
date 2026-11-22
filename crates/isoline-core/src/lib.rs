@@ -6,9 +6,14 @@
 pub mod image;
 pub mod ir;
 pub mod noise;
+pub mod sample;
 pub mod scalar;
 pub mod types;
 
 pub use image::{Baked, BakedOutput, pixel_center};
-pub use ir::{BinOp, Builder, Intrinsic, Op, Output, Program, Reg, TernOp, UnOp};
+pub use ir::{
+    BinOp, Builder, Intrinsic, Op, Output, Pass, PassId, PassKind, Program, Reg, Res, Staged,
+    TernOp, UnOp,
+};
+pub use sample::{Addr, Texture};
 pub use types::Type;
