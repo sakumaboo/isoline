@@ -158,9 +158,9 @@ pub fn lower_mode(
     (b.finish(outputs), diags, consumed.into_inner())
 }
 
-/// Lets to lower as a second program, by name and index into
-/// [`Checked::lets`], with its size ([`lower_lets`]).
-pub type ExtraLets<'l> = (&'l [(String, usize)], u32, u32);
+/// Values to lower as a second program, by name: block outputs, lets, params
+/// or outs of the checked tree, with its size ([`lower_lets`]).
+pub type ExtraLets<'l> = (&'l [(String, TExpr)], u32, u32);
 
 /// Lower with every non-structural param as a uniform slot (the GPU's
 /// program), and the lets in `extra` the same way (as [`lower_lets`]).
@@ -215,13 +215,14 @@ pub fn lower_uniform(
     (main, extra, flags)
 }
 
-/// Lower the values of some lets (by index into [`Checked::lets`]) as the
-/// outputs of a separate program, each named by its pair's string; used for
-/// the editor's node thumbnails (#14). The main program from [`lower`] is
+/// Lower some values of the checked tree (block outputs, lets, params or
+/// outs, as expressions of it) as the outputs of a separate program, each
+/// named by its pair's string; used for the editor's node thumbnails (#14,
+/// #86). The main program from [`lower`] is
 /// untouched: this is a second, independent lowering of the same tree.
 pub fn lower_lets(
     checked: &Checked,
-    lets: &[(String, usize)],
+    lets: &[(String, TExpr)],
     width: u32,
     height: u32,
     cli_seed: i64,
@@ -231,7 +232,7 @@ pub fn lower_lets(
 
 fn lower_lets_mode(
     checked: &Checked,
-    lets: &[(String, usize)],
+    lets: &[(String, TExpr)],
     width: u32,
     height: u32,
     cli_seed: i64,
@@ -239,17 +240,13 @@ fn lower_lets_mode(
 ) -> (Program, BTreeSet<usize>) {
     let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
-    for (name, i) in lets {
-        let Some(e) = checked.lets.get(*i) else {
+    for (name, e) in lets {
+        // A let outside the table (a stale index) is skipped.
+        if matches!(e.kind, TKind::Let(i) if i >= checked.lets.len()) {
             continue;
-        };
+        }
         let ty = if e.ty == Type::Int { Type::Float } else { e.ty };
-        let val = lw.expr(&TExpr {
-            kind: TKind::Let(*i),
-            ty: e.ty,
-            span: e.span,
-            konst: None,
-        });
+        let val = lw.expr(e);
         let val = lw.convert(val, ty.components());
         outputs.push(Output {
             name: name.clone(),

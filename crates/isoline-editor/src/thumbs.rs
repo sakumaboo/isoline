@@ -17,7 +17,7 @@ use egui::{
     TextureHandle, TextureId, TextureOptions, pos2, vec2,
 };
 use isoline_core::{Baked, BakedOutput};
-use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, Options};
+use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, ExtraTarget, Options};
 
 use crate::graph::Node;
 use crate::theme::{NODE_BORDER, NODE_FILL};
@@ -59,8 +59,10 @@ pub fn select(blocks: &[BlockInfo]) -> Vec<ExtraOutput> {
         .filter_map(|b| {
             Some(ExtraOutput {
                 name: b.name.clone(),
-                block: b.name.clone(),
-                output: b.outputs[output_index(b)?].name.clone(),
+                target: ExtraTarget::BlockOutput {
+                    block: b.name.clone(),
+                    output: b.outputs[output_index(b)?].name.clone(),
+                },
             })
         })
         .collect()
@@ -243,6 +245,13 @@ mod tests {
 
     const SRC: &str = include_str!("../../../examples/bricks_blocks.isoline");
 
+    fn block_output(block: &str, output: &str) -> ExtraTarget {
+        ExtraTarget::BlockOutput {
+            block: block.into(),
+            output: output.into(),
+        }
+    }
+
     #[test]
     fn selects_the_first_output_of_preview_blocks_only() {
         let (c, extra) = compile(SRC, 64);
@@ -251,8 +260,10 @@ mod tests {
             select(&c.blocks),
             [ExtraOutput {
                 name: "mask".into(),
-                block: "mask".into(),
-                output: "m".into(),
+                target: ExtraTarget::BlockOutput {
+                    block: "mask".into(),
+                    output: "m".into(),
+                },
             }]
         );
         let extra = extra.expect("a thumbnail program");
@@ -274,14 +285,14 @@ mod tests {
         let src = "#[preview]\nblock two() -> (lo: float, dir: vec2) {\n    (lo: uv.x, dir: uv)\n}\nout o = two.lo\n";
         let (c, extra) = compile(src, 16);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
-        assert_eq!(select(&c.blocks)[0].output, "lo");
+        assert_eq!(select(&c.blocks)[0].target, block_output("two", "lo"));
         assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Float);
 
         // `#[preview(dir)]` shows that output instead.
         let named = src.replace("#[preview]", "#[preview(dir)]");
         let (c, extra) = compile(&named, 16);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
-        assert_eq!(select(&c.blocks)[0].output, "dir");
+        assert_eq!(select(&c.blocks)[0].target, block_output("two", "dir"));
         assert_eq!(extra.unwrap().program.outputs[0].ty, Type::Vec2);
 
         // No `#[preview]`: no thumbnail program.

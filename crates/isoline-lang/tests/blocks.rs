@@ -826,7 +826,7 @@ fn bricks_blocks_example_lowers_like_bricks() {
 /// compile and never change the main program.
 #[test]
 fn extra_outputs_leave_the_main_program_unchanged() {
-    use isoline_lang::{ExtraOutput, compile_with_extra_outputs};
+    use isoline_lang::{ExtraOutput, ExtraTarget, compile_with_extra_outputs};
     let src = BRICKS_BLOCKS;
     let main = clean(src);
     let pick = |blocks: &[isoline_lang::BlockInfo]| {
@@ -834,13 +834,17 @@ fn extra_outputs_leave_the_main_program_unchanged() {
             .iter()
             .map(|b| ExtraOutput {
                 name: b.name.clone(),
-                block: b.name.clone(),
-                output: b.outputs[0].name.clone(),
+                target: ExtraTarget::BlockOutput {
+                    block: b.name.clone(),
+                    output: b.outputs[0].name.clone(),
+                },
             })
             .chain([ExtraOutput {
                 name: "nope".into(),
-                block: "shape".into(),
-                output: "missing".into(),
+                target: ExtraTarget::BlockOutput {
+                    block: "shape".into(),
+                    output: "missing".into(),
+                },
             }])
             .collect()
     };
@@ -888,4 +892,69 @@ fn extra_outputs_leave_the_main_program_unchanged() {
     let broken = format!("{src}\nout bad = nope\n");
     let (c, extra) = compile_with_extra_outputs(&broken, &opts(), (8, 8), pick);
     assert!(c.has_errors() && extra.is_none());
+}
+
+/// Thumbnails of plain lets, params and outs (#86): each extra output
+/// computes what the item computes, the main program is unchanged, and an
+/// unknown name is skipped.
+#[test]
+fn extra_outputs_of_lets_params_and_outs() {
+    use isoline_lang::{ExtraOutput, ExtraTarget, compile_with_extra_outputs};
+    let src = "param tint: color = #ff8040\nparam k = 0.25 in 0.0..1.0\nparam n: int = 3 in 1..8\nparam off: vec2 = vec2(0.5, -0.25) in -1.0..1.0\nlet wave = uv.x * k + 0.5\nlet both = uv + off\nout height = wave * 2.0\nout albedo = tint * wave\n";
+    let main = clean(src);
+    let x = |name: &str, target| ExtraOutput {
+        name: name.into(),
+        target,
+    };
+    let pick = |_: &[isoline_lang::BlockInfo]| {
+        vec![
+            x("wave", ExtraTarget::Let("wave".into())),
+            x("both", ExtraTarget::Let("both".into())),
+            x("tint", ExtraTarget::Param("tint".into())),
+            x("off", ExtraTarget::Param("off".into())),
+            x("n", ExtraTarget::Param("n".into())),
+            x("albedo", ExtraTarget::Out("albedo".into())),
+            x("height", ExtraTarget::Out("height".into())),
+            x("gone", ExtraTarget::Let("missing".into())),
+            x("gone2", ExtraTarget::Param("height".into())),
+            x("gone3", ExtraTarget::Out("wave".into())),
+        ]
+    };
+    let (c, extra) = compile_with_extra_outputs(src, &opts(), (8, 8), pick);
+    assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
+    assert_eq!(c.program, main.program);
+    assert_eq!(c.gpu_program, main.gpu_program);
+    let extra = extra.expect("an extra program");
+    for p in [&extra.program, &extra.gpu_program] {
+        let sig: Vec<_> = p.outputs.iter().map(|o| (o.name.as_str(), o.ty)).collect();
+        assert_eq!(
+            sig,
+            [
+                ("wave", Type::Float),
+                ("both", Type::Vec2),
+                ("tint", Type::Color),
+                ("off", Type::Vec2),
+                ("n", Type::Float),
+                ("albedo", Type::Color),
+                ("height", Type::Float),
+            ]
+        );
+    }
+    // The same values as the item, on both programs.
+    let at = |p: &isoline_core::Program, u, v| p.eval_at(u, v);
+    let mp = main.program.as_ref().unwrap();
+    let idx = |name: &str| mp.outputs.iter().position(|o| o.name == name).unwrap();
+    for (u, v) in [(0.1, 0.2), (0.75, 0.4)] {
+        for p in [&extra.program, &extra.gpu_program] {
+            let e = at(p, u, v);
+            let m = at(mp, u, v);
+            assert!((e[0][0] - (u * 0.25 + 0.5)).abs() < 1e-6, "wave");
+            assert!((e[1][0] - (u + 0.5)).abs() < 1e-6 && (e[1][1] - (v - 0.25)).abs() < 1e-6);
+            assert_eq!(e[2][3], 1.0, "an opaque colour");
+            assert_eq!(e[3], vec![0.5, -0.25]);
+            assert_eq!(e[4], vec![3.0], "an int param shows as a float");
+            assert_eq!(e[5], m[idx("albedo")]);
+            assert_eq!(e[6], m[idx("height")]);
+        }
+    }
 }
