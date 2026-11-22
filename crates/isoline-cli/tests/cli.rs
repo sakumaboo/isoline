@@ -674,3 +674,36 @@ fn nodes_for_a_file() {
     assert_eq!(code, 0);
     assert!(out.contains("\"category\":\"noise\""), "{out}");
 }
+
+/// #100: `--tile NxM` also writes `NAME.tiled.png` (always PNG), the
+/// output repeated; a value baked with `--only` gets one too.
+#[test]
+fn build_tile_writes_contact_sheets() {
+    let out = scratch("tile");
+    let build = || {
+        run(bin()
+            .arg("build")
+            .arg(root().join("examples/bricks_blocks.isoline"))
+            .args(["--size", "16x8", "--backend", "cpu", "--format", "exr"])
+            .args(["--only", "albedo,mask.m", "--tile", "3x2", "--out"])
+            .arg(&out))
+    };
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    for name in ["albedo", "mask.m"] {
+        assert!(out.join(format!("bricks_blocks_{name}.exr")).is_file());
+        let png = std::fs::read(out.join(format!("bricks_blocks_{name}.tiled.png"))).unwrap();
+        // IHDR: width and height, big-endian, after the 8-byte signature
+        // and the chunk's length and type.
+        let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((dim(16), dim(20)), (48, 16), "{name}");
+    }
+    let (code, _, err) = build();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("up to date (4 file(s)"), "{err}");
+    std::fs::remove_file(out.join("bricks_blocks_albedo.tiled.png")).unwrap();
+    let (_, _, err) = build();
+    assert!(err.contains("wrote"), "a missing sheet rebakes: {err}");
+    let (code, _, _) = run(bin().args(["build", "--tile", "17"]));
+    assert_eq!(code, 2);
+}

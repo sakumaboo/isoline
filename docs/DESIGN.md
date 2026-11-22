@@ -1438,6 +1438,7 @@ isoline build [PATHS...]       bake graphs (files, dirs, or the manifest's targe
         --message-format human|json
         --manifest FILE        use this manifest instead of searching for isoline.toml
         --force                bake even if the outputs are up to date
+        --tile N | NxM         also write NAME.tiled.png, each output repeated (#100)
 isoline fmt [PATHS...]         rewrite graphs in canonical form (§5.6)
         --check                don't write; exit 1 if a file would change
 isoline check [PATHS...]       parse + type-check, print diagnostics (no bake)
@@ -1475,6 +1476,13 @@ checker when it gets that far; a `fn`'s is its header, defaults included. `--jso
 `binding`) for a block or `params` (`name`, `type`, `default`) and `returns` for a
 `fn`. A first argument ending in `.isoline` is a file; anything else is a builtin as
 before (`--json` there prints `kind`, `name`, `category`, `signature`, `doc`).
+
+`--tile NxM` (or `N`, each 1–16; also in `watch`) writes, next to each file, a
+contact sheet `NAME.tiled.png` (`bricks_height.png` → `bricks_height.tiled.png`): the
+baked output repeated N across and M down, encoded as PNG whatever the output's format
+(at its bit depth when that is a PNG one), for checking seams by eye; `check --seams`
+measures them. The sheets count as the target's files for its stamp, and the tile
+count is part of the build key, so adding or changing `--tile` rebakes once.
 
 A `--param` value is a number (`true`/`false` count as 1/0), comma-separated numbers
 for a vector (`offset=0.1,0.0`), or a colour literal (`tint=#ffcd75`, sRGB, read like

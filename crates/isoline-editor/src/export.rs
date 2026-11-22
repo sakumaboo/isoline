@@ -779,6 +779,7 @@ mod tests {
             only: Vec::new(),
             outputs: Default::default(),
             force: true,
+            tile: None,
         };
         let t = &mut t;
         s.apply(t);

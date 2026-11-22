@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use isoline_core::{Baked, PassKind, Staged};
+use isoline_core::{Baked, BakedOutput, PassKind, Staged};
 use isoline_gpu::Gpu;
 use isoline_io::manifest::{self, Manifest};
 use isoline_io::{Format, encode, output_file_name, validate_bits};
@@ -77,11 +77,30 @@ pub struct BuildArgs {
     /// Bake even if the outputs are up to date
     #[arg(long)]
     pub force: bool,
+    /// Also write `NAME.tiled.png`, each output repeated N×M times (N or
+    /// NxM, up to 16), to check seams by eye
+    #[arg(long, value_name = "NxM", value_parser = parse_tile)]
+    pub tile: Option<(u32, u32)>,
     #[command(flatten)]
     pub compile: CompileArgs,
     #[arg(long, value_enum, default_value_t)]
     pub message_format: MessageFormat,
 }
+
+/// `--tile`: `N` or `NxM`, each 1..=16.
+pub fn parse_tile(s: &str) -> Result<(u32, u32), String> {
+    let (n, m) =
+        crate::parse_size(s).map_err(|_| format!("invalid tile `{s}` (expected N or NxM)"))?;
+    if n > MAX_TILE || m > MAX_TILE {
+        return Err(format!(
+            "invalid tile `{s}` (at most {MAX_TILE}x{MAX_TILE})"
+        ));
+    }
+    Ok((n, m))
+}
+
+/// The most repeats `--tile` takes per side.
+pub const MAX_TILE: u32 = 16;
 
 pub fn parse_format(s: &str) -> Result<Format, String> {
     Format::from_name(s).ok_or_else(|| format!("unknown format `{s}` (expected png or exr)"))
@@ -110,6 +129,8 @@ pub struct Target {
     pub outputs: BTreeMap<String, OutputSpec>,
     /// Ignore the stamp file and always bake.
     pub force: bool,
+    /// Also write each output repeated N×M times as `NAME.tiled.png` (#100).
+    pub tile: Option<(u32, u32)>,
 }
 
 /// Locate the manifest: `--manifest`, else search upwards from the current directory.
@@ -205,6 +226,7 @@ pub fn resolve_targets(
             })
             .unwrap_or_default(),
         force: args.force,
+        tile: args.tile,
         graph,
     };
     if args.paths.is_empty() {
@@ -388,6 +410,8 @@ struct Planned {
     path: PathBuf,
     format: Format,
     bits: Option<u8>,
+    /// Where its `--tile` sheet goes, when asked for.
+    tiled: Option<PathBuf>,
 }
 
 /// What a `--only` name bakes (#100).
@@ -626,6 +650,7 @@ fn build_one(
                 bake,
                 output: o.name.clone(),
                 ty: o.ty,
+                tiled: t.tile.map(|_| tiled_path(&t.out_dir.join(&file))),
                 path: t.out_dir.join(file),
                 format,
                 bits,
@@ -648,10 +673,16 @@ fn build_one(
                 .write(p.format.ext().as_bytes())
                 .write(&[p.bits.unwrap_or(0)]);
         }
+        if let Some((n, m)) = t.tile {
+            h.write(format!("tile {n}x{m}").as_bytes());
+        }
         h.finish()
     };
     let stamp_path = stamp::path(&t.out_dir, &graph_name);
-    let files: Vec<PathBuf> = plan.iter().map(|p| p.path.clone()).collect();
+    let files: Vec<PathBuf> = plan
+        .iter()
+        .flat_map(|p| std::iter::once(p.path.clone()).chain(p.tiled.clone()))
+        .collect();
     if !t.force && stamp::is_fresh(&stamp_path, key, &files) {
         stats.fresh += 1;
         for p in &plan {
@@ -725,6 +756,28 @@ fn build_one(
             "width": t.size.0, "height": t.size.1, "backend": backend_name, "fresh": false,
         }));
         paths.push(shown);
+        if let (Some(tiled_file), Some(tile)) = (&p.tiled, t.tile) {
+            let sheet = tiled(baked, o, tile);
+            // A contact sheet is for eyes: always PNG, at the output's
+            // depth when that is a PNG depth.
+            let bits = p.bits.filter(|_| p.format == Format::Png);
+            let bytes = match encode(&sheet, &sheet.outputs[0], Format::Png, bits) {
+                Ok(b) => b,
+                Err(e) => return fail(e.to_string()),
+            };
+            if let Err(e) = write_if_changed(tiled_file, &bytes) {
+                return fail(e.to_string());
+            }
+            stats.written += 1;
+            let shown = display_path(tiled_file);
+            term.emit(json!({
+                "type": "artifact", "graph": l.display, "output": o.name, "path": shown,
+                "format": "png", "bits": bits.unwrap_or_else(|| isoline_io::default_bits(Format::Png, o.ty)),
+                "width": sheet.width, "height": sheet.height, "backend": backend_name,
+                "fresh": false, "tile": [tile.0, tile.1],
+            }));
+            paths.push(shown);
+        }
     }
     term.verb("wrote", paths.join("  "));
     if let Err(e) = stamp::write(&stamp_path, key, &files) {
@@ -782,10 +835,87 @@ pub fn encoding_for(t: &Target, output: &str) -> (Format, Option<u8>) {
     (format, bits)
 }
 
+/// `out/bricks_height.png` → `out/bricks_height.tiled.png`.
+pub fn tiled_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.tiled.png"))
+}
+
+/// Output `o` of `baked` repeated `n` times across and `m` down, as a bake
+/// of its own with that one output (#100).
+pub fn tiled(baked: &Baked, o: &BakedOutput, (n, m): (u32, u32)) -> Baked {
+    let (w, h) = (baked.width as usize, baked.height as usize);
+    let (tw, th) = (w * n as usize, h * m as usize);
+    let mut data = Vec::with_capacity(o.channels * tw * th);
+    for plane in baked.output_planes(o) {
+        for y in 0..th {
+            let row = &plane[(y % h) * w..(y % h + 1) * w];
+            for _ in 0..n {
+                data.extend_from_slice(row);
+            }
+        }
+    }
+    Baked {
+        width: tw as u32,
+        height: th as u32,
+        outputs: vec![BakedOutput {
+            first_channel: 0,
+            ..o.clone()
+        }],
+        data,
+    }
+}
+
 /// Avoid touching files whose content is unchanged (keeps build systems quiet).
 fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
     std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_repeats_each_plane() {
+        let o = BakedOutput {
+            name: "v".into(),
+            ty: isoline_core::Type::Vec2,
+            first_channel: 1,
+            channels: 2,
+        };
+        // Three planes of 2×1: an unrelated one, then the output's two.
+        let baked = Baked {
+            width: 2,
+            height: 1,
+            outputs: vec![o.clone()],
+            data: vec![9.0, 9.0, 1.0, 2.0, 3.0, 4.0],
+        };
+        let t = tiled(&baked, &o, (2, 2));
+        assert_eq!((t.width, t.height), (4, 2));
+        assert_eq!(t.outputs[0].first_channel, 0);
+        assert_eq!(
+            t.data,
+            [
+                1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0
+            ]
+        );
+    }
+
+    #[test]
+    fn tile_names_and_parsing() {
+        assert_eq!(
+            tiled_path(Path::new("out/bricks_height.exr")),
+            Path::new("out/bricks_height.tiled.png")
+        );
+        assert_eq!(parse_tile("3"), Ok((3, 3)));
+        assert_eq!(parse_tile("2x4"), Ok((2, 4)));
+        assert!(parse_tile("0x2").is_err());
+        assert!(parse_tile("17").is_err());
+    }
 }
