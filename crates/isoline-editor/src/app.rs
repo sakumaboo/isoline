@@ -34,7 +34,7 @@ use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
 use crate::preview::{Done, Job, Preview};
 use crate::profile::Profile;
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{palette, placement, ports, refactor, thumbs, widgets, wiring};
+use crate::{args, palette, placement, ports, refactor, thumbs, widgets, wiring};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -1682,22 +1682,23 @@ impl App {
             });
         }
         let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
-        // Whether a wire may go into a block input: the edit is made on a
+        // Whether a wire may go into an input row (a block input, a call
+        // argument or an expression's name, #85): the edit is made on a
         // scratch copy and checked (docs/DESIGN.md §14.3).
         let (doc, g) = (&self.doc, &self.graph);
         let mut check = |from: usize, out: usize, to: usize, input: usize| {
             if g.stale || g.recovered {
                 return Err("fix the parse error to wire nodes".to_string());
             }
-            let Some(stmt) = g.nodes[to].stmt else {
-                return Err("no such block".to_string());
+            let (Some(stmt), Some(row)) = (g.nodes[to].stmt, args::row(&g.nodes[to], input)) else {
+                return Err("no such input".to_string());
             };
             let src = ports::source(&g.nodes, from, out);
             let types = (
                 g.nodes[from].outputs.get(out).and_then(|p| p.ty),
                 g.nodes[to].inputs.get(input).and_then(|p| p.ty),
             );
-            ports::try_connect(&doc.text, &doc.compiled, &src, stmt, input, types).map(|_| ())
+            args::try_connect_row(&doc.text, &doc.compiled, &src, stmt, &row, types).map(|_| ())
         };
         self.canvas.keys = !self.insert
             && self.node_edit.is_none()
@@ -2279,6 +2280,17 @@ impl App {
                     self.canvas.start_rename(n);
                 }
                 self.message = Some((format!("{label}{note} · u to undo"), OK));
+                // An expression preset opens in the node editor, to write
+                // its expression (#85).
+                if matches!(a.entry, palette::Entry::Expr(_))
+                    && let Some(i) = self
+                        .graph
+                        .nodes
+                        .iter()
+                        .position(|n| n.name == r.name && n.kind == Some(StmtKind::Let))
+                {
+                    self.open_node_edit(i, Expand::Code);
+                }
             }
             Err(e) => self.message = Some((e, WARNING)),
         }
@@ -2391,6 +2403,12 @@ impl App {
         };
         let file = &self.doc.compiled.file;
         let (label, result) = match n.inputs.get(c.input) {
+            // A call argument (#85): written by name when it was omitted,
+            // removed when set back to its default.
+            Some(p) if matches!(n.form, graph::Form::Call { .. }) => (
+                format!("set {}.{}", n.name, p.name),
+                args::set_value(&self.doc.text, file, stmt, c.input, &c.text),
+            ),
             Some(p) => (
                 format!("set {}.{}", n.name, p.name),
                 widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
@@ -2557,15 +2575,16 @@ impl App {
                 out,
                 to,
                 input,
-            } => match nodes[to].stmt {
-                Some(s) => {
+            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
+                (Some(s), Some(row)) => {
                     let src = ports::source(nodes, from, out);
                     let types = (
                         nodes[from].outputs.get(out).and_then(|p| p.ty),
                         nodes[to].inputs.get(input).and_then(|p| p.ty),
                     );
                     let target = port_name(to, input);
-                    ports::try_connect(text, &self.doc.compiled, &src, s, input, types).map(|r| {
+                    let compiled = &self.doc.compiled;
+                    args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
                         let key = (name(to), nodes[to].inputs[input].name.clone());
                         record = r.replaced.map(|lit| (key, lit));
                         let note = r
@@ -2575,22 +2594,53 @@ impl App {
                         (r.text, format!("connected {} → {target}", src.text()), note)
                     })
                 }
-                None => Err("no such block".into()),
+                _ => Err("no such input".into()),
             },
-            Wire::Disconnect { node, input } => match nodes[node].stmt {
-                Some(s) => {
-                    let key = (name(node), nodes[node].inputs[input].name.clone());
-                    let ty = nodes[node].inputs[input].ty;
-                    let recorded = self.replaced.get(&key).map(String::as_str);
-                    let default = ports::default_for(text, file, s, input, ty, recorded);
-                    let note = match &default {
-                        Some(d) => format!(" · = {d}"),
-                        None => " · now unconnected".to_string(),
-                    };
-                    ports::disconnect(text, file, s, input, default.as_deref())
-                        .map(|t| (t, format!("disconnected {}", port_name(node, input)), note))
+            // A block input or a call row reverts (#11, #85); an expression
+            // row's references become a literal (#56).
+            Wire::Disconnect { node, input } => {
+                let edge = self
+                    .graph
+                    .edges
+                    .iter()
+                    .find(|e| e.to == node && e.input == input);
+                match (nodes[node].stmt, args::row(&nodes[node], input), edge) {
+                    (Some(s), Some(row), Some(e)) => {
+                        let src = ports::source(nodes, e.from, e.out);
+                        let key = (name(node), nodes[node].inputs[input].name.clone());
+                        let ty = nodes[node].inputs[input].ty;
+                        let recorded = self.replaced.get(&key).map(String::as_str);
+                        let compiled = &self.doc.compiled;
+                        args::disconnect_row(text, compiled, s, &row, &src, ty, recorded).map(
+                            |(t, note)| {
+                                let label = format!("disconnected {}", port_name(node, input));
+                                (t, label, format!(" · {note}"))
+                            },
+                        )
+                    }
+                    _ => Err(format!("{} is not connected", port_name(node, input))),
                 }
-                None => Err("no such block".into()),
+            }
+            // One wire into a call argument's expression chip (#85).
+            Wire::UnplugRow {
+                from,
+                out,
+                to,
+                input,
+            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
+                (Some(s), Some(row)) => {
+                    let src = ports::source(nodes, from, out);
+                    let ty = nodes[to].inputs[input].ty;
+                    let compiled = &self.doc.compiled;
+                    args::disconnect_row(text, compiled, s, &row, &src, ty, None).map(
+                        |(t, note)| {
+                            let label =
+                                format!("disconnected {} → {}", src.text(), port_name(to, input));
+                            (t, label, format!(" · {note}"))
+                        },
+                    )
+                }
+                _ => Err("no such input".into()),
             },
             // A plain `let` / `out` input (#56): the reference becomes a
             // literal, as when its source is deleted (#17).
@@ -2616,8 +2666,13 @@ impl App {
                 input,
                 to,
                 to_input,
-            } => match (nodes[node].stmt, nodes[to].stmt) {
-                (Some(s), Some(t)) => {
+            } => match (
+                nodes[node].stmt,
+                nodes[to].stmt,
+                args::row(&nodes[node], input),
+                args::row(&nodes[to], to_input),
+            ) {
+                (Some(s), Some(t), Some(old_row), Some(row)) => {
                     let edge = self
                         .graph
                         .edges
@@ -2634,13 +2689,13 @@ impl App {
                             let old_ty = nodes[node].inputs[input].ty;
                             let recorded = self.replaced.get(&key).map(String::as_str);
                             let target = port_name(to, to_input);
-                            ports::rewire(
+                            args::rewire_row(
                                 text,
                                 &self.doc.compiled,
                                 &src,
-                                (s, input),
+                                (s, &old_row),
                                 t,
-                                to_input,
+                                &row,
                                 types,
                                 (old_ty, recorded),
                             )
@@ -2662,7 +2717,7 @@ impl App {
                         None => Err(format!("{} is not connected", port_name(node, input))),
                     }
                 }
-                _ => Err("no such block".into()),
+                _ => Err("no such input".into()),
             },
             Wire::Bypass { node, inside } => match nodes[inside].stmt {
                 Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
@@ -3457,7 +3512,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Tab / dbl-click empty",
-                "add a node, a param or an out at the cursor",
+                "add a node, a param, an out or an expression (add, multiply, mix, …) at the cursor",
             ),
             (
                 "right-click empty",
@@ -3509,11 +3564,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "drag port to input",
-                "wire an output into a block input (rewrites its binding)",
+                "wire an output into an input row: a block input's binding, one call argument, or an expression's name",
             ),
             (
                 "drag port to node",
-                "connect an output as a let / out's source input",
+                "connect an output as an expression / out's source input",
             ),
             (
                 "drag port to empty",
@@ -3525,7 +3580,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to empty",
-                "unplug it: a block input reverts to its default, a let / out reference to a literal",
+                "unplug it: a block input or argument reverts to its literal or default, an expression / out reference to a literal",
             ),
             (
                 "click a wire",
@@ -3538,7 +3593,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "drag wired input to input",
-                "move the wire to another block input",
+                "move the wire to another input row",
             ),
             ("Esc", "while dragging a wire: cancel it"),
             (
@@ -3560,6 +3615,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "click a swatch",
                 "pick a colour: any colour literal, on its node, in the params or in code",
+            ),
+            ("click a dropdown", "pick an enum argument (basis, mode, …)"),
+            (
+                "click / drag a dimmed value",
+                "an omitted argument's default: typing or scrubbing writes it (freq=8); setting the default again removes it; Tab skips dropdowns",
+            ),
+            (
+                "dbl-click a chip",
+                "an argument that is an expression: edit it in the node editor",
             ),
         ],
     ),

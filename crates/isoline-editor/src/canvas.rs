@@ -6,17 +6,21 @@
 //! [`Canvas::show`]. Positions live in canvas units, where one unit is one
 //! screen pixel at 100% zoom.
 //!
-//! Block nodes have a header with their name and one row per port below it:
-//! inputs on the left, outputs on the right, each coloured by its type
-//! ([`theme::type_color`]). Plain nodes are compact, with at most one input
-//! and one output port.
+//! Block, call and expression nodes ([`Node::has_rows`], #85) have a header
+//! with their name and one row per port below it: inputs on the left,
+//! outputs on the right, each coloured by its type ([`theme::type_color`]).
+//! A call node has a row per parameter of its function; an expression node
+//! a row per name it reads. `param`, `out` and `uv` nodes are compact, with
+//! at most one input and one output port.
 //!
-//! Wiring (#11): dragging from an output port shows, for every block input
-//! port, whether the wire may be dropped there (compatible ports are ringed,
+//! Wiring (#11, #85): dragging from an output port shows, for every input
+//! row, whether the wire may be dropped there (compatible ports are ringed,
 //! incompatible ones dimmed); the app decides by checking the edit
-//! ([`crate::ports`]). Dropping on a block input rewrites its binding;
-//! dropping on a plain node uses the M5 rules ([`crate::wiring`]); dropping
-//! on empty canvas opens the add-node palette from that port, there (#86).
+//! ([`crate::ports`], [`crate::args`]). Dropping on a block input rewrites
+//! its binding, on a call row that argument, on an expression row every
+//! reference to that name; dropping on an expression or `out` node's body
+//! uses the M5 rules ([`crate::wiring`]); dropping on empty canvas opens the
+//! add-node palette from that port, there (#86).
 //!
 //! Wiring from inputs (#46): dragging from an empty input (or a plain node's
 //! input) pulls a new wire out of it; outputs are then ringed or dimmed the
@@ -25,11 +29,13 @@
 //! (the input reverts by the #11 rules), dropped on another input it moves
 //! there. Esc cancels any wire drag.
 //!
-//! Literal inputs (#12): a block input bound to a number or `#rrggbb` literal
-//! is drawn as an editable widget in its row ([`crate::widgets`]): a
-//! drag-value, a typed `vec2(x, y)` box or a colour swatch. A click types
-//! into a value and a drag scrubs it; Tab moves to the next value (#86).
-//! The widget takes its own input, so using it
+//! Literal inputs (#12, #85): a block input or call argument bound to a
+//! number or `#rrggbb` literal is drawn as an editable widget in its row
+//! ([`crate::widgets`]): a drag-value, a typed `vec2(x, y)` box or a colour
+//! swatch; an enum argument is a dropdown. An omitted argument shows its
+//! default the same way, dimmed. Any other argument is a read-only chip. A
+//! click types into a value and a drag scrubs it; Tab moves to the next
+//! value (#86). The widget takes its own input, so using it
 //! never moves a node or pans; it is still a drop target for wires (the whole
 //! row up to the widget's right edge counts as the port). Below
 //! [`crate::widgets::MIN_ZOOM`] widgets are plain text again.
@@ -50,7 +56,7 @@ use egui::{
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
 
-use crate::graph::{Binding, Edge, Graph, Node, Port};
+use crate::graph::{Binding, Edge, Form, Graph, Node, Port};
 use crate::palette;
 use crate::placement::{self, GRID};
 use crate::theme::{
@@ -120,6 +126,15 @@ pub enum Wire {
     /// Remove the wire from output `out` of node `from` into plain node `to`
     /// (#56): its references there become a literal default.
     Unplug { from: usize, out: usize, to: usize },
+    /// Remove the wire from output `out` of node `from` into the expression
+    /// chip of call row `input` of node `to` (#85): its references in that
+    /// argument become a literal default.
+    UnplugRow {
+        from: usize,
+        out: usize,
+        to: usize,
+        input: usize,
+    },
     /// Move the wire into input `input` of block `node` to input `to_input`
     /// of block `to`.
     Move {
@@ -132,20 +147,32 @@ pub enum Wire {
     Bypass { node: usize, inside: usize },
 }
 
-/// The edit that removes wire `e` (#56): a block input reverts by the #11
-/// rules, a plain `let` / `out` input by the delete rule (#17).
+/// The edit that removes wire `e` (#56): a block input or call row reverts
+/// by the #11 rules; in a call row's expression chip, an expression node or
+/// an `out`, the source's references become a literal by the delete rule
+/// (#17).
 pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
-    if nodes[e.to].is_block() {
-        Wire::Disconnect {
-            node: e.to,
-            input: e.input,
-        }
-    } else {
-        Wire::Unplug {
+    let t = &nodes[e.to];
+    let chip = matches!(
+        t.inputs.get(e.input).map(|p| &p.binding),
+        Some(Binding::Chip(_))
+    );
+    match &t.form {
+        Form::Call { .. } if chip => Wire::UnplugRow {
             from: e.from,
             out: e.out,
             to: e.to,
-        }
+            input: e.input,
+        },
+        Form::Block | Form::Call { .. } => Wire::Disconnect {
+            node: e.to,
+            input: e.input,
+        },
+        _ => Wire::Unplug {
+            from: e.from,
+            out: e.out,
+            to: e.to,
+        },
     }
 }
 
@@ -333,20 +360,38 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The binding text shown after a block input's name, e.g. ` = 0.004`.
+/// The binding text shown after an input's name, e.g. ` = 0.004`: a block
+/// input's expression, an argument's chip or an omitted argument's default.
 pub fn binding_label(p: &Port) -> Option<String> {
     match &p.binding {
-        Binding::Expr(t) => Some(format!(" = {}", cut(t, BINDING_CHARS))),
+        Binding::Expr(t) | Binding::Chip(t) | Binding::Default(t) => {
+            Some(format!(" = {}", cut(t, BINDING_CHARS)))
+        }
         _ => None,
     }
 }
 
-/// The literal an inline widget edits for this block input, if it has one.
-pub fn widget_lit(p: &Port) -> Option<Lit> {
+/// The value an input's widget shows: its literal, or an omitted
+/// argument's default (#85).
+fn value_text(p: &Port) -> Option<&str> {
     match &p.binding {
-        Binding::Expr(t) => widgets::parse(t, p.ty),
+        Binding::Expr(t) | Binding::Default(t) => Some(t),
         _ => None,
     }
+}
+
+/// The literal an inline widget edits for this input, if it has one.
+pub fn widget_lit(p: &Port) -> Option<Lit> {
+    if !p.options.is_empty() {
+        return None;
+    }
+    widgets::parse(value_text(p)?, p.ty)
+}
+
+/// The choice an enum argument's dropdown shows (#85), if the input is one.
+pub fn widget_choice(p: &Port) -> Option<&str> {
+    let t = value_text(p)?;
+    p.options.contains(&t).then_some(t)
 }
 
 /// Width of the widget for `lit`, in characters.
@@ -358,20 +403,36 @@ fn widget_chars(lit: Lit) -> f32 {
     }
 }
 
-/// Where the widget of input `k` of block `n` sits on its rectangle `r`
-/// (canvas units); `pch` is the port font's advance at 100%. `None` unless
-/// the input is bound to a widget literal.
+/// Width of input `p`'s widget in characters: a literal's, or a dropdown
+/// as wide as its longest choice and its arrow.
+fn port_widget_chars(p: &Port) -> Option<f32> {
+    match widget_lit(p) {
+        Some(lit) => Some(widget_chars(lit)),
+        None => widget_choice(p).map(|_| {
+            p.options
+                .iter()
+                .map(|o| o.chars().count())
+                .max()
+                .unwrap_or(0) as f32
+                + 3.0
+        }),
+    }
+}
+
+/// Where the widget of input `k` of `n` sits on its rectangle `r` (canvas
+/// units); `pch` is the port font's advance at 100%. `None` unless the
+/// input is bound to a widget literal or an enum choice.
 pub fn widget_rect(n: &Node, r: Rect, k: usize, pch: f32) -> Option<Rect> {
-    if !n.is_block() || n.collapsed {
+    if !n.has_rows() || n.collapsed {
         return None;
     }
     let p = n.inputs.get(k)?;
-    let lit = widget_lit(p)?;
+    let chars = port_widget_chars(p)?;
     let x = r.left() + STRIPE + PAD + (p.name.chars().count() as f32 + 1.0) * pch;
     let y = in_port(n, r, k, 1.0).y;
     Some(Rect::from_min_max(
         pos2(x, y - PORT_ROW * 0.5 + 2.0),
-        pos2(x + widget_chars(lit) * pch, y + PORT_ROW * 0.5 - 2.0),
+        pos2(x + chars * pch, y + PORT_ROW * 0.5 - 2.0),
     ))
 }
 
@@ -386,9 +447,10 @@ pub fn widget_row(n: &Node, r: Rect, p: Pos2, pch: f32) -> Option<usize> {
     })
 }
 
-/// Number of port rows in a block (0 for compact and collapsed nodes).
+/// Number of port rows in a node with rows (0 for compact and collapsed
+/// nodes).
 pub fn port_rows(n: &Node) -> usize {
-    if n.is_block() && !n.collapsed {
+    if n.has_rows() && !n.collapsed {
         n.inputs.len().max(n.outputs.len())
     } else {
         0
@@ -399,7 +461,7 @@ pub fn port_rows(n: &Node) -> usize {
 /// header of a block (expanded or collapsed), or a compact node's box
 /// without its swatch strip.
 fn title_band(n: &Node) -> f32 {
-    if n.is_block() { HEADER_H } else { NODE_H }
+    if n.has_rows() { HEADER_H } else { NODE_H }
 }
 
 /// The inline rename field (#17, #82) over node rectangle `r` (screen
@@ -432,21 +494,26 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     }
     let w = w.max(strip_width(n));
     let strip = if n.swatches.is_empty() { 0.0 } else { STRIP_H };
-    if !n.is_block() {
+    if !n.has_rows() {
         return vec2(w.max(MIN_NODE_W).ceil(), NODE_H + strip);
     }
     let in_w = n
         .inputs
         .iter()
         .map(|p| {
-            let binding = match widget_lit(p) {
-                Some(lit) => (1.0 + widget_chars(lit)) * ch,
+            let binding = match port_widget_chars(p) {
+                Some(c) => (1.0 + c) * ch,
                 None => binding_label(p).map_or(0.0, |b| chars(&b)),
             };
             chars(&p.name) + binding
         })
         .fold(0.0, f32::max);
-    let out_w = n.outputs.iter().map(|p| chars(&p.name)).fold(0.0, f32::max);
+    let out_w = n
+        .outputs
+        .iter()
+        .filter(|_| n.is_block())
+        .map(|p| chars(&p.name))
+        .fold(0.0, f32::max);
     let ports_w = STRIPE + 2.0 * PAD + in_w + out_w + 3.0 * ch;
     let h = HEADER_H + port_rows(n) as f32 * PORT_ROW + BODY_PAD + strip;
     vec2(w.max(ports_w).max(MIN_NODE_W).ceil(), h)
@@ -467,7 +534,7 @@ pub fn swatch_rect(n: &Node, r: Rect, j: usize) -> Option<Rect> {
     if n.collapsed || j >= n.swatches.len() {
         return None;
     }
-    let bottom = r.bottom() - if n.is_block() { BODY_PAD } else { 4.0 };
+    let bottom = r.bottom() - if n.has_rows() { BODY_PAD } else { 4.0 };
     let x = r.left() + STRIPE + PAD + j as f32 * (STRIP_SWATCH + STRIP_GAP);
     Some(Rect::from_min_max(
         pos2(x, bottom - STRIP_H + 3.0),
@@ -490,10 +557,7 @@ pub fn swatch_slot(n: &Node, j: usize) -> usize {
 /// source text.
 pub fn slot_lit(n: &Node, k: usize) -> Option<(String, Lit)> {
     match n.inputs.get(k) {
-        Some(p) => match (&p.binding, widget_lit(p)) {
-            (Binding::Expr(t), Some(lit)) => Some((t.clone(), lit)),
-            _ => None,
-        },
+        Some(p) => Some((value_text(p)?.to_string(), widget_lit(p)?)),
         None => {
             let s = n.swatches.get(k - n.inputs.len())?;
             Some((widgets::text(Lit::Color(s.hex)), Lit::Color(s.hex)))
@@ -516,7 +580,7 @@ fn port_dy(n: &Node, k: usize, count: usize) -> f32 {
 /// Where input port `k` of `n` sits on its rectangle `r`, at zoom `z` (1 for
 /// canvas units).
 pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
-    if n.is_block() {
+    if n.has_rows() {
         pos2(r.left(), r.top() + port_dy(n, k, n.inputs.len()) * z)
     } else {
         pos2(r.left(), r.top() + NODE_H * 0.5 * z)
@@ -525,7 +589,7 @@ pub fn in_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
 
 /// Where output port `k` of `n` sits on its rectangle `r`, at zoom `z`.
 pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
-    if n.is_block() {
+    if n.has_rows() {
         pos2(r.right(), r.top() + port_dy(n, k, n.outputs.len()) * z)
     } else {
         pos2(r.right(), r.top() + NODE_H * 0.5 * z)
@@ -640,12 +704,12 @@ pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32, pch: f32) ->
 }
 
 /// Whether a wire from node `from` may be dropped on the body of node `to`.
-/// Plain nodes take it as their source input (the M5 rule); a block takes
-/// wires only on its input ports, which are checked one by one
-/// ([`crate::ports`]).
+/// Expression and `out` nodes take it as their source input (the M5 rule);
+/// a block or call node takes wires only on its input rows, which are
+/// checked one by one ([`crate::ports`], [`crate::args`]).
 pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
     let t = &nodes[to];
-    if t.is_block() {
+    if t.per_port() {
         return Err(format!(
             "drop the wire on one of `{}`'s input ports",
             t.name
@@ -689,13 +753,14 @@ pub fn sources(
 /// `(node, input)`: `Ok`, or why not.
 pub type Targets = HashMap<(usize, usize), Result<(), String>>;
 
-/// Ask `check(node, input)` about every block input port in `nodes`.
+/// Ask `check(node, input)` about every input row in `nodes` (block, call
+/// and expression nodes).
 pub fn targets(
     nodes: &[Node],
     check: &mut dyn FnMut(usize, usize) -> Result<(), String>,
 ) -> Targets {
     let mut t = Targets::new();
-    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.is_block()) {
+    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.has_rows()) {
         for k in 0..n.inputs.len() {
             t.insert((i, k), check(i, k));
         }
@@ -712,8 +777,8 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
 }
 
 /// Whether node `n` can show a thumbnail, so its menu offers one (#86): a
-/// block, a plain `let`, an out, or a vector or colour param; not an error
-/// node.
+/// block, a call or expression `let` (#85), an out, or a vector or colour
+/// param; not an error node.
 pub fn can_preview(n: &Node) -> bool {
     if n.broken.is_some() {
         return false;
@@ -782,10 +847,14 @@ pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
                 .filter(|e| e.to == i && e.input == k)
                 .map(|e| source_label(&g.nodes, e))
                 .collect();
-            let name = if n.is_block() { p.name.as_str() } else { "in" };
+            let name = if n.has_rows() { p.name.as_str() } else { "in" };
             Some(match &p.binding {
                 Binding::Expr(t) => format!("{name}: {} = {t}", ty(p)),
+                Binding::Default(t) => format!("{name}: {} = {t} (default)", ty(p)),
+                Binding::Chip(t) if from.is_empty() => format!("{name}: {} = {t}", ty(p)),
+                Binding::Chip(t) => format!("{name}: {} = {t} ← {}", ty(p), from.join(", ")),
                 Binding::None if n.is_block() => format!("{name}: {} · not connected", ty(p)),
+                Binding::None if n.has_rows() => format!("{name}: {} · required", ty(p)),
                 _ if p.ty.is_none() => format!("{name} ← {}", from.join(", ")),
                 _ => format!("{name}: {} ← {}", ty(p), from.join(", ")),
             })
@@ -894,6 +963,14 @@ struct LitType {
     buf: String,
     like: Lit,
     /// Focus the field, its text selected, on the next frame.
+    fresh: bool,
+}
+
+/// The dropdown open on an enum argument (#85).
+struct Choosing {
+    key: NodeKey,
+    input: usize,
+    /// Opened this frame: the opening click is not a click elsewhere.
     fresh: bool,
 }
 
@@ -1044,6 +1121,8 @@ pub struct Canvas {
     lit_press: Option<LitPress>,
     lit_type: Option<LitType>,
     picker: Option<Picker>,
+    /// The dropdown of an enum argument, when open (#85).
+    choosing: Option<Choosing>,
     /// The add-node palette, when open.
     palette: Option<palette::State>,
     /// The palette's entries.
@@ -1082,6 +1161,7 @@ impl Default for Canvas {
             lit_press: None,
             lit_type: None,
             picker: None,
+            choosing: None,
             palette: None,
             items: palette::items(),
             plus: None,
@@ -1255,7 +1335,7 @@ impl Canvas {
                             from: (f, o),
                             // A plain node's wire can only be unplugged, or
                             // replaced by dropping it on an output.
-                            targets: if nodes[i].is_block() {
+                            targets: if nodes[i].has_rows() {
                                 targets(nodes, &mut |t, input| {
                                     if (t, input) == (i, k) {
                                         Err("the wire is already here".into())
@@ -1271,7 +1351,7 @@ impl Canvas {
                             node: i,
                             input: k,
                             outputs: sources(nodes, &mut |f, o| {
-                                if nodes[i].is_block() {
+                                if nodes[i].has_rows() {
                                     check(f, o, i, k)
                                 } else {
                                     can_connect(nodes, f, i)
@@ -1344,7 +1424,7 @@ impl Canvas {
             match self.drag.take() {
                 Some(Drag::Connect(from, k, targets)) if from < nodes.len() => {
                     match pointer.and_then(|p| drop_at(&self.view, p, &rects)) {
-                        Some(Hit::Input(to, input)) if nodes[to].is_block() => {
+                        Some(Hit::Input(to, input)) if nodes[to].has_rows() => {
                             match targets.get(&(to, input)) {
                                 Some(Ok(())) => {
                                     out.wire = Some(Wire::Port {
@@ -1381,7 +1461,7 @@ impl Canvas {
                 }
                 Some(Drag::Detach {
                     node, from: (f, o), ..
-                }) if node < nodes.len() && f < nodes.len() && !nodes[node].is_block() => {
+                }) if node < nodes.len() && f < nodes.len() && !nodes[node].has_rows() => {
                     // A plain node's wire (#56): dropped on empty canvas it
                     // is unplugged; on an output, that output replaces it as
                     // the source input (the M5 rule). Elsewhere it snaps back.
@@ -1450,7 +1530,7 @@ impl Canvas {
                     let over = pointer.and_then(|p| hit_at(&self.view, p, &rects));
                     if let Some((from, k)) = over.and_then(|h| output_of(nodes, h)) {
                         match outputs.get(&(from, k)) {
-                            Some(Ok(())) if nodes[node].is_block() => {
+                            Some(Ok(())) if nodes[node].has_rows() => {
                                 out.wire = Some(Wire::Port {
                                     from,
                                     out: k,
@@ -1605,7 +1685,7 @@ impl Canvas {
         // for a wire pulled from an input, on an output, what the check said.
         let drop = match (connecting, detaching, pulling) {
             (Some((f, _)), _, _) => match hover {
-                Some(Hit::Input(t, k)) if nodes[t].is_block() => Some((t, fits(targets, (t, k)))),
+                Some(Hit::Input(t, k)) if nodes[t].has_rows() => Some((t, fits(targets, (t, k)))),
                 Some(h) => {
                     (h.node() != f).then(|| (h.node(), can_connect(nodes, f, h.node()).is_ok()))
                 }
@@ -1789,7 +1869,7 @@ impl Canvas {
             painter.rect_filled(inner, right, NODE_FILL);
             if let Some(t) = n.tint {
                 let fill = tint_fill(t);
-                if n.is_block() && !n.collapsed {
+                if n.has_rows() && !n.collapsed {
                     let head = inner.with_max_y(r.top() + HEADER_H * z);
                     let ne = CornerRadius {
                         nw: 0,
@@ -1842,7 +1922,7 @@ impl Canvas {
                     ERROR,
                 );
             }
-            if n.is_block() && !n.collapsed {
+            if n.has_rows() && !n.collapsed {
                 let y = r.top() + HEADER_H * z;
                 painter.line_segment(
                     [
@@ -1885,7 +1965,7 @@ impl Canvas {
                 let fit = fit.filter(|_| detaching.is_none_or(|(n, j, _)| (n, j) != (i, k)));
                 let lit = match fit {
                     Some(ok) => over && ok,
-                    None => over || (dropping == Some(true) && !n.is_block()),
+                    None => over || (dropping == Some(true) && !n.per_port()),
                 };
                 let hollow = p.binding != Binding::Wire;
                 match fit {
@@ -1904,7 +1984,7 @@ impl Canvas {
                 } else {
                     TEXT
                 };
-                if n.is_block() && !n.collapsed && text_ok {
+                if n.has_rows() && !n.collapsed && text_ok {
                     let x = r.left() + (STRIPE + PAD) * z;
                     painter.text(
                         pos2(x, at.y),
@@ -1913,15 +1993,43 @@ impl Canvas {
                         port_font.clone(),
                         label,
                     );
+                    let after = x + p.name.chars().count() as f32 * port_ch;
                     if live && let Some(w) = widget_rect(n, rects[i], k, pch) {
                         lit_widgets.push((i, k, view.rect_to_screen(origin, w)));
-                    } else if let Some(b) = binding_label(p) {
+                    } else if let Binding::Chip(t) = &p.binding {
+                        // A read-only expression chip (#85).
+                        let text = cut(t, BINDING_CHARS);
+                        let w = (text.chars().count() as f32 + 1.0) * port_ch;
+                        let chip = Rect::from_min_size(
+                            pos2(after + port_ch, at.y - (PORT_ROW * 0.5 - 2.0) * z),
+                            vec2(w, (PORT_ROW - 4.0) * z),
+                        );
+                        painter.rect(
+                            chip,
+                            CornerRadius::same(3),
+                            NODE_FILL,
+                            Stroke::new(1.0, NODE_BORDER),
+                            StrokeKind::Inside,
+                        );
                         painter.text(
-                            pos2(x + p.name.chars().count() as f32 * port_ch, at.y),
+                            chip.center(),
+                            Align2::CENTER_CENTER,
+                            text,
+                            port_font.clone(),
+                            DIM,
+                        );
+                    } else if let Some(b) = binding_label(p) {
+                        let c = if matches!(p.binding, Binding::Default(_)) {
+                            DIM.gamma_multiply(0.7)
+                        } else {
+                            DIM
+                        };
+                        painter.text(
+                            pos2(after, at.y),
                             Align2::LEFT_CENTER,
                             b,
                             port_font.clone(),
-                            DIM,
+                            c,
                         );
                     }
                 }
@@ -2244,7 +2352,7 @@ impl Canvas {
                     ui.close();
                 }
                 let label = if n.collapsed { "expand" } else { "collapse" };
-                if n.is_block() && ui.button(label).clicked() {
+                if n.has_rows() && ui.button(label).clicked() {
                     out.op = Some(NodeOp::Collapse {
                         stmt: s,
                         on: !n.collapsed,
@@ -2698,12 +2806,73 @@ impl Canvas {
     ) {
         let radius = CornerRadius::same(3);
         let mut picker_at: Option<(usize, usize, Lit, Pos2)> = None;
+        let mut choice_at: Option<(usize, usize, Rect)> = None;
         let mut typing_seen = false;
         // Tab / Shift+Tab out of a typed widget: from (node, slot), back.
         let mut tab_from: Option<((usize, usize), bool)> = None;
         let ch = font.size * 0.6;
         for &(i, k, wr) in list {
             let n = &nodes[i];
+            // An omitted argument shows its default, dimmed (#85).
+            let default = n
+                .inputs
+                .get(k)
+                .is_some_and(|p| matches!(p.binding, Binding::Default(_)));
+            if let Some(cur) = n.inputs.get(k).and_then(widget_choice) {
+                // An enum argument: a dropdown of its choices (#85).
+                let vis = wr.intersect(clip);
+                if !vis.is_positive() {
+                    continue;
+                }
+                let nk = key(n);
+                let id = Id::unique(("isoline-choice", &nk.name, nk.kind, k));
+                let resp = ui.interact(vis, id, Sense::click());
+                let open = self
+                    .choosing
+                    .as_ref()
+                    .is_some_and(|c| c.key == nk && c.input == k);
+                let hot = open || resp.hovered();
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                painter.rect(
+                    wr,
+                    radius,
+                    WIDGET_FILL,
+                    Stroke::new(1.0, if hot { ACCENT } else { NODE_BORDER }),
+                    StrokeKind::Inside,
+                );
+                let fits = (wr.width() / (font.size * 0.6)).floor() as usize;
+                painter.text(
+                    wr.left_center() + vec2(4.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    cut(cur, fits.saturating_sub(2).max(1)),
+                    font.clone(),
+                    if default { DIM } else { TEXT },
+                );
+                painter.text(
+                    wr.right_center() - vec2(3.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    "▾",
+                    font.clone(),
+                    DIM,
+                );
+                if resp.clicked() {
+                    self.choosing = (!open).then(|| Choosing {
+                        key: nk.clone(),
+                        input: k,
+                        fresh: true,
+                    });
+                }
+                if self
+                    .choosing
+                    .as_ref()
+                    .is_some_and(|c| c.key == nk && c.input == k)
+                {
+                    choice_at = Some((i, k, wr));
+                }
+                continue;
+            }
             let Some((t, lit)) = slot_lit(n, k) else {
                 continue;
             };
@@ -2821,7 +2990,13 @@ impl Canvas {
                     } else {
                         Stroke::new(1.0, NODE_BORDER)
                     };
-                    painter.rect(wr, radius, rgba_color(h.rgba), stroke, StrokeKind::Inside);
+                    let fill = rgba_color(h.rgba);
+                    let fill = if default {
+                        fill.gamma_multiply(0.5)
+                    } else {
+                        fill
+                    };
+                    painter.rect(wr, radius, fill, stroke, StrokeKind::Inside);
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
@@ -2919,7 +3094,13 @@ impl Canvas {
                         Align2::CENTER_CENTER,
                         cut(t, fits.max(1)),
                         font.clone(),
-                        if dragging { ACCENT } else { TEXT },
+                        if dragging {
+                            ACCENT
+                        } else if default {
+                            DIM
+                        } else {
+                            TEXT
+                        },
                     );
                     if hot && scrubs {
                         let arrow = |at: Pos2, a: Align2, s: &str| {
@@ -2940,12 +3121,14 @@ impl Canvas {
             self.lit_type = None;
         }
         // Tab: type into the next (Shift: previous) widget on screen, in
-        // node order and then slot order (#86).
+        // node order and then slot order (#86); enum dropdowns are skipped
+        // (#85).
         if let Some((cur, back)) = tab_from {
             let mut order: Vec<(usize, usize)> = list
                 .iter()
                 .filter(|(_, _, wr)| wr.intersect(clip).is_positive())
                 .map(|&(i, k, _)| (i, k))
+                .filter(|&(i, k)| slot_lit(&nodes[i], k).is_some())
                 .collect();
             order.sort_unstable();
             order.dedup();
@@ -2962,6 +3145,7 @@ impl Canvas {
                 });
             }
         }
+        self.choice_ui(ui, nodes, choice_at, font, out);
         // The colour picker, under its swatch.
         let Some((i, k, Lit::Color(_), at)) = picker_at else {
             self.picker = None;
@@ -2999,6 +3183,72 @@ impl Canvas {
         }
         if pop.close {
             self.picker = None;
+        }
+    }
+
+    /// The open dropdown of an enum argument (#85), under its widget `wr`:
+    /// picking a choice sets the argument; a click elsewhere or Esc closes
+    /// it.
+    fn choice_ui(
+        &mut self,
+        ui: &Ui,
+        nodes: &[Node],
+        at: Option<(usize, usize, Rect)>,
+        font: &FontId,
+        out: &mut Output,
+    ) {
+        let Some((i, k, wr)) = at else {
+            self.choosing = None;
+            return;
+        };
+        let Some(p) = nodes[i].inputs.get(k) else {
+            self.choosing = None;
+            return;
+        };
+        let cur = widget_choice(p).unwrap_or("");
+        let fresh = self
+            .choosing
+            .as_mut()
+            .is_some_and(|c| std::mem::take(&mut c.fresh));
+        let area = egui::Area::new(Id::unique("isoline-choice-list"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(wr.left_bottom() + vec2(0.0, 2.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .inner_margin(vec2(2.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(wr.width());
+                        let mut picked = None;
+                        for &o in p.options {
+                            let text = egui::RichText::new(o)
+                                .font(font.clone())
+                                .color(if o == cur { ACCENT } else { TEXT });
+                            if ui.selectable_label(o == cur, text).clicked() {
+                                picked = Some(o);
+                            }
+                        }
+                        picked
+                    })
+                    .inner
+            });
+        if let Some(o) = area.inner {
+            if o != cur {
+                out.literal = Some(LitChange {
+                    node: i,
+                    input: k,
+                    text: o.to_string(),
+                });
+            }
+            self.choosing = None;
+            return;
+        }
+        let clicked_out = ui.input(|i| i.pointer.any_click())
+            && !area.response.hovered()
+            && !ui.rect_contains_pointer(wr);
+        if !fresh && (clicked_out || ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.choosing = None;
         }
     }
 
@@ -3271,6 +3521,12 @@ mod tests {
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(offered, ["off", "tint", "a", "m", "y"]);
+        // Call and expression nodes (#85) both offer one.
+        let lets = nodes_of("let c = fbm(uv)\nlet e = c * 2.0\nout y = e\n");
+        let c = lets.iter().find(|n| n.name == "c").unwrap();
+        let e = lets.iter().find(|n| n.name == "e").unwrap();
+        assert!(matches!(c.form, Form::Call { .. }) && can_preview(c));
+        assert!(matches!(e.form, Form::Expr(_)) && can_preview(e));
         let broken = nodes_of("let a = fbm(uv\nout y = uv.x\n");
         assert!(broken.iter().all(|n| n.broken.is_none() || !can_preview(n)));
     }
@@ -3300,18 +3556,19 @@ mod tests {
             hit(&nodes, &rects, rects[a].center(), slop),
             Some(Hit::Body(a))
         );
+        // `a` is a call node (#85): its ports sit on its rows.
         assert_eq!(
             hit(
                 &nodes,
                 &rects,
-                rects[a].right_center() + vec2(2.0, 1.0),
+                out_port(&nodes[a], rects[a], 0, 1.0) + vec2(2.0, 1.0),
                 slop
             ),
             Some(Hit::Output(a, 0))
         );
         assert_eq!(
-            hit(&nodes, &rects, rects[a].left_center(), slop),
-            Some(Hit::Input(a, 0))
+            hit(&nodes, &rects, in_port(&nodes[a], rects[a], 1, 1.0), slop),
+            Some(Hit::Input(a, 1))
         );
         // `out` nodes have no output port and params no input port.
         assert_eq!(
@@ -3489,7 +3746,9 @@ out o = mix2
         assert_eq!(port_rows(&nodes[m]), 3);
         assert!(node_size(&nodes[m], ch).y > node_size(&nodes[t], ch).y);
         assert!(node_size(&nodes[t], ch).y > NODE_H);
-        assert_eq!(node_size(&nodes[x], ch).y, NODE_H);
+        // `x = sea * 2` is an expression node: one row, for `sea` (#85).
+        assert_eq!(port_rows(&nodes[x]), 1);
+        assert_eq!(node_size(&nodes[x], ch).y, HEADER_H + PORT_ROW + BODY_PAD);
         assert_eq!(
             binding_label(&nodes[m].inputs[2]).as_deref(),
             Some(" = 0.5")
@@ -3574,12 +3833,13 @@ out o = mix2
         );
         assert!(can_connect(&nodes, t, x).is_ok());
         assert!(can_connect(&nodes, x, x).is_err());
-        // Targets cover every block input, and only those.
+        // Targets cover every input row (blocks, and the expression `x`'s
+        // `sea` row, #85), and only those.
         let all = targets(&nodes, &mut |i, k| {
             if k == 0 { Ok(()) } else { Err(format!("{i}")) }
         });
-        assert_eq!(all.len(), 2 + 3);
-        assert!(all.keys().all(|&(i, _)| i == t || i == m));
+        assert_eq!(all.len(), 2 + 3 + 1);
+        assert!(all.keys().all(|&(i, _)| i == t || i == m || i == x));
         assert_eq!(all[&(m, 0)], Ok(()));
         assert_eq!(all[&(m, 2)], Err(format!("{m}")));
         assert!(can_connect(&nodes, sea, o).is_ok());

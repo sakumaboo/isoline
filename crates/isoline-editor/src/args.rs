@@ -1,0 +1,1047 @@
+//! Call nodes and expression nodes (#85, docs/DESIGN.md §14.1): the
+//! signatures their rows come from, and the text edits that wire, unplug and
+//! set one row.
+//!
+//! A **call node** is a `let` whose value is one builtin or `fn` call:
+//! `let h = mix(cells, 1.0, add)`, or a single pipe, `x |> smoothstep(0.0,
+//! 0.6)`, whose receiver is the first argument. It has one input row per
+//! parameter of the callee ([`params`]), in signature order. Each row is
+//! bound to one argument ([`bind`]) or to none (the parameter's default).
+//!
+//! - **set** a row ([`set_arg`]): its argument's value is rewritten by span;
+//!   an omitted argument is added as a named one (`freq=8`), after the last
+//!   argument (`f(a)` → `f(a, freq=8)`, `x |> fill` → `x |> fill(w=0.1)`).
+//! - **remove** a row's argument ([`set_arg`] with `None`): it is cut with
+//!   its comma; a positional argument after it becomes named, so every other
+//!   argument keeps its parameter (`f(a, b, c)` without `b` → `f(a,
+//!   c=c)`). A piped value can't be removed.
+//! - **connect** a source into a row ([`connect`]): set it to the source's
+//!   name, hoisting the source above the node when it is defined after it
+//!   ([`crate::ports::hoist`]); [`try_connect`] also checks the edit.
+//! - **disconnect** a row ([`revert`], [`disconnect`]), by the #11 rules: the
+//!   literal the wire replaced this session, else a param's value, else the
+//!   parameter's default (the argument is removed), else the zero of its
+//!   type.
+//!
+//! An **expression node** is any other `let`. It has one input row per
+//! distinct name its value reads (`a`, `b.out`); connecting a source into a
+//! row replaces every reference to that name in the value
+//! ([`connect_name`]). Unplugging uses [`crate::refactor::unplug`].
+//!
+//! Every function returns the whole new text, formatted when the old text
+//! was `fmt`-clean ([`crate::ports::finish`]); the app records it as one
+//! undo step.
+
+use isoline_core::Type;
+use isoline_lang::Compiled;
+use isoline_lang::ast::{Arg, CallStyle, Expr, ExprKind, File, Stmt, StmtKind};
+use isoline_lang::builtins::{self, Dflt, Kind};
+
+use crate::ports::{Rewrite, Source, finish};
+use crate::wiring::Edit;
+
+/// A parameter of a call node's callee.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: String,
+    /// `None` for a generic (`T`) parameter, an enum or gradient stops.
+    pub ty: Option<Type>,
+    /// The default as source text (`4`, `uv`, `perlin`); `None` when the
+    /// parameter is required.
+    pub default: Option<String>,
+    /// An enum parameter's choices (`perlin`, `value`, …).
+    pub options: &'static [&'static str],
+}
+
+/// The type a builtin parameter of kind `k` shows on its port.
+fn kind_type(k: Kind) -> Option<Type> {
+    Some(match k {
+        Kind::Float | Kind::ConstFloat | Kind::Freq | Kind::FloatField => Type::Float,
+        Kind::Vec2 => Type::Vec2,
+        Kind::Vec3 => Type::Vec3,
+        Kind::Vec4 => Type::Vec4,
+        Kind::Color => Type::Color,
+        Kind::Sdf | Kind::SdfField => Type::Sdf,
+        Kind::ConstInt => Type::Int,
+        Kind::Generic | Kind::Field | Kind::Enum(_) | Kind::Stops => return None,
+    })
+}
+
+fn builtin_params(b: &builtins::Builtin) -> Vec<Param> {
+    b.params
+        .iter()
+        .map(|p| Param {
+            name: p.name.to_string(),
+            ty: kind_type(p.kind),
+            default: match p.default {
+                Dflt::Required => None,
+                Dflt::Num(v) => Some(crate::palette::number(v, p.kind)),
+                Dflt::Uv => Some("uv".into()),
+                Dflt::Enum(s) => Some(s.into()),
+            },
+            options: match p.kind {
+                Kind::Enum(o) => o,
+                _ => &[],
+            },
+        })
+        .collect()
+}
+
+/// The parameters of `func` as called with `args`: a `fn` of `file` (parsed
+/// from `src`), else the first overload of the builtin that the arguments
+/// fit, all required parameters given (else the first they bind to at all).
+/// `None` for an unknown function or arguments that fit no overload.
+pub fn params(file: &File, src: &str, func: &str, args: &[Arg]) -> Option<Vec<Param>> {
+    if let Some(f) = file
+        .stmts
+        .iter()
+        .find(|s| s.kind == StmtKind::Fn && s.name.name == func)
+    {
+        let def = f.func.as_deref()?;
+        let ps: Vec<Param> = def
+            .params
+            .iter()
+            .map(|p| Param {
+                name: p.name.name.clone(),
+                ty: p.ty.as_ref().and_then(|t| Type::from_name(&t.name)),
+                default: p
+                    .default
+                    .as_ref()
+                    .and_then(|d| src.get(d.span.range()))
+                    .map(|t| t.trim().to_string()),
+                options: &[],
+            })
+            .collect();
+        return bind(&ps, args).map(|_| ps);
+    }
+    let fits: Vec<Vec<Param>> = builtins::lookup(func)
+        .into_iter()
+        .map(builtin_params)
+        .filter(|ps| bind(ps, args).is_some())
+        .collect();
+    let complete = fits.iter().position(|ps| {
+        let b = bind(ps, args).unwrap_or_default();
+        ps.iter()
+            .zip(&b)
+            .all(|(p, a)| p.default.is_some() || a.is_some())
+    });
+    let i = complete.unwrap_or(0);
+    fits.into_iter().nth(i)
+}
+
+/// Which argument each parameter takes, by index into `args`: positional
+/// arguments fill the parameters in order, named ones by name. `None` when
+/// the arguments don't fit (too many, an unknown or repeated name).
+pub fn bind(params: &[Param], args: &[Arg]) -> Option<Vec<Option<usize>>> {
+    let mut slots = vec![None; params.len()];
+    let mut next = 0;
+    for (a, arg) in args.iter().enumerate() {
+        let k = match &arg.name {
+            Some(n) => params.iter().position(|p| p.name == n.name)?,
+            None => {
+                let k = next;
+                next += 1;
+                k
+            }
+        };
+        let slot = slots.get_mut(k)?;
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(a);
+    }
+    Some(slots)
+}
+
+/// The call a call node is built from: the value of a `let` when it is one
+/// plain call or a single pipe. A pipe chain (`a |> f |> g`) and a method
+/// call are expressions.
+pub fn call_of(s: &Stmt) -> Option<&Expr> {
+    if s.kind != StmtKind::Let {
+        return None;
+    }
+    let ExprKind::Call { args, style, .. } = &s.value.kind else {
+        return None;
+    };
+    match style {
+        CallStyle::Plain => Some(&s.value),
+        CallStyle::Pipe { .. } => {
+            let piped = matches!(
+                &args.first()?.value.kind,
+                ExprKind::Call {
+                    style: CallStyle::Pipe { .. },
+                    ..
+                }
+            );
+            (!piped).then_some(&s.value)
+        }
+        CallStyle::Method { .. } => None,
+    }
+}
+
+/// A call, its parameters and which argument each takes.
+pub type Bound<'a> = (&'a Expr, Vec<Param>, Vec<Option<usize>>);
+
+/// The call of the call node at statement `stmt`, its parameters and which
+/// argument each takes.
+pub fn call_at<'a>(text: &str, file: &'a File, stmt: usize) -> Result<Bound<'a>, String> {
+    let s = file.stmts.get(stmt).ok_or("no such statement")?;
+    let call = call_of(s).ok_or_else(|| format!("`{}` is not a call", s.name.name))?;
+    let ExprKind::Call { func, args, .. } = &call.kind else {
+        unreachable!()
+    };
+    let ps = params(file, text, &func.name, args)
+        .ok_or_else(|| format!("`{}`: unknown call", s.name.name))?;
+    let slots = bind(&ps, args).ok_or("the arguments don't fit")?;
+    Ok((call, ps, slots))
+}
+
+/// Where argument `a` starts: at its name when it is named.
+fn arg_start(a: &Arg) -> usize {
+    a.name.as_ref().map_or(a.value.span.start, |n| n.span.start) as usize
+}
+
+/// The edits that set the argument of parameter `slot` of `call` to `value`,
+/// or remove it (`None`). `params` and `slots` are [`params`] and [`bind`]
+/// for the call.
+pub fn arg_edits(
+    text: &str,
+    call: &Expr,
+    params: &[Param],
+    slots: &[Option<usize>],
+    slot: usize,
+    value: Option<&str>,
+) -> Result<Vec<Edit>, String> {
+    let ExprKind::Call { func, args, style } = &call.kind else {
+        return Err("not a call".into());
+    };
+    let p = params.get(slot).ok_or("no such argument")?;
+    let piped = matches!(style, CallStyle::Pipe { .. });
+    // The arguments written inside the parentheses.
+    let first = usize::from(piped);
+    let listed = args.len().saturating_sub(first);
+    match (slots.get(slot).copied().flatten(), value) {
+        (Some(a), Some(v)) => Ok(vec![(args[a].value.span.range(), v.to_string())]),
+        (None, Some(v)) => {
+            let named = format!("{}={v}", p.name);
+            let end = call.span.end as usize;
+            Ok(vec![match style {
+                CallStyle::Pipe { parens: false } => (end..end, format!("({named})")),
+                _ if listed > 0 => {
+                    let at = args[args.len() - 1].value.span.end as usize;
+                    (at..at, format!(", {named}"))
+                }
+                _ => {
+                    if text.as_bytes().get(end.wrapping_sub(1)) != Some(&b')') {
+                        return Err(format!("can't add an argument to `{}`", func.name));
+                    }
+                    (end - 1..end - 1, named)
+                }
+            }])
+        }
+        (Some(a), None) => {
+            if piped && a == 0 {
+                return Err(format!("{}: the piped value can't be removed", p.name));
+            }
+            // The parameter each argument takes, to name the positional
+            // ones after the removed one.
+            let param_of = |j: usize| slots.iter().position(|&s| s == Some(j));
+            let rename = |j: usize| match (&args[j].name, param_of(j)) {
+                (None, Some(k)) => format!("{}=", params[k].name),
+                _ => String::new(),
+            };
+            let mut edits = Vec::new();
+            let after: Vec<usize> = (a + 1..args.len()).collect();
+            if a > first {
+                // `, value`: from the end of the argument before it.
+                let from = args[a - 1].value.span.end as usize;
+                edits.push((from..args[a].value.span.end as usize, String::new()));
+                for &j in &after {
+                    let at = arg_start(&args[j]);
+                    let r = rename(j);
+                    if !r.is_empty() {
+                        edits.push((at..at, r));
+                    }
+                }
+            } else if let Some(&next) = after.first() {
+                // `value, `: up to the next argument, which may need a name.
+                edits.push((arg_start(&args[a])..arg_start(&args[next]), rename(next)));
+                for &j in &after[1..] {
+                    let at = arg_start(&args[j]);
+                    let r = rename(j);
+                    if !r.is_empty() {
+                        edits.push((at..at, r));
+                    }
+                }
+            } else if piped {
+                // The only listed argument of a pipe: drop the parentheses.
+                edits.push((
+                    func.span.end as usize..call.span.end as usize,
+                    String::new(),
+                ));
+            } else {
+                edits.push((
+                    arg_start(&args[a])..args[a].value.span.end as usize,
+                    String::new(),
+                ));
+            }
+            Ok(edits)
+        }
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// Set (or, with `None`, remove) the argument of row `slot` of the call node
+/// at statement `stmt` of `file`, parsed from `text`.
+pub fn set_arg(
+    text: &str,
+    file: &File,
+    stmt: usize,
+    slot: usize,
+    value: Option<&str>,
+) -> Result<String, String> {
+    let (call, ps, slots) = call_at(text, file, stmt)?;
+    let edits = arg_edits(text, call, &ps, &slots, slot, value)?;
+    Ok(finish(text, edits))
+}
+
+/// Whether `a` and `b` are the same literal: equal text, or equal numbers
+/// (`4` and `4.0`).
+fn same_literal(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    a == b
+        || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+        || matches!(
+            (crate::widgets::Hex::parse(a), crate::widgets::Hex::parse(b)),
+            (Some(x), Some(y)) if x.rgba == y.rgba
+        )
+}
+
+/// A value widget on row `slot` changed to `lit`: the argument is written,
+/// as a named argument when it was omitted, or removed when `lit` is the
+/// parameter's default again (#85).
+pub fn set_value(
+    text: &str,
+    file: &File,
+    stmt: usize,
+    slot: usize,
+    lit: &str,
+) -> Result<String, String> {
+    let (call, ps, slots) = call_at(text, file, stmt)?;
+    let p = ps.get(slot).ok_or("no such argument")?;
+    let piped = matches!(
+        call.kind,
+        ExprKind::Call {
+            style: CallStyle::Pipe { .. },
+            ..
+        }
+    );
+    let removable = !(piped && slots[slot] == Some(0));
+    let value = match &p.default {
+        Some(d) if removable && same_literal(d, lit) => None,
+        _ => Some(lit),
+    };
+    let edits = arg_edits(text, call, &ps, &slots, slot, value)?;
+    Ok(finish(text, edits))
+}
+
+/// Wire `src` into row `slot` of the call node at statement `to`: its
+/// argument becomes `src`'s name. A source defined after the node moves up
+/// above it ([`crate::ports::hoist`]).
+pub fn connect(
+    text: &str,
+    file: &File,
+    src: &Source,
+    to: usize,
+    slot: usize,
+) -> Result<Rewrite, String> {
+    let (call, ps, slots) = call_at(text, file, to)?;
+    let p = ps.get(slot).ok_or("no such argument")?;
+    let label = format!("{}.{}", file.stmts[to].name.name, p.name);
+    let with = src.text();
+    let current = slots[slot].map(|a| {
+        let ExprKind::Call { args, .. } = &call.kind else {
+            unreachable!()
+        };
+        &args[a].value
+    });
+    if current.and_then(|v| text.get(v.span.range())) == Some(with.as_str()) {
+        return Err(format!("{label} already takes {with}"));
+    }
+    let replaced = current
+        .filter(|v| crate::ports::is_literal(v))
+        .map(|v| text[v.span.range()].to_string());
+    let mut edits = arg_edits(text, call, &ps, &slots, slot, Some(&with))?;
+    let moved = hoist(text, file, &src.name, to, &mut edits)?;
+    Ok(Rewrite {
+        text: finish(text, edits),
+        moved,
+        replaced,
+    })
+}
+
+/// Hoist the statement defining `name` above statement `to` when it comes
+/// after it, adding the edits; what moved, if anything.
+fn hoist(
+    text: &str,
+    file: &File,
+    name: &str,
+    to: usize,
+    edits: &mut Vec<Edit>,
+) -> Result<Option<String>, String> {
+    let implicit = crate::graph::IMPLICIT.iter().any(|(n, _)| *n == name);
+    let from = file
+        .stmts
+        .iter()
+        .position(|s| !matches!(s.kind, StmtKind::Out | StmtKind::Set) && s.name.name == name);
+    match from {
+        None if implicit => Ok(None),
+        None => Err(format!("`{name}` is not defined")),
+        Some(i) if i == to => Err(format!("can't connect `{name}` to itself")),
+        Some(i) if i > to => {
+            let h = crate::ports::hoist(text, file, i, to)?;
+            edits.extend(h.edits);
+            Ok(Some(h.moved.join(", ")))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// [`connect`], then [`crate::ports::check_stmt_edit`]: the edit for a drop
+/// on a call row, or why it is refused.
+pub fn try_connect(
+    text: &str,
+    compiled: &Compiled,
+    src: &Source,
+    to: usize,
+    slot: usize,
+    types: (Option<Type>, Option<Type>),
+) -> Result<Rewrite, String> {
+    let r = connect(text, &compiled.file, src, to, slot)?;
+    let s = &compiled.file.stmts[to];
+    crate::ports::check_stmt_edit(compiled, &r.text, &s.name.name, s.kind)
+        .map_err(|why| refusal(src, types, &why))?;
+    Ok(r)
+}
+
+fn refusal(src: &Source, types: (Option<Type>, Option<Type>), why: &str) -> String {
+    match types {
+        (Some(a), Some(b)) => format!("can't connect {a} → {b}"),
+        _ => format!("can't connect {}: {why}", src.text()),
+    }
+}
+
+/// What a disconnected call row reverts to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Revert {
+    /// This literal.
+    Literal(String),
+    /// The argument is removed: the parameter's default applies.
+    Default,
+}
+
+/// What row `slot` of the call node at statement `to` reverts to when its
+/// wire is removed (#11's rules, #85): `recorded` (the literal the wire
+/// replaced this session), else a param's value when the wire comes from a
+/// param, else the parameter's default, else the zero of `ty`, else `0.0`.
+pub fn revert(
+    text: &str,
+    file: &File,
+    to: usize,
+    slot: usize,
+    ty: Option<Type>,
+    recorded: Option<&str>,
+) -> Result<Revert, String> {
+    if let Some(r) = recorded {
+        return Ok(Revert::Literal(r.to_string()));
+    }
+    let (call, ps, slots) = call_at(text, file, to)?;
+    let ExprKind::Call { args, style, .. } = &call.kind else {
+        unreachable!()
+    };
+    let arg = slots[slot].map(|a| &args[a].value);
+    if let Some(ExprKind::Name(id)) = arg.map(|v| &v.kind)
+        && let Some(p) = file.stmts[..to]
+            .iter()
+            .find(|s| s.kind == StmtKind::Param && s.name.name == id.name)
+    {
+        return Ok(Revert::Literal(
+            text[p.value.span.range()].trim().to_string(),
+        ));
+    }
+    let piped = matches!(style, CallStyle::Pipe { .. }) && slots[slot] == Some(0);
+    match &ps[slot].default {
+        Some(_) if !piped => Ok(Revert::Default),
+        Some(d) => Ok(Revert::Literal(d.clone())),
+        None => Ok(Revert::Literal(
+            crate::ports::zero(ty.or(ps[slot].ty))
+                .unwrap_or("0.0")
+                .to_string(),
+        )),
+    }
+}
+
+/// Remove the wire into row `slot` of the call node at statement `to`: its
+/// argument becomes `revert`'s literal, or is removed.
+pub fn disconnect(
+    text: &str,
+    file: &File,
+    to: usize,
+    slot: usize,
+    revert: &Revert,
+) -> Result<String, String> {
+    match revert {
+        Revert::Literal(l) => set_arg(text, file, to, slot, Some(l)),
+        Revert::Default => set_arg(text, file, to, slot, None),
+    }
+}
+
+/// The span of the argument of row `slot` of the call node at `stmt`, if it
+/// has one.
+pub fn arg_span(text: &str, file: &File, stmt: usize, slot: usize) -> Option<isoline_lang::Span> {
+    let (call, _, slots) = call_at(text, file, stmt).ok()?;
+    let ExprKind::Call { args, .. } = &call.kind else {
+        return None;
+    };
+    Some(args[slots.get(slot).copied()??].value.span)
+}
+
+// ---- expression nodes -----------------------------------------------------
+
+/// The distinct names `e` reads, in first-reference order: `name`, or
+/// `(block, output)` for `block.output` when `outputs(block)` lists it.
+pub fn reads(
+    e: &Expr,
+    outputs: &dyn Fn(&str) -> Vec<String>,
+    out: &mut Vec<(String, Option<String>)>,
+) {
+    let mut push = |x: (String, Option<String>)| {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    };
+    match &e.kind {
+        ExprKind::Name(id) => push((id.name.clone(), None)),
+        ExprKind::Call {
+            func,
+            args,
+            style: CallStyle::Method { parens: false },
+        } if args.len() == 1
+            && matches!(&args[0].value.kind, ExprKind::Name(r)
+                if outputs(&r.name).contains(&func.name)) =>
+        {
+            let ExprKind::Name(r) = &args[0].value.kind else {
+                unreachable!()
+            };
+            push((r.name.clone(), Some(func.name.clone())));
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| reads(&a.value, outputs, out)),
+        ExprKind::Neg(x) | ExprKind::Paren(x) => reads(x, outputs, out),
+        ExprKind::Swizzle { base, .. } => reads(base, outputs, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            reads(lhs, outputs, out);
+            reads(rhs, outputs, out);
+        }
+        ExprKind::Stops(s) => s.iter().for_each(|(a, b)| {
+            reads(a, outputs, out);
+            reads(b, outputs, out);
+        }),
+        _ => {}
+    }
+}
+
+/// Wire `src` into the row of the expression node at statement `to` that
+/// reads `name` (or `name.output`): every such reference in its value
+/// becomes `src`.
+pub fn connect_name(
+    text: &str,
+    file: &File,
+    src: &Source,
+    to: usize,
+    name: &str,
+    output: Option<&str>,
+) -> Result<Rewrite, String> {
+    let s = file.stmts.get(to).ok_or("no such statement")?;
+    let read = output.map_or(name.to_string(), |o| format!("{name}.{o}"));
+    let with = src.text();
+    if with == read {
+        return Err(format!("{}.{read} already takes {with}", s.name.name));
+    }
+    let mut edits: Vec<Edit> = crate::refactor::refs(file, name)
+        .into_iter()
+        .filter(|r| {
+            r.stmt == to
+                && match (output, &r.output) {
+                    (Some(o), Some((x, _))) => o == x,
+                    (None, _) => true,
+                    _ => false,
+                }
+        })
+        .map(|r| (r.span().range(), crate::refactor::wrap(&with, r.ctx)))
+        .collect();
+    if edits.is_empty() {
+        return Err(format!("`{}` does not read {read}", s.name.name));
+    }
+    let moved = hoist(text, file, &src.name, to, &mut edits)?;
+    Ok(Rewrite {
+        text: finish(text, edits),
+        moved,
+        replaced: None,
+    })
+}
+
+/// [`connect_name`], then [`crate::ports::check_stmt_edit`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_connect_name(
+    text: &str,
+    compiled: &Compiled,
+    src: &Source,
+    to: usize,
+    name: &str,
+    output: Option<&str>,
+    types: (Option<Type>, Option<Type>),
+) -> Result<Rewrite, String> {
+    let r = connect_name(text, &compiled.file, src, to, name, output)?;
+    let s = &compiled.file.stmts[to];
+    crate::ports::check_stmt_edit(compiled, &r.text, &s.name.name, s.kind)
+        .map_err(|why| refusal(src, types, &why))?;
+    Ok(r)
+}
+
+// ---- rows of any node -------------------------------------------------------
+
+/// An input row of a node with rows, for wiring (#11, #85).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    /// Input `k` of a block.
+    Block(usize),
+    /// Row `k` of a call node: parameter `k` of its function.
+    Arg(usize),
+    /// The row of an expression node that reads `name` (or `name.output`).
+    Name(String, Option<String>),
+}
+
+/// What input `input` of graph node `n` is, if it is a row.
+pub fn row(n: &crate::graph::Node, input: usize) -> Option<Row> {
+    use crate::graph::Form;
+    match &n.form {
+        Form::Block if input < n.inputs.len() => Some(Row::Block(input)),
+        Form::Call { .. } if input < n.inputs.len() => Some(Row::Arg(input)),
+        Form::Expr(rows) => rows
+            .get(input)
+            .map(|(a, b)| Row::Name(a.clone(), b.clone())),
+        _ => None,
+    }
+}
+
+/// Wire `src` into row `row` of the node at statement `to`, checked: the
+/// edit, or why it is refused.
+pub fn try_connect_row(
+    text: &str,
+    compiled: &Compiled,
+    src: &Source,
+    to: usize,
+    row: &Row,
+    types: (Option<Type>, Option<Type>),
+) -> Result<Rewrite, String> {
+    match row {
+        Row::Block(k) => crate::ports::try_connect(text, compiled, src, to, *k, types),
+        Row::Arg(k) => try_connect(text, compiled, src, to, *k, types),
+        Row::Name(n, o) => try_connect_name(text, compiled, src, to, n, o.as_deref(), types),
+    }
+}
+
+/// Remove the wire from `src` into row `row` of the node at statement
+/// `stmt` (#11, #56, #85): a block input or a call argument reverts (to
+/// `recorded`, a param's value, the parameter's default or the zero of
+/// `ty`); in an argument's expression chip or an expression node, the
+/// references to `src` become a literal. Returns the new text and what the
+/// row now reads, for the status line.
+pub fn disconnect_row(
+    text: &str,
+    compiled: &Compiled,
+    stmt: usize,
+    row: &Row,
+    src: &Source,
+    ty: Option<Type>,
+    recorded: Option<&str>,
+) -> Result<(String, String), String> {
+    let file = &compiled.file;
+    match row {
+        Row::Block(k) => {
+            let default = crate::ports::default_for(text, file, stmt, *k, ty, recorded);
+            let note = default
+                .as_ref()
+                .map_or_else(|| "now unconnected".to_string(), |d| format!("= {d}"));
+            let t = crate::ports::disconnect(text, file, stmt, *k, default.as_deref())?;
+            Ok((t, note))
+        }
+        Row::Arg(k) => {
+            let span = arg_span(text, file, stmt, *k);
+            let whole = span.and_then(|s| text.get(s.range())) == Some(src.text().as_str());
+            if let Some(s) = span.filter(|_| !whole) {
+                let u = crate::refactor::unplug_in(
+                    text,
+                    compiled,
+                    stmt,
+                    &src.name,
+                    src.output.as_deref(),
+                    Some(s),
+                )?;
+                return Ok((u.text, format!("= {}", u.literal)));
+            }
+            let r = revert(text, file, stmt, *k, ty, recorded)?;
+            let note = match &r {
+                Revert::Literal(l) => format!("= {l}"),
+                Revert::Default => "default".to_string(),
+            };
+            Ok((disconnect(text, file, stmt, *k, &r)?, note))
+        }
+        Row::Name(..) => {
+            let u =
+                crate::refactor::unplug(text, compiled, stmt, &src.name, src.output.as_deref())?;
+            Ok((u.text, format!("= {}", u.literal)))
+        }
+    }
+}
+
+/// Move the wire from `src` off row `old.1` of the node at statement
+/// `old.0` onto row `row` of the node at statement `to`, as one rewrite:
+/// connect ([`try_connect_row`]), then disconnect the old row
+/// ([`disconnect_row`]; `old_ty` and `recorded` are for it).
+#[allow(clippy::too_many_arguments)]
+pub fn rewire_row(
+    text: &str,
+    compiled: &Compiled,
+    src: &Source,
+    old: (usize, &Row),
+    to: usize,
+    row: &Row,
+    types: (Option<Type>, Option<Type>),
+    (old_ty, recorded): (Option<Type>, Option<&str>),
+) -> Result<Rewrite, String> {
+    if let (Row::Block(a), Row::Block(b)) = (old.1, row) {
+        let old = (old.0, *a);
+        return crate::ports::rewire(text, compiled, src, old, to, *b, types, (old_ty, recorded));
+    }
+    if old.0 == to && old.1 == row {
+        return Err("the wire is already there".into());
+    }
+    let was = compiled.file.stmts.get(old.0).ok_or("no such statement")?;
+    let (name, kind) = (was.name.name.clone(), was.kind);
+    let r = try_connect_row(text, compiled, src, to, row, types)?;
+    // Connecting may have moved statements: find the old one by name.
+    let c = crate::refactor::compile(&r.text);
+    let at = c
+        .file
+        .stmts
+        .iter()
+        .position(|s| s.kind == kind && s.name.name == name)
+        .ok_or("the old node is gone")?;
+    let (t, _) = disconnect_row(&r.text, &c, at, old.1, src, old_ty, recorded)?;
+    Ok(Rewrite {
+        text: t,
+        moved: r.moved,
+        replaced: r.replaced,
+    })
+}
+
+// ---- the expression palette -------------------------------------------------
+
+/// The palette's expression presets (#85): name and the value they insert,
+/// with `0.0` placeholders so it compiles.
+pub const PRESETS: [(&str, &str); 10] = [
+    ("expression", "0.0"),
+    ("add", "0.0 + 0.0"),
+    ("subtract", "0.0 - 0.0"),
+    ("multiply", "0.0 * 0.0"),
+    ("divide", "0.0 / 1.0"),
+    ("mod", "0.0 % 1.0"),
+    ("negate", "-0.0"),
+    ("min", "min(0.0, 0.0)"),
+    ("max", "max(0.0, 0.0)"),
+    ("mix", "mix(0.0, 1.0, 0.5)"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refactor::compile;
+
+    fn stmt(file: &File, name: &str) -> usize {
+        file.stmts
+            .iter()
+            .position(|s| s.name.name == name && s.kind != StmtKind::Out)
+            .unwrap()
+    }
+
+    /// `src` with the argument of row `slot` of `let name` set or removed.
+    fn set(src: &str, name: &str, slot: usize, value: Option<&str>) -> String {
+        let c = compile(src);
+        set_arg(src, &c.file, stmt(&c.file, name), slot, value).unwrap()
+    }
+
+    /// The edit compiles cleanly and formats stably.
+    fn sound(after: &str) {
+        let c = compile(after);
+        assert!(!c.has_errors(), "{after}\n{:?}", c.diagnostics);
+        let f = isoline_lang::fmt::format(after).expect("formats");
+        assert_eq!(f, after, "not fmt-stable");
+    }
+
+    const SRC: &str = "\
+param k    = 3
+let cells  = worley(uv, freq=4)
+let add    = fbm(uv)
+let height = mix(cells, 1.0, add)
+let soft   = cells |> smoothstep(0.0, 0.6)
+let ring   = circle(uv - 0.5, 0.3)
+let edge   = ring |> fill
+let chain  = cells |> smoothstep(0.0, 0.6) |> invert
+let n      = fbm(uv, freq=k, octaves=3)
+out o      = height + soft + edge + chain + n
+";
+
+    #[test]
+    fn source_is_fmt_clean() {
+        sound(SRC);
+    }
+
+    #[test]
+    fn signatures_and_binding() {
+        let c = compile(SRC);
+        let s = &c.file.stmts[stmt(&c.file, "n")];
+        let ExprKind::Call { func, args, .. } = &call_of(s).unwrap().kind else {
+            panic!()
+        };
+        let ps = params(&c.file, SRC, &func.name, args).unwrap();
+        let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(&names[..3], ["p", "freq", "octaves"]);
+        assert_eq!(ps[0].default.as_deref(), Some("uv"));
+        assert_eq!(ps[1].ty, Some(Type::Float));
+        let b = bind(&ps, args).unwrap();
+        assert_eq!(&b[..3], [Some(0), Some(1), Some(2)]);
+        assert!(b[3..].iter().all(Option::is_none));
+        // Pipes are calls whose first argument is the piped value; a chain
+        // of pipes is not.
+        assert!(call_of(&c.file.stmts[stmt(&c.file, "soft")]).is_some());
+        assert!(call_of(&c.file.stmts[stmt(&c.file, "edge")]).is_some());
+        assert!(call_of(&c.file.stmts[stmt(&c.file, "chain")]).is_none());
+        // An enum parameter lists its choices.
+        let ps = params(&c.file, SRC, "fbm", &[]).unwrap();
+        let basis = ps.iter().find(|p| p.name == "basis").unwrap();
+        assert!(basis.options.contains(&"perlin"));
+        assert_eq!(basis.default.as_deref(), Some("perlin"));
+    }
+
+    #[test]
+    fn rewrite_positional_named_and_piped_arguments() {
+        // A positional argument, in place.
+        let t = set(SRC, "height", 1, Some("0.25"));
+        assert!(t.contains("let height = mix(cells, 0.25, add)"), "{t}");
+        sound(&t);
+        // A named one.
+        let t = set(SRC, "n", 1, Some("8"));
+        assert!(t.contains("fbm(uv, freq=8, octaves=3)"), "{t}");
+        sound(&t);
+        // An omitted one is added by name.
+        let t = set(SRC, "add", 1, Some("8"));
+        assert!(t.contains("let add    = fbm(uv, freq=8)"), "{t}");
+        sound(&t);
+        // Under a pipe the receiver is argument 0; the rest shift by one.
+        let t = set(SRC, "soft", 2, Some("0.9"));
+        assert!(t.contains("cells |> smoothstep(0.0, 0.9)"), "{t}");
+        let t = set(SRC, "soft", 0, Some("add"));
+        assert!(t.contains("add |> smoothstep(0.0, 0.6)"), "{t}");
+        sound(&t);
+        // A pipe without parentheses gets them.
+        let c = compile(SRC);
+        let i = stmt(&c.file, "edge");
+        let (_, ps, _) = call_at(SRC, &c.file, i).unwrap();
+        let w = ps.iter().position(|p| p.default.is_some()).unwrap();
+        let t = set(SRC, "edge", w, Some("0.5"));
+        assert!(
+            t.contains(&format!("ring |> fill({}=0.5)", ps[w].name)),
+            "{t}"
+        );
+        sound(&t);
+    }
+
+    #[test]
+    fn removing_arguments_keeps_the_others_bound() {
+        // A named argument goes with its comma.
+        let t = set(SRC, "n", 2, None);
+        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        sound(&t);
+        // A positional one in the middle: the ones after it get names.
+        let src = "let a = fbm(uv, 8, 3)\nout o = a\n";
+        let t = set(src, "a", 1, None);
+        assert_eq!(t, "let a = fbm(uv, octaves=3)\nout o = a\n");
+        sound(&t);
+        // The first one.
+        let t = set(src, "a", 0, None);
+        assert_eq!(t, "let a = fbm(freq=8, octaves=3)\nout o = a\n");
+        sound(&t);
+        // The only listed argument of a pipe: its parentheses go too.
+        let src = "let a = circle(uv)\nlet b = a |> fill(0.5)\nout o = b\n";
+        let t = set(src, "b", 1, None);
+        assert_eq!(t, "let a = circle(uv)\nlet b = a |> fill\nout o = b\n");
+        sound(&t);
+        // The piped value itself can't go.
+        let c = compile(src);
+        assert!(set_arg(src, &c.file, 1, 0, None).is_err());
+        // Removing an omitted argument changes nothing.
+        assert_eq!(set(SRC, "add", 1, None), SRC);
+    }
+
+    #[test]
+    fn values_equal_to_the_default_remove_the_argument() {
+        let c = compile(SRC);
+        let i = stmt(&c.file, "n");
+        // `freq` defaults to 4: setting it to 4.0 removes it.
+        let t = set_value(SRC, &c.file, i, 1, "4.0").unwrap();
+        assert!(t.contains("let n      = fbm(uv, octaves=3)"), "{t}");
+        sound(&t);
+        // Anything else writes it; an omitted one is added by name.
+        let t = set_value(SRC, &c.file, i, 1, "6").unwrap();
+        assert!(t.contains("fbm(uv, freq=6, octaves=3)"), "{t}");
+        let j = stmt(&c.file, "add");
+        let t = set_value(SRC, &c.file, j, 1, "6").unwrap();
+        assert!(t.contains("let add    = fbm(uv, freq=6)"), "{t}");
+        sound(&t);
+        // An enum: the default removes it, another choice is written.
+        let ps = params(&c.file, SRC, "fbm", &[]).unwrap();
+        let basis = ps.iter().position(|p| p.name == "basis").unwrap();
+        let t = set_value(SRC, &c.file, j, basis, "simplex").unwrap();
+        assert!(t.contains("let add    = fbm(uv, basis=simplex)"), "{t}");
+        sound(&t);
+        let c2 = compile(&t);
+        let back = set_value(&t, &c2.file, j, basis, "perlin").unwrap();
+        assert_eq!(back, SRC);
+    }
+
+    #[test]
+    fn connect_and_disconnect_rows() {
+        let c = compile(SRC);
+        let h = stmt(&c.file, "height");
+        let src = Source {
+            name: "k".into(),
+            output: None,
+        };
+        // Wiring a param into `b` replaces the literal and records it.
+        let r = try_connect(SRC, &c, &src, h, 1, (None, None)).unwrap();
+        assert!(r.text.contains("mix(cells, k, add)"), "{}", r.text);
+        assert_eq!(r.replaced.as_deref(), Some("1.0"));
+        sound(&r.text);
+        // Unplugging puts the recorded literal back...
+        let c2 = compile(&r.text);
+        let rv = revert(&r.text, &c2.file, h, 1, None, Some("1.0")).unwrap();
+        assert_eq!(rv, Revert::Literal("1.0".into()));
+        assert_eq!(disconnect(&r.text, &c2.file, h, 1, &rv).unwrap(), SRC);
+        // ...without a record, a param's value.
+        let rv = revert(&r.text, &c2.file, h, 1, None, None).unwrap();
+        assert_eq!(rv, Revert::Literal("3".into()));
+        // An argument with a default is removed; a required one gets zero.
+        let n = stmt(&c.file, "n");
+        let rv = revert(SRC, &c.file, n, 2, None, None).unwrap();
+        assert_eq!(rv, Revert::Default);
+        let t = disconnect(SRC, &c.file, n, 2, &rv).unwrap();
+        assert!(t.contains("let n      = fbm(uv, freq=k)\n"), "{t}");
+        let rv = revert(SRC, &c.file, h, 0, Some(Type::Float), None).unwrap();
+        assert_eq!(rv, Revert::Literal("0.0".into()));
+        let t = disconnect(SRC, &c.file, h, 0, &rv).unwrap();
+        assert!(t.contains("mix(0.0, 1.0, add)"), "{t}");
+        sound(&t);
+        // Wiring into an omitted argument adds it by name.
+        let a = stmt(&c.file, "add");
+        let r = try_connect(SRC, &c, &src, a, 1, (None, None)).unwrap();
+        assert!(
+            r.text.contains("let add    = fbm(uv, freq=k)"),
+            "{}",
+            r.text
+        );
+        sound(&r.text);
+        // A source defined after the node moves above it.
+        let late = Source {
+            name: "soft".into(),
+            output: None,
+        };
+        let r = try_connect(SRC, &c, &late, h, 1, (None, None)).unwrap();
+        assert_eq!(r.moved.as_deref(), Some("soft"));
+        sound(&r.text);
+        // A wire that doesn't type-check is refused.
+        let bad = "let a = fbm(uv)\nlet s = circle(uv, 0.3)\nout o = a\n";
+        let c = compile(bad);
+        let v = Source {
+            name: "uv".into(),
+            output: None,
+        };
+        assert!(try_connect(bad, &c, &v, 1, 1, (Some(Type::Vec2), Some(Type::Float))).is_err());
+    }
+
+    #[test]
+    fn expression_reads_and_rows() {
+        let src = "\
+block b(x: float = 1.0) -> (o: float, p: float) {
+    (o: x, p: x)
+}
+
+let a = fbm(uv)
+let e = (a + b.o) * a - b.p
+out o = e
+";
+        let c = compile(src);
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let mut out = Vec::new();
+        let outs = |n: &str| {
+            if n == "b" {
+                vec!["o".to_string(), "p".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        reads(&c.file.stmts[2].value, &outs, &mut out);
+        let want = [
+            ("a".to_string(), None),
+            ("b".to_string(), Some("o".to_string())),
+            ("b".to_string(), Some("p".to_string())),
+        ];
+        assert_eq!(out, want);
+        // Connecting into the `a` row replaces every `a`.
+        let k = Source {
+            name: "uv".into(),
+            output: None,
+        };
+        let r = connect_name(src, &c.file, &k, 2, "a", None);
+        let r = r.unwrap();
+        assert!(
+            r.text.contains("let e = (uv + b.o) * uv - b.p"),
+            "{}",
+            r.text
+        );
+        // Only `b.p` changes when its row is connected.
+        let r = connect_name(
+            src,
+            &c.file,
+            &Source {
+                name: "a".into(),
+                output: None,
+            },
+            2,
+            "b",
+            Some("p"),
+        )
+        .unwrap();
+        assert!(r.text.contains("let e = (a + b.o) * a - a"), "{}", r.text);
+        sound(&r.text);
+    }
+
+    #[test]
+    fn presets_compile() {
+        for (name, value) in PRESETS {
+            let t = format!("let {name}1 = {value}\nout o = {name}1\n");
+            let c = compile(&t);
+            assert!(!c.has_errors(), "{t}\n{:?}", c.diagnostics);
+        }
+    }
+}

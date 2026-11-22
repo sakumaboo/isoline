@@ -99,6 +99,13 @@ statement that doesn't parse shows as a red error node with its text and error
 be moved, deleted, renamed and edited. Sliders, colour pickers and node widgets
 wait for the fix, and the preview and thumbnails keep their last good bake.
 
+Every node shows all of its inputs and outputs. A `let` whose value is one call,
+such as `let height = mix(cells, 1.0, add)` or `x |> smoothstep(0.0, 0.6)`, has a
+row per parameter of the function (`a`, `b`, `t`): a wire, a value you can scrub or
+pick (enums are dropdowns), the parameter's default (dimmed; editing it writes
+`freq=8`, setting it back removes it), or a read-only chip for an expression
+argument. Any other `let` is an `expression` node with a row per name it reads.
+
 ![The node canvas: bricks_blocks.isoline with the mask block selected and its thumbnail](docs/img/editor-canvas.png)
 
 | Action | |
@@ -107,13 +114,13 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | click · Shift+click | select · toggle in selection |
 | drag empty canvas · Shift+drag · Ctrl+drag | box-select · add to selection · remove from selection |
 | drag a node | move it; writes `#[pos(x, y)]`, snapped to a 20-unit grid |
-| drag an output port onto a block input | wire it (rewrites the input's binding, with type feedback) |
+| drag an output port onto an input row | wire it (rewrites a block input's binding, that one call argument, or an expression's name; with type feedback) |
 | drag from an input onto an output | wire it from the input end (a later source moves up above its user) |
-| drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input reverts to its default, a `let` / `out` reference to a literal) · move it there · cancel |
+| drag a wire off an input · onto empty canvas · onto another input · `Esc` | pick it up · unplug (a block input or argument reverts to its literal or default, an expression / `out` reference becomes a literal) · move it there · cancel |
 | click a wire, then `Del` / `Backspace` · right-click a wire or a connected input | remove it · "disconnect" (dashed wires come from params and `uv`) |
-| drag / click a value, click a swatch | scrub / type a literal input in place; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
+| drag / click a value, click a swatch or a dropdown | scrub / type a literal input or argument in place, or pick an enum argument; every colour literal (gradient stops too) has a swatch on its node, in the params pane, in the code pane and in the node editor; the picker offers the file's colours |
 | while typing a value: `Enter` · `Esc` · `Tab` / `Shift+Tab` · `↑` / `↓` | set it (an invalid value shows in red and is not set) · cancel · set it and type the next / previous value · nudge one step (Shift ×0.1, Ctrl ×10) |
-| `Tab` or double-click empty canvas, `+` on a port | add a node, param or out from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
+| `Tab` or double-click empty canvas, `+` on a port | add a node, param, out or expression (`add`, `multiply`, `mix`, …) from a searchable list (↑ / ↓ or hover picks, `Enter` adds) |
 | drag an output's wire onto empty canvas | add a node there, wired from the output: the list shows only nodes with an input that takes it (`Esc` cancels) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |

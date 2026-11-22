@@ -351,8 +351,9 @@ pub fn rect_under(r: Rect, z: f32) -> Rect {
 const SUBTITLE: f32 = 16.0;
 
 /// Where node `n`'s thumbnail goes when the node is drawn at screen rect `r`,
-/// at zoom `z`: under the box, and for a compact node (#86) under its
-/// subtitle too, so the thumbnail never covers it.
+/// at zoom `z`: under the box, and for any node but a block (compact, call
+/// and expression nodes, #85, #86) under its subtitle too, so the thumbnail
+/// never covers it.
 pub fn rect_for(n: &Node, r: Rect, z: f32) -> Rect {
     let below = if n.is_block() { 0.0 } else { SUBTITLE * z };
     rect_under(r.with_max_y(r.bottom() + below), z)
