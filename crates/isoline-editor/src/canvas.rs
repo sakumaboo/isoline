@@ -389,6 +389,33 @@ pub fn port_rows(n: &Node) -> usize {
     }
 }
 
+/// Height in canvas units of the band a node's title is centred in: the
+/// header of a block (expanded or collapsed), or a compact node's box
+/// without its swatch strip.
+fn title_band(n: &Node) -> f32 {
+    if n.is_block() { HEADER_H } else { NODE_H }
+}
+
+/// The inline rename field (#17, #82) over node rectangle `r` (screen
+/// space) at zoom `z`, for a title centred in a `band` tall header and a font
+/// whose row is `row_h` tall. Returns the field and the `TextEdit` margin,
+/// whole pixels as egui rounds margins to them: the text row starts exactly
+/// where the title is drawn and is centred on it vertically, so opening the
+/// editor doesn't move the name, and the margins scale with zoom.
+fn rename_field(r: Rect, band: f32, z: f32, row_h: f32) -> (Rect, Vec2) {
+    let title = pos2(r.left() + (STRIPE + PAD) * z, r.top() + band * 0.5 * z);
+    let mx = (4.0 * z).round().max(1.0);
+    // Inset the field 4 units from the top and bottom of the band.
+    let my = (((band - 8.0) * z - row_h) * 0.5).round().max(0.0);
+    let half = row_h * 0.5 + my;
+    let right = (r.right() - 4.0 * z).max(title.x + mx);
+    let field = Rect::from_min_max(
+        pos2(title.x - mx, title.y - half),
+        pos2(right, title.y + half),
+    );
+    (field, vec2(mx, my))
+}
+
 /// Box size in canvas units; `ch` is the monospace advance at 100%. Blocks
 /// grow with their port count and labels.
 pub fn node_size(n: &Node, ch: f32) -> Vec2 {
@@ -1763,11 +1790,7 @@ impl Canvas {
                     StrokeKind::Inside,
                 );
             }
-            let header_y = if n.is_block() {
-                r.top() + HEADER_H * 0.5 * z
-            } else {
-                r.top() + NODE_H * 0.5 * z
-            };
+            let header_y = r.top() + title_band(n) * 0.5 * z;
             let renaming = self.renaming.as_ref().is_some_and(|rn| rn.key == key(n));
             if text_ok && !renaming {
                 painter.text(
@@ -2572,19 +2595,13 @@ impl Canvas {
             self.renaming = None;
             return;
         };
-        let (r, z) = (screen[i], self.view.zoom);
-        let field = Rect::from_min_max(
-            pos2(r.left() + (STRIPE + PAD * 0.5) * z, r.top() + 4.0 * z),
-            pos2(
-                r.right() - 4.0 * z,
-                r.top() + (HEADER_H.min(r.height() / z) - 4.0) * z,
-            ),
-        );
+        let row_h = ui.fonts_mut(|f| f.row_height(font));
+        let (field, margin) = rename_field(screen[i], title_band(&nodes[i]), self.view.zoom, row_h);
         let resp = ui.put(
             field,
             egui::TextEdit::singleline(&mut rn.buf)
                 .font(font.clone())
-                .margin(vec2(4.0, 0.0)),
+                .margin(margin),
         );
         if std::mem::take(&mut rn.fresh) {
             resp.request_focus();
@@ -3623,6 +3640,65 @@ out o = mix2
                 1.5,
                 clip
             ));
+        }
+    }
+
+    /// The rename field puts its text row exactly over the node title, for
+    /// block headers, compact nodes and collapsed blocks, at any zoom (#82).
+    #[test]
+    fn rename_field_lines_up_with_the_title() {
+        let src =
+            format!("{BLOCKS}#[collapsed]\nblock c(a: float = 1.0) -> o: float {{\n    a\n}}\n");
+        let nodes = nodes_of(&src);
+        let find = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        let cases = [
+            (find("terrain"), "block"),
+            (find("sea"), "param"),
+            (find("x"), "let"),
+            (find("o"), "out"),
+            (find("c"), "collapsed"),
+        ];
+        assert!(cases[4].0.collapsed && cases[4].0.is_block());
+        assert!(!cases[1].0.is_block() && !cases[2].0.is_block());
+        for (n, what) in cases {
+            let size = node_size(n, 8.0);
+            for z in [0.5, 1.0, 1.37, 2.0] {
+                let r = Rect::from_min_size(pos2(103.25, -41.5), size * z);
+                // The monospace row is a little taller than the font size.
+                let row_h = theme::FONT_SIZE * z * 1.2;
+                let band = title_band(n);
+                let (field, m) = rename_field(r, band, z, row_h);
+                let at = format!("{what} at zoom {z}");
+                // Where the title is drawn: LEFT_CENTER at this point.
+                let title = pos2(r.left() + (STRIPE + PAD) * z, r.top() + band * 0.5 * z);
+                assert_eq!(m, m.round(), "{at}: egui rounds margins");
+                assert!(m.x >= 1.0 && m.y >= 0.0, "{at}");
+                assert!(
+                    (m.x - 4.0 * z).abs() <= 0.5 || m.x == 1.0,
+                    "{at}: margin scales"
+                );
+                let text = field.min + m;
+                assert!(
+                    (text.x - title.x).abs() < 1e-3,
+                    "{at}: text starts at the title"
+                );
+                let mid = text.y + row_h * 0.5;
+                assert!(
+                    (mid - title.y).abs() < 1e-3,
+                    "{at}: text row centred on the title"
+                );
+                assert!((field.height() - (row_h + 2.0 * m.y)).abs() < 1e-3, "{at}");
+                assert!((field.center().y - title.y).abs() < 1e-3, "{at}");
+                assert!(field.left() > r.left() && field.right() < r.right(), "{at}");
+                assert!(
+                    field.top() >= r.top() && field.bottom() <= r.bottom(),
+                    "{at}"
+                );
+                assert!(
+                    field.bottom() <= r.top() + band * z,
+                    "{at}: inside the header"
+                );
+            }
         }
     }
 }
