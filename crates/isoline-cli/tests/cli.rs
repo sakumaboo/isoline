@@ -411,3 +411,67 @@ fn targets_share_a_gpu_pipeline() {
     let b = std::fs::read(dir.join("a2/g_m.png")).unwrap();
     assert_ne!(a, b);
 }
+
+/// Graphs with passes (docs/DESIGN.md §19) bake on the CPU until the GPU
+/// backend has stages (#76).
+#[test]
+fn pass_graphs_bake_on_the_cpu() {
+    let graph = root().join("tests/passes/blur.isoline");
+    for backend in ["cpu", "auto"] {
+        let out = scratch(&format!("passes-{backend}"));
+        let (code, _, err) = run(bin()
+            .arg("build")
+            .arg(&graph)
+            .args(["--size", "32", "--backend", backend, "--out"])
+            .arg(&out));
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("3 outputs · 3 passes ·"), "{err}");
+        assert!(err.contains("cpu · 32×32"), "{err}");
+        for o in ["height", "normal", "albedo"] {
+            assert!(out.join(format!("blur_{o}.png")).is_file(), "missing {o}");
+        }
+        if backend == "auto" {
+            assert!(err.contains("bake on the CPU until the GPU"), "{err}");
+        }
+    }
+    let out = scratch("passes-gpu");
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&graph)
+        .args(["--size", "32", "--backend", "gpu", "--out"])
+        .arg(&out));
+    assert_eq!(code, 3, "{err}");
+    assert!(
+        err.contains("GPU backend cannot bake yet; use --backend cpu"),
+        "{err}"
+    );
+}
+
+#[test]
+fn ir_and_check_show_passes() {
+    let graph = root().join("tests/passes/blur.isoline");
+    let (code, out, _) = run(bin().arg("ir").arg(&graph));
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with("pass 0 · mask · 256² wrap · eval\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pass 2 · soft · auto wrap · eval ← pass 1\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nmain\n") && out.contains("load p2.0"),
+        "{out}"
+    );
+    let (code, out, err) = run(bin().arg("ir").arg(&graph).args(["--emit", "wgsl"]));
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("GPU backend cannot compile yet"), "{err}");
+    let (code, _, err) = run(bin().args(["check", "--seams"]).arg(&graph));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("3 outputs · 3 passes ·"), "{err}");
+    let (code, _, err) = run(bin()
+        .args(["fmt", "--check"])
+        .arg(root().join("tests/passes")));
+    assert_eq!(code, 0, "run `isoline fmt tests/passes`: {err}");
+}

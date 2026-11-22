@@ -1887,7 +1887,7 @@ fn catalogue() -> Vec<Builtin> {
                 let h = lw.arg_expr(c, 0);
                 let strength = lw.argf(c, 1);
                 let flip = lw.konst(c, 2).unwrap_or(0.0) != 0.0;
-                let (ex, ey) = lw.texel;
+                let (ex, ey) = lw.fd_step(h);
                 let hl = sample_offset(lw, h, -ex, 0.0);
                 let hr = sample_offset(lw, h, ex, 0.0);
                 let hu = sample_offset(lw, h, 0.0, -ey);
@@ -1922,7 +1922,7 @@ fn catalogue() -> Vec<Builtin> {
             |lw, c| {
                 let h = lw.arg_expr(c, 0);
                 let scale = lw.argf(c, 1);
-                let (ex, ey) = lw.texel;
+                let (ex, ey) = lw.fd_step(h);
                 let h0 = sample_offset(lw, h, 0.0, 0.0);
                 let hl = sample_offset(lw, h, -ex, 0.0);
                 let hr = sample_offset(lw, h, ex, 0.0);

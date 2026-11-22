@@ -524,11 +524,9 @@ fn top_level(text: &str, file: &File, compiled: &Compiled, before: usize) -> Vec
             .let_types
             .iter()
             .find(|(i, _)| {
-                compiled
-                    .file
-                    .stmts
-                    .get(*i)
-                    .is_some_and(|s| s.kind == StmtKind::Let && s.name.name == name)
+                compiled.file.stmts.get(*i).is_some_and(|s| {
+                    matches!(s.kind, StmtKind::Let | StmtKind::Pass) && s.name.name == name
+                })
             })
             .map(|(_, t)| *t))
     };
@@ -537,7 +535,8 @@ fn top_level(text: &str, file: &File, compiled: &Compiled, before: usize) -> Vec
         let name = s.name.name.as_str();
         let cands = match s.kind {
             StmtKind::Param => vec![Cand::new(name, Kind::Param, param_ty(name))],
-            StmtKind::Let => vec![Cand::new(name, Kind::Let, let_ty(name))],
+            // A pass reads like a `let` (docs/DESIGN.md §19.2).
+            StmtKind::Let | StmtKind::Pass => vec![Cand::new(name, Kind::Let, let_ty(name))],
             StmtKind::Block => {
                 let info = compiled.blocks.iter().find(|b| b.name == name);
                 let outs: Vec<(String, String)> = match info {

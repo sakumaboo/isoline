@@ -10,6 +10,13 @@
 //! sibling `X.isoline` (blocks are inlined, docs/DESIGN.md §5.7.6), so it has
 //! no goldens of its own: it is compared with `X`'s, and blessing never
 //! rewrites them from the block form.
+//!
+//! Graphs with passes (docs/DESIGN.md §19) live in `tests/passes/` for now,
+//! with goldens named by the file (`tests/passes/blur.isoline` →
+//! `blur_*.png`). They move to `examples/` when the GPU backend bakes passes
+//! (#76), since the GPU cross-check reads every graph there. Every graph is
+//! baked by the CPU stage runner; one without passes is a single stage,
+//! baked exactly as before.
 
 use std::path::{Path, PathBuf};
 
@@ -23,8 +30,9 @@ fn root() -> PathBuf {
 }
 
 fn examples() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(root().join("examples"))
-        .unwrap()
+    let mut v: Vec<PathBuf> = ["examples", "tests/passes"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(root().join(d)).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "isoline"))
         .collect();
@@ -43,7 +51,7 @@ fn golden_graph(graph: &str) -> (String, bool) {
     }
 }
 
-fn program(path: &Path) -> isoline_core::Program {
+fn program(path: &Path) -> isoline_core::Staged {
     let src = std::fs::read_to_string(path).unwrap();
     let c = compile(
         &src,
@@ -54,7 +62,7 @@ fn program(path: &Path) -> isoline_core::Program {
         },
     );
     assert!(!c.has_errors(), "{}: {:?}", path.display(), c.diagnostics);
-    c.program.unwrap()
+    c.staged.unwrap()
 }
 
 #[test]
@@ -75,7 +83,7 @@ fn golden_images() {
         let graph = path.file_stem().unwrap().to_string_lossy().into_owned();
         let (golden_graph, shared) = golden_graph(&graph);
         let p = program(&path);
-        let baked = isoline_cpu::bake(&p, SIZE, SIZE);
+        let baked = isoline_cpu::bake_staged(&p, SIZE, SIZE);
         for o in &baked.outputs {
             let bytes = encode(&baked, o, Format::Png, None).unwrap();
             let golden = dir.join(output_file_name(&golden_graph, &o.name, Format::Png));
@@ -125,10 +133,25 @@ fn block_form_examples_share_their_flat_goldens() {
 }
 
 #[test]
+fn pass_examples_have_passes() {
+    let blur = program(&root().join("tests/passes/blur.isoline"));
+    assert_eq!(blur.passes.len(), 3, "{blur}");
+    for path in examples() {
+        let in_passes = path.parent().is_some_and(|d| d.ends_with("passes"));
+        assert_eq!(
+            !program(&path).is_single(),
+            in_passes,
+            "{}: graphs with passes go in tests/passes/ until #76",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn examples_tile_seamlessly() {
     for path in examples() {
         let p = program(&path);
-        for (output, err) in isoline_cpu::seam_error(&p, SIZE, SIZE) {
+        for (output, err) in isoline_cpu::seam_error_staged(&p, SIZE, SIZE) {
             // Normalised outputs; f32 rounding of `u + 1` is the only allowed difference.
             // SDF outputs from repeat() are exact; derivative outputs amplify rounding slightly.
             assert!(

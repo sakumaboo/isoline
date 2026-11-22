@@ -53,7 +53,7 @@ pub fn parse(src: &str) -> Parsed {
                 )
                 .at(
                     t.span,
-                    "statements start with `param`, `let`, `out`, `set`, `block` or `fn`",
+                    "statements start with `param`, `let`, `pass`, `out`, `set`, `block` or `fn`",
                 ),
             );
             p.pos += 1;
@@ -293,6 +293,7 @@ impl<'a> Parser<'a> {
             Tok::Set => Some(StmtKind::Set),
             Tok::Block => Some(StmtKind::Block),
             Tok::Fn => Some(StmtKind::Fn),
+            Tok::Pass => Some(StmtKind::Pass),
             _ => None,
         };
         let next = self.toks[(self.pos + 1).min(self.toks.len() - 1)];
@@ -357,6 +358,7 @@ impl<'a> Parser<'a> {
             Tok::Param => StmtKind::Param,
             Tok::Let => StmtKind::Let,
             Tok::Out => StmtKind::Out,
+            Tok::Pass => StmtKind::Pass,
             _ => StmtKind::Set,
         };
         let name = self.ident("a name")?;
@@ -375,11 +377,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let pass = if kind == StmtKind::Pass {
+            Some(Box::new(self.pass_settings()?))
+        } else {
+            None
+        };
         let end = self.toks[self.pos.saturating_sub(1)].span;
         if !self.peek().starts_item() && self.peek() != Tok::Eof {
             let mut d = self.unexpected("the end of the statement");
             if self.peek() == Tok::In && kind != StmtKind::Param {
                 d = d.note("ranges (`in LO..HI`) are only allowed on `param`");
+            }
+            if self.peek() == Tok::With && kind != StmtKind::Pass {
+                d = d.note("settings (`with res=…`) are only allowed on `pass`");
             }
             return Err(d);
         }
@@ -394,6 +404,35 @@ impl<'a> Parser<'a> {
             attr_groups: Vec::new(),
             block: None,
             func: None,
+            pass,
+        })
+    }
+
+    /// `[with name=value ("," name=value)*]` after a `pass` item's value
+    /// (docs/DESIGN.md §19.3). `with` ends the value as `in` ends a param's.
+    fn pass_settings(&mut self) -> PResult<PassSettings> {
+        let Some(with) = self.eat(Tok::With) else {
+            return Ok(PassSettings::default());
+        };
+        let mut settings = Vec::new();
+        loop {
+            let name = self.ident("a setting name (`res` or `addr`)")?;
+            if self.peek() != Tok::Eq {
+                return Err(self
+                    .unexpected("`=`")
+                    .note("settings are written `res=512` or `addr=clamp`"));
+            }
+            self.bump();
+            let value = self.expr()?;
+            let span = name.span.to(value.span);
+            settings.push(PassSetting { name, value, span });
+            if self.eat(Tok::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(PassSettings {
+            with: Some(with.span),
+            settings,
         })
     }
 
@@ -444,6 +483,7 @@ impl<'a> Parser<'a> {
                 tail,
             })),
             func: None,
+            pass: None,
         })
     }
 
@@ -592,6 +632,7 @@ impl<'a> Parser<'a> {
                 lets,
                 tail,
             })),
+            pass: None,
         })
     }
 
@@ -651,6 +692,7 @@ impl<'a> Parser<'a> {
                 | Tok::Set
                 | Tok::Block
                 | Tok::Fn
+                | Tok::Pass
                 | Tok::HashBracket
         ) {
             if self.bump().tok == Tok::LBrace {
@@ -703,7 +745,7 @@ impl<'a> Parser<'a> {
                     self.diags
                         .push(attr_not_allowed(t.span.to(self.prev_span())));
                 }
-                Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn => {
+                Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::Pass => {
                     let (item, result) = self.body_words();
                     self.diags.push(
                         self.unexpected(&format!("`let` or the {item}'s {result} expression"))
@@ -797,7 +839,14 @@ impl<'a> Parser<'a> {
         // A top-level item right after the tail: only the `}` is missing.
         if matches!(
             self.peek(),
-            Tok::Eof | Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::HashBracket
+            Tok::Eof
+                | Tok::Param
+                | Tok::Out
+                | Tok::Set
+                | Tok::Block
+                | Tok::Fn
+                | Tok::Pass
+                | Tok::HashBracket
         ) {
             self.unclosed_body(&lets);
             let end = self.prev_span();
@@ -831,7 +880,7 @@ impl<'a> Parser<'a> {
         // that follows the unclosed body: parse it there.
         if !matches!(
             self.peek(),
-            Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn
+            Tok::Param | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::Pass
         ) {
             // Skipping a piece with no indent: most likely a top-level `let`
             // that the unclosed body took in, now lost.
@@ -877,6 +926,7 @@ impl<'a> Parser<'a> {
             attr_groups: Vec::new(),
             block: None,
             func: None,
+            pass: None,
         })
     }
 

@@ -1,0 +1,21 @@
+// tests/passes/blur.isoline — a soft cell mask: a hard mask stored in a pass, then
+// blurred by two more passes, horizontally and then vertically (5 binomial taps each)
+param radius = 0.012 in 0.0..0.05
+
+// One blur direction: taps at -2d..2d with weights 1 4 6 4 1.
+fn blur5(f: float, d: vec2) -> float {
+    let outer = f.at(uv - 2 * d) + f.at(uv + 2 * d)
+    let inner = f.at(uv - d) + f.at(uv + d)
+    (outer + 4 * inner + 6 * f) / 16
+}
+
+let cells = worley(uv, freq=6, jitter=0.9)
+
+#[preview]
+pass mask   = cells |> smoothstep(0.3, 0.32) with res=256
+pass soft_x = blur5(mask, vec2(radius / 2, 0.0))
+pass soft   = blur5(soft_x, vec2(0.0, radius / 2))
+
+out height = soft
+out normal = normal_from_height(soft, strength=2.0)
+out albedo = gradient_map(soft, [0.0: #1a1c2c, 0.5: #3b5dc9, 1.0: #a7f070])

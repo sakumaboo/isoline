@@ -367,7 +367,7 @@ impl App {
         if self.submitted == self.doc.generation {
             return;
         }
-        if let (Some(p), Some(g)) = (&self.doc.compiled.program, &self.doc.compiled.gpu_program) {
+        if let (Some(p), Some(g)) = (&self.doc.compiled.staged, &self.doc.compiled.gpu_staged) {
             self.submitted = self.doc.generation;
             self.preview.submit(Job {
                 generation: self.doc.generation,

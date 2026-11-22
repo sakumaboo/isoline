@@ -9,12 +9,15 @@
 //! worker for the whole session, so its pipeline cache does too: a param drag
 //! that leaves the program's structure alone (a non-structural param, docs/
 //! DESIGN.md §5.2) only rewrites the uniform buffer and re-dispatches.
+//!
+//! A graph with passes (docs/DESIGN.md §19) previews on the CPU until the
+//! GPU backend has stages (#76).
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use isoline_core::{Baked, Program};
+use isoline_core::{Baked, Program, Staged};
 use isoline_lang::Extra;
 
 use crate::commands::PreviewBackend;
@@ -22,10 +25,10 @@ use crate::thumbs;
 
 pub struct Job {
     pub generation: u64,
-    /// The canonical program (baked on the CPU).
-    pub program: Arc<Program>,
+    /// The canonical program (baked on the CPU), with its passes.
+    pub program: Arc<Staged>,
     /// The same with non-structural params as uniforms (baked on the GPU).
-    pub gpu_program: Arc<Program>,
+    pub gpu_program: Arc<Staged>,
     pub size: u32,
     pub backend: PreviewBackend,
     /// The thumbnail programs, baked at [`thumbs::SIZE`]² after the main one.
@@ -127,6 +130,29 @@ fn bake(
     }
 }
 
+/// [`bake`] for a staged program: one without passes bakes exactly as
+/// [`bake`] does; one with passes bakes on the CPU, with a note the first
+/// time (`noted`) another backend was asked for.
+fn bake_stages(
+    gpu: &mut GpuSlot,
+    noted: &mut bool,
+    backend: PreviewBackend,
+    program: &Staged,
+    gpu_program: &Staged,
+    size: u32,
+) -> (Result<Baked, String>, PreviewBackend, Option<String>) {
+    if program.is_single() && gpu_program.is_single() {
+        return bake(gpu, backend, &program.main, &gpu_program.main, size);
+    }
+    let note = (backend != PreviewBackend::Cpu && !std::mem::replace(noted, true))
+        .then(|| "this graph has passes; previewing on the CPU".to_string());
+    (
+        Ok(isoline_cpu::bake_staged(program, size, size)),
+        PreviewBackend::Cpu,
+        note,
+    )
+}
+
 fn worker(
     jobs: Receiver<Job>,
     done: Sender<Done>,
@@ -134,6 +160,7 @@ fn worker(
     wake: impl Fn(),
 ) {
     let mut gpu: GpuSlot = None;
+    let mut noted = false;
     // A job taken off the queue while deciding whether to bake thumbnails.
     let mut next: Option<Job> = None;
     let mut last_thumbs: Option<Instant> = None;
@@ -150,8 +177,9 @@ fn worker(
             job = newer;
         }
         let t = Instant::now();
-        let (baked, backend, note) = bake(
+        let (baked, backend, note) = bake_stages(
             &mut gpu,
+            &mut noted,
             job.backend,
             &job.program,
             &job.gpu_program,
@@ -233,6 +261,43 @@ mod tests {
             assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
             assert_eq!(used, PreviewBackend::Cpu);
         }
+    }
+
+    /// A graph with passes previews on the CPU whatever the backend, with a
+    /// note the first time (#76 adds GPU stages).
+    #[test]
+    fn graphs_with_passes_preview_on_the_cpu() {
+        let c = compiled("pass p = fbm(uv) with res=16\nout o = p.at(uv * 2)");
+        let (s, g) = (c.staged.unwrap(), c.gpu_staged.unwrap());
+        assert_eq!(s.passes.len(), 1);
+        let want = isoline_cpu::bake_staged(&s, 8, 8);
+        let mut gpu: GpuSlot = None;
+        let mut noted = false;
+        for (i, backend) in [
+            PreviewBackend::Auto,
+            PreviewBackend::Gpu,
+            PreviewBackend::Cpu,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (baked, used, note) = bake_stages(&mut gpu, &mut noted, backend, &s, &g, 8);
+            assert_eq!(baked.unwrap(), want);
+            assert_eq!(used, PreviewBackend::Cpu);
+            assert_eq!(note.is_some(), i == 0, "{backend:?}: {note:?}");
+        }
+        assert!(gpu.is_none(), "the GPU is never opened");
+        // A graph without passes bakes exactly as before.
+        let (a, b) = pair();
+        let (baked, _, _) = bake_stages(
+            &mut gpu,
+            &mut noted,
+            PreviewBackend::Cpu,
+            &a.clone().into(),
+            &b.into(),
+            8,
+        );
+        assert_eq!(baked.unwrap(), isoline_cpu::bake(&a, 8, 8));
     }
 
     /// On a GPU (skipped without one): `auto` bakes the uniform program, and

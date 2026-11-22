@@ -18,7 +18,7 @@ pub mod lexer;
 pub mod lower;
 pub mod parser;
 
-use isoline_core::{Program, Type};
+use isoline_core::{Program, Staged, Type};
 
 pub use check::{BlockInfo, BlockInputInfo, BlockOutputInfo, ParamInfo, Wire};
 pub use diag::{Diagnostic, Severity, Span, render};
@@ -85,14 +85,24 @@ pub struct Compiled {
     /// The AST. After a parse error: every statement that parsed, plus an
     /// error item per broken one (`file.errors`, docs/DESIGN.md §5.3).
     pub file: ast::File,
-    /// `None` if there were errors.
+    /// `None` if there were errors. For a graph with passes this is the
+    /// final stage, which reads the passes of [`Compiled::staged`]: bake
+    /// that instead.
     pub program: Option<Program>,
     /// `program` with every non-structural param loaded from a uniform slot
     /// instead of folded (docs/DESIGN.md §5.2): what the GPU bakes, so a
     /// change to such a param keeps the pipeline. It computes the same
     /// values; `program` stays the canonical, bit-identical reference.
-    /// `None` if there were errors.
+    /// `None` if there were errors. For a graph with passes, the final stage
+    /// of [`Compiled::gpu_staged`].
     pub gpu_program: Option<Program>,
+    /// The whole graph as a stage DAG (docs/DESIGN.md §19.6): its passes,
+    /// then `program` as `main`. A graph without passes has none, and
+    /// `main` is exactly `program`. `None` if there were errors.
+    pub staged: Option<Staged>,
+    /// [`Compiled::staged`] with non-structural params as uniforms; its
+    /// `main` is `gpu_program`. Every stage shares the uniform slots.
+    pub gpu_staged: Option<Staged>,
     pub diagnostics: Vec<Diagnostic>,
     /// Every param; [`ParamInfo::structural`] says which ones shape the program.
     pub params: Vec<ParamInfo>,
@@ -116,6 +126,11 @@ impl Compiled {
 
     pub fn error_count(&self) -> usize {
         self.diagnostics.iter().filter(|d| d.is_error()).count()
+    }
+
+    /// Does the graph have passes (more than one stage)?
+    pub fn has_passes(&self) -> bool {
+        self.staged.as_ref().is_some_and(|s| !s.is_single())
     }
 
     pub fn warning_count(&self) -> usize {
@@ -157,6 +172,8 @@ pub fn compile_with_extra_outputs(
         file: parsed.file,
         program: None,
         gpu_program: None,
+        staged: None,
+        gpu_staged: None,
         diagnostics: Vec::new(),
         params: Vec::new(),
         outputs: Vec::new(),
@@ -196,8 +213,10 @@ pub fn compile_with_extra_outputs(
         for (p, s) in out.params.iter_mut().zip(structural) {
             p.structural = s;
         }
-        out.program = Some(program);
-        out.gpu_program = Some(gpu_program);
+        out.program = Some(program.main.clone());
+        out.gpu_program = Some(gpu_program.main.clone());
+        out.staged = Some(program);
+        out.gpu_staged = Some(gpu_program);
         extra = gpu_extra.map(|gpu_program| Extra {
             program: lower::lower_lets(&checked, &lets, extra_size.0, extra_size.1, opts.seed),
             gpu_program,

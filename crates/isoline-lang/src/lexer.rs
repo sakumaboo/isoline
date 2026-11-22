@@ -18,7 +18,11 @@ pub enum Tok {
     Block,
     /// `fn` (docs/DESIGN.md §5.8).
     Fn,
+    /// `pass` (docs/DESIGN.md §19.3).
+    Pass,
     In,
+    /// `with`, before a `pass` item's settings.
+    With,
     // punctuation
     Plus,
     Minus,
@@ -57,7 +61,9 @@ impl Tok {
             Tok::Set => "`set`",
             Tok::Block => "`block`",
             Tok::Fn => "`fn`",
+            Tok::Pass => "`pass`",
             Tok::In => "`in`",
+            Tok::With => "`with`",
             Tok::Plus => "`+`",
             Tok::Minus => "`-`",
             Tok::Star => "`*`",
@@ -84,7 +90,7 @@ impl Tok {
     pub fn is_stmt_keyword(self) -> bool {
         matches!(
             self,
-            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::Fn
+            Tok::Param | Tok::Let | Tok::Out | Tok::Set | Tok::Block | Tok::Fn | Tok::Pass
         )
     }
 
@@ -145,7 +151,9 @@ pub fn lex(src: &str) -> Lexed {
                 "set" => Tok::Set,
                 "block" => Tok::Block,
                 "fn" => Tok::Fn,
+                "pass" => Tok::Pass,
                 "in" => Tok::In,
+                "with" => Tok::With,
                 _ => Tok::Ident,
             }
         } else if c.is_ascii_digit() || (c == b'.' && digit_at(i + 1)) {
@@ -467,6 +475,19 @@ mod tests {
         assert_eq!(kinds("fn fns fn_1"), vec![Fn, Ident, Ident, Eof]);
         assert!(Fn.is_stmt_keyword() && Fn.starts_item());
         assert_eq!(Fn.describe(), "`fn`");
+    }
+
+    #[test]
+    fn pass_keywords() {
+        use Tok::*;
+        assert_eq!(
+            kinds("pass p = h with res=512"),
+            vec![Pass, Ident, Eq, Ident, With, Ident, Eq, Int, Eof]
+        );
+        assert_eq!(kinds("passes with_ pass_1"), vec![Ident, Ident, Ident, Eof]);
+        assert!(Pass.is_stmt_keyword() && Pass.starts_item());
+        // `with` only ends a pass item's value; it never starts an item.
+        assert!(!With.is_stmt_keyword() && !With.starts_item());
     }
 
     #[test]
