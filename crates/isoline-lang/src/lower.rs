@@ -21,15 +21,27 @@
 //! constants the folded program has. A param is *structural* when a builtin
 //! needs its value at compile time ([`Lowerer::konst`]); [`lower_uniform`]
 //! finds those by lowering until no new one turns up.
+//!
+//! **Passes** (docs/DESIGN.md §19.2, §19.6). A `pass` item is lowered once,
+//! the first time something reads it: its value is lowered with `uv` bound to
+//! the pass's own texel centres (the builder's coordinate registers, as in
+//! every stage) and `texel` to its grid, then registered with
+//! [`Builder::eval_pass`]. Each read is a [`Builder::read`] at the current
+//! coordinate from the current stage's grid: a `Load` when aligned (an `auto`
+//! pass read at `uv` by the outputs), else a bilinear `Sample`, so `.at(q)`
+//! samples a pass at `q`. The result is a [`Staged`] program; a graph
+//! without passes is one stage, exactly the [`Program`] it always was.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use isoline_core::{BinOp, Builder, Output, Program, Reg, TernOp, Type, UnOp};
+use isoline_core::{
+    BinOp, Builder, Op, Output, PassId, Program, Reg, Res, Staged, TernOp, Type, UnOp,
+};
 
 use crate::ast::BinaryOp;
 use crate::builtins::{Kind, Param};
-use crate::check::{Checked, TArg, TCall, TExpr, TKind, param_refs};
+use crate::check::{Checked, CheckedPass, TArg, TCall, TExpr, TKind, param_refs};
 use crate::diag::{Diagnostic, Span};
 
 /// How params lower; see the module docs.
@@ -100,11 +112,29 @@ impl V {
     }
 }
 
+/// A lowered `pass` item: a pass, or its value when that does not vary over
+/// the grid (then there is nothing to store).
+#[derive(Clone, Copy, Debug)]
+enum PassRef {
+    Pass(PassId, u8),
+    Value(V),
+}
+
+/// What a value lowered in one stage depends on besides its coordinate: the
+/// stage's grid (for aligned reads) and its `texel`.
+type StageKey = (Res, u32, u32);
+
 pub struct Lowerer<'a> {
     pub b: Builder,
     coord: (Reg, Reg),
-    memo: HashMap<(usize, Reg, Reg), V>,
+    memo: HashMap<(usize, Reg, Reg, StageKey), V>,
     lets: &'a [TExpr],
+    passes: &'a [CheckedPass],
+    pass_memo: HashMap<usize, PassRef>,
+    /// The grid of the stage being lowered: `Auto` for the outputs.
+    stage: Res,
+    /// `texel` at the bake size.
+    bake_texel: (f32, f32),
     pub tile: bool,
     graph_seed: i64,
     cli_seed: i64,
@@ -121,13 +151,13 @@ pub struct Lowerer<'a> {
     let_params: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
-/// Lower a checked graph to an optimised program.
+/// Lower a checked graph to an optimised staged program.
 pub fn lower(
     checked: &Checked,
     width: u32,
     height: u32,
     cli_seed: i64,
-) -> (Program, Vec<Diagnostic>) {
+) -> (Staged, Vec<Diagnostic>) {
     let (p, diags, _) = lower_mode(checked, width, height, cli_seed, Mode::Folded);
     (p, diags)
 }
@@ -140,7 +170,7 @@ pub fn lower_mode(
     height: u32,
     cli_seed: i64,
     mode: Mode,
-) -> (Program, Vec<Diagnostic>, BTreeSet<usize>) {
+) -> (Staged, Vec<Diagnostic>, BTreeSet<usize>) {
     let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for o in &checked.outputs {
@@ -155,7 +185,7 @@ pub fn lower_mode(
     let Lowerer {
         b, diags, consumed, ..
     } = lw;
-    (b.finish(outputs), diags, consumed.into_inner())
+    (b.finish_staged(outputs), diags, consumed.into_inner())
 }
 
 /// Lets to lower as a second program, by name and index into
@@ -172,7 +202,7 @@ pub fn lower_uniform(
     height: u32,
     cli_seed: i64,
     extra: Option<ExtraLets>,
-) -> (Program, Option<Program>, Vec<bool>) {
+) -> (Staged, Option<Program>, Vec<bool>) {
     let n = checked.params.len();
     // Lowering needs the value of the params in `structural`; lower again
     // until it asks for no other (each round adds one at least, so this ends).
@@ -219,6 +249,8 @@ pub fn lower_uniform(
 /// outputs of a separate program, each named by its pair's string; used for
 /// the editor's node thumbnails (#14). The main program from [`lower`] is
 /// untouched: this is a second, independent lowering of the same tree.
+/// A let that reads a pass is left out (thumbnails are one stage; the editor
+/// shows passes in a later issue, docs/DESIGN.md §19.9).
 pub fn lower_lets(
     checked: &Checked,
     lets: &[(String, usize)],
@@ -251,6 +283,9 @@ fn lower_lets_mode(
             konst: None,
         });
         let val = lw.convert(val, ty.components());
+        if lw.reads_pass(val.regs()) {
+            continue;
+        }
         outputs.push(Output {
             name: name.clone(),
             ty,
@@ -272,15 +307,20 @@ impl<'a> Lowerer<'a> {
         let mut b = Builder::new();
         let u = b.coord_u();
         let v = b.coord_v();
+        let texel = (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32);
         Lowerer {
             b,
             coord: (u, v),
             memo: HashMap::new(),
             lets: &checked.lets,
+            passes: &checked.passes,
+            pass_memo: HashMap::new(),
+            stage: Res::Auto,
+            bake_texel: texel,
             tile: checked.tile,
             graph_seed: checked.seed,
             cli_seed,
-            texel: (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32),
+            texel,
             diags: Vec::new(),
             seen: HashSet::new(),
             structural: match mode {
@@ -550,7 +590,8 @@ impl<'a> Lowerer<'a> {
                 V::from_slice(&r)
             }
             TKind::Let(i) => {
-                let key = (*i, self.coord.0, self.coord.1);
+                let stage = (self.stage, self.texel.0.to_bits(), self.texel.1.to_bits());
+                let key = (*i, self.coord.0, self.coord.1, stage);
                 if let Some(v) = self.memo.get(&key) {
                     return *v;
                 }
@@ -588,7 +629,138 @@ impl<'a> Lowerer<'a> {
                 let v = (call.builtin.lower)(self, call);
                 self.convert(v, e.ty.components())
             }
+            TKind::Pass(i) => match self.pass(*i) {
+                PassRef::Value(v) => v,
+                PassRef::Pass(p, n) => {
+                    let (u, v) = self.coord;
+                    let r: Vec<Reg> = (0..n)
+                        .map(|c| self.b.read(p, c, u, v, self.stage))
+                        .collect();
+                    V::from_slice(&r)
+                }
+            },
             TKind::Error => V::scalar(self.c(0.0)),
+        }
+    }
+
+    /// Lower pass `i` (into [`Checked::passes`]) on first use.
+    fn pass(&mut self, i: usize) -> PassRef {
+        if let Some(&p) = self.pass_memo.get(&i) {
+            return p;
+        }
+        let passes = self.passes;
+        let cp = &passes[i];
+        let saved = (self.coord, self.stage, self.texel);
+        self.coord = (self.b.coord_u(), self.b.coord_v());
+        self.stage = cp.res;
+        self.texel = match cp.res {
+            Res::Fixed(r) => (1.0 / r as f32, 1.0 / r as f32),
+            Res::Auto => self.bake_texel,
+        };
+        let v = self.expr(&cp.value);
+        let v = self.convert(v, cp.ty.components());
+        (self.coord, self.stage, self.texel) = saved;
+        let p = if self.varies(v.regs()) {
+            let id = self
+                .b
+                .eval_pass(&cp.name, cp.ty, v.regs().to_vec(), cp.res, cp.addr);
+            PassRef::Pass(id, v.n)
+        } else {
+            self.warn(
+                "W0009",
+                cp.value.span,
+                format!("pass `{}` is constant", cp.name),
+                "this does not depend on `uv`".into(),
+            );
+            PassRef::Value(v)
+        };
+        self.pass_memo.insert(i, p);
+        p
+    }
+
+    /// Does any of `regs` depend on a register matching `hit`?
+    fn depends(&self, regs: &[Reg], hit: impl Fn(&Op) -> bool) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<Reg> = regs.to_vec();
+        while let Some(r) = stack.pop() {
+            if !seen.insert(r) {
+                continue;
+            }
+            let op = self.b.op(r);
+            if hit(&op) {
+                return true;
+            }
+            op.for_each_operand(|a| stack.push(a));
+        }
+        false
+    }
+
+    /// Does a value vary over the grid (read `uv` or a pass)?
+    fn varies(&self, regs: &[Reg]) -> bool {
+        self.depends(regs, |op| {
+            matches!(op, Op::CoordU | Op::CoordV) || op.pass().is_some()
+        })
+    }
+
+    /// Does a value read a pass?
+    fn reads_pass(&self, regs: &[Reg]) -> bool {
+        self.depends(regs, |op| op.pass().is_some())
+    }
+
+    /// The step for finite differences of the field `e`: `texel`, but at
+    /// least one texel of every pass that `e` reads (§19.4, "Derivatives of
+    /// a pass"), so differencing a bilinear pass does not show its grid. For
+    /// a field without passes this is `texel`.
+    pub fn fd_step(&self, e: &TExpr) -> (f32, f32) {
+        let mut step = self.texel;
+        let mut seen = HashSet::new();
+        self.pass_texels(e, &mut seen, &mut step);
+        step
+    }
+
+    fn pass_texels(&self, e: &TExpr, seen: &mut HashSet<usize>, step: &mut (f32, f32)) {
+        match &e.kind {
+            TKind::Pass(i) => {
+                let t = match self.passes[*i].res {
+                    Res::Fixed(r) => (1.0 / r as f32, 1.0 / r as f32),
+                    Res::Auto => self.bake_texel,
+                };
+                *step = (step.0.max(t.0), step.1.max(t.1));
+            }
+            TKind::Let(i) => {
+                if seen.insert(*i)
+                    && let Some(l) = self.lets.get(*i)
+                {
+                    self.pass_texels(l, seen, step);
+                }
+            }
+            TKind::Cast(a) | TKind::Neg(a) | TKind::Swizzle(a, _) => {
+                self.pass_texels(a, seen, step)
+            }
+            TKind::Arith(_, a, b) => {
+                self.pass_texels(a, seen, step);
+                self.pass_texels(b, seen, step);
+            }
+            TKind::Call(c) => {
+                for a in &c.args {
+                    match a {
+                        TArg::Expr(x) => self.pass_texels(x, seen, step),
+                        TArg::Stops(s) => {
+                            for (t, v) in s {
+                                self.pass_texels(t, seen, step);
+                                self.pass_texels(v, seen, step);
+                            }
+                        }
+                        TArg::Enum(..) => {}
+                    }
+                }
+            }
+            TKind::Number(_)
+            | TKind::Color(_)
+            | TKind::Param { .. }
+            | TKind::Uv
+            | TKind::Texel
+            | TKind::Error => {}
         }
     }
 
