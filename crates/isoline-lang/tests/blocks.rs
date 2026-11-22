@@ -516,7 +516,7 @@ fn attribute_warnings() {
     assert_eq!(label(&d), "did you mean `pos`?");
     assert_eq!(
         d.notes,
-        ["known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`"]
+        ["known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`"]
     );
     assert_eq!(label(&one("#[zzzzz]\nlet a = 1\nout o = a")), "ignored");
 
@@ -540,6 +540,12 @@ fn attribute_warnings() {
             "1",
         ),
         ("doc(1)", "attribute `doc` expects a string", "1"),
+        ("uv(1)", "attribute `uv` expects two numbers", "1"),
+        (
+            "texel(x, 1)",
+            "attribute `texel` expects two numbers",
+            "x, 1",
+        ),
     ] {
         let src = format!("#[{attr}]\nlet a = 1\nout o = a");
         let d = one(&src);
@@ -548,6 +554,8 @@ fn attribute_warnings() {
         assert_eq!(primary_text(&src, &d), at);
         assert_eq!(label(&d), "ignored");
     }
+    // `uv` and `texel` instances (#94) take two numbers, like `pos`.
+    clean("#[pos(200, 0), uv(-160, 0)]\nlet a = uv.x\n#[texel(-1.5, 2)]\nout o = a + texel.x");
     // Valid forms: negative and float positions, every colour form.
     clean(
         "#[pos(-1.5, 2), preview, collapsed, color(#fff), doc(\"x\")]\nlet a = 1\n#[color(#ffb000aa)]\nout o = a",

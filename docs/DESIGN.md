@@ -613,7 +613,7 @@ the source.
 | E0218 | output named like a swizzle, builtin or implicit value | `` `X` cannot be an output name `` | label: "choose another name"; note: "`B.X` would read as a swizzle" / "… as a call to the builtin `X`" / "`X` is a builtin value" |
 | E0219 | two inputs or two outputs share a name | `` `X` is declared twice in block `B` `` | label: "declared again here"; secondary: "first declared here" |
 | E0220 | input without a binding | `` input `X` of block `B` is not connected `` | label: "no value"; note: "wire it with `X = NAME` or give it a value"; if it also has no type: note "an unconnected input needs a type: `X: float`" |
-| W0005 | unknown attribute | `` unknown attribute `X` `` | label: "did you mean `pos`?" when close, else "ignored"; note: "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`" |
+| W0005 | unknown attribute | `` unknown attribute `X` `` | label: "did you mean `pos`?" when close, else "ignored"; note: "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`" |
 | W0006 | known attribute, wrong arguments | `` attribute `X` expects A `` (e.g. "`pos` expects two numbers") | label on the arguments: "ignored" |
 | W0007 | attribute repeated on one item | `` attribute `X` is given twice `` | label: "this one is used"; secondary: "this one is ignored" |
 
