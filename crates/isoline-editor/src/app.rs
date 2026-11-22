@@ -1812,6 +1812,9 @@ impl App {
         if !out.place.is_empty() || !out.instances.is_empty() {
             self.place(out.place, out.instances);
         }
+        if !out.delete_implicit.is_empty() {
+            self.delete_implicit(out.delete_implicit);
+        }
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
         }
@@ -2693,6 +2696,31 @@ impl App {
         };
         self.replace_text_labeled(new, Some(label.clone()));
         self.message = Some((format!("{label} · u to undo"), OK));
+    }
+
+    /// Delete `uv` / `texel` nodes (#108): each is disconnected from its
+    /// consumer and its attribute removed, as one undoable edit.
+    fn delete_implicit(&mut self, targets: Vec<(usize, String)>) {
+        self.flush();
+        if !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error to delete nodes".into(), WARNING));
+            return;
+        }
+        let file = &self.doc.compiled.file;
+        let label = match targets.as_slice() {
+            [(s, name)] => format!(
+                "deleted {}'s {name} node",
+                file.stmts.get(*s).map_or("?", |s| s.name.name.as_str())
+            ),
+            many => format!("deleted {} input nodes", many.len()),
+        };
+        match instances::delete(&self.doc.text, &targets) {
+            Ok(new) => {
+                self.replace_text_labeled(new, Some(label.clone()));
+                self.message = Some((format!("{label} · u to undo"), OK));
+            }
+            Err(e) => self.message = Some((e, WARNING)),
+        }
     }
 
     /// Apply a graph wiring edit as a text edit (undo with `u`). With
@@ -4066,7 +4094,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click uv or texel in the list",
-                "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved",
+                "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. Every uv / texel node belongs to the one node it feeds: Del on it disconnects it (an argument whose default is uv goes back to its default)",
             ),
             (
                 "↑ / ↓ / Enter / Esc",

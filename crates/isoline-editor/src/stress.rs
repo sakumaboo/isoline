@@ -79,7 +79,9 @@ mod tests {
         let c = crate::doc::compile_at(&src, 64);
         assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
         let g = crate::graph::build(&src, &c);
-        assert!((200..=210).contains(&g.nodes.len()), "{}", g.nodes.len());
+        // Not counting each reader's own `uv` node (#108).
+        let n = g.nodes.iter().filter(|n| n.instance.is_none()).count();
+        assert!((200..=210).contains(&n), "{n}");
         // Every statement's node is pinned (only the implicit `uv` is not).
         let pins = crate::canvas::pins(&c.file);
         assert_eq!(pins.len(), c.file.stmts.len());

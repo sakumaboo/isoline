@@ -496,7 +496,7 @@ a node on the canvas is a one-line diff **[decided]**.
 | `collapsed` | none | Draw the node collapsed to its header. |
 | `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
 | `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |
-| `uv(dx, dy)`, `texel(dx, dy)` | two number literals, possibly negated, as for `pos` | The statement has its own node of that implicit value (#94, §14.3), its top-left corner at `(dx, dy)` canvas units from the statement's node. Ignored when the statement does not read the value itself. |
+| `uv(dx, dy)`, `texel(dx, dy)` | two number literals, possibly negated, as for `pos` | Where the statement's own node of that implicit value sits (#94, #108, §14.3): its top-left corner at `(dx, dy)` canvas units from the statement's node. Without it the node is at `(-160, 0)`. Ignored when the statement does not read the value itself. |
 
 Every attribute may appear on every statement kind; the editor ignores those that
 mean nothing for it (for example `preview` on a `set`) **[default]**. Unknown
@@ -2092,8 +2092,9 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   ints, the others as floats with at most 4 decimals (exact on 8-bit colours), `hsv`
   / `hsl` keeping their hue on a grey and their saturation on black, alpha only in
   the `…a` forms (the picker shows alpha for those), `hex("…")` keeping its literal's
-  form inside the string. When an argument is wired or computed, the node's swatch
-  reads "computed" and has no picker; the literal rows (#85) stay editable.
+  form inside the string. When an argument is wired or computed, the colour varies
+  per pixel: the node's swatch reads "per-pixel" and has no picker; the literal rows
+  (#85) stay editable.
 - **Colour nodes from the palette** (#98): the builtins are under **color**, and its
   **hex** entry inserts `let color = #ffffff`, a plain colour node with its swatch.
 - **Adding nodes** (#13): `+` on a hovered output port, or double-click / `Tab` on
@@ -2156,26 +2157,34 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   (`Ctrl+D`; fresh name, `#[pos]` two grid cells away), delete (`Del`; inputs wired
   to it reset), toggle `#[collapsed]`; all also in the context menu, and duplicate
   and delete act on the whole selection.
-- **Input instances** (#94) **[decided]**. An implicit value (`uv`, `texel`) can
-  appear as several nodes, so one source does not fan out long wires. The text
-  stays plain `uv`; the instances are layout, stored on the *consumer* as
-  `#[uv(dx, dy)]` (`#[texel(dx, dy)]`): the statement has its own `uv` node, at
-  `(dx, dy)` from its own top-left corner (§5.7.1). A consumer without the
-  attribute reads the shared `uv` node, so files without it look as before. One
-  consumer has at most one instance per value (`instances.rs`).
+- **Input instances** (#94, #108) **[decided]**. Every node of an implicit value
+  (`uv`, `texel`) is an *instance* belonging to one consumer, the statement that
+  reads it, so no source fans out long wires. **There is no shared node.** The
+  text stays plain `uv`; where the instance sits is layout, stored on the consumer
+  as `#[uv(dx, dy)]` (`#[texel(dx, dy)]`), at `(dx, dy)` from its own top-left
+  corner (§5.7.1). One consumer has one instance per value, however often it reads
+  it (`instances.rs`).
+  - **Without the attribute** (old files, hand-written text) the consumer's
+    instance is drawn at the default offset, `uv(-160, 0)`; nothing is written
+    until it is moved. Auto-layout leaves room for it left of its consumer.
   - **New nodes** that read `uv` (palette entries, presets, quick expressions) get
-    their own, at `uv(-160, 0)`: just left of the node.
-  - **Duplicate** (`Ctrl+D` or the menu) on any `uv` node gives the nearest reader
-    of the *shared* node its own instance, one step below the duplicated node;
-    refused when every reader already has one.
+    the attribute at that offset when inserted.
   - **Moving** an instance rewrites its offset; moving its consumer carries it
     along (no edit for the instance). Moves and instance edits are one undo step.
-  - **Delete** (`Del` or the menu) on an instance removes its attribute, and the
-    consumer's wire falls back to the shared node. The shared node has no delete:
-    it is drawn while something reads it.
-  - Wires dragged from an instance work as from the shared node (they connect
-    `uv`). Instances are keyed `uv@let a` by their owner, so they are selected and
-    placed one by one.
+  - **Delete** (`Del` or the menu; box-deleting several too) deletes it: every
+    reference of its consumer to `uv` is disconnected by the rules of removing that
+    wire (#11, #56, #85): a call argument reverts to its default, so one whose
+    default is `uv` (`fbm`'s `p`) is dropped and the row shows the dimmed default;
+    another becomes the parameter's default or a typed placeholder
+    (`length(vec2(0.0, 0.0))`); an expression operand becomes `vec2(0.0, 0.0)`,
+    shown as a literal row (#94). The attribute is removed. One edit, one undo step,
+    which restores both.
+  - **An omitted argument** whose default is `uv` has no instance: it is a dimmed
+    default row. Wiring a `uv` node into it writes `uv` and the attribute (below).
+  - **Duplicate** (`Ctrl+D` or the menu) on an instance places a transient node
+    (below) one step under it, saved once wired.
+  - Wires dragged from an instance connect `uv`. Instances are keyed `uv@let a` by
+    their owner, so they are selected and placed one by one.
   - **From the palette** (#97): `uv` and `texel` are entries under **input**.
     Choosing one places a *transient* node at the palette's anchor. It has no
     text: the canvas keeps it for the session only, draws it with the hint "wire

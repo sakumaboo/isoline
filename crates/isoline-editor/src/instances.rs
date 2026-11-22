@@ -1,18 +1,24 @@
-//! Instances of implicit inputs (#94, docs/DESIGN.md §14.3): an implicit
-//! value such as `uv` can be drawn as several nodes. The text stays plain
-//! `uv`; which node feeds a statement is layout, stored on the consumer as
-//! `#[uv(dx, dy)]` (`#[texel(dx, dy)]` for `texel`): the consumer has its own
-//! `uv` node, with its top-left corner at `(dx, dy)` from the consumer's.
-//! Consumers without the attribute read the shared `uv` node.
+//! Instances of implicit inputs (#94, #108, docs/DESIGN.md §14.3): every
+//! `uv` (or `texel`) node belongs to one consumer, the statement that reads
+//! it; there is no shared node. The text stays plain `uv`; where the node
+//! sits is layout, stored on the consumer as `#[uv(dx, dy)]`
+//! (`#[texel(dx, dy)]` for `texel`): its top-left corner is at `(dx, dy)`
+//! from the consumer's.
 //!
-//! - **New nodes** that read `uv` get their own instance just left of them
-//!   ([`give_new`], [`NEW_OFFSET`]).
-//! - **Duplicating** a `uv` node gives the nearest reader of the shared node
-//!   its own instance, just below the duplicated node ([`duplicate`]).
+//! - **Without the attribute** (old files, hand-written text) the consumer
+//!   still has its own node, drawn at [`NEW_OFFSET`] ([`Instance::auto`]);
+//!   nothing is written until it is moved.
+//! - **New nodes** that read `uv` get the attribute when inserted
+//!   ([`give_new`]).
 //! - **Moving** an instance rewrites its offset; moving its consumer moves it
 //!   along.
-//! - **Deleting** an instance removes the attribute; the consumer's wire falls
-//!   back to the shared node ([`delete`]).
+//! - **Deleting** an instance deletes it: the consumer's references to `uv`
+//!   are disconnected (an argument whose default is `uv` is dropped, another
+//!   reverts to its default or a typed placeholder, an expression operand
+//!   becomes `vec2(0.0, 0.0)`) and the attribute is removed ([`delete`]).
+//! - **Duplicating** one places a transient node beside it (below).
+//! - An omitted call argument whose default is `uv` has no node: it is a
+//!   dimmed default row.
 //!
 //! - **Transient nodes** (#97): `uv` or `texel` chosen in the palette is a
 //!   node with no text, kept by the canvas for the session only and drawn
@@ -24,7 +30,7 @@
 //! Every edit is a [`Change`]; [`apply`] makes a list of them one text edit,
 //! so the app records one undo step per action.
 
-use egui::{Pos2, Rect, Vec2, vec2};
+use egui::{Pos2, Rect, Vec2};
 use isoline_lang::ast::{AttrArg, ExprKind, File, Stmt, StmtKind};
 use isoline_lang::parser::parse;
 
@@ -51,9 +57,13 @@ pub struct Instance {
     pub owner_kind: &'static str,
     /// From the consumer's top-left corner to the instance's, canvas units.
     pub offset: Vec2,
+    /// The consumer has no `#[uv(...)]` attribute: the node is drawn at
+    /// [`NEW_OFFSET`], and the attribute is written when it is moved.
+    pub auto: bool,
 }
 
-/// An edit of the instance attributes of statement `owner`.
+/// An edit of the instance attributes of statement `owner` (deleting one is
+/// [`delete`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// Give `owner` its own `name` node at `at` from its corner.
@@ -62,8 +72,6 @@ pub enum Change {
         name: String,
         at: (i64, i64),
     },
-    /// Take it away: `owner` reads the shared node again.
-    Remove { owner: usize, name: String },
 }
 
 /// The implicit value `name` as an `IMPLICIT` entry's `&'static str`.
@@ -143,7 +151,6 @@ pub fn apply(text: &str, changes: &[Change]) -> String {
                 let arg = format!("{}, {}", at.0, at.1);
                 placement::set_attr(&out, &file, *owner, name, Some(Some(&arg)))
             }
-            Change::Remove { owner, name } => placement::set_attr(&out, &file, *owner, name, None),
         };
     }
     out
@@ -209,55 +216,67 @@ pub fn offset(at: Pos2, owner: Pos2) -> (i64, i64) {
     snapped(at - owner)
 }
 
-/// Ctrl+D (or the menu's duplicate) on implicit node `i`: the reader of the
-/// shared node of the same value nearest to `i` (by node corners in `rects`)
-/// that has no instance of it gets one, just below `i`. Refused when every
-/// reader already has its own.
-pub fn duplicate(g: &Graph, rects: &[Rect], i: usize) -> Result<Change, String> {
+/// The instance node `i` deletes as: its owner's statement and the
+/// implicit value's name.
+pub fn target(g: &Graph, i: usize) -> Option<(usize, String)> {
     let n = &g.nodes[i];
-    let name = n.name.clone();
-    let every = format!("every reader of {name} has its own {name} node");
-    let shared = shared_node(g, &name).ok_or(every.clone())?;
-    let at = rects[i].min + vec2(0.0, DUPLICATE_STEP);
-    let owner = g
-        .edges
-        .iter()
-        .filter(|e| e.from == shared)
-        .map(|e| e.to)
-        .filter(|&t| g.nodes[t].stmt.is_some() && g.nodes[t].broken.is_none())
-        .min_by(|&a, &b| {
-            let d = |t: usize| rects[t].min.distance(rects[i].min);
-            d(a).total_cmp(&d(b))
-        })
-        .ok_or(every)?;
-    Ok(Change::Set {
-        owner: g.nodes[owner].stmt.unwrap_or_default(),
-        name,
-        at: offset(at, rects[owner].min),
-    })
+    let inst = n.instance.as_ref()?;
+    Some((g.nodes.get(inst.owner)?.stmt?, n.name.clone()))
 }
 
-/// The shared node of implicit value `name`, if it is drawn.
-fn shared_node(g: &Graph, name: &str) -> Option<usize> {
-    g.nodes.iter().position(|n| {
-        n.kind.is_none() && n.broken.is_none() && n.instance.is_none() && n.name == name
-    })
-}
-
-/// Del (or the menu's delete) on implicit node `i`: an instance's attribute
-/// is removed. The shared node can't be deleted (it disappears by itself
-/// when nothing reads it).
-pub fn delete(g: &Graph, i: usize) -> Result<Change, String> {
-    let n = &g.nodes[i];
-    let inst = n
-        .instance
-        .as_ref()
-        .ok_or(format!("the shared {} node can't be deleted", n.name))?;
-    let owner = g.nodes[inst.owner].stmt.ok_or("no owner")?;
-    Ok(Change::Remove {
-        owner,
-        name: n.name.clone(),
-    })
+/// Del (or the menu's delete) on instance nodes, given as [`target`]s
+/// (#108): for each, every wire from it into its owner is disconnected, by
+/// the rules of removing that wire by hand (an argument reverts to its
+/// default, so one whose default is `uv` is dropped; an expression operand
+/// becomes a typed placeholder), and its attribute is removed. One text, so
+/// one undo step.
+pub fn delete(text: &str, targets: &[(usize, String)]) -> Result<String, String> {
+    let mut out = text.to_string();
+    for (stmt, name) in targets {
+        // One wire at a time: each disconnect changes the statement.
+        for _ in 0..32 {
+            let compiled = crate::doc::compile_at(&out, 16);
+            let g = crate::graph::build(&out, &compiled);
+            let Some(owner) = g
+                .nodes
+                .iter()
+                .position(|n| n.stmt == Some(*stmt) && n.broken.is_none())
+            else {
+                return Err(format!("{name}'s consumer is gone"));
+            };
+            let Some(e) = g.edges.iter().find(|e| {
+                e.to == owner
+                    && g.nodes[e.from].name == *name
+                    && g.nodes[e.from]
+                        .instance
+                        .as_ref()
+                        .is_some_and(|i| i.owner == owner)
+            }) else {
+                break;
+            };
+            let src = crate::ports::source(&g.nodes, e.from, e.out);
+            let new = match crate::canvas::remove_wire(&g.nodes, e) {
+                crate::canvas::Wire::Disconnect { node, input }
+                | crate::canvas::Wire::UnplugRow {
+                    to: node, input, ..
+                } => {
+                    let row = crate::args::row(&g.nodes[node], input).ok_or("no such input")?;
+                    // A whole `uv` argument is a vec2 whatever the
+                    // parameter takes (`length(uv)`).
+                    let ty = IMPLICIT.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
+                    crate::args::disconnect_row(&out, &compiled, *stmt, &row, &src, ty, None)?.0
+                }
+                _ => crate::refactor::unplug(&out, &compiled, *stmt, name, None)?.text,
+            };
+            if new == out {
+                return Err(format!("can't disconnect {name}"));
+            }
+            out = new;
+        }
+        let file = parse(&out).file;
+        out = placement::set_attr(&out, &file, *stmt, name, None);
+    }
+    Ok(out)
 }
 
 /// An instance moved so its corner is at `at` while its owner's is at
@@ -290,7 +309,6 @@ pub fn label(changes: &[Change], file: &File) -> String {
     let owner = |o: &usize| file.stmts.get(*o).map_or("?", |s| s.name.name.as_str());
     match changes {
         [Change::Set { owner: o, name, .. }] => format!("{name} node for {}", owner(o)),
-        [Change::Remove { owner: o, name }] => format!("removed {}'s {name} node", owner(o)),
         many => format!("{} input nodes", many.len()),
     }
 }
@@ -298,6 +316,7 @@ pub fn label(changes: &[Change], file: &File) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::vec2;
 
     const SRC: &str = "\
 #[pos(200, 0), uv(-160, 0)]
@@ -339,26 +358,56 @@ out o = a + b
         assert!(read(&f.stmts[1]).is_empty());
     }
 
+    /// The uv nodes of `g`, with their owners' names.
+    fn uvs(g: &Graph) -> Vec<(&str, &Instance)> {
+        g.nodes
+            .iter()
+            .filter(|n| n.name == "uv" && n.kind.is_none())
+            .map(|n| {
+                let inst = n.instance.as_ref().expect("every uv node is an instance");
+                (g.nodes[inst.owner].name.as_str(), inst)
+            })
+            .collect()
+    }
+
+    fn target_of(g: &Graph, owner: &str) -> (usize, String) {
+        let i = g
+            .nodes
+            .iter()
+            .position(|n| {
+                n.instance
+                    .as_ref()
+                    .is_some_and(|i| g.nodes[i.owner].name == owner)
+            })
+            .unwrap();
+        target(g, i).unwrap()
+    }
+
+    /// #108: every uv node belongs to one consumer; one without
+    /// `#[uv(...)]` is drawn at the default offset and nothing is written.
     #[test]
     fn instances_are_nodes_of_their_own() {
         let c = compile(SRC);
         let g = crate::graph::build(SRC, &c);
-        let uvs: Vec<&Node> = g.nodes.iter().filter(|n| n.name == "uv").collect();
-        assert_eq!(uvs.len(), 2);
-        let own = uvs.iter().find(|n| n.instance.is_some()).unwrap();
-        let inst = own.instance.as_ref().unwrap();
-        assert_eq!(g.nodes[inst.owner].name, "a");
-        assert_eq!(inst.offset, vec2(-160.0, 0.0));
-        // `a` reads its own uv, `b` the shared one.
-        let from = |to: &str| {
+        let u = uvs(&g);
+        assert_eq!(u.len(), 2);
+        let (a, ia) = u.iter().find(|(o, _)| *o == "a").unwrap();
+        assert_eq!((*a, ia.offset, ia.auto), ("a", vec2(-160.0, 0.0), false));
+        let (_, ib) = u.iter().find(|(o, _)| *o == "b").unwrap();
+        assert_eq!((ib.offset, ib.auto), (vec2(-160.0, 0.0), true));
+        // Each consumer reads its own.
+        for to in ["a", "b"] {
             let t = g.nodes.iter().position(|n| n.name == to).unwrap();
             let e = g.edges.iter().find(|e| e.to == t).unwrap();
-            &g.nodes[e.from]
-        };
-        assert!(from("a").instance.is_some());
-        assert!(from("b").instance.is_none() && from("b").name == "uv");
+            assert_eq!(g.nodes[e.from].instance.as_ref().unwrap().owner, t);
+        }
         // Distinct node keys, so each is selected and placed by itself.
-        let keys: Vec<_> = uvs.iter().map(|n| crate::canvas::key(n)).collect();
+        let keys: Vec<_> = g
+            .nodes
+            .iter()
+            .filter(|n| n.name == "uv")
+            .map(crate::canvas::key)
+            .collect();
         assert_ne!(keys[0], keys[1]);
         // Instances follow their owner.
         let mut rects: Vec<Rect> = g
@@ -366,62 +415,53 @@ out o = a + b
             .iter()
             .map(|_| Rect::from_min_size(Pos2::ZERO, vec2(96.0, 32.0)))
             .collect();
-        rects[inst.owner] = Rect::from_min_size(Pos2::new(200.0, 0.0), vec2(96.0, 32.0));
+        let owner = g.nodes.iter().position(|n| n.name == "a").unwrap();
+        rects[owner] = Rect::from_min_size(Pos2::new(200.0, 0.0), vec2(96.0, 32.0));
         follow(&g.nodes, &mut rects);
-        let i = g.nodes.iter().position(|n| n.instance.is_some()).unwrap();
+        let i = g
+            .nodes
+            .iter()
+            .position(|n| n.instance.as_ref().is_some_and(|i| i.owner == owner))
+            .unwrap();
         assert_eq!(rects[i].min, Pos2::new(40.0, 0.0));
-        // Without instances the shared node is the only one: old files look
-        // the same.
-        let plain = SRC.replace(", uv(-160, 0)", "");
-        let g = crate::graph::build(&plain, &compile(&plain));
-        assert_eq!(g.nodes.iter().filter(|n| n.name == "uv").count(), 1);
-        assert!(g.nodes.iter().all(|n| n.instance.is_none()));
+        // An old file without attributes: one auto instance per reader,
+        // however often it reads `uv`.
+        let old = "let a = fbm(uv)\nlet b = worley(uv, freq=4) * 2.0 + uv.x\nlet c = 0.5\nout o = a + b + c\n";
+        let g = crate::graph::build(old, &compile(old));
+        let u = uvs(&g);
+        assert_eq!(
+            u.iter().map(|(o, i)| (*o, i.auto)).collect::<Vec<_>>(),
+            [("a", true), ("b", true)]
+        );
+        // Moving an auto instance writes its attribute; leaving it at the
+        // default offset writes nothing.
+        let ib = g
+            .nodes
+            .iter()
+            .position(|n| {
+                n.instance
+                    .as_ref()
+                    .is_some_and(|i| g.nodes[i.owner].name == "b")
+            })
+            .unwrap();
+        assert_eq!(
+            moved(&g, ib, Pos2::new(40.0, 0.0), Pos2::new(200.0, 0.0)),
+            None
+        );
+        let m = moved(&g, ib, Pos2::new(40.0, 40.0), Pos2::new(200.0, 0.0)).unwrap();
+        let t = apply(old, &[m]);
+        assert!(t.contains("#[uv(-160, 40)]\nlet b"), "{t}");
     }
 
     #[test]
-    fn duplicate_move_and_delete() {
+    fn moving_an_instance() {
         let c = compile(SRC);
         let g = crate::graph::build(SRC, &c);
-        let rects: Vec<Rect> = g
+        let own = g
             .nodes
             .iter()
-            .map(|n| {
-                let at = match n.name.as_str() {
-                    "a" => Pos2::new(200.0, 0.0),
-                    "b" => Pos2::new(200.0, 120.0),
-                    _ => Pos2::new(0.0, 100.0),
-                };
-                Rect::from_min_size(at, vec2(96.0, 32.0))
-            })
-            .collect();
-        let shared = g
-            .nodes
-            .iter()
-            .position(|n| n.name == "uv" && n.instance.is_none())
+            .position(|n| n.instance.as_ref().is_some_and(|i| !i.auto))
             .unwrap();
-        let own = g.nodes.iter().position(|n| n.instance.is_some()).unwrap();
-        // Duplicating gives `b`, the shared node's only reader, an instance
-        // under the duplicated node.
-        let d = duplicate(&g, &rects, shared).unwrap();
-        assert_eq!(
-            d,
-            Change::Set {
-                owner: 1,
-                name: "uv".into(),
-                at: (-200, 40)
-            }
-        );
-        let t = apply(SRC, &[d]);
-        assert!(t.contains("#[pos(200, 120), uv(-200, 40)]\nlet b"), "{t}");
-        sound(&t);
-        // Now every reader has its own: duplicating again is refused.
-        let g2 = crate::graph::build(&t, &compile(&t));
-        assert_eq!(g2.nodes.iter().filter(|n| n.name == "uv").count(), 2);
-        let i = g2.nodes.iter().position(|n| n.name == "uv").unwrap();
-        let rects2 = vec![Rect::from_min_size(Pos2::ZERO, vec2(96.0, 32.0)); g2.nodes.len()];
-        assert!(duplicate(&g2, &rects2, i).is_err());
-        // Moving an instance rewrites its offset; not moving it writes
-        // nothing.
         let m = moved(&g, own, Pos2::new(60.0, 40.0), Pos2::new(200.0, 0.0)).unwrap();
         let t = apply(SRC, &[m]);
         assert!(t.contains("#[pos(200, 0), uv(-140, 40)]\nlet a"), "{t}");
@@ -430,26 +470,69 @@ out o = a + b
             moved(&g, own, Pos2::new(40.0, 0.0), Pos2::new(200.0, 0.0)),
             None
         );
-        // Deleting an instance removes its attribute: `a` reads the shared
-        // node again. The shared node can't be deleted.
-        let t = apply(SRC, &[delete(&g, own).unwrap()]);
-        assert!(t.starts_with("#[pos(200, 0)]\nlet a = fbm(uv)\n"), "{t}");
+    }
+
+    /// #108: deleting a uv node deletes it: an argument whose default is
+    /// `uv` is dropped (and the row shows its default with no node), and
+    /// the attribute goes.
+    #[test]
+    fn delete_drops_a_uv_default_argument() {
+        let g = crate::graph::build(SRC, &compile(SRC));
+        let t = delete(SRC, &[target_of(&g, "a")]).unwrap();
+        assert!(t.starts_with("#[pos(200, 0)]\nlet a = fbm()\n"), "{t}");
         sound(&t);
-        assert!(delete(&g, shared).is_err());
-        // Changes made together are one edit.
-        let both = apply(
-            SRC,
-            &[
-                delete(&g, own).unwrap(),
-                Change::Set {
-                    owner: 1,
-                    name: "uv".into(),
-                    at: (-160, 0),
-                },
-            ],
+        let g = crate::graph::build(&t, &compile(&t));
+        assert_eq!(uvs(&g).iter().map(|(o, _)| *o).collect::<Vec<_>>(), ["b"]);
+        let a = g.nodes.iter().find(|n| n.name == "a").unwrap();
+        assert!(matches!(&a.inputs[0].binding, crate::graph::Binding::Default(d) if d == "uv"));
+        // A positional argument after it is kept by name.
+        let src = "let n = fbm(uv, 4)\nout o = n\n";
+        let g = crate::graph::build(src, &compile(src));
+        let t = delete(src, &[target_of(&g, "n")]).unwrap();
+        assert_eq!(t, "let n = fbm(freq=4)\nout o = n\n");
+        sound(&t);
+    }
+
+    /// An argument with no `uv` default becomes a typed placeholder, and so
+    /// does an expression operand; every reference goes.
+    #[test]
+    fn delete_replaces_other_references() {
+        let src = "let l = length(uv)\nlet e = uv * 4.0 + uv.yx\nout o = l + e.x\n";
+        let g = crate::graph::build(src, &compile(src));
+        let t = delete(src, &[target_of(&g, "l")]).unwrap();
+        assert!(t.starts_with("let l = length(vec2(0.0, 0.0))\n"), "{t}");
+        sound(&t);
+        let t = delete(src, &[target_of(&g, "e")]).unwrap();
+        assert!(
+            t.contains("let e = vec2(0.0, 0.0) * 4.0 + vec2(0.0, 0.0).yx\n"),
+            "{t}"
         );
-        assert!(both.contains("#[pos(200, 0)]\nlet a") && both.contains("uv(-160, 0)]\nlet b"));
-        sound(&both);
+        sound(&t);
+        let g = crate::graph::build(&t, &compile(&t));
+        assert_eq!(uvs(&g).iter().map(|(o, _)| *o).collect::<Vec<_>>(), ["l"]);
+    }
+
+    /// Box delete: several at once, one text; one undo step restores both
+    /// the attributes and the arguments.
+    #[test]
+    fn box_delete_and_undo() {
+        let g = crate::graph::build(SRC, &compile(SRC));
+        let t = delete(SRC, &[target_of(&g, "a"), target_of(&g, "b")]).unwrap();
+        assert_eq!(
+            t,
+            // `b` is an expression: its `uv` becomes a placeholder.
+            "#[pos(200, 0)]\nlet a = fbm()\n#[pos(200, 120)]\nlet b = worley(vec2(0.0, 0.0), freq=4) * 2.0\n#[pos(400, 0)]\nout o = a + b\n"
+        );
+        sound(&t);
+        assert!(uvs(&crate::graph::build(&t, &compile(&t))).is_empty());
+        let mut h = crate::history::History::with_cap(16);
+        let snap = |text: &str| crate::history::Snapshot {
+            text: text.into(),
+            cursor: 0,
+        };
+        h.record(snap(SRC), Some("deleted 2 input nodes".into()));
+        assert_eq!(h.undo(snap(&t)).unwrap().state.text, SRC);
+        assert!(!h.can_undo());
     }
 
     /// #97: a `uv` placed from the palette is a transient node; wiring it
@@ -467,7 +550,7 @@ out o = a
         let mut g = crate::graph::build(src, &c);
         let before = g.nodes.len();
         // Placing it: a node with no text and no wire, keyed apart from
-        // the shared node.
+        // every instance.
         let mut canvas = crate::canvas::Canvas::default();
         let id = canvas.add_transient("uv", Pos2::new(0.0, 40.0));
         g.set_transients(canvas.transients());

@@ -136,7 +136,7 @@ fn ctor_call(t: &str) -> Option<(Ctor, bool, Vec<CallArg>)> {
 }
 
 /// Call text `t` as a colour: `Ok` with every argument a literal, `Err(())`
-/// when it is a colour constructor call with a computed (wired) argument,
+/// when it is a colour constructor call with a per-pixel (wired) argument,
 /// `None` when it is not one.
 fn parse_call(t: &str) -> Option<Result<Hex, ()>> {
     let (ctor, alpha, args) = ctor_call(t)?;
@@ -629,7 +629,7 @@ pub fn color_literals(text: &str) -> Vec<(isoline_lang::Span, Hex)> {
         .collect()
 }
 
-/// [`color_literals`], plus the colour constructor calls with a computed
+/// [`color_literals`], plus the colour constructor calls with a per-pixel
 /// argument (`None`), in text order (#98). A call's span runs from its name
 /// to its `)`; a method call (`x.hsv(…)`) does not count.
 pub fn colours(text: &str) -> Vec<(isoline_lang::Span, Option<Hex>)> {
@@ -774,7 +774,7 @@ mod tests {
         assert!(Hex::parse("rgb8(k, 136, 0)").is_none());
         assert!(Hex::parse("rgb8(255, 136)").is_none());
         assert!(Hex::parse("fbm(uv)").is_none());
-        // In text: literal calls and literals, then the computed ones.
+        // In text: literal calls and literals, then the per-pixel ones.
         let t = "let a = mix(hsv(0.1, 0.5, 0.5), #fff, x.rgb8(1, 2, 3)) * rgb8(k, 0, 0)";
         let found: Vec<(&str, bool)> = colours(t)
             .iter()

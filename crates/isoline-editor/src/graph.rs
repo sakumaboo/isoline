@@ -134,8 +134,8 @@ pub struct Node {
     pub doc: Option<String>,
     /// The statement's `#[color(#…)]`, which tints the node (#40).
     pub tint: Option<[u8; 4]>,
-    /// An implicit value's node of one consumer's own (#94,
-    /// [`crate::instances`]); `None` for the shared node and every other.
+    /// An implicit value's node: always one consumer's own (#94, #108,
+    /// [`crate::instances`]); `None` for a transient one and every other.
     pub instance: Option<crate::instances::Instance>,
     /// A `uv` / `texel` node placed from the palette but not wired yet
     /// (#97): it has no text, lives for the session only, and is saved as
@@ -150,9 +150,9 @@ pub struct Node {
 pub struct Swatch {
     pub span: Span,
     pub hex: widgets::Hex,
-    /// A constructor call with a wired (computed) argument: the swatch shows
-    /// "computed" and has no picker; `hex` is a placeholder.
-    pub computed: bool,
+    /// A constructor call with a wired (per-pixel) argument: the swatch
+    /// shows "per-pixel" and has no picker; `hex` is a placeholder.
+    pub per_pixel: bool,
 }
 
 impl Node {
@@ -528,7 +528,7 @@ fn swatches(src: &str, s: &isoline_lang::ast::Stmt, inputs: &[Port], form: &Form
         out.push(Swatch {
             span,
             hex: hex.unwrap_or_default(),
-            computed: hex.is_none(),
+            per_pixel: hex.is_none(),
         });
     }
     out
@@ -654,8 +654,8 @@ fn expr_node(
     node.form = Form::Expr(rows);
 }
 
-/// The node of implicit value `name`: the shared one, or one consumer's own
-/// (`instance`, #94).
+/// The node of implicit value `name`: one consumer's own (`instance`, #94,
+/// #108), or a transient one (`None`, #97).
 fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instance>) -> Node {
     Node {
         name: name.into(),
@@ -714,18 +714,18 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         ..Graph::default()
     };
     let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut implicit: HashMap<&str, usize> = HashMap::new();
     // The statement being built: the implicit values it has its own nodes
     // of (#94), and those nodes once made.
     let own: RefCell<Vec<(&'static str, (f64, f64))>> = RefCell::new(Vec::new());
     let here: RefCell<HashMap<&'static str, usize>> = RefCell::new(HashMap::new());
     // The node and output port that `name` (or `name.output`) refers to,
-    // adding an implicit node on first use: the shared one, or the
-    // statement's own instance when it declares one.
-    let mut source = |nodes: &mut Vec<Node>,
-                      by_name: &HashMap<String, usize>,
-                      name: &str,
-                      output: Option<&str>|
+    // adding an implicit node on first use: the statement's own instance
+    // (#108: there is no shared node), at its `#[uv]` offset or, without
+    // one, at the default offset.
+    let source = |nodes: &mut Vec<Node>,
+                  by_name: &HashMap<String, usize>,
+                  name: &str,
+                  output: Option<&str>|
      -> Option<(usize, usize)> {
         if let Some(&(iname, ty)) = IMPLICIT.iter().find(|(n, _)| *n == name) {
             let mut make = |instance: Option<crate::instances::Instance>| {
@@ -733,17 +733,20 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 nodes.len() - 1
             };
             let offset = own.borrow().iter().find(|(n, _)| *n == iname).map(|o| o.1);
-            let i = match offset {
-                Some((dx, dy)) => *here.borrow_mut().entry(iname).or_insert_with(|| {
-                    make(Some(crate::instances::Instance {
-                        owner: usize::MAX,
-                        owner_name: String::new(),
-                        owner_kind: "",
-                        offset: egui::vec2(dx as f32, dy as f32),
-                    }))
-                }),
-                None => *implicit.entry(iname).or_insert_with(|| make(None)),
+            let (nx, ny) = crate::instances::NEW_OFFSET;
+            let ((dx, dy), auto) = match offset {
+                Some(o) => (o, false),
+                None => ((nx as f64, ny as f64), true),
             };
+            let i = *here.borrow_mut().entry(iname).or_insert_with(|| {
+                make(Some(crate::instances::Instance {
+                    owner: usize::MAX,
+                    owner_name: String::new(),
+                    owner_kind: "",
+                    offset: egui::vec2(dx as f32, dy as f32),
+                    auto,
+                }))
+            });
             return Some((i, 0));
         }
         let &i = by_name.get(name)?;
@@ -1050,6 +1053,14 @@ pub(crate) mod tests {
         build(src, &compile(src))
     }
 
+    /// The `uv` node of consumer `owner` (#108: each has its own).
+    fn own_uv(g: &Graph, owner: usize) -> usize {
+        g.nodes
+            .iter()
+            .position(|n| n.name == "uv" && n.instance.as_ref().is_some_and(|i| i.owner == owner))
+            .unwrap_or_else(|| panic!("no uv node of {}", g.nodes[owner].name))
+    }
+
     fn find<'a>(g: &'a Graph, name: &str, kind: Option<StmtKind>) -> (usize, &'a Node) {
         let i = g
             .nodes
@@ -1103,7 +1114,7 @@ out albedo = shade.c
         let c = compile(BLOCKS);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         let g = build(BLOCKS, &c);
-        let (uv, uvn) = find(&g, "uv", None);
+        let (_, uvn) = find(&g, "uv", None);
         assert_eq!(uvn.outputs[0].ty, Some(Type::Vec2));
         let (scale, sn) = find(&g, "scale", Some(StmtKind::Param));
         assert_eq!(sn.outputs[0].ty, Some(Type::Int));
@@ -1163,10 +1174,10 @@ out albedo = shade.c
             // Each to its own output port of `terrain`.
             e(t, 0, sh, 0),
             e(t, 1, sh, 1),
-            e(uv, 0, sh, 2),
-            e(uv, 0, warp, 0),
+            e(own_uv(&g, sh), 0, sh, 2),
+            e(own_uv(&g, warp), 0, warp, 0),
             e(t, 0, lit, 0),
-            e(uv, 0, lit, 1),
+            e(own_uv(&g, lit), 0, lit, 1),
             e(warp, 0, lit, 2),
             e(lit, 0, o_h, 0),
             e(t, 1, o_c, 0),
@@ -1306,7 +1317,8 @@ out albedo = shade.c
         let mut g = Graph::default();
         g.sync(&broken, &c);
         assert!(g.recovered && !g.stale);
-        assert_eq!(g.nodes.len(), good.nodes.len());
+        // All but the broken `warp`'s own uv node (#108).
+        assert_eq!(g.nodes.len(), good.nodes.len() - 1);
         let (w, wn) = find(&g, "warp", None);
         assert!(wn.error);
         let b = wn.broken.as_ref().unwrap();
@@ -1368,12 +1380,14 @@ out albedo = shade.c
         }
         let mut nodes: Vec<N> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
-        let mut uv: Option<usize> = None;
+        let mut uv: Option<usize>;
         for (i, s) in file.stmts.iter().enumerate() {
             if s.kind == StmtKind::Set {
                 continue;
             }
             let mut deps = Vec::new();
+            // Each statement has its own uv node (#108).
+            uv = None;
             s.value.walk(&mut |e| {
                 if let ExprKind::Name(id) = &e.kind {
                     let d = if id.name == "uv" {
@@ -1564,7 +1578,6 @@ out o = height + soft + chain + n + d
         let (cells, _) = find(&g, "cells", Some(StmtKind::Let));
         let (add, _) = find(&g, "add", Some(StmtKind::Let));
         let (k, _) = find(&g, "k", Some(StmtKind::Param));
-        let (uv, _) = find(&g, "uv", None);
         let into = |to: usize, input: usize| -> Vec<usize> {
             g.edges
                 .iter()
@@ -1599,7 +1612,7 @@ out o = height + soft + chain + n + d
         assert_eq!(nn.inputs.len(), an.inputs.len());
         // An expression argument is a chip, wired from what it reads.
         assert_eq!(nn.inputs[0].binding, Binding::Chip("uv + 0.5".into()));
-        assert_eq!(into(nn_i, 0), vec![uv]);
+        assert_eq!(into(nn_i, 0), vec![own_uv(&g, nn_i)]);
         assert_eq!(into(nn_i, 1), vec![k]);
         // An enum argument is a value with its choices.
         let basis = nn.inputs.iter().find(|p| p.name == "basis").unwrap();
@@ -1653,7 +1666,7 @@ out o = height + soft + chain + n + d
     }
 
     /// #98: a colour constructor call is a strip swatch of its node; one
-    /// with a wired argument is "computed"; one that is a whole colour
+    /// with a wired argument is "per-pixel"; one that is a whole colour
     /// argument is a widget instead.
     #[test]
     fn colour_calls_have_swatches() {
@@ -1666,11 +1679,11 @@ out o = c + d + m
         let g = graph(src);
         let (_, c) = find(&g, "c", Some(StmtKind::Let));
         assert_eq!(c.swatches.len(), 1, "{:?}", c.swatches);
-        assert!(!c.swatches[0].computed);
+        assert!(!c.swatches[0].per_pixel);
         assert_eq!(&src[c.swatches[0].span.range()], "hsv(0.1, 0.8, 0.9)");
         let (_, d) = find(&g, "d", Some(StmtKind::Let));
         assert_eq!(d.swatches.len(), 1);
-        assert!(d.swatches[0].computed);
+        assert!(d.swatches[0].per_pixel);
         // A call nested as an argument is a strip swatch (the literal
         // beside it is a row widget).
         let (_, m) = find(&g, "m", Some(StmtKind::Let));
