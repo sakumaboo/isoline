@@ -711,6 +711,24 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
     Some(b.with_max_y(b.max.y + 18.0))
 }
 
+/// Whether node `n` can show a thumbnail, so its menu offers one (#86): a
+/// block, a plain `let`, an out, or a vector or colour param; not an error
+/// node.
+pub fn can_preview(n: &Node) -> bool {
+    if n.broken.is_some() {
+        return false;
+    }
+    match n.kind {
+        Some(StmtKind::Block | StmtKind::Let | StmtKind::Out) => true,
+        Some(StmtKind::Param) => n
+            .outputs
+            .first()
+            .and_then(|p| p.ty)
+            .is_some_and(crate::thumbs::param_shows),
+        _ => false,
+    }
+}
+
 /// What fitting the view frames: every node rectangle, plus the thumbnail
 /// under each node that `previewed` says shows one (canvas units).
 pub fn fit_rects(nodes: &[Node], rects: &[Rect], previewed: impl Fn(&Node) -> bool) -> Vec<Rect> {
@@ -970,6 +988,8 @@ pub struct Output {
     /// Set `#[preview]` on this block statement: off, or showing an output
     /// (#14, #33).
     pub preview: Option<(usize, crate::placement::PreviewAttr)>,
+    /// Show or hide every thumbnail (#86).
+    pub toggle_previews: bool,
     /// Insert a node from the add-node palette (#13).
     pub add: Option<AddNode>,
     /// A node operation (#16, #17).
@@ -2075,6 +2095,16 @@ impl Canvas {
                     fit = true;
                     ui.close();
                 }
+                // Every thumbnail at once: a view setting (#86).
+                let all = if crate::thumbs::all_hidden(ui.ctx()) {
+                    "show all previews  p"
+                } else {
+                    "hide all previews  p"
+                };
+                if ui.button(all).clicked() {
+                    out.toggle_previews = true;
+                    ui.close();
+                }
                 // Add a param or an out where the menu was opened (#47).
                 ui.separator();
                 for (name, entry) in palette::IO_ENTRIES {
@@ -2131,7 +2161,8 @@ impl Canvas {
                 out.expand = Some((i, Expand::Whole));
                 ui.close();
             }
-            if n.is_block()
+            // Every node kind that can show a thumbnail (#86).
+            if can_preview(n)
                 && let Some(s) = n.stmt
             {
                 use crate::placement::PreviewAttr;
@@ -3218,6 +3249,23 @@ mod tests {
 
     fn sample() -> Vec<Node> {
         nodes_of("param k = 2\nlet a = fbm(uv, freq=k)\nlet b = a * 2\nout b = b\nout y = a")
+    }
+
+    /// Every node kind with a value to show offers a preview (#86); scalar
+    /// params, `uv` and error nodes do not.
+    #[test]
+    fn previews_are_offered_on_every_kind_with_a_picture() {
+        let nodes = nodes_of(
+            "param k = 2\nparam off: vec2 = vec2(0.5, 0.5) in -1.0..1.0\nparam tint: color = #fc8\nlet a = fbm(uv + off, freq=k)\nblock m(v: float = a) -> o: float {\n    v\n}\nout y = m.o * tint\n",
+        );
+        let offered: Vec<&str> = nodes
+            .iter()
+            .filter(|n| can_preview(n))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(offered, ["off", "tint", "a", "m", "y"]);
+        let broken = nodes_of("let a = fbm(uv\nout y = uv.x\n");
+        assert!(broken.iter().all(|n| n.broken.is_none() || !can_preview(n)));
     }
 
     #[test]

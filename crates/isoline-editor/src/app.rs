@@ -292,6 +292,15 @@ impl App {
             complete: complete::Popup::default(),
             profile: Profile::from_env(),
         };
+        if cc
+            .storage
+            .and_then(|s| s.get_string(thumbs::STORAGE_KEY))
+            .is_some_and(|s| thumbs::decode(&s))
+        {
+            app.thumbs.set_hidden(true);
+            app.doc.thumbs_hidden = true;
+            app.doc.changed();
+        }
         app.remember_good();
         if app.graph.stale {
             app.note_stale();
@@ -1152,6 +1161,25 @@ impl App {
     }
 
     /// Show or hide the code pane; hiding it leaves INSERT.
+    /// Show or hide every node thumbnail (#86): a view setting, kept across
+    /// runs with the pane sizes. Hidden thumbnails are not baked.
+    fn set_thumbs_hidden(&mut self, hidden: bool) {
+        self.thumbs.set_hidden(hidden);
+        if self.doc.thumbs_hidden != hidden {
+            self.doc.thumbs_hidden = hidden;
+            self.doc.changed();
+            self.after_compile();
+        }
+    }
+
+    fn toggle_thumbs(&mut self) {
+        self.flush();
+        let hidden = !self.thumbs.hidden();
+        self.set_thumbs_hidden(hidden);
+        let what = if hidden { "hid" } else { "showed" };
+        self.message = Some((format!("{what} all previews · p toggles"), OK));
+    }
+
     fn toggle_code(&mut self) {
         self.code_open = !self.code_open;
         if !self.code_open {
@@ -1185,6 +1213,7 @@ impl App {
             'd' if g => self.goto_definition(),
             'u' => self.undo(),
             'f' => self.canvas.request_fit(),
+            'p' => self.toggle_thumbs(),
             'e' => self.toggle_code(),
             'G' => self.select_param_row(usize::MAX),
             '1'..='9' => self.set_output(c as usize - '1' as usize),
@@ -1708,6 +1737,9 @@ impl App {
         }
         if let Some((stmt, want)) = out.preview {
             self.set_preview(stmt, want);
+        }
+        if out.toggle_previews {
+            self.toggle_thumbs();
         }
         if let Some(a) = out.add {
             self.add_node(a);
@@ -3429,7 +3461,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click empty",
-                "menu: fit view, add a param (int, float, vec2/3/4, color) or an out",
+                "menu: fit view, show / hide all previews, add a param (int, float, vec2/3/4, color) or an out",
+            ),
+            (
+                "p",
+                "show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked)",
             ),
             (
                 "click + on a port",
@@ -3460,7 +3496,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), preview, rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
             ),
             (
                 "dbl-click red error node",
@@ -3900,6 +3936,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(layout::STORAGE_KEY, self.layout.encode());
+        storage.set_string(thumbs::STORAGE_KEY, thumbs::encode(self.thumbs.hidden()));
     }
 
     /// Only the pane sizes (and eframe's window size) persist, not egui's

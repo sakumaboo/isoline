@@ -117,7 +117,8 @@ wait for the fix, and the preview and thumbnails keep their last good bake.
 | drag an output's wire onto empty canvas | add a node there, wired from the output: the list shows only nodes with an input that takes it (`Esc` cancels) |
 | double-click a node, or `Enter` | edit its block body (or a `let` / `param` / `out` statement) on the node |
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
-| right-click a node | edit, preview, set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
+| `p`, or right-click empty canvas | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
+| right-click a node | edit, show / hide preview (any block, `let`, `out` or vector / colour `param`), set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
 | hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |

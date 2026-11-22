@@ -452,7 +452,7 @@ a node on the canvas is a one-line diff **[decided]**.
 | Attribute | Arguments | Meaning (for the editor) |
 |---|---|---|
 | `pos(x, y)` | two number literals, possibly negated (`int` or `float`) | Node position on the canvas, in canvas units (logical pixels at 100% zoom). The editor writes integers. |
-| `preview`, `preview(name)` | none; on a block, optionally one bare name of its outputs | Show a preview thumbnail on the node (#14): of output `name`, else the block's first output (#33). An unknown output name is W0006 (`` attribute `preview` expects an output of `B` ``, on the name) and the first output is shown; any other argument is W0006 as usual. |
+| `preview`, `preview(name)` | none; on a block, optionally one bare name of its outputs | Show a preview thumbnail on the node (#14): of output `name`, else the block's first output (#33); on a plain `let`, `param` or `out`, of its value (#86). An unknown output name is W0006 (`` attribute `preview` expects an output of `B` ``, on the name) and the first output is shown; any other argument is W0006 as usual. |
 | `collapsed` | none | Draw the node collapsed to its header. |
 | `color(#hex)` | one colour literal (any of the four forms) | Node header tint. |
 | `doc("…")` | one string | Description shown as the node's tooltip and in hover help. |
@@ -1461,8 +1461,9 @@ The canvas as built (#8–#17):
   The classifier is `graph::secondary`.
 
 - **On the nodes.** A round `+` on a hovered output port opens the add-node palette
-  (#13). Block inputs bound to a literal show an inline widget (#12). Blocks marked
-  `#[preview]` (or `#[preview(name)]`) show a live thumbnail under the node (#14).
+  (#13). Block inputs bound to a literal show an inline widget (#12). Nodes marked
+  `#[preview]` (blocks, plain lets, outs, vector and colour params; a block may name
+  an output, `#[preview(name)]`) show a live thumbnail under the node (#14, #86).
   `#[collapsed]` blocks fold their port rows into the header (#17).
 
 - **`#[color]` and `#[doc]`** (#40, §5.7.1). A node with `#[color(#hex)]` takes the
@@ -1839,9 +1840,17 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
   palette opened from a port (or a dropped wire) hides the params, which take no
   wire. The same
   entries are in the empty-canvas right-click menu, placed at the click.
-- **Thumbnails** (#14, #33): blocks with `#[preview]` show a small live thumbnail of
-  their first output (or the one named by `#[preview(name)]`), baked as extra
-  low-resolution outputs of the same program. The node's menu toggles it.
+- **Thumbnails** (#14, #33, #86): nodes with `#[preview]` show a small live
+  thumbnail under them, baked as extra low-resolution outputs of the same program
+  (`compile_with_extra_outputs`, whose targets are block outputs, top-level lets,
+  params and outs). A block shows its first output (or the one named by
+  `#[preview(name)]`); a plain `let`, an `out` and a `vec2` / `vec3` / `vec4` /
+  `color` param show their value. Every one of these node kinds has "show preview" /
+  "hide preview" in its menu, written to the text as `#[preview]` (one undo step).
+  **All previews** can be hidden at once with `p` (NORMAL) or "hide all previews" in
+  the empty-canvas menu: a view setting kept across runs with the pane sizes (#48),
+  not written to the text. While previews are hidden, no thumbnail program is built,
+  so nothing is baked for them; per-node `#[preview]`s stay as they are.
 - **Per-node code** (#15, #47): double-click a node, or `Enter` on the one selected
   node, to open an editor on the canvas: a block's body (between `{` and `}`), or a
   plain `let`, `param` or `out`'s whole statement (one line; `Enter` closes it). The
@@ -2007,7 +2016,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     and `uv` nodes are **compact**: a small box with the name and a subtitle (the
     operation, or `param int` / `out vec3` / `input`), with at most one input port
     and one output port (§14.1). The expression itself is shown in the node editor
-    and the hover tooltip (#40), not on the node.
+    and the hover tooltip (#40), not on the node. A compact `let`, `out` or vector /
+    colour `param` node can still show a `#[preview]` thumbnail under it, as a block
+    does (#86).
 30. **Secondary wires** — *decided (#42)*: a wire is secondary when it does not carry
     an image-varying field, that is, when its source is a **param** or an
     **implicit value** (`uv`, `texel`, and `pi` / `tau` if they are ever drawn as
@@ -2020,6 +2031,8 @@ Decisions the owner should confirm; the default in **bold** is what is implement
     binding in the header. Plain `let` and `out` nodes keep the M5 rules: dropping on
     one rewrites the name it references through its *source input* (the first
     operand, followed down from its value), and bypass stays in the node's menu.
+    A wire from an output dropped on **empty canvas** opens the add-node palette
+    there, from that port (#86); dropping on a node or a port is unchanged.
 32. **Undo history** — *decided (#18)*: **one history** for the canvas, params and
     code pane, of whole-text snapshots with the cursor, capped at **200 steps**;
     typing is coalesced, with a **1 s** pause ending a step (§14.3). The history is
