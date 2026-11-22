@@ -2196,7 +2196,8 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
     errors than before, or nothing changes and the error shows.
 - **Path rows and files** (#99) **[built]** (`pathops.rs`, `isoline_lang::paths`,
   §11.4). A path argument's row shows the file name (red, with the read error on
-  hover, when the file can't be read) and a **…** button:
+  hover, when the file can't be read) and a **…** button. Hovering the name shows
+  the whole path, in place of the node's help:
   - **…** opens the native dialog, filtered to the parameter's extensions, in the
     current file's folder (else the graph's). The pick is written relative to a
     saved graph's folder (`../art/rock.png`; absolute when on another drive or

@@ -862,10 +862,15 @@ impl App {
                 }
             },
         };
-        if let Ok(t) = widgets::set_span(&self.doc.text, arg.span, &paths::literal(&new)) {
-            let label = format!("set path {new}");
-            self.replace_text_labeled(t, Some(label.clone()));
-            self.message = Some((format!("{label} · u to undo"), OK));
+        match crate::pathops::replace_arg(&self.doc.text, &arg, &new) {
+            Some(t) => {
+                let label = format!("set path {new}");
+                self.replace_text_labeled(t, Some(label.clone()));
+                self.message = Some((format!("{label} · u to undo"), OK));
+            }
+            None => {
+                self.message = Some(("the path string moved; try again".into(), WARNING));
+            }
         }
     }
 
@@ -1079,7 +1084,13 @@ impl App {
             }
         }
         let r = match path {
-            Some(p) => self.doc.save_as(p),
+            Some(p) => {
+                let r = self.doc.save_as(p);
+                // A new folder can change which images can be read: the
+                // graph follows the recompile.
+                self.after_compile();
+                r
+            }
             None => self.doc.save(),
         };
         self.message = Some(match r {

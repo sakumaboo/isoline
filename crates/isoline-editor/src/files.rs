@@ -150,7 +150,11 @@ pub fn pick_file(dir: Option<&Path>, exts: &[&str]) -> Option<PathBuf> {
     }
     d = d.add_filter("all files", &["*"]);
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
-        d = d.set_directory(dir);
+        // The Windows dialog wants `\`; paths in a graph use `/`.
+        let native = dir
+            .to_string_lossy()
+            .replace('/', std::path::MAIN_SEPARATOR_STR);
+        d = d.set_directory(native);
     }
     d.pick_file()
 }

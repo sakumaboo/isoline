@@ -15,6 +15,18 @@ pub fn path_at(file: &File, at: usize) -> Option<PathArg> {
         .find(|p| p.span.range().contains(&at))
 }
 
+/// `text` with the path argument `arg` written as `new`; `None` when the
+/// literal is no longer where `arg` says.
+pub fn replace_arg(text: &str, arg: &PathArg, new: &str) -> Option<String> {
+    let old = text.get(arg.span.range())?;
+    if old != paths::literal(&arg.text) {
+        return None;
+    }
+    let mut out = text.to_string();
+    out.replace_range(arg.span.range(), &paths::literal(new));
+    Some(out)
+}
+
 /// Whether `file` has one of the extensions `exts` (no case).
 pub fn has_ext(file: &Path, exts: &[&str]) -> bool {
     file.extension()
@@ -147,5 +159,23 @@ mod tests {
         assert_eq!(path_at(&f, at).unwrap().text, "x.png");
         assert_eq!(path_at(&f, at - 1).unwrap().text, "x.png");
         assert!(path_at(&f, 2).is_none());
+        let arg = path_at(&f, at).unwrap();
+        assert_eq!(
+            replace_arg(src, &arg, "art/y.exr").as_deref(),
+            Some(
+                "let a = image(\"art/y.exr\")
+out o = a
+"
+            )
+        );
+        assert_eq!(
+            replace_arg(
+                "let b = 1.0
+",
+                &arg,
+                "y.png"
+            ),
+            None
+        );
     }
 }

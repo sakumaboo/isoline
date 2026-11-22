@@ -377,6 +377,43 @@ pub fn stmt_of(file: &File, k: &NodeKey) -> Option<usize> {
     })
 }
 
+/// A path row's right-click menu (#99): choose a file, and make the path
+/// relative or absolute, whichever applies. *Make relative* is disabled,
+/// with the reason, for an unsaved graph or a file on another volume.
+fn path_menu(
+    ui: &mut Ui,
+    cur: &str,
+    (i, k): (usize, usize),
+    graph_dir: Option<&str>,
+    out: &mut Output,
+) {
+    use isoline_lang::paths::{self, Mode};
+    widgets::menu_keys(ui);
+    if ui.button("choose file…").clicked() {
+        out.path_pick = Some((i, k));
+        ui.close();
+    }
+    if paths::is_absolute(cur) {
+        let why = match graph_dir {
+            None => Some("save the graph first"),
+            Some(d) if paths::relative(cur, d).is_none() => Some("the file is on another volume"),
+            Some(_) => None,
+        };
+        let b = ui.add_enabled(why.is_none(), egui::Button::new("make relative"));
+        let b = match why {
+            Some(w) => b.on_disabled_hover_text(w),
+            None => b,
+        };
+        if b.clicked() {
+            out.path_convert = Some((i, k, Mode::Relative));
+            ui.close();
+        }
+    } else if ui.button("make absolute").clicked() {
+        out.path_convert = Some((i, k, Mode::Absolute));
+        ui.close();
+    }
+}
+
 /// Width of a path row's widget (#99), in characters: the file name and
 /// its `…` button.
 const PATH_CHARS: f32 = 18.0;
@@ -2376,10 +2413,18 @@ impl Canvas {
         {
             draw_tip(ui, p, tip, "isoline-port-tip");
         }
+        // On a path row (#99) the row's own hint (the whole path) shows
+        // instead of the node's help.
+        let on_path = pointer.is_some_and(|p| {
+            lit_widgets.iter().any(|&(i, k, r)| {
+                r.contains(p) && nodes[i].inputs.get(k).is_some_and(|q| q.path.is_some())
+            })
+        });
         // A node's help (#40): after the usual hover delay, with the
         // pointer at rest on its body, never while dragging or pressing.
         if let (Some(Hit::Body(i)), Some(p), None) = (hover, pointer, &self.drag)
             && !popup
+            && !on_path
             && self.attr_edit.is_none()
             && !ui.input(|i| i.pointer.any_down())
         {
@@ -2476,18 +2521,6 @@ impl Canvas {
             placement::snap(self.menu_at.x),
             placement::snap(self.menu_at.y),
         );
-        // The path row the menu was opened on (#99).
-        let menu_path = menu.and_then(|i| {
-            let n = &nodes[i];
-            (0..n.inputs.len())
-                .find(|&k| {
-                    n.inputs[k].path.is_some()
-                        && widget_rect(n, rects[i], k, pch)
-                            .is_some_and(|w| w.contains(self.menu_at))
-                })
-                .map(|k| (i, k))
-        });
-        let graph_dir = self.graph_dir.clone();
         let shown = resp.context_menu(|ui| {
             widgets::menu_keys(ui);
             // A wire (#56): remove it, or jump to where it comes from.
@@ -2542,38 +2575,6 @@ impl Canvas {
                 return;
             };
             let n = &nodes[i];
-            // A path row (#99): browse, and make it relative or absolute.
-            if let Some((_, k)) = menu_path.filter(|m| m.0 == i) {
-                if ui.button("choose file…").clicked() {
-                    out.path_pick = Some((i, k));
-                    ui.close();
-                }
-                if let Some(cur) = n.inputs[k].path_value() {
-                    use isoline_lang::paths::{self, Mode};
-                    if paths::is_absolute(&cur) {
-                        let why = match graph_dir.as_deref() {
-                            None => Some("save the graph first"),
-                            Some(d) if paths::relative(&cur, d).is_none() => {
-                                Some("the file is on another volume")
-                            }
-                            Some(_) => None,
-                        };
-                        let b = ui.add_enabled(why.is_none(), egui::Button::new("make relative"));
-                        let b = match why {
-                            Some(w) => b.on_disabled_hover_text(w),
-                            None => b,
-                        };
-                        if b.clicked() {
-                            out.path_convert = Some((i, k, Mode::Relative));
-                            ui.close();
-                        }
-                    } else if ui.button("make absolute").clicked() {
-                        out.path_convert = Some((i, k, Mode::Absolute));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-            }
             // A connected input (#56): one entry per wire into it.
             if let Some((mi, k)) = menu_input
                 && mi == i
@@ -3586,6 +3587,11 @@ impl Canvas {
                 }
                 if bresp.clicked() {
                     out.path_pick = Some((i, k));
+                }
+                // Its own right-click menu: the row takes the click.
+                let dir = self.graph_dir.clone();
+                for r in [&resp, &bresp] {
+                    r.context_menu(|ui| path_menu(ui, &cur, (i, k), dir.as_deref(), out));
                 }
                 continue;
             }
