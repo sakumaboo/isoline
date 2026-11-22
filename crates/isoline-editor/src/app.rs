@@ -3401,10 +3401,7 @@ impl App {
             let (ln, col) = doc::line_col(&self.doc.text, self.cursor);
             ui.colored_label(TEXT, format!("ln {ln}, col {col}"));
             sep(ui);
-            match &self.message {
-                Some((m, color)) => ui.colored_label(*color, m),
-                None => ui.colored_label(DIM, ":help"),
-            };
+            // Before the message, so a long one cannot push it out of sight.
             if let Some((dir, msg)) = &self.exported
                 && self.message.as_ref().is_some_and(|(m, _)| m == msg)
                 && ui.small_button("open folder").clicked()
@@ -3412,6 +3409,10 @@ impl App {
             {
                 self.message = Some((format!("{}: {e}", dir.display()), ERROR));
             }
+            match &self.message {
+                Some((m, color)) => ui.colored_label(*color, m),
+                None => ui.colored_label(DIM, ":help"),
+            };
         });
     }
 
@@ -3641,6 +3642,9 @@ impl App {
             )
             .show(ctx, |ui| {
                 let mut text_ids = Vec::new();
+                // A fixed width, so the dialog does not shift as its
+                // contents change.
+                ui.set_width(600.0);
                 ui.colored_label(ACCENT, "export textures");
                 ui.colored_label(BORDER, "─".repeat(72));
                 let export::Dialog {

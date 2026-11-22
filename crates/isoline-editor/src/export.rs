@@ -543,13 +543,18 @@ impl Outcome {
         }
         let bytes: u64 = self.files.iter().map(|f| f.1).sum();
         let mut s = format!(
-            "exported {} file(s) · {}×{} · {} · {:.2} s → {}",
+            "exported {} file(s) · {}×{} · {} · {:.2} s → {}/",
             self.files.len(),
             self.size.0,
             self.size.1,
             fmt_bytes(bytes),
             self.elapsed.as_secs_f64(),
-            self.out_dir.display()
+            // The folder's name: the status line is short; the
+            // diagnostics pane has the full paths.
+            self.out_dir.file_name().map_or_else(
+                || self.out_dir.display().to_string(),
+                |n| { n.to_string_lossy().into_owned() }
+            )
         );
         match &self.remembered {
             Some(Ok(_)) => s.push_str(" · settings remembered"),
@@ -567,6 +572,9 @@ impl Outcome {
             .iter()
             .map(|(p, n)| format!("  exported  {}  ({})", p.display(), fmt_bytes(*n)))
             .collect();
+        if self.code == 0 {
+            log.insert(0, format!("    folder  {}", self.out_dir.display()));
+        }
         match &self.remembered {
             Some(Ok(p)) => log.push(format!("remembered  {}", p.display())),
             Some(Err(e)) => log.push(format!("     error  {e}")),
