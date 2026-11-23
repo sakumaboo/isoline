@@ -98,7 +98,8 @@ pub struct Preview {
     rx: Receiver<Done>,
     thumbs: Receiver<ThumbsDone>,
     progress: Receiver<Progress>,
-    /// Jobs up to this generation are cancelled.
+    /// Jobs below this generation are cancelled (0: none; generations
+    /// start at 0).
     cancel: Arc<AtomicU64>,
 }
 
@@ -137,7 +138,7 @@ impl Preview {
     /// Stop the bake of every job up to `generation` at its next pass
     /// boundary (`:cancel`).
     pub fn cancel(&self, generation: u64) {
-        self.cancel.fetch_max(generation, Ordering::Relaxed);
+        self.cancel.fetch_max(generation + 1, Ordering::Relaxed);
     }
 
     /// The newest finished result, if any arrived since the last call.
@@ -280,7 +281,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
             if let Some(newer) = ch.jobs.try_iter().last() {
                 *next = Some(newer);
             }
-            next.is_some() || ch.cancel.load(Ordering::Relaxed) >= generation
+            next.is_some() || ch.cancel.load(Ordering::Relaxed) > generation
         };
         let mut control = |p: isoline_core::Progress<'_>| {
             // Only a bake with passes to run reports progress.
@@ -336,7 +337,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
                 next = Some(newer);
                 return false;
             }
-            ch.cancel.load(Ordering::Relaxed) < generation
+            ch.cancel.load(Ordering::Relaxed) <= generation
         };
         let (outcome, _, timing, _) = bake(
             &mut state,
@@ -534,5 +535,40 @@ out o = p.at(uv * 2)",
             };
             assert_eq!(dev.pipelines_created(), 1, "gap = {gap}");
         }
+    }
+    /// Generations start at 0: the first job is not taken for cancelled, and
+    /// `cancel(g)` stops `g` and nothing after it.
+    #[test]
+    fn the_first_job_bakes_and_cancel_stops_only_up_to_its_generation() {
+        let c = compiled(
+            "pass p = fbm(uv) with res=16
+out o = p.at(uv * 2)",
+        );
+        let s = Arc::new(c.staged.unwrap());
+        let job = |generation| Job {
+            generation,
+            program: s.clone(),
+            gpu_program: s.clone(),
+            size: 8,
+            backend: PreviewBackend::Cpu,
+            thumbs: None,
+        };
+        let wait = |p: &Preview| loop {
+            if let Some(d) = p.poll() {
+                return d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let p = Preview::spawn(|| {});
+        p.submit(job(0));
+        let d = wait(&p);
+        assert!(matches!(d.outcome, Outcome::Baked(_)), "{:?}", d.outcome);
+        p.cancel(1);
+        p.submit(job(1));
+        let d = wait(&p);
+        assert!(matches!(d.outcome, Outcome::Cancelled), "{:?}", d.outcome);
+        p.submit(job(2));
+        let d = wait(&p);
+        assert!(matches!(d.outcome, Outcome::Baked(_)), "{:?}", d.outcome);
     }
 }

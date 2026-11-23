@@ -171,7 +171,7 @@ pub struct App {
     bake_error: Option<String>,
     /// The running preview bake's progress through its passes (#79).
     bake_progress: Option<preview::Progress>,
-    /// The newest generation `:cancel` stopped.
+    /// One past the newest generation `:cancel` stopped (0: none yet).
     cancel_asked: u64,
     /// Text changed at this instant; recompile once it is `DEBOUNCE` old.
     pending: Option<Instant>,
@@ -484,7 +484,7 @@ impl App {
             self.message = Some(("no preview bake is running".into(), DIM));
             return;
         };
-        self.cancel_asked = self.cancel_asked.max(p.generation);
+        self.cancel_asked = self.cancel_asked.max(p.generation + 1);
         self.preview.cancel(p.generation);
     }
 
@@ -543,7 +543,7 @@ impl App {
                 // A newer job is on its way, or the user stopped this one
                 // (:cancel); the last image stays.
                 Outcome::Cancelled => {
-                    if self.cancel_asked >= generation {
+                    if self.cancel_asked > generation {
                         self.message = Some((
                             "preview bake cancelled; showing the last image".into(),
                             WARNING,
