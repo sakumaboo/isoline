@@ -452,3 +452,88 @@ fn a_bake_over_the_memory_budget_fails_before_it_starts() {
     g.bake_staged(&staged, 64, 64).unwrap();
     assert!(g.memory_budget() == 2 << 20);
 }
+
+#[test]
+fn bake_timing_is_filled_and_consistent() {
+    use isoline_gpu::Submission;
+    if gpu().is_none() {
+        return;
+    }
+    // A fresh device, so the first bake compiles every stage; banded, so the
+    // main stage takes several submissions.
+    let g = Gpu::new()
+        .unwrap()
+        .with_passes_per_submission(2)
+        .with_max_binding(6 * 40 * 4 * 8);
+    let staged = three_stage(0.4);
+    let stages = staged.passes.len() as u32 + 1;
+    let (w, h) = (40, 30);
+    let check = |t: &isoline_gpu::BakeTiming| {
+        assert!(t.parts() <= t.total, "{t}");
+        assert!(t.compile <= t.pipeline, "{t}");
+        assert_eq!(t.cache_hits + t.cache_misses, stages, "{t}");
+        assert_eq!(t.gpu, t.submissions.iter().map(|s| s.gpu).sum(), "{t}");
+        // Passes 0–1, pass 2, then bands of 8 rows.
+        let subs: Vec<_> = t.submissions.iter().map(|s| s.submission.clone()).collect();
+        assert_eq!(
+            subs,
+            vec![
+                Submission::Passes(0..2),
+                Submission::Passes(2..3),
+                Submission::Band { y0: 0, rows: 8 },
+                Submission::Band { y0: 8, rows: 8 },
+                Submission::Band { y0: 16, rows: 8 },
+                Submission::Band { y0: 24, rows: 6 },
+            ]
+        );
+        assert!(t.total > std::time::Duration::ZERO);
+        assert!(t.readback > std::time::Duration::ZERO, "{t}");
+    };
+    let (first, t1) = g.bake_staged_timed(&staged, w, h).unwrap();
+    check(&t1);
+    assert_eq!((t1.cache_hits, t1.cache_misses), (0, stages), "{t1}");
+    assert!(t1.compile > std::time::Duration::ZERO, "{t1}");
+    assert_eq!(g.cached_pipelines(), stages as usize);
+
+    // The same program again, with another param: every stage is a hit.
+    let mut s = staged.clone();
+    s.set_uniforms(&[0.7]);
+    let (_, t2) = g.bake_staged_timed(&s, w, h).unwrap();
+    check(&t2);
+    assert_eq!((t2.cache_hits, t2.cache_misses), (stages, 0), "{t2}");
+    assert_eq!(t2.compile, std::time::Duration::ZERO);
+    assert_eq!(g.cached_pipelines(), stages as usize);
+
+    // Timing does not change the result.
+    assert_eq!(bits(&first), bits(&g.bake_staged(&staged, w, h).unwrap()));
+}
+
+#[test]
+fn single_stage_timing() {
+    let Some(g) = gpu() else { return };
+    let mut b = Builder::new();
+    let u = b.coord_u();
+    let v = b.coord_v();
+    let n = noise(&mut b, u, v, 7.0, 4.0);
+    let p = b.finish(vec![out("n", Type::Float, vec![n, v, u])]);
+    let (baked, t) = g.bake_timed(&p, 33, 21).unwrap();
+    assert_eq!(bits(&baked), bits(&g.bake(&p, 33, 21).unwrap()));
+    assert_eq!(t.cache_hits + t.cache_misses, 1, "{t}");
+    assert_eq!(t.submissions.len(), 1, "{t}");
+    assert!(t.parts() <= t.total, "{t}");
+    let (_, again) = g.bake_timed(&p, 33, 21).unwrap();
+    assert_eq!((again.cache_hits, again.cache_misses), (1, 0), "{again}");
+}
+
+#[test]
+fn info_names_adapter_and_backend() {
+    let Some(g) = gpu() else { return };
+    let info = g.info();
+    assert!(!info.adapter.is_empty());
+    assert!(
+        ["Vulkan", "DX12", "Metal", "GL", "WebGPU", "Noop"].contains(&info.backend),
+        "{info:?}"
+    );
+    assert_eq!(info.software, info.device_type == "cpu");
+    assert_eq!(info.software, g.is_software());
+}

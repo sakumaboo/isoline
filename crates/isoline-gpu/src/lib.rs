@@ -28,13 +28,19 @@
 //! (§19.8).
 
 pub mod budget;
+mod health;
+mod timing;
 pub mod wgsl;
+
+pub use health::GpuHealth;
+pub use timing::{BakeTiming, Submission, SubmissionTiming};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use isoline_core::{Baked, ImageData, Pass, PassKind, Program, Staged};
 
@@ -70,7 +76,42 @@ struct Layout {
     pipeline: wgpu::PipelineLayout,
 }
 
+/// What a [`Gpu`] runs on, for diagnostics ([`Gpu::info`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// The adapter's name, e.g. `NVIDIA GeForce RTX 4060`.
+    pub adapter: String,
+    /// The graphics backend: `Vulkan`, `DX12`, `Metal`, `GL`, `WebGPU` or
+    /// `Noop`.
+    pub backend: &'static str,
+    /// The adapter type: `discrete`, `integrated`, `virtual`, `cpu` or
+    /// `other`.
+    pub device_type: &'static str,
+    /// The driver and its version, as the adapter reports them (may be
+    /// empty).
+    pub driver: String,
+    /// A software (CPU) adapter such as lavapipe or WARP: bakes are much
+    /// slower than on hardware.
+    pub software: bool,
+}
+
+/// Settings made with the `with_*` builders, which [`Gpu::reset`] keeps.
+#[derive(Clone, Copy, Debug, Default)]
+struct Overrides {
+    budget: Option<u64>,
+    per_submission: Option<usize>,
+    max_binding: Option<u64>,
+}
+
 /// A headless GPU device plus a pipeline cache.
+///
+/// **Device loss.** The device can be lost while the process runs (a driver
+/// reset such as a Windows TDR, an unplugged eGPU, a crashed driver). wgpu's
+/// device-lost callback and uncaptured errors are recorded and reported by
+/// [`Gpu::health`]; a bake on a lost device fails at once with an error that
+/// says so. A lost device never comes back: drop the `Gpu` and create a new
+/// one with [`Gpu::new`], or call [`Gpu::reset`], which does that in place
+/// and keeps the `with_*` settings (the pipeline cache starts empty).
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -85,6 +126,9 @@ pub struct Gpu {
     budget: u64,
     /// Passes recorded into one submission.
     per_submission: usize,
+    /// Written by wgpu's device-lost callback and uncaptured-error handler.
+    health: Arc<Mutex<health::State>>,
+    overrides: Overrides,
 }
 
 /// The layout entry of a texture read with `textureLoad` (never through a
@@ -186,10 +230,20 @@ impl Gpu {
             })
             .await
             .map_err(|e| err(format!("could not open GPU device: {e}")))?;
-        // Errors are captured with error scopes; never panic on stray ones.
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+        // Errors are captured with error scopes; never panic on stray ones,
+        // but remember them for `health`, as well as a device loss.
+        let health = Arc::new(Mutex::new(health::State::default()));
+        let h = health.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
             eprintln!("isoline-gpu: uncaptured wgpu error: {e}");
+            h.lock().unwrap().error(e.to_string());
         }));
+        let h = health.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let reason = health::lost_reason(reason, &message);
+            eprintln!("isoline-gpu: GPU device lost: {reason}");
+            h.lock().unwrap().lose(reason);
+        });
         let max_binding =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
         let env = std::env::var(budget::BUDGET_ENV).ok();
@@ -212,7 +266,110 @@ impl Gpu {
             max_binding,
             budget: memory,
             per_submission: budget::PASSES_PER_SUBMISSION,
+            health,
+            overrides: Overrides::default(),
         })
+    }
+
+    /// Replace this device with a newly opened one, as a relaunch would:
+    /// a new adapter request, device and empty pipeline cache. The `with_*`
+    /// settings are kept. Use it once [`Self::health`] reports the device
+    /// lost (or to recover from a device that has become slow); on failure
+    /// `self` is left as it was.
+    pub fn reset(&mut self) -> Result<(), GpuError> {
+        let mut new = Gpu::new()?;
+        let o = self.overrides;
+        if let Some(b) = o.budget {
+            new = new.with_memory_budget(b);
+        }
+        if let Some(n) = o.per_submission {
+            new = new.with_passes_per_submission(n);
+        }
+        if let Some(m) = o.max_binding {
+            new = new.with_max_binding(m);
+        }
+        *self = new;
+        Ok(())
+    }
+
+    /// The state of the device: ok, degraded by uncaptured errors, or lost.
+    /// Checks the device first, so a loss wgpu has noticed but not yet
+    /// reported is included. Once lost, drop this `Gpu` and create a new one
+    /// ([`Self::reset`]); every bake on it fails.
+    pub fn health(&self) -> GpuHealth {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.health.lock().unwrap().snapshot()
+    }
+
+    /// Destroy the device, as a driver reset would lose it (for tests of
+    /// [`Self::health`] and [`Self::reset`]).
+    #[doc(hidden)]
+    pub fn simulate_device_loss(&self) {
+        self.device.destroy();
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Fail when the device is lost (after checking it, so a pending loss
+    /// is seen).
+    fn check_alive(&self) -> Result<(), GpuError> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.lost_error()
+    }
+
+    fn lost_error(&self) -> Result<(), GpuError> {
+        match &self.health.lock().unwrap().lost {
+            Some(reason) => Err(err(format!(
+                "the GPU device was lost ({reason}); create a new one (Gpu::reset)"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Block until submission `index` has finished on the GPU.
+    fn wait(&self, index: wgpu::SubmissionIndex) -> Result<(), GpuError> {
+        let r = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: None,
+        });
+        self.lost_error()?;
+        r.map(|_| ())
+            .map_err(|e| err(format!("waiting for the GPU failed: {e}")))
+    }
+
+    /// The adapter and backend this device runs on.
+    pub fn info(&self) -> GpuInfo {
+        let i = &self.info;
+        let driver = match (i.driver.is_empty(), i.driver_info.is_empty()) {
+            (false, false) => format!("{} {}", i.driver, i.driver_info),
+            (false, true) => i.driver.clone(),
+            _ => i.driver_info.clone(),
+        };
+        GpuInfo {
+            adapter: i.name.clone(),
+            backend: match i.backend {
+                wgpu::Backend::Vulkan => "Vulkan",
+                wgpu::Backend::Dx12 => "DX12",
+                wgpu::Backend::Metal => "Metal",
+                wgpu::Backend::Gl => "GL",
+                wgpu::Backend::BrowserWebGpu => "WebGPU",
+                wgpu::Backend::Noop => "Noop",
+            },
+            device_type: match i.device_type {
+                wgpu::DeviceType::DiscreteGpu => "discrete",
+                wgpu::DeviceType::IntegratedGpu => "integrated",
+                wgpu::DeviceType::VirtualGpu => "virtual",
+                wgpu::DeviceType::Cpu => "cpu",
+                wgpu::DeviceType::Other => "other",
+            },
+            driver,
+            software: self.is_software(),
+        }
+    }
+
+    /// How many compute pipelines are in the cache now (one per distinct
+    /// stage baked on this device).
+    pub fn cached_pipelines(&self) -> usize {
+        self.cache.lock().unwrap().len()
     }
 
     /// e.g. `NVIDIA GeForce RTX 4070 (Vulkan)`
@@ -235,6 +392,7 @@ impl Gpu {
     /// This device with a memory budget of `bytes` for staged bakes.
     pub fn with_memory_budget(mut self, bytes: u64) -> Gpu {
         self.budget = bytes;
+        self.overrides.budget = Some(bytes);
         self
     }
 
@@ -244,6 +402,7 @@ impl Gpu {
     /// shorter (the OS GPU watchdog) and free textures sooner.
     pub fn with_passes_per_submission(mut self, n: usize) -> Gpu {
         self.per_submission = n.max(1);
+        self.overrides.per_submission = Some(self.per_submission);
         self
     }
 
@@ -307,15 +466,32 @@ impl Gpu {
         &self,
         source: &str,
         layout: LayoutKey,
+        t: &mut BakeTiming,
     ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
-        self.pipeline_entry(source, layout, "main")
+        self.pipeline_entry(source, layout, "main", t)
     }
 
+    /// The cached pipeline of `source`, compiling it on a miss; the lookup
+    /// (and the compile) is added to `t`.
     fn pipeline_entry(
         &self,
         source: &str,
         layout: LayoutKey,
         entry: &str,
+        t: &mut BakeTiming,
+    ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
+        let start = Instant::now();
+        let r = self.lookup(source, layout, entry, t);
+        t.pipeline += start.elapsed();
+        r
+    }
+
+    fn lookup(
+        &self,
+        source: &str,
+        layout: LayoutKey,
+        entry: &str,
+        t: &mut BakeTiming,
     ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut h);
@@ -323,8 +499,11 @@ impl Gpu {
         entry.hash(&mut h);
         let key = h.finish();
         if let Some(p) = self.cache.lock().unwrap().get(&key) {
+            t.cache_hits += 1;
             return Ok(p.clone());
         }
+        t.cache_misses += 1;
+        let compile = Instant::now();
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
             .device
@@ -342,7 +521,9 @@ impl Gpu {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        if let Some(e) = pollster::block_on(scope.pop()) {
+        let failed = pollster::block_on(scope.pop());
+        t.compile += compile.elapsed();
+        if let Some(e) = failed {
             return Err(err(format!("generated WGSL failed to compile: {e}")));
         }
         let p = Arc::new(pipeline);
@@ -355,13 +536,30 @@ impl Gpu {
     /// when a program of the same structure was baked before (see
     /// [`Self::pipelines_created`]). A program that reads passes is part of
     /// a [`Staged`] one: bake that with [`Self::bake_staged`].
+    ///
+    /// Fails at once when the device is lost ([`Self::health`]).
     pub fn bake(&self, program: &Program, width: u32, height: u32) -> Result<Baked, GpuError> {
+        self.bake_timed(program, width, height).map(|(b, _)| b)
+    }
+
+    /// [`Self::bake`], also returning where its time went.
+    pub fn bake_timed(
+        &self,
+        program: &Program,
+        width: u32,
+        height: u32,
+    ) -> Result<(Baked, BakeTiming), GpuError> {
+        let start = Instant::now();
         if program.ops.iter().any(|op| op.pass().is_some()) {
             return Err(err(
                 "this program reads passes; bake the staged program (Gpu::bake_staged)",
             ));
         }
-        self.bake_main(program, width, height, &[], &[])
+        self.check_alive()?;
+        let mut t = BakeTiming::default();
+        let out = self.bake_main(program, width, height, &[], &[], &mut t)?;
+        t.total = start.elapsed();
+        Ok((out, t))
     }
 
     /// Bake a staged program at `width × height` (the size of the main stage
@@ -378,25 +576,45 @@ impl Gpu {
     /// pass, when a pass grid exceeds the device's
     /// `max_texture_dimension_2d` or one stage samples more passes than
     /// `max_sampled_textures_per_shader_stage`; and, naming the largest
-    /// passes, when the bake's peak memory is over [`Self::memory_budget`].
+    /// passes, when the bake's peak memory is over [`Self::memory_budget`];
+    /// and at once when the device is lost ([`Self::health`]).
     pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
+        self.bake_staged_timed(staged, width, height)
+            .map(|(b, _)| b)
+    }
+
+    /// [`Self::bake_staged`], also returning where its time went, with one
+    /// [`SubmissionTiming`] per pass submission and per band of the main
+    /// stage.
+    pub fn bake_staged_timed(
+        &self,
+        staged: &Staged,
+        width: u32,
+        height: u32,
+    ) -> Result<(Baked, BakeTiming), GpuError> {
         if staged.is_single() {
-            return self.bake(&staged.main, width, height);
+            return self.bake_timed(&staged.main, width, height);
         }
+        let start = Instant::now();
+        self.check_alive()?;
         staged
             .validate()
             .map_err(|e| err(format!("invalid staged program: {e}")))?;
+        let mut t = BakeTiming::default();
         if width == 0 || height == 0 || staged.main.channel_count() == 0 {
-            return Ok(Baked::new(&staged.main, width, height));
+            t.total = start.elapsed();
+            return Ok((Baked::new(&staged.main, width, height), t));
         }
         budget::check(staged, width, height, &self.bake_limits()).map_err(err)?;
         let uniform = self.uniform_buffer(&staged.main);
         // Pass stages see the whole bake as one band.
+        let upload = Instant::now();
         self.queue.write_buffer(
             &uniform,
             0,
             &wgsl::params_bytes(&staged.main, width, height, 0, height),
         );
+        t.upload += upload.elapsed();
         let last = staged.last_use();
         let mut textures: Vec<Option<wgpu::Texture>> = vec![None; staged.passes.len()];
         for group in budget::submissions(staged.passes.len(), self.per_submission) {
@@ -416,11 +634,13 @@ impl Gpu {
                     label: Some("isoline passes"),
                 });
             for k in group.clone() {
-                let tex =
-                    self.record_pass(staged, k, width, height, &uniform, &textures, &mut enc)?;
+                let tex = self.record_pass(
+                    staged, k, width, height, &uniform, &textures, &mut enc, &mut t,
+                )?;
                 textures[k] = Some(tex);
             }
-            self.queue.submit([enc.finish()]);
+            let run = Instant::now();
+            let index = self.queue.submit([enc.finish()]);
             let failed = pollster::block_on(scope.pop());
             let oom = pollster::block_on(oom.pop());
             if let Some(e) = failed {
@@ -433,6 +653,8 @@ impl Gpu {
                     budget::BUDGET_ENV
                 )));
             }
+            self.wait(index)?;
+            t.add_submission(Submission::Passes(group.clone()), run.elapsed());
             // Freed once their last reader is submitted (wgpu keeps them
             // alive until that work finishes).
             for (t, &l) in textures.iter_mut().zip(&last) {
@@ -441,7 +663,16 @@ impl Gpu {
                 }
             }
         }
-        self.bake_main(&staged.main, width, height, &staged.passes, &textures)
+        let out = self.bake_main(
+            &staged.main,
+            width,
+            height,
+            &staged.passes,
+            &textures,
+            &mut t,
+        )?;
+        t.total = start.elapsed();
+        Ok((out, t))
     }
 
     fn uniform_buffer(&self, program: &Program) -> wgpu::Buffer {
@@ -519,12 +750,18 @@ impl Gpu {
         uniform: &wgpu::Buffer,
         textures: &[Option<wgpu::Texture>],
         enc: &mut wgpu::CommandEncoder,
+        t: &mut BakeTiming,
     ) -> Result<wgpu::Texture, GpuError> {
         let pass: &Pass = &staged.passes[k];
         let program = match &pass.kind {
             PassKind::Eval(program) => program,
-            PassKind::Image(image) => return Ok(self.upload_image(&pass.name, image)),
-            _ => return self.record_kernel(staged, k, width, height, textures, enc),
+            PassKind::Image(image) => {
+                let upload = Instant::now();
+                let tex = self.upload_image(&pass.name, image);
+                t.upload += upload.elapsed();
+                return Ok(tex);
+            }
+            _ => return self.record_kernel(staged, k, width, height, textures, enc, t),
         };
         let (w, h) = pass.res.size(width, height);
         let target = Target::Texture {
@@ -538,6 +775,7 @@ impl Gpu {
         let pipeline = self.pipeline(
             &wgsl::generate_stage(program, target, &staged.passes),
             layout,
+            t,
         )?;
         let tex = self.pass_texture(pass, w, h);
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -573,6 +811,7 @@ impl Gpu {
     /// Record an operator pass (§19.5) into `enc`: its fixed kernel over the
     /// texture of the pass it reads, with its own uniform block and, for the
     /// blur, the host's weights. One dispatch into a new texture.
+    #[allow(clippy::too_many_arguments)]
     fn record_kernel(
         &self,
         staged: &Staged,
@@ -581,6 +820,7 @@ impl Gpu {
         height: u32,
         textures: &[Option<wgpu::Texture>],
         enc: &mut wgpu::CommandEncoder,
+        t: &mut BakeTiming,
     ) -> Result<wgpu::Texture, GpuError> {
         let pass = &staged.passes[k];
         let (w, h) = pass.res.size(width, height);
@@ -594,7 +834,8 @@ impl Gpu {
             textures: wgsl::kernel_textures(pass),
             weights: weights.is_some(),
         };
-        let pipeline = self.pipeline_entry(&source, layout, entry)?;
+        let pipeline = self.pipeline_entry(&source, layout, entry, t)?;
+        let upload = Instant::now();
         let bytes = wgsl::kernel_params(pass, w, h, uniforms);
         let params = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("isoline kernel params"),
@@ -603,6 +844,7 @@ impl Gpu {
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&params, 0, &bytes);
+        t.upload += upload.elapsed();
         let tex = self.pass_texture(pass, w, h);
         let out = tex.create_view(&wgpu::TextureViewDescriptor::default());
         // The passes it reads, in order; a hydraulic step before the first
@@ -636,6 +878,7 @@ impl Gpu {
                 resource: wgpu::BindingResource::TextureView(view),
             });
         }
+        let upload = Instant::now();
         let weights_buf = weights.map(|wt| {
             let bytes: Vec<u8> = wt.iter().flat_map(|x| x.to_le_bytes()).collect();
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -647,6 +890,7 @@ impl Gpu {
             self.queue.write_buffer(&buf, 0, &bytes);
             buf
         });
+        t.upload += upload.elapsed();
         if let Some(buf) = &weights_buf {
             entries.push(wgpu::BindGroupEntry {
                 binding: wgsl::FIRST_TEXTURE + layout.textures,
@@ -721,6 +965,7 @@ impl Gpu {
         height: u32,
         passes: &[Pass],
         textures: &[Option<wgpu::Texture>],
+        t: &mut BakeTiming,
     ) -> Result<Baked, GpuError> {
         let mut out = Baked::new(program, width, height);
         let nc = program.channel_count();
@@ -736,6 +981,7 @@ impl Gpu {
         let pipeline = self.pipeline(
             &wgsl::generate_stage(program, Target::Buffer, passes),
             layout,
+            t,
         )?;
         let row_bytes = nc as u64 * width as u64 * 4;
         let Some(band_rows) = budget::band_rows(row_bytes, self.max_binding, height) else {
@@ -762,8 +1008,10 @@ impl Gpu {
         let mut y0 = 0u32;
         while y0 < height {
             let rows = band_rows.min(height - y0);
+            let upload = Instant::now();
             let params = wgsl::params_bytes(program, width, height, y0, rows);
             self.queue.write_buffer(&uniform, 0, &params);
+            t.upload += upload.elapsed();
             let used = row_bytes * rows as u64;
             let mut enc = self
                 .device
@@ -785,17 +1033,21 @@ impl Gpu {
             }
             enc.copy_buffer_to_buffer(&storage, 0, &staging, 0, used);
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            self.queue.submit([enc.finish()]);
+            let run = Instant::now();
+            let index = self.queue.submit([enc.finish()]);
             if let Some(e) = pollster::block_on(scope.pop()) {
                 return Err(err(format!("GPU bake failed: {e}")));
             }
+            self.wait(index)?;
+            t.add_submission(Submission::Band { y0, rows }, run.elapsed());
+            let readback = Instant::now();
             let (tx, rx) = mpsc::channel();
             staging.map_async(wgpu::MapMode::Read, 0..used, move |r| {
                 let _ = tx.send(r);
             });
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| err(format!("GPU device lost while baking: {e}")))?;
+            let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.lost_error()?;
+            polled.map_err(|e| err(format!("GPU readback failed: {e}")))?;
             rx.recv()
                 .map_err(|_| err("GPU readback was cancelled"))?
                 .map_err(|e| err(format!("GPU readback failed: {e}")))?;
@@ -815,6 +1067,7 @@ impl Gpu {
                 }
             }
             staging.unmap();
+            t.readback += readback.elapsed();
             y0 += rows;
         }
         Ok(out)
@@ -824,6 +1077,7 @@ impl Gpu {
     #[doc(hidden)]
     pub fn with_max_binding(mut self, bytes: u64) -> Gpu {
         self.max_binding = bytes;
+        self.overrides.max_binding = Some(bytes);
         self
     }
 }
