@@ -26,6 +26,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::kernel::{Axis, BlurKind};
 use crate::sample::{Addr, ImageData, Texture};
 use crate::types::Type;
 use crate::{noise, scalar};
@@ -442,6 +443,61 @@ enum DefKind {
     Eval(Vec<Reg>),
     /// An image input, by its content hash (its size is the pass's `res`).
     Image(u64),
+    /// An operator kernel over an earlier pass.
+    Kernel(Kernel),
+}
+
+/// An operator kernel (§19.5) as the [`Builder`] takes it: its scalar
+/// arguments are registers that must be constants or uniform slots
+/// ([`Builder::param`]), which become a [`Scalar`] in the [`PassKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kernel {
+    /// One direction of a separable blur ([`PassKind::Blur`]).
+    Blur {
+        src: PassId,
+        axis: Axis,
+        kind: BlurKind,
+        radius: Reg,
+    },
+    /// The distance transform's column stage ([`PassKind::EdtColumns`]).
+    EdtColumns { src: PassId, threshold: Reg },
+    /// The distance transform's row stage ([`PassKind::EdtRows`]).
+    EdtRows { src: PassId },
+}
+
+impl Kernel {
+    /// The pass the kernel reads.
+    pub fn src(self) -> PassId {
+        match self {
+            Kernel::Blur { src, .. } | Kernel::EdtColumns { src, .. } | Kernel::EdtRows { src } => {
+                src
+            }
+        }
+    }
+
+    fn pass_kind(self, ops: &[Op], remap: &[PassId]) -> PassKind {
+        let scalar = |r: Reg| match ops[r as usize] {
+            Op::Const(c) => Scalar::Const(c),
+            Op::Param(k) => Scalar::Slot(k),
+            op => panic!("a kernel argument must be a constant or a uniform slot, not {op:?}"),
+        };
+        let src = remap[self.src() as usize];
+        match self {
+            Kernel::Blur {
+                axis, kind, radius, ..
+            } => PassKind::Blur {
+                src,
+                axis,
+                kind,
+                radius: scalar(radius),
+            },
+            Kernel::EdtColumns { threshold, .. } => PassKind::EdtColumns {
+                src,
+                threshold: scalar(threshold),
+            },
+            Kernel::EdtRows { .. } => PassKind::EdtRows { src },
+        }
+    }
 }
 
 impl Builder {
@@ -562,6 +618,50 @@ impl Builder {
         });
         self.pass_memo.insert(key, p);
         p
+    }
+
+    /// Register an operator kernel (§19.5) as a pass of type `ty` reading
+    /// `kernel.src()`, on that pass's grid and addressing. Identical kernels
+    /// over the same pass with the same arguments are one pass.
+    ///
+    /// # Panics
+    /// If a scalar argument is neither a constant nor a uniform slot.
+    pub fn kernel_pass(&mut self, name: &str, ty: Type, kernel: Kernel) -> PassId {
+        let src = &self.passes[kernel.src() as usize].key;
+        let (res, addr) = (src.res, src.addr);
+        if let Kernel::Blur { radius: r, .. } | Kernel::EdtColumns { threshold: r, .. } = kernel {
+            assert!(
+                matches!(self.ops[r as usize], Op::Const(_) | Op::Param(_)),
+                "pass `{name}`: a kernel argument must be a constant or a uniform slot"
+            );
+        }
+        let key = PassKey {
+            kind: DefKind::Kernel(kernel),
+            res,
+            addr,
+        };
+        if let Some(&p) = self.pass_memo.get(&key) {
+            return p;
+        }
+        let p = self.passes.len() as PassId;
+        self.passes.push(PassDef {
+            name: name.to_string(),
+            ty,
+            key: key.clone(),
+            image: None,
+        });
+        self.pass_memo.insert(key, p);
+        p
+    }
+
+    /// The addressing of pass `p`.
+    pub fn pass_addr(&self, p: PassId) -> Addr {
+        self.passes[p as usize].key.addr
+    }
+
+    /// The number of channels of pass `p`.
+    pub fn pass_channels(&self, p: PassId) -> usize {
+        self.passes[p as usize].ty.components()
     }
 
     /// Is pass `p` an image input (rather than a computed pass)?
@@ -737,8 +837,13 @@ impl Builder {
                 continue;
             }
             let def = &self.passes[p];
-            let DefKind::Eval(regs) = &def.key.kind else {
-                continue;
+            let regs = match &def.key.kind {
+                DefKind::Eval(regs) => regs,
+                DefKind::Kernel(k) => {
+                    live[k.src() as usize] = true;
+                    continue;
+                }
+                DefKind::Image(_) => continue,
             };
             let prog = dce(
                 &self.ops,
@@ -758,14 +863,18 @@ impl Builder {
         let mut remap = vec![PassId::MAX; n];
         let mut passes = Vec::new();
         for (p, prog) in programs.into_iter().enumerate() {
+            if !live[p] {
+                continue;
+            }
             let def = &self.passes[p];
-            let kind = match (prog, &def.image) {
-                (Some(mut prog), _) => {
+            let kind = match (&def.key.kind, prog, &def.image) {
+                (DefKind::Eval(_), Some(mut prog), _) => {
                     prog.map_passes(|q| remap[q as usize]);
                     PassKind::Eval(prog)
                 }
-                (None, Some(image)) if live[p] => PassKind::Image(image.clone()),
-                _ => continue,
+                (DefKind::Image(_), _, Some(image)) => PassKind::Image(image.clone()),
+                (DefKind::Kernel(k), _, _) => k.pass_kind(&self.ops, &remap),
+                _ => unreachable!("pass {p} has no definition"),
             };
             remap[p] = passes.len() as PassId;
             passes.push(Pass {
@@ -836,8 +945,40 @@ pub struct Pass {
     pub kind: PassKind,
 }
 
-/// How a pass computes its texels. Operator kernels (blur, distance
-/// transform, erosion) join `Eval` in later issues (§19.11).
+/// A scalar argument of an operator kernel: a constant, or a uniform slot
+/// (§19.4, "Params"), so a change to it reruns the kernel without
+/// recompiling anything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar {
+    Const(f32),
+    /// Uniform slot `k` ([`Op::Param`]).
+    Slot(u32),
+}
+
+impl Scalar {
+    /// The value, given the stages' uniform slots.
+    ///
+    /// # Panics
+    /// If a slot is out of range ([`Staged::validate`] checks it).
+    pub fn value(self, uniforms: &[f32]) -> f32 {
+        match self {
+            Scalar::Const(c) => c,
+            Scalar::Slot(k) => uniforms[k as usize],
+        }
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scalar::Const(c) => f.write_str(&fmt_f32(*c)),
+            Scalar::Slot(k) => write!(f, "u{k}"),
+        }
+    }
+}
+
+/// How a pass computes its texels. Erosion kernels join these in a later
+/// issue (§19.11).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PassKind {
     /// Pointwise: the program is evaluated at every texel centre of the
@@ -847,6 +988,24 @@ pub enum PassKind {
     /// An image input (docs/DESIGN.md §11.4): the texels are the decoded
     /// image, used as they are; `res` is its size and `channels` is 4.
     Image(Arc<ImageData>),
+    /// One direction of a separable blur of pass `src` (same grid,
+    /// addressing and channels): taps from `−m` to `m` along `axis` with the
+    /// weights of [`crate::kernel::blur_weights`] for
+    /// [`crate::kernel::blur_px`]`(radius, n)`.
+    Blur {
+        src: PassId,
+        axis: Axis,
+        kind: BlurKind,
+        radius: Scalar,
+    },
+    /// The distance transform's first stage over the one-channel mask `src`
+    /// (same grid and addressing): per texel, the distance in texels to the
+    /// nearest texel of the other class in its column, negative inside
+    /// ([`crate::kernel::edt_line`]).
+    EdtColumns { src: PassId, threshold: Scalar },
+    /// The distance transform's second stage over an `EdtColumns` pass:
+    /// the signed distance in uv, negative inside ([`crate::kernel`]).
+    EdtRows { src: PassId },
 }
 
 impl Pass {
@@ -855,21 +1014,52 @@ impl Pass {
         match &self.kind {
             PassKind::Eval(p) => p.passes_read(),
             PassKind::Image(_) => Vec::new(),
+            PassKind::Blur { src, .. }
+            | PassKind::EdtColumns { src, .. }
+            | PassKind::EdtRows { src } => vec![*src],
         }
     }
 
-    /// The program of a computed pass (`None` for an image input).
+    /// The program of a pointwise pass (`None` for an image input or a
+    /// kernel).
     pub fn program(&self) -> Option<&Program> {
         match &self.kind {
             PassKind::Eval(p) => Some(p),
-            PassKind::Image(_) => None,
+            _ => None,
         }
     }
 
     fn program_mut(&mut self) -> Option<&mut Program> {
         match &mut self.kind {
             PassKind::Eval(p) => Some(p),
-            PassKind::Image(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Renumber the passes this pass reads.
+    fn map_reads(&mut self, f: impl Fn(PassId) -> PassId) {
+        match &mut self.kind {
+            PassKind::Eval(p) => p.map_passes(f),
+            PassKind::Image(_) => {}
+            PassKind::Blur { src, .. }
+            | PassKind::EdtColumns { src, .. }
+            | PassKind::EdtRows { src } => *src = f(*src),
+        }
+    }
+
+    /// What the pass computes, in one line, for `isoline ir` (`eval`,
+    /// `blur x gaussian radius=0.01`, …).
+    pub fn describe(&self) -> String {
+        match &self.kind {
+            PassKind::Eval(_) => "eval".into(),
+            PassKind::Image(img) => format!("image {:016x}", img.hash),
+            PassKind::Blur {
+                axis, kind, radius, ..
+            } => format!("blur {} {kind} radius={radius}", axis.name()),
+            PassKind::EdtColumns { threshold, .. } => {
+                format!("distance columns threshold={threshold}")
+            }
+            PassKind::EdtRows { .. } => "distance rows".into(),
         }
     }
 }
@@ -930,7 +1120,7 @@ impl Staged {
             let (name, prog) = match self.passes.get(stage) {
                 Some(p) => match &p.kind {
                     PassKind::Eval(prog) => (format!("pass {stage} (`{}`)", p.name), prog),
-                    PassKind::Image(_) => continue,
+                    _ => continue,
                 },
                 None => ("main".to_string(), &self.main),
             };
@@ -966,6 +1156,10 @@ impl Staged {
                     }
                     continue;
                 }
+                kernel => {
+                    self.validate_kernel(k, p, kernel)?;
+                    continue;
+                }
             };
             if prog.outputs.len() != 1 || prog.channel_count() != p.channels as usize {
                 return Err(format!(
@@ -973,6 +1167,41 @@ impl Staged {
                     p.channels
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_kernel(&self, k: usize, p: &Pass, kind: &PassKind) -> Result<(), String> {
+        let (src, scalar, channels) = match *kind {
+            PassKind::Blur { src, radius, .. } => (src, Some(radius), None),
+            PassKind::EdtColumns { src, threshold } => (src, Some(threshold), Some((1, 1))),
+            PassKind::EdtRows { src } => (src, None, Some((1, 1))),
+            PassKind::Eval(_) | PassKind::Image(_) => return Ok(()),
+        };
+        let Some(s) = self.passes.get(src as usize).filter(|_| (src as usize) < k) else {
+            return Err(format!("pass {k} reads pass {src}, which is not earlier"));
+        };
+        if s.res != p.res || s.addr != p.addr {
+            return Err(format!("pass {k} is not on the grid of the pass it reads"));
+        }
+        let ok = match channels {
+            None => s.channels == p.channels,
+            Some((a, b)) => s.channels == a && p.channels == b,
+        };
+        if !ok {
+            return Err(format!("pass {k} has the wrong channels for its kernel"));
+        }
+        if matches!(kind, PassKind::EdtRows { .. })
+            && !matches!(s.kind, PassKind::EdtColumns { .. })
+        {
+            return Err(format!("pass {k} must read a distance column pass"));
+        }
+        if let Some(Scalar::Slot(slot)) = scalar
+            && slot as usize >= self.main.uniforms.len()
+        {
+            return Err(format!(
+                "pass {k} reads uniform slot {slot}, which is not there"
+            ));
         }
         Ok(())
     }
@@ -1006,9 +1235,7 @@ impl Staged {
         for (k, mut pass) in std::mem::take(&mut self.passes).into_iter().enumerate() {
             if live[k] {
                 remap[k] = passes.len() as PassId;
-                if let Some(prog) = pass.program_mut() {
-                    prog.map_passes(|q| remap[q as usize]);
-                }
+                pass.map_reads(|q| remap[q as usize]);
                 passes.push(pass);
             }
         }
@@ -1036,29 +1263,27 @@ impl fmt::Display for Staged {
             return self.main.fmt(f);
         }
         for (k, p) in self.passes.iter().enumerate() {
-            let prog = match &p.kind {
-                PassKind::Eval(prog) => prog,
-                PassKind::Image(img) => {
-                    // The content hash brings the image's bytes into build
-                    // stamps (§13.1), which hash this text.
-                    writeln!(
-                        f,
-                        "pass {k} · {:?} · {} {} · image {:016x}",
-                        img.name,
-                        p.res,
-                        p.addr.name(),
-                        img.hash
-                    )?;
-                    writeln!(f)?;
-                    continue;
-                }
-            };
+            if let PassKind::Image(img) = &p.kind {
+                // The content hash (in `describe`) brings the image's bytes
+                // into build stamps (§13.1), which hash this text.
+                writeln!(
+                    f,
+                    "pass {k} · {:?} · {} {} · {}",
+                    img.name,
+                    p.res,
+                    p.addr.name(),
+                    p.describe()
+                )?;
+                writeln!(f)?;
+                continue;
+            }
             write!(
                 f,
-                "pass {k} · {} · {} {} · eval",
+                "pass {k} · {} · {} {} · {}",
                 p.name,
                 p.res,
-                p.addr.name()
+                p.addr.name(),
+                p.describe()
             )?;
             let reads = p.passes_read();
             if !reads.is_empty() {
@@ -1066,7 +1291,9 @@ impl fmt::Display for Staged {
                 write!(f, " ← {}", r.join(", "))?;
             }
             writeln!(f)?;
-            prog.fmt(f)?;
+            if let Some(prog) = p.program() {
+                prog.fmt(f)?;
+            }
             writeln!(f)?;
         }
         writeln!(f, "main")?;

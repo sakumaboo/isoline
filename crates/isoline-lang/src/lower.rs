@@ -31,12 +31,21 @@
 //! pass read at `uv` by the outputs), else a bilinear `Sample`, so `.at(q)`
 //! samples a pass at `q`. The result is a [`Staged`] program; a graph
 //! without passes is one stage, exactly the [`Program`] it always was.
+//!
+//! **Multi-pass builtins** (§19.5, [`Lowerer::multipass`]). `blur` and
+//! `distance_transform` lower their field argument as a pass on the
+//! operator's grid (the bake size, or the `res` of the `pass` item whose
+//! whole value the call is), add the operator's kernel passes over it, and
+//! read the result at the current coordinate like any pass. Their scalar
+//! arguments are constants or uniform slots ([`Kernel`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use isoline_core::kernel::{EDT_FAR, MAX_BLUR_PX};
 use isoline_core::{
-    Addr, BinOp, Builder, Op, Output, PassId, Reg, Res, Staged, TernOp, Type, UnOp,
+    Addr, Axis, BinOp, BlurKind, Builder, Kernel, Op, Output, PassId, Reg, Res, Staged, TernOp,
+    Type, UnOp,
 };
 
 use crate::ast::BinaryOp;
@@ -136,6 +145,8 @@ pub struct Lowerer<'a> {
     stage: Res,
     /// `texel` at the bake size.
     bake_texel: (f32, f32),
+    /// The bake size (the grid of `auto` passes).
+    size: (u32, u32),
     pub tile: bool,
     graph_seed: i64,
     cli_seed: i64,
@@ -318,6 +329,7 @@ impl<'a> Lowerer<'a> {
             pass_memo: HashMap::new(),
             stage: Res::Auto,
             bake_texel: texel,
+            size: (width, height),
             tile: checked.tile,
             graph_seed: checked.seed,
             cli_seed,
@@ -651,6 +663,24 @@ impl<'a> Lowerer<'a> {
         }
         let passes = self.passes;
         let cp = &passes[i];
+        // A multi-pass builtin that is the whole value runs on the item's
+        // grid, and its result is the pass (§19.3, "Resolution of builtins").
+        if let TKind::Call(call) = &cp.value.kind
+            && is_multipass(call.builtin.name)
+            && operator_channels(call) == cp.ty.components()
+        {
+            let p = self.operator(call, Some((cp.res, cp.addr, &cp.name)));
+            if let PassRef::Value(_) = p {
+                self.warn(
+                    "W0009",
+                    cp.value.span,
+                    format!("pass `{}` is constant", cp.name),
+                    "this does not depend on `uv`".into(),
+                );
+            }
+            self.pass_memo.insert(i, p);
+            return p;
+        }
         let saved = (self.coord, self.stage, self.texel);
         self.coord = (self.b.coord_u(), self.b.coord_v());
         self.stage = cp.res;
@@ -674,6 +704,135 @@ impl<'a> Lowerer<'a> {
         };
         self.pass_memo.insert(i, p);
         p
+    }
+
+    /// Lower a call of a multi-pass builtin (`blur`, `distance_transform`,
+    /// §19.5) outside a `pass` item: its passes at the bake size, read at the
+    /// current coordinate.
+    pub fn multipass(&mut self, call: &TCall) -> V {
+        match self.operator(call, None) {
+            PassRef::Value(v) => v,
+            PassRef::Pass(p, n) => {
+                let (u, v) = self.coord;
+                let r: Vec<Reg> = (0..n)
+                    .map(|c| self.b.read(p, c, u, v, self.stage))
+                    .collect();
+                V::from_slice(&r)
+            }
+        }
+    }
+
+    /// The passes of a multi-pass builtin on `grid` (`res`, `addr` and the
+    /// name of the `pass` item), or on the bake size with the graph's
+    /// addressing. Its field input is lowered on that grid, with `uv` and
+    /// `texel` bound to it. A constant input gives a constant.
+    fn operator(&mut self, call: &TCall, grid: Option<(Res, Addr, &str)>) -> PassRef {
+        let default_addr = if self.tile { Addr::Wrap } else { Addr::Clamp };
+        let (res, addr, name) = grid.unwrap_or((Res::Auto, default_addr, call.builtin.name));
+        let n = operator_channels(call);
+        let saved = (self.coord, self.stage, self.texel);
+        self.coord = (self.b.coord_u(), self.b.coord_v());
+        self.stage = res;
+        self.texel = res.texel(self.bake_texel);
+        let input = self.arg(call, 0);
+        let input = self.convert(input, n);
+        (self.coord, self.stage, self.texel) = saved;
+        let edt = call.builtin.name == "distance_transform";
+        if !self.varies(input.regs()) {
+            if !edt {
+                // The weights sum to one: a blurred constant is the constant.
+                return PassRef::Value(input);
+            }
+            // No edge anywhere: every texel is far inside or far outside.
+            let threshold = self.argf(call, 1);
+            let inside = self.bin(BinOp::Step, threshold, input.x());
+            let (near, far) = (self.c(-EDT_FAR), self.c(EDT_FAR));
+            return PassRef::Value(V::scalar(self.tern(TernOp::Select, inside, near, far)));
+        }
+        let src = self.input_pass(&format!("{name}.in"), input, res, addr);
+        if edt {
+            let threshold = self.argf(call, 1);
+            let cols = self.b.kernel_pass(
+                &format!("{name}.columns"),
+                Type::Float,
+                Kernel::EdtColumns { src, threshold },
+            );
+            let rows = self
+                .b
+                .kernel_pass(name, Type::Sdf, Kernel::EdtRows { src: cols });
+            return PassRef::Pass(rows, 1);
+        }
+        let radius = self.argf(call, 1);
+        self.check_blur_radius(call, res, name);
+        let kind = match self.enum_arg(call, 2) {
+            "box" => BlurKind::Box,
+            _ => BlurKind::Gaussian,
+        };
+        let ty = Type::vec(n);
+        let blur = |src, axis| Kernel::Blur {
+            src,
+            axis,
+            kind,
+            radius,
+        };
+        let x = self
+            .b
+            .kernel_pass(&format!("{name}.x"), ty, blur(src, Axis::X));
+        let y = self.b.kernel_pass(name, ty, blur(x, Axis::Y));
+        PassRef::Pass(y, n as u8)
+    }
+
+    /// The pass holding `input` on the grid `res` with `addr`: an existing
+    /// pass when `input` is exactly an aligned read of all of one (a blur of
+    /// a pass item on its own grid), else a new pointwise pass.
+    fn input_pass(&mut self, name: &str, input: V, res: Res, addr: Addr) -> PassId {
+        let regs = input.regs();
+        if let Op::Load { pass, .. } = self.b.op(regs[0])
+            && self.b.pass_res(pass) == res
+            && self.b.pass_addr(pass) == addr
+            && self.b.pass_channels(pass) == regs.len()
+            && regs.iter().enumerate().all(|(c, &r)| {
+                self.b.op(r)
+                    == Op::Load {
+                        pass,
+                        chan: c as u8,
+                    }
+            })
+        {
+            return pass;
+        }
+        let ty = Type::vec(regs.len());
+        self.b.eval_pass(name, ty, regs.to_vec(), res, addr)
+    }
+
+    /// E0312 when a blur's radius is more than [`MAX_BLUR_PX`] texels of its
+    /// grid (§19.12, item 11). The radius is a constant here (a uniform
+    /// one at its current value); the kernels clamp it at bake time.
+    fn check_blur_radius(&mut self, call: &TCall, res: Res, name: &str) {
+        let e = self.arg_expr(call, 1);
+        let Some(radius) = e.konst else {
+            return;
+        };
+        let (w, h) = res.size(self.size.0, self.size.1);
+        let px = radius * w.max(h) as f64;
+        if px <= MAX_BLUR_PX as f64 || !self.seen.insert(("E0312", e.span)) {
+            return;
+        }
+        let grid = match res {
+            Res::Auto => format!("the bake size ({w}×{h})"),
+            r => format!("{r}"),
+        };
+        self.diags.push(
+            Diagnostic::error(
+                "E0312",
+                format!("the blur radius of `{name}` is {px:.0} texels; the limit is 512"),
+            )
+            .at(e.span, format!("{radius} uv at {grid}"))
+            .note(
+                "use a smaller radius, or blur in a `pass` item with a lower `res` \
+                 (`pass soft = blur(h, r) with res=256`)",
+            ),
+        );
     }
 
     /// Does any of `regs` depend on a register matching `hit`?
@@ -878,6 +1037,19 @@ impl<'a> Lowerer<'a> {
             TArg::Enum(s, _) => s,
             _ => panic!("argument {i} of {} is not an enum", call.builtin.name),
         }
+    }
+}
+
+/// Is `name` a multi-pass builtin, lowered by [`Lowerer::multipass`]?
+fn is_multipass(name: &str) -> bool {
+    matches!(name, "blur" | "distance_transform")
+}
+
+/// The channels of a multi-pass builtin's input and result.
+fn operator_channels(call: &TCall) -> usize {
+    match call.builtin.name {
+        "blur" => call.t.components(),
+        _ => 1,
     }
 }
 

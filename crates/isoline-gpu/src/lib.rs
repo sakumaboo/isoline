@@ -18,7 +18,10 @@
 //! dropped after the last stage that reads it. A program without passes bakes
 //! exactly as [`Gpu::bake`] does. An image input (`image()`, docs/DESIGN.md
 //! §11.4) is a pass whose texture is uploaded from its decoded `f32`
-//! texels instead of computed.
+//! texels instead of computed. An operator pass (`blur`,
+//! `distance_transform`, §19.5) is a fixed WGSL kernel over the texture of
+//! the pass it reads; the blur's weights are computed on the host and
+//! uploaded, so both backends use the same ones (§19.8).
 
 pub mod wgsl;
 
@@ -53,6 +56,8 @@ fn err(msg: impl Into<String>) -> GpuError {
 struct LayoutKey {
     target: Target,
     textures: u32,
+    /// A read-only storage buffer after the textures (the blur's weights).
+    weights: bool,
 }
 
 struct Layout {
@@ -215,6 +220,18 @@ impl Gpu {
                 entries.extend(
                     (0..key.textures).map(|k| sampled_texture_entry(wgsl::FIRST_TEXTURE + k)),
                 );
+                if key.weights {
+                    entries.push(wgpu::BindGroupLayoutEntry {
+                        binding: wgsl::FIRST_TEXTURE + key.textures,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    });
+                }
                 let bind = self
                     .device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -238,9 +255,19 @@ impl Gpu {
         source: &str,
         layout: LayoutKey,
     ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
+        self.pipeline_entry(source, layout, "main")
+    }
+
+    fn pipeline_entry(
+        &self,
+        source: &str,
+        layout: LayoutKey,
+        entry: &str,
+    ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut h);
         layout.hash(&mut h);
+        entry.hash(&mut h);
         let key = h.finish();
         if let Some(p) = self.cache.lock().unwrap().get(&key) {
             return Ok(p.clone());
@@ -258,7 +285,7 @@ impl Gpu {
                 label: Some("isoline"),
                 layout: Some(&self.layout(layout).pipeline),
                 module: &module,
-                entry_point: Some("main"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             });
@@ -432,6 +459,7 @@ impl Gpu {
         let program = match &pass.kind {
             PassKind::Eval(program) => program,
             PassKind::Image(image) => return Ok(self.upload_image(&pass.name, image)),
+            _ => return self.bake_kernel(staged, k, width, height, textures),
         };
         let (w, h) = pass.res.size(width, height);
         let target = Target::Texture {
@@ -440,12 +468,28 @@ impl Gpu {
         let layout = LayoutKey {
             target,
             textures: program.passes_read().len() as u32,
+            weights: false,
         };
         let pipeline = self.pipeline(
             &wgsl::generate_stage(program, target, &staged.passes),
             layout,
         )?;
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        let tex = self.pass_texture(pass, w, h);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = self.bind_group(
+            layout,
+            uniform,
+            wgpu::BindingResource::TextureView(&view),
+            &Self::reads(program, textures),
+        );
+        let groups = (w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP));
+        self.dispatch(&pass.name, &pipeline, &bind, groups)?;
+        Ok(tex)
+    }
+
+    /// A storage texture for pass `pass` on a `w × h` grid.
+    fn pass_texture(&self, pass: &Pass, w: u32, h: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&pass.name),
             size: wgpu::Extent3d {
                 width: w,
@@ -458,14 +502,100 @@ impl Gpu {
             format: texture_format(pass.channels),
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+        })
+    }
+
+    /// Run an operator pass (§19.5) into a new texture: its fixed kernel over
+    /// the texture of the pass it reads, with its own uniform block and, for
+    /// the blur, the host's weights. One dispatch, one submission.
+    fn bake_kernel(
+        &self,
+        staged: &Staged,
+        k: usize,
+        width: u32,
+        height: u32,
+        textures: &[Option<wgpu::Texture>],
+    ) -> Result<wgpu::Texture, GpuError> {
+        let pass = &staged.passes[k];
+        let (w, h) = pass.res.size(width, height);
+        let uniforms = &staged.main.uniforms;
+        let (source, entry) = wgsl::kernel_source(pass).expect("an operator pass");
+        let weights = wgsl::kernel_weights(pass, w, h, uniforms);
+        let layout = LayoutKey {
+            target: Target::Texture {
+                channels: pass.channels,
+            },
+            textures: 1,
+            weights: weights.is_some(),
+        };
+        let pipeline = self.pipeline_entry(&source, layout, entry)?;
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("isoline kernel params"),
+            size: wgsl::KERNEL_PARAMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = self.bind_group(
-            layout,
-            uniform,
-            wgpu::BindingResource::TextureView(&view),
-            &Self::reads(program, textures),
-        );
+        self.queue
+            .write_buffer(&params, 0, &wgsl::kernel_params(pass, w, h, uniforms));
+        let tex = self.pass_texture(pass, w, h);
+        let out = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let src = textures[pass.passes_read()[0] as usize]
+            .as_ref()
+            .expect("a pass is read after its texture was freed")
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&out),
+            },
+            wgpu::BindGroupEntry {
+                binding: wgsl::FIRST_TEXTURE,
+                resource: wgpu::BindingResource::TextureView(&src),
+            },
+        ];
+        let weights_buf = weights.map(|wt| {
+            let bytes: Vec<u8> = wt.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("isoline blur weights"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buf, 0, &bytes);
+            buf
+        });
+        if let Some(buf) = &weights_buf {
+            entries.push(wgpu::BindGroupEntry {
+                binding: wgsl::FIRST_TEXTURE + 1,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("isoline kernel"),
+            layout: &self.layout(layout).bind,
+            entries: &entries,
+        });
+        let groups = if matches!(pass.kind, PassKind::EdtColumns { .. }) {
+            (w.div_ceil(wgsl::COLUMN_WORKGROUP), 1)
+        } else {
+            (w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP))
+        };
+        self.dispatch(&pass.name, &pipeline, &bind, groups)?;
+        Ok(tex)
+    }
+
+    /// Record one dispatch of `groups` workgroups and submit it on its own.
+    fn dispatch(
+        &self,
+        name: &str,
+        pipeline: &wgpu::ComputePipeline,
+        bind: &wgpu::BindGroup,
+        groups: (u32, u32),
+    ) -> Result<(), GpuError> {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -476,16 +606,16 @@ impl Gpu {
                 label: Some("isoline pass"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&pipeline);
-            cpass.set_bind_group(0, &bind, &[]);
-            cpass.dispatch_workgroups(w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP), 1);
+            cpass.set_pipeline(pipeline);
+            cpass.set_bind_group(0, bind, &[]);
+            cpass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.queue.submit([enc.finish()]);
         if let Some(e) = pollster::block_on(scope.pop()) {
-            return Err(err(format!("GPU bake of pass `{}` failed: {e}", pass.name)));
+            return Err(err(format!("GPU bake of pass `{name}` failed: {e}")));
         }
-        Ok(tex)
+        Ok(())
     }
 
     /// Upload an image input (docs/DESIGN.md §11.4) as an `rgba32float`
@@ -552,6 +682,7 @@ impl Gpu {
         let layout = LayoutKey {
             target: Target::Buffer,
             textures: reads.len() as u32,
+            weights: false,
         };
         let pipeline = self.pipeline(
             &wgsl::generate_stage(program, Target::Buffer, passes),
