@@ -9,13 +9,16 @@
 //! that reads passes binds each one as a `texture_2d<f32>` (binding
 //! [`FIRST_TEXTURE`] onwards, in pass order) and reads it with the helpers in
 //! `sample.wgsl`, which mirror [`isoline_core::sample`]. A stage that reads no
-//! pass is generated exactly as a single-stage program is.
+//! pass is generated exactly as a single-stage program is. An operator pass
+//! (`blur`, `distance_transform`, §19.5) runs a fixed kernel instead
+//! ([`kernel_source`]), with its own small uniform block ([`kernel_params`]).
 
 use std::fmt::Write as _;
 
 use isoline_core::ir::fmt_f32;
+use isoline_core::kernel::{EDT_FAR, EDT_NONE, EDT_NONE_SQ, blur_px, blur_weights, edt_shift};
 use isoline_core::{
-    Addr, BinOp, Intrinsic, Op, Pass, PassId, PassKind, Program, Staged, TernOp, UnOp,
+    Addr, Axis, BinOp, Intrinsic, Op, Pass, PassId, PassKind, Program, Staged, TernOp, UnOp,
 };
 
 pub const PRELUDE: &str = include_str!("prelude.wgsl");
@@ -65,6 +68,10 @@ pub fn generate_staged(staged: &Staged) -> Vec<String> {
                 "// image {:?} ({}×{}): uploaded as rgba32float, no shader\n",
                 img.name, img.width, img.height
             ),
+            _ => {
+                let (src, entry) = kernel_source(p).expect("an operator pass");
+                format!("// kernel `{}`: entry point `{entry}`\n{src}", p.describe())
+            }
         })
         .collect();
     v.push(generate_stage(&staged.main, Target::Buffer, &staged.passes));
@@ -72,6 +79,74 @@ pub fn generate_staged(staged: &Staged) -> Vec<String> {
 }
 
 pub const WORKGROUP: u32 = 8;
+
+/// The workgroup width of the distance transform's column stage (one
+/// invocation per column).
+pub const COLUMN_WORKGROUP: u32 = 64;
+
+/// The shared head of every operator kernel: its uniform block `K`, output
+/// texture and input texture.
+pub const KERNELS: &str = include_str!("kernels.wgsl");
+const KERNEL_BLUR: &str = include_str!("kernel_blur.wgsl");
+const KERNEL_EDT: &str = include_str!("kernel_edt.wgsl");
+
+/// Byte size of a kernel's uniform block (`Kp` in `kernels.wgsl`).
+pub const KERNEL_PARAMS_SIZE: u64 = 48;
+
+/// The WGSL module of an operator pass and the name of its entry point, or
+/// `None` for a pointwise or image pass. It depends only on the kernel and
+/// the pass's channel count; sizes, radius and threshold are uniforms.
+pub fn kernel_source(pass: &Pass) -> Option<(String, &'static str)> {
+    let (body, entry) = match pass.kind {
+        PassKind::Blur { .. } => (KERNEL_BLUR, "main"),
+        PassKind::EdtColumns { .. } => (KERNEL_EDT, "columns"),
+        PassKind::EdtRows { .. } => (KERNEL_EDT, "rows"),
+        PassKind::Eval(_) | PassKind::Image(_) => return None,
+    };
+    let src = format!("{KERNELS}{body}")
+        .replace("$FORMAT", format_name(pass.channels))
+        .replace("$NONE_SQ", &literal(EDT_NONE_SQ))
+        .replace("$NONE", &literal(EDT_NONE))
+        .replace("$FAR", &literal(EDT_FAR));
+    Some((src, entry))
+}
+
+/// The tap weights of a blur pass on a `w × h` grid (its weights buffer),
+/// or `None` for another pass. `uniforms` are the stages' uniform slots.
+pub fn kernel_weights(pass: &Pass, w: u32, h: u32, uniforms: &[f32]) -> Option<Vec<f32>> {
+    let PassKind::Blur {
+        axis, kind, radius, ..
+    } = pass.kind
+    else {
+        return None;
+    };
+    let n = if axis == Axis::X { w } else { h };
+    Some(blur_weights(kind, blur_px(radius.value(uniforms), n)))
+}
+
+/// The bytes of a kernel's uniform block for an operator pass on a `w × h`
+/// grid. `uniforms` are the stages' uniform slots.
+pub fn kernel_params(pass: &Pass, w: u32, h: u32, uniforms: &[f32]) -> Vec<u8> {
+    let taps = kernel_weights(pass, w, h, uniforms).map_or(0, |wt| wt.len() as u32 - 1);
+    let axis = match pass.kind {
+        PassKind::Blur { axis: Axis::Y, .. } => 1,
+        _ => 0,
+    };
+    let threshold = match pass.kind {
+        PassKind::EdtColumns { threshold, .. } => threshold.value(uniforms),
+        _ => 0.0,
+    };
+    let wrap = (pass.addr == Addr::Wrap) as u32;
+    let mut b = Vec::with_capacity(KERNEL_PARAMS_SIZE as usize);
+    for v in [w, h, taps, wrap, axis, 0, 0, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    let (sx, sy) = (1.0 / w as f32, 1.0 / h as f32);
+    for v in [sx, sy, edt_shift(w, h), threshold] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
 
 /// Byte size of the fixed head of the uniform block (`Params` below).
 pub const PARAMS_SIZE: u64 = 32;

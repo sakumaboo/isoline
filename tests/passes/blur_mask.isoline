@@ -1,0 +1,16 @@
+// tests/passes/blur_mask.isoline — blur (#77): a hard cell mask, softened by
+// a Gaussian blur at the bake size for the height, and by a box blur on a
+// fixed 256² grid for a drop shadow under the cells.
+param radius = 0.015 in 0.0..0.05
+
+let cells = worley(uv, freq=6, jitter=0.9) |> smoothstep(0.3, 0.32) |> invert
+let soft = blur(cells, radius)
+
+#[preview]
+pass shadow = blur(cells.at(uv - vec2(0.01, -0.01)), 2 * radius, kind=box) with res=256
+
+let ground = mix(#5a6988, #1a1c2c, shadow)
+
+out height = soft
+out normal = normal_from_height(soft, strength=2.0)
+out albedo = mix(ground, gradient_map(soft, [0.0: #3b5dc9, 1.0: #a7f070]), cells)

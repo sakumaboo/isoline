@@ -1,0 +1,6 @@
+// Generator for tests/images/mask.png (48×48): a greyscale mask of hard,
+// antialiased shapes for the texture-to-SDF tests (#77). It tiles: the
+// shapes are scattered over the tile.
+let stars = star(uv, 0.17, 5, 0.45) |> scatter(density=2, jitter=0.5, rotation=0.5, seed=4)
+let dots = circle(uv, 0.07) |> scatter(density=2, jitter=0.7, seed=9)
+out mask = union(stars, dots) |> fill(soft=0.01)

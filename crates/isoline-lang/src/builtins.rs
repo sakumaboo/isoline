@@ -20,6 +20,9 @@ pub enum Category {
     SdfMask,
     Adjust,
     Derived,
+    /// Multi-pass operators (docs/DESIGN.md §19.5): `blur`,
+    /// `distance_transform`. Each call materialises its input as a pass.
+    Pass,
     /// Colour constructors (#98): `rgb`, `srgb`, `rgb8`, `hsv`, `hsl`,
     /// `gray`, `hex` and their alpha forms.
     Color,
@@ -40,6 +43,7 @@ impl Category {
             Category::SdfMask => "sdf → mask",
             Category::Adjust => "adjust",
             Category::Derived => "derived",
+            Category::Pass => "multi-pass",
             Category::Color => "color",
             Category::Output => "output",
             Category::Math => "math",
@@ -47,7 +51,7 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 12] = [
+    pub const ALL: [Category; 13] = [
         Category::Domain,
         Category::Noise,
         Category::Pattern,
@@ -56,6 +60,7 @@ impl Category {
         Category::SdfMask,
         Category::Adjust,
         Category::Derived,
+        Category::Pass,
         Category::Color,
         Category::Output,
         Category::Math,
@@ -198,6 +203,7 @@ fn puv() -> Param {
 
 const BASIS: &[&str] = &["perlin", "value", "simplex", "worley"];
 const SPACES: &[&str] = &["auto", "srgb", "linear"];
+const BLUR_KINDS: &[&str] = &["gaussian", "box"];
 const ADDRS: &[&str] = &["auto", "wrap", "clamp"];
 const BLEND_MODES: &[&str] = &[
     "normal",
@@ -2182,6 +2188,27 @@ fn catalogue() -> Vec<Builtin> {
                 let t = lw.rsubc(1.0, s);
                 V::scalar(lw.clamp01(t))
             },
+        ),
+        // ---------------------------------------------------------- multi-pass
+        b(
+            "blur",
+            Pass,
+            "Blur `f` by `radius` (uv units): a separable convolution over a pass at the bake size (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles. `gaussian` has σ = radius/3, truncated at the radius; `box` is uniform over [−radius, radius]. At most 512 texels.",
+            vec![
+                req("f", K::Field),
+                req("radius", K::ConstFloat),
+                p("kind", K::Enum(BLUR_KINDS), Dflt::Enum("gaussian")),
+            ],
+            Ret::Value,
+            |lw, c| lw.multipass(c),
+        ),
+        b(
+            "distance_transform",
+            Pass,
+            "Signed distance (uv units) to the edge of the mask `mask ≥ threshold`, negative inside: the exact Euclidean distance transform over a pass at the bake size (or the `res` of the `pass` item it is the value of), tileable when the graph tiles. `distance_transform(image(\"m.png\").a)` turns a mask image into an sdf.",
+            vec![req("mask", K::FloatField), num("threshold", K::ConstFloat, 0.5)],
+            sdf,
+            |lw, c| lw.multipass(c),
         ),
         // ---------------------------------------------------------- output
         b(
