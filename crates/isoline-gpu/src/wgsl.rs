@@ -10,15 +10,18 @@
 //! [`FIRST_TEXTURE`] onwards, in pass order) and reads it with the helpers in
 //! `sample.wgsl`, which mirror [`isoline_core::sample`]. A stage that reads no
 //! pass is generated exactly as a single-stage program is. An operator pass
-//! (`blur`, `distance_transform`, §19.5) runs a fixed kernel instead
-//! ([`kernel_source`]), with its own small uniform block ([`kernel_params`]).
+//! (`blur`, `distance_transform`, an erosion step, §19.5) runs a fixed kernel
+//! instead ([`kernel_source`]), with its own small uniform block
+//! ([`kernel_params`]).
 
 use std::fmt::Write as _;
 
+use isoline_core::erosion::{DAMP, DEPTH, DRY, MAX_SPEED, MIN_TILT, PIPE, STEP_STRIDE};
 use isoline_core::ir::fmt_f32;
 use isoline_core::kernel::{EDT_FAR, EDT_NONE, EDT_NONE_SQ, blur_px, blur_weights, edt_shift};
 use isoline_core::{
-    Addr, Axis, BinOp, Intrinsic, Op, Pass, PassId, PassKind, Program, Staged, TernOp, UnOp,
+    Addr, Axis, BinOp, HydraulicStage, Intrinsic, Op, Pass, PassId, PassKind, Program, Staged,
+    TernOp, ThermalStage, UnOp,
 };
 
 pub const PRELUDE: &str = include_str!("prelude.wgsl");
@@ -90,8 +93,26 @@ pub const KERNELS: &str = include_str!("kernels.wgsl");
 const KERNEL_BLUR: &str = include_str!("kernel_blur.wgsl");
 const KERNEL_EDT: &str = include_str!("kernel_edt.wgsl");
 
-/// Byte size of a kernel's uniform block (`Kp` in `kernels.wgsl`).
+/// The shared head of the erosion kernels: their uniform block `E`, output
+/// texture, state texture and addressing helpers.
+const KERNEL_EROSION: &str = include_str!("kernel_erosion.wgsl");
+const KERNEL_THERMAL: &str = include_str!("kernel_thermal.wgsl");
+const KERNEL_HYDRAULIC: &str = include_str!("kernel_hydraulic.wgsl");
+
+/// Byte size of a kernel's uniform block (`Kp` in `kernels.wgsl`, `Ep` in
+/// `kernel_erosion.wgsl`).
 pub const KERNEL_PARAMS_SIZE: u64 = 48;
+pub const EROSION_PARAMS_SIZE: u64 = 64;
+
+/// How many textures an operator pass binds (from binding [`FIRST_TEXTURE`]):
+/// two for a hydraulic step (the state and the flux; the state twice before
+/// the first step), else one.
+pub fn kernel_textures(pass: &Pass) -> u32 {
+    match pass.kind {
+        PassKind::Hydraulic { .. } => 2,
+        _ => 1,
+    }
+}
 
 /// The WGSL module of an operator pass and the name of its entry point, or
 /// `None` for a pointwise or image pass. It depends only on the kernel and
@@ -101,6 +122,21 @@ pub fn kernel_source(pass: &Pass) -> Option<(String, &'static str)> {
         PassKind::Blur { .. } => (KERNEL_BLUR, "main"),
         PassKind::EdtColumns { .. } => (KERNEL_EDT, "columns"),
         PassKind::EdtRows { .. } => (KERNEL_EDT, "rows"),
+        PassKind::Thermal { stage, .. } => {
+            let entry = match stage {
+                ThermalStage::Outflow => "thermal_outflow",
+                ThermalStage::Apply => "thermal_apply",
+            };
+            return Some((erosion_source(KERNEL_THERMAL, pass.channels), entry));
+        }
+        PassKind::Hydraulic { stage, .. } => {
+            let entry = match stage {
+                HydraulicStage::Flux => "hydraulic_flux",
+                HydraulicStage::Erode => "hydraulic_erode",
+                HydraulicStage::Advect => "hydraulic_advect",
+            };
+            return Some((erosion_source(KERNEL_HYDRAULIC, pass.channels), entry));
+        }
         PassKind::Eval(_) | PassKind::Image(_) => return None,
     };
     let src = format!("{KERNELS}{body}")
@@ -109,6 +145,20 @@ pub fn kernel_source(pass: &Pass) -> Option<(String, &'static str)> {
         .replace("$NONE", &literal(EDT_NONE))
         .replace("$FAR", &literal(EDT_FAR));
     Some((src, entry))
+}
+
+/// An erosion kernel module: the shared head, then `body`, with the
+/// format and the constants of [`isoline_core::erosion`] substituted.
+fn erosion_source(body: &str, channels: u8) -> String {
+    format!("{KERNEL_EROSION}{body}")
+        .replace("$FORMAT", format_name(channels))
+        .replace("$STRIDE", &format!("{STEP_STRIDE:#x}u"))
+        .replace("$PIPE", &literal(PIPE))
+        .replace("$DAMP", &literal(DAMP))
+        .replace("$DEPTH", &literal(DEPTH))
+        .replace("$MIN_TILT", &literal(MIN_TILT))
+        .replace("$MAX_SPEED", &literal(MAX_SPEED))
+        .replace("$DRY", &literal(DRY))
 }
 
 /// The tap weights of a blur pass on a `w × h` grid (its weights buffer),
@@ -127,6 +177,38 @@ pub fn kernel_weights(pass: &Pass, w: u32, h: u32, uniforms: &[f32]) -> Option<V
 /// The bytes of a kernel's uniform block for an operator pass on a `w × h`
 /// grid. `uniforms` are the stages' uniform slots.
 pub fn kernel_params(pass: &Pass, w: u32, h: u32, uniforms: &[f32]) -> Vec<u8> {
+    let wrap = (pass.addr == Addr::Wrap) as u32;
+    let erosion = match &pass.kind {
+        PassKind::Thermal { args, .. } => {
+            let t = args.constants(uniforms, w, h);
+            Some((
+                [0, 0, 0],
+                [t.thr[0], t.thr[1], t.thr[2], t.rate_half],
+                [0.0; 4],
+            ))
+        }
+        PassKind::Hydraulic {
+            flux, step, args, ..
+        } => {
+            let p = args.constants(uniforms, w, h);
+            Some((
+                [*step, p.seed, flux.is_some() as u32],
+                [p.rain, p.capacity, p.dissolve, p.deposit],
+                [p.keep, p.gx, p.gy, 0.0],
+            ))
+        }
+        _ => None,
+    };
+    if let Some((ints, a, b4)) = erosion {
+        let mut b = Vec::with_capacity(EROSION_PARAMS_SIZE as usize);
+        for v in [w, h, wrap, ints[0], ints[1], ints[2], 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in a.into_iter().chain(b4) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        return b;
+    }
     let taps = kernel_weights(pass, w, h, uniforms).map_or(0, |wt| wt.len() as u32 - 1);
     let axis = match pass.kind {
         PassKind::Blur { axis: Axis::Y, .. } => 1,
@@ -136,7 +218,6 @@ pub fn kernel_params(pass: &Pass, w: u32, h: u32, uniforms: &[f32]) -> Vec<u8> {
         PassKind::EdtColumns { threshold, .. } => threshold.value(uniforms),
         _ => 0.0,
     };
-    let wrap = (pass.addr == Addr::Wrap) as u32;
     let mut b = Vec::with_capacity(KERNEL_PARAMS_SIZE as usize);
     for v in [w, h, taps, wrap, axis, 0, 0, 0] {
         b.extend_from_slice(&v.to_le_bytes());

@@ -529,3 +529,116 @@ fn operator_examples_agree() {
         }
     }
 }
+
+// ---- erosion (#78, docs/DESIGN.md §19.5, §19.8) -----------------------------
+
+/// Mean and max |Δ| per output between two bakes.
+fn mean_max(a: &Baked, b: &Baked) -> Vec<(String, f64, f32)> {
+    a.outputs
+        .iter()
+        .map(|o| {
+            let (mut sum, mut n, mut m) = (0f64, 0usize, 0f32);
+            for c in o.first_channel..o.first_channel + o.channels {
+                for (x, y) in a.plane(c).iter().zip(b.plane(c)) {
+                    let d = (x - y).abs();
+                    let d = if d.is_nan() { f32::INFINITY } else { d };
+                    sum += d as f64;
+                    n += 1;
+                    m = m.max(d);
+                }
+            }
+            (o.name.clone(), sum / n.max(1) as f64, m)
+        })
+        .collect()
+}
+
+fn compare_mean_max(
+    gpu: &Gpu,
+    c: &isoline_lang::Compiled,
+    w: u32,
+    h: u32,
+) -> Vec<(String, f64, f32)> {
+    let a = isoline_cpu::bake_staged(c.staged.as_ref().unwrap(), w, h);
+    let b = gpu
+        .bake_staged(c.gpu_staged.as_ref().unwrap(), w, h)
+        .expect("gpu bake");
+    mean_max(&a, &b)
+}
+
+/// 8-step erosion graphs on both backends, wrapped and clamped, square and
+/// not, in `pass` items and on the default 512² grid: within `max |Δ| ≤
+/// 1e-3` (§19.12, item 12).
+#[test]
+fn erosion_steps_agree() {
+    let Some(g) = gpu() else { return };
+    for tile in [true, false] {
+        let src = format!(
+            "set tile = {tile}
+            let f = ridged(uv, freq=3, octaves=4)
+            pass t = erode_thermal(f, steps=8, talus=0.3) with res=auto
+            pass e = erode_hydraulic(f, steps=8, rain=0.02, seed=3) with res=auto
+            pass w = erosion_flow(f, steps=8, rain=0.02, seed=3) with res=auto
+            pass d = erosion_deposit(f, steps=8, rain=0.02, seed=3) with res=auto
+            out t = t
+            out e = e
+            out w = w
+            out d = d
+            out big = erode_hydraulic(erode_thermal(f, steps=8), steps=8).at(uv * 1.3)"
+        );
+        for (w, h) in [(64, 64), (96, 80), (37, 53)] {
+            let c = compiled(&src, w, h, Vec::new());
+            for (name, mean, max) in compare_mean_max(g, &c, w, h) {
+                assert!(
+                    max <= 1e-3,
+                    "tile={tile} {w}×{h}: `{name}` differs by {max} (mean {mean})"
+                );
+            }
+        }
+    }
+}
+
+/// Dragging an erosion argument re-runs the kernels on the same pipelines,
+/// and both backends still agree.
+#[test]
+fn erosion_params_reuse_their_pipelines() {
+    let Some(_) = gpu() else { return };
+    let src = "param talus = 0.4 in 0.0..2.0
+        param rain = 0.01 in 0.0..0.05
+        let f = ridged(uv, freq=3, octaves=3)
+        pass t = erode_thermal(f, steps=4, talus=talus) with res=64
+        pass e = erode_hydraulic(f, steps=4, rain=rain) with res=64
+        out t = t
+        out e = e";
+    let fresh = Gpu::new().unwrap();
+    let mut created = None;
+    for (t, r) in [(0.4, 0.01), (0.1, 0.03), (1.5, 0.0)] {
+        let params = vec![
+            ("talus".to_string(), vec![t]),
+            ("rain".to_string(), vec![r]),
+        ];
+        let c = compiled(src, 64, 64, params);
+        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+            assert!(d <= 1e-3, "talus={t} rain={r}: `{name}` differs by {d}");
+        }
+        let n = fresh.pipelines_created();
+        assert_eq!(*created.get_or_insert(n), n, "talus={t} rain={r}");
+    }
+}
+
+/// The erosion example: a full simulation on both backends, within mean
+/// `|Δ| ≤ 1e-3` and max `|Δ| ≤ 1e-2` (§19.12, item 12).
+#[test]
+fn erosion_example_agrees() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    let src = std::fs::read_to_string(dir.join("erosion.isoline")).unwrap();
+    for (w, h) in [(128, 128), (96, 80)] {
+        let c = compiled(&src, w, h, Vec::new());
+        for (out, mean, max) in compare_mean_max(g, &c, w, h) {
+            assert!(
+                mean <= 1e-3 && max <= 1e-2,
+                "erosion {w}×{h}: `{out}` differs by {max} (mean {mean})"
+            );
+        }
+    }
+}

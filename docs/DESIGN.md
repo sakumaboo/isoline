@@ -2794,7 +2794,7 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 
 Status: **specified, being implemented** (the staged IR and the CPU runner landed in
 #74, the `pass` item in #75, GPU stages in #76, `blur` and `distance_transform` in
-#77). The owner accepted every default
+#77, erosion in #78). The owner accepted every default
 proposed in this spec (2026-11-21); they are marked **[decided]** and listed in
 §19.12. Implementation issues follow §19.11. This section answers open question 9.
 
@@ -3002,7 +3002,7 @@ and `r_px = radius · R`. Costs are estimates for an 8-core CPU and a mid-range 
 | `blur(f: field T, radius: float, kind = gaussian\|box)` | `T` (`sdf` → `float`) | Separable direct convolution, horizontal then vertical. `gaussian`: σ = radius/3, truncated at `radius`, weights normalised to sum 1. `box`: uniform over `[−radius, radius]`, with linearly weighted end taps so the width varies smoothly. | input pass + 2 | `2 · (2·r_px + 1)` taps per texel. 2048² with radius 0.03 (r_px ≈ 61) is ≈ 1 G taps: ~0.3–0.6 s CPU, a few ms GPU. |
 | `distance_transform(mask: field float, threshold: float = 0.5)` | `sdf` | Exact Euclidean distance transform (Felzenszwalb–Huttenlocher lower envelope of parabolas), separable: columns then rows, once for the inside texels and once for the outside ones; `d = (d_out − d_in) / R` in uv units, negative inside (`mask ≥ threshold`). With `wrap`, each line is processed as a periodic line (three copies, the middle one kept). | input pass + 2 | `O(N)` in total, ×3 with `wrap`. On the GPU one invocation per line (`R` invocations of `O(R)` each): ~10–20 ms at 2048². |
 | `erode_thermal(h: field float, steps: const int, talus: float = 0.6, rate: float = 0.5, scale: float = 0.1)` | `float` | Grid thermal weathering, in gather form. Each step, every texel computes its outflow to the 8 neighbours whose slope (`Δh · scale / texel`, where `scale` is the height in uv that 1.0 stands for) exceeds `talus`; then every texel subtracts its outflow and adds its neighbours' outflow towards it. | input pass + 2 per step | `≈ 2 · 9 · N` reads per step. 512² × 200 steps: ~0.2 s CPU, ~10 ms GPU. |
-| `erode_hydraulic(h: field float, steps: const int, rain = 0.01, capacity = 1.0, dissolve = 0.3, deposit = 0.3, evaporate = 0.015, scale = 0.1, seed = 0)` | `float` (eroded height) | Virtual-pipe shallow-water model (Mei, Decaudin & Hu 2007; Šťava et al. 2008) on the grid. Per step: rain (hash-jittered per texel and step), outflow flux on 4 pipes, water and velocity update, erosion or deposition against a transport capacity `∝ slope · \|v\|`, semi-Lagrangian sediment advection, evaporation. | input pass + 5 per step | State is 9 planes (height, water, sediment, 4 fluxes, 2 velocity components). 512² × 200 steps: ~0.5–1 s CPU, ~30 ms GPU; 2048² costs 16× that. |
+| `erode_hydraulic(h: field float, steps: const int, rain = 0.01, capacity = 1.0, dissolve = 0.3, deposit = 0.3, evaporate = 0.015, scale = 0.1, seed = 0)` | `float` (eroded height) | Virtual-pipe shallow-water model (Mei, Decaudin & Hu 2007; Šťava et al. 2008) on the grid. Per step: rain (hash-jittered per texel and step), outflow flux on 4 pipes, water and velocity update, erosion or deposition against a transport capacity `∝ slope · \|v\|`, semi-Lagrangian sediment advection, evaporation. | input pass + 3 per step (as built, #78) | State is 8 planes in two four-channel textures (terrain, water, sediment, accumulated flow; 4 fluxes); the velocity is recomputed from the fluxes. Measured (#78) at 512² × 200 steps: ~1.8 s CPU (20 threads), ~1.6 s GPU (RTX 4060, mostly per-pass overhead); 2048² costs 16× the work. |
 | `erosion_flow(…)`, `erosion_deposit(…)` (same arguments as `erode_hydraulic`) | `float` | The same simulation, returning accumulated water flow and net deposition. Hash-consing makes them share one simulation with the height (§19.2). | shared | free once the height is computed |
 
 Notes:
@@ -3084,6 +3084,97 @@ Notes:
   `tests/passes/blur_mask.isoline` and `tests/passes/texture_sdf.isoline`, with
   goldens; they move to `examples/` with the other pass graphs (#91).
 
+**As implemented (#78): erosion.**
+
+- **Builtins** (multi-pass category). `erode_thermal(h: field float, steps: const
+  int, talus = 0.6, rate = 0.5, scale = 0.1) -> float`;
+  `erode_hydraulic(h: field float, steps: const int, rain = 0.01, capacity = 1.0,
+  dissolve = 0.3, deposit = 0.3, evaporate = 0.015, scale = 0.1, seed = 0) ->
+  float`, and its siblings `erosion_flow` and `erosion_deposit` with the same
+  parameters. `steps` and `seed` are structural (they shape the stage DAG and the
+  rain hash); every other argument must fold to a constant (E0303 otherwise) and
+  is a uniform when it comes from a param, so dragging `talus` or `rain` re-runs
+  the kernels on the same pipelines.
+- **Every step is passes of the stage DAG**, not a loop inside one pass: two per
+  thermal step (`PassKind::Thermal`, stages `Outflow` and `Apply`) and three per
+  hydraulic step (`PassKind::Hydraulic`, stages `Flux`, `Erode` and `Advect`). So
+  the GPU records them into #91's submissions of at most 16 passes (the watchdog
+  and cancel points of §19.7 come for free), `budget::check` counts their textures
+  like any others, and the CPU frees each step's textures after the next step.
+  `isoline ir` prints one header line per step pass (`pass 3 ·
+  erode_thermal.1.outflow · 512² wrap · thermal outflow talus=0.6 rate=0.5
+  scale=0.1 ← pass 2`).
+- **Grid.** Outside a `pass` item the simulation runs on 512² with the graph's
+  addressing (§19.12, item 3); as the whole value of a `pass` item it runs on the
+  item's `res` and `addr`. The input is lowered on that grid as `NAME.in` (thermal
+  reuses an aligned read of a pass on the same grid, as the blur does; hydraulic
+  makes its four-channel start state from it). With `wrap`
+  every neighbour index is taken modulo the grid, so the result tiles; with `clamp`
+  a neighbour outside the grid does not exist (no material or water crosses the
+  edge).
+- **Thermal**, per step: *Outflow* reads the height and writes `(h, k)`. Each of
+  the 8 neighbours `i` whose drop exceeds the talus has an excess `e_i = h − h_i −
+  t_i`, where `t_i = talus · dist_i / scale` (`dist_i` in uv: `1/W`, `1/H` or the
+  diagonal); the texel sends `rate/2 · max e_i` in all, split in proportion to the
+  `e_i`, so `k = rate/2 · max e / Σ e`. *Apply* reads `(h, k)` and writes `h − k ·
+  Σ e + Σ_n k_n · e_n→self`. Material is conserved exactly up to rounding.
+- **Hydraulic** (after Mei, Decaudin & Hu 2007), state `(b, d, s, a)` (terrain,
+  water, suspended sediment, accumulated flow) and flux `(L, R, T, B)`, both
+  `rgba32float`, everything in the units of `h` with one texel as the horizontal
+  unit and one step as the time unit:
+  1. *Flux* (reads the state and the previous flux; none before the first step):
+     rain `d₁ = d + rain · (0.5 + j)` with `j = hash3(x, y, seed + step ·
+     0x9e3779b9)` in `[0, 1)` (§19.4, "Seeds"), then for each pipe `f = max(0,
+     0.9 · f_old + 0.5 · Δsurface)`, scaled down so no more than `d₁` leaves. The
+     0.9 damps sloshing, so standing water settles instead of digging pits.
+  2. *Erode* (reads the state and the new flux): `d₂ = max(0, d₁ + inflow −
+     outflow)`; velocity `v = W / d₂` (`W` the mean net flux through the texel's
+     two faces per axis, Mei et al.), each component clamped to ±1 texel per step,
+     0 below a depth of `1e-5`; capacity `C = capacity · max(sin α, 0.05) · |v| ·
+     min(d₂, 0.01)` with `tan α` the terrain's slope (`scale` converts it to uv);
+     below capacity it dissolves `dissolve · (C − s)` into the water, above it
+     deposits `deposit · (s − C)`; `a += |W|`.
+  3. *Advect* (reads the eroded state and the flux): the sediment is read back
+     along `v` (bilinear, the state's addressing) and the water keeps `1 −
+     evaporate`.
+  The builtins read the final state: `erode_hydraulic` its `b`, `erosion_flow` its
+  `a / (steps · rain)` (about 1 where only the texel's own rain passes, the number
+  of texels draining through it along channels), `erosion_deposit` its `b` minus
+  the input (positive where sediment settled). With identical arguments the three
+  build identical passes, so hash-consing (§19.2) runs one simulation for all of
+  them; as `pass` items each gets a one-channel pass of its own, read aligned from
+  the state. A constant input folds: the height to itself, flow and deposition to 0.
+- **Ranges.** **E0313** (`` `rate` = 1.5 is out of range for `erode_thermal` ``,
+  with the label "not in 0..=1" / "must be at least 0" / "must be more than 0" and
+  a note) when a constant (or a param's current value) is outside its range:
+  `steps` in `1..=2000`, `rate`, `dissolve`, `deposit` and `evaporate` in `0..=1`,
+  `talus`, `rain` and `capacity` at least 0, `scale` more than 0. Lowering reports
+  it, so the graph has no program. The kernels also clamp (`isoline_core::erosion`),
+  for a uniform changed without recompiling.
+- **Code.** The per-texel arithmetic and the host-computed constants
+  (`erosion::Thermal`, `erosion::Hydraulic`) live in `isoline_core::erosion`; the
+  CPU runs those functions (`isoline_cpu::kernels::{thermal, hydraulic}`, rayon over
+  rows), and `kernel_erosion.wgsl` with `kernel_thermal.wgsl` /
+  `kernel_hydraulic.wgsl` repeat them in WGSL with the constants as the uniform
+  block `Ep` (binding 0), the output at 1, the state at 2 and the flux at 3 (the
+  state again before the first step, unread).
+- **Tests.** `isoline-core` unit tests (mass, talus, rain, flux limits);
+  `isoline-cpu/tests/erosion.rs` (thermal conserves material and flattens slopes,
+  the hydraulic state stays finite and non-negative, the siblings read one
+  simulation, thread-count determinism at 1 and 7 threads, uniform against folded
+  arguments, seams); `isoline-lang/tests/erosion.rs` (lowering, grids, sharing,
+  structural params, E0313); `isoline-gpu/src/budget.rs`
+  (`erosion_steps_are_passes_in_submissions_and_the_budget`);
+  `isoline-gpu/tests/crosscheck.rs`: `erosion_steps_agree` (8 steps, wrap and
+  clamp, square and not, `pass` items and the 512² default) within `max |Δ| ≤
+  1e-3`, `erosion_example_agrees` within mean `1e-3` and max `1e-2` (§19.12, item
+  12), and `erosion_params_reuse_their_pipelines`. On an RTX 4060 (Vulkan) the
+  8-step graphs differ by at most `1.7e-4` and the example by `4.3e-4` (mean
+  `3.5e-7`). The example is `tests/passes/erosion.isoline`, with goldens.
+- **Cost.** The GPU time of a long simulation is mostly per-pass overhead (a bind
+  group and a uniform buffer per pass, and a wait per submission of 16 passes),
+  not arithmetic; batching more steps into one submission is a later optimisation.
+
 ### 19.6 IR and pipeline
 
 ```rust
@@ -3155,8 +3246,8 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   adapter's maximum (the default limit is 8192; 16384 is common on desktop GPUs).
 - **Binding limits.** A stage may sample at most 16 textures
   (`max_sampled_textures_per_shader_stage`) and write at most 4
-  (`max_storage_textures_per_shader_stage`; the hydraulic state fits 3 `rgba32float`
-  textures). A stage that samples more passes than the adapter binds, or a pass grid
+  (`max_storage_textures_per_shader_stage`; the hydraulic state fits 2 `rgba32float`
+  textures, #78). A stage that samples more passes than the adapter binds, or a pass grid
   larger than `max_texture_dimension_2d`, fails the GPU bake before it starts with an
   error naming the pass and suggesting `--backend cpu` **[decided, #91]**; the compiler
   does not split such stages (§19.12, item 17).
@@ -3217,7 +3308,8 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   Over it, the bake fails naming the submission at the peak and its three largest
   passes (size, format, bytes), and suggests a smaller size or `res`, `--backend cpu`,
   or a larger budget. An out-of-memory error that still happens inside wgpu names the
-  submission's passes. An iterative kernel's steps (§19.5) will count as passes here.
+  submission's passes. An iterative kernel's steps are passes of the DAG (#78,
+  §19.5), so they count here like any other pass.
 
 ### 19.8 Keeping the backends in agreement
 
@@ -3231,8 +3323,8 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   erosion is cross-checked on unit graphs with 8 steps at `1e-3`, and on full
   examples at mean `|Δ| ≤ 1e-3` and `max |Δ| ≤ 1e-2` **[decided]**.
 - **Golden images** stay CPU-only. Existing goldens are unchanged by construction (no
-  passes means the same `Program`). New examples (`examples/erosion.isoline`,
-  `examples/blur_mask.isoline`) get new goldens. Seam tests apply as usual: a wrapped
+  passes means the same `Program`). New examples (`tests/passes/erosion.isoline`,
+  `tests/passes/blur_mask.isoline`) get new goldens. Seam tests apply as usual: a wrapped
   pass is exactly periodic, so outputs still tile. The determinism test (two thread
   counts) covers every pass kernel.
 

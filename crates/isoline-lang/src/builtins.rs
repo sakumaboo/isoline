@@ -21,7 +21,8 @@ pub enum Category {
     Adjust,
     Derived,
     /// Multi-pass operators (docs/DESIGN.md §19.5): `blur`,
-    /// `distance_transform`. Each call materialises its input as a pass.
+    /// `distance_transform` and the erosion builtins. Each call
+    /// materialises its input as a pass.
     Pass,
     /// Colour constructors (#98): `rgb`, `srgb`, `rgb8`, `hsv`, `hsl`,
     /// `gray`, `hex` and their alpha forms.
@@ -204,6 +205,23 @@ fn puv() -> Param {
 const BASIS: &[&str] = &["perlin", "value", "simplex", "worley"];
 const SPACES: &[&str] = &["auto", "srgb", "linear"];
 const BLUR_KINDS: &[&str] = &["gaussian", "box"];
+
+/// The parameters of `erode_hydraulic`, `erosion_flow` and
+/// `erosion_deposit` (one simulation, docs/DESIGN.md §19.5).
+fn hydraulic_params() -> Vec<Param> {
+    use Kind as K;
+    vec![
+        req("h", K::FloatField),
+        req("steps", K::ConstInt),
+        num("rain", K::ConstFloat, 0.01),
+        num("capacity", K::ConstFloat, 1.0),
+        num("dissolve", K::ConstFloat, 0.3),
+        num("deposit", K::ConstFloat, 0.3),
+        num("evaporate", K::ConstFloat, 0.015),
+        num("scale", K::ConstFloat, 0.1),
+        num("seed", K::ConstInt, 0.0),
+    ]
+}
 const ADDRS: &[&str] = &["auto", "wrap", "clamp"];
 const BLEND_MODES: &[&str] = &[
     "normal",
@@ -2208,6 +2226,44 @@ fn catalogue() -> Vec<Builtin> {
             "Signed distance (uv units) to the edge of the mask `mask ≥ threshold`, negative inside: the exact Euclidean distance transform over a pass at the bake size (or the `res` of the `pass` item it is the value of), tileable when the graph tiles. `distance_transform(image(\"m.png\").a)` turns a mask image into an sdf.",
             vec![req("mask", K::FloatField), num("threshold", K::ConstFloat, 0.5)],
             sdf,
+            |lw, c| lw.multipass(c),
+        ),
+        b(
+            "erode_thermal",
+            Pass,
+            "Thermal weathering of the height `h`: for `steps` steps, material slides to the neighbours below any slope steeper than `talus` (height over distance, with `scale` the height in uv that 1.0 stands for); each texel sends `rate`/2 of its largest excess over the talus, shared among them. A grid simulation on 512² (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles.",
+            vec![
+                req("h", K::FloatField),
+                req("steps", K::ConstInt),
+                num("talus", K::ConstFloat, 0.6),
+                num("rate", K::ConstFloat, 0.5),
+                num("scale", K::ConstFloat, 0.1),
+            ],
+            Ret::Fixed(Type::Float),
+            |lw, c| lw.multipass(c),
+        ),
+        b(
+            "erode_hydraulic",
+            Pass,
+            "Hydraulic erosion of the height `h`: `steps` steps of rain, water flowing downhill (a virtual-pipe model on the grid), dissolving the terrain where it flows fast and depositing sediment where it slows, then evaporating. A grid simulation on 512² (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles; `seed` jitters the rain. `erosion_flow` and `erosion_deposit` return the same simulation's water flow and deposition.",
+            hydraulic_params(),
+            Ret::Fixed(Type::Float),
+            |lw, c| lw.multipass(c),
+        ),
+        b(
+            "erosion_flow",
+            Pass,
+            "The water flow of `erode_hydraulic` with the same arguments (the same simulation, computed once): the total water that left each texel over all steps, in units of `h`. About `steps · rain` on open slopes, much more along the channels.",
+            hydraulic_params(),
+            Ret::Fixed(Type::Float),
+            |lw, c| lw.multipass(c),
+        ),
+        b(
+            "erosion_deposit",
+            Pass,
+            "The net deposition of `erode_hydraulic` with the same arguments (the same simulation, computed once): the eroded height minus `h`, positive where sediment settled and negative where the water carved.",
+            hydraulic_params(),
+            Ret::Fixed(Type::Float),
             |lw, c| lw.multipass(c),
         ),
         // ---------------------------------------------------------- output

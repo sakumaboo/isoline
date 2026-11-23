@@ -662,24 +662,35 @@ impl Gpu {
             target: Target::Texture {
                 channels: pass.channels,
             },
-            textures: 1,
+            textures: wgsl::kernel_textures(pass),
             weights: weights.is_some(),
         };
         let pipeline = self.pipeline_entry(&source, layout, entry)?;
+        let bytes = wgsl::kernel_params(pass, w, h, uniforms);
         let params = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("isoline kernel params"),
-            size: wgsl::KERNEL_PARAMS_SIZE,
+            size: bytes.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue
-            .write_buffer(&params, 0, &wgsl::kernel_params(pass, w, h, uniforms));
+        self.queue.write_buffer(&params, 0, &bytes);
         let tex = self.pass_texture(pass, w, h);
         let out = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let src = textures[pass.passes_read()[0] as usize]
-            .as_ref()
-            .expect("a pass is read after its texture was freed")
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        // The passes it reads, in order; a hydraulic step before the first
+        // has no flux and binds its state in that slot too (unread).
+        let mut reads = pass.passes_read();
+        while (reads.len() as u32) < layout.textures {
+            reads.push(reads[0]);
+        }
+        let srcs: Vec<wgpu::TextureView> = reads
+            .iter()
+            .map(|&q| {
+                textures[q as usize]
+                    .as_ref()
+                    .expect("a pass is read after its texture was freed")
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .collect();
         let mut entries = vec![
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -689,11 +700,13 @@ impl Gpu {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(&out),
             },
-            wgpu::BindGroupEntry {
-                binding: wgsl::FIRST_TEXTURE,
-                resource: wgpu::BindingResource::TextureView(&src),
-            },
         ];
+        for (k, view) in srcs.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: wgsl::FIRST_TEXTURE + k as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
         let weights_buf = weights.map(|wt| {
             let bytes: Vec<u8> = wt.iter().flat_map(|x| x.to_le_bytes()).collect();
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -707,7 +720,7 @@ impl Gpu {
         });
         if let Some(buf) = &weights_buf {
             entries.push(wgpu::BindGroupEntry {
-                binding: wgsl::FIRST_TEXTURE + 1,
+                binding: wgsl::FIRST_TEXTURE + layout.textures,
                 resource: buf.as_entire_binding(),
             });
         }

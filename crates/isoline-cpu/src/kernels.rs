@@ -1,5 +1,6 @@
 //! The operator kernels on the CPU (docs/DESIGN.md §19.5): the separable
-//! blur and the two stages of the exact distance transform. The shared
+//! blur, the two stages of the exact distance transform, and the passes of
+//! thermal and hydraulic erosion (per texel in [`isoline_core::erosion`]). The shared
 //! definitions (weights, constants, the column algorithm) are in
 //! [`isoline_core::kernel`]; `isoline-gpu` runs the same arithmetic in WGSL.
 //!
@@ -7,10 +8,11 @@
 //! `−m` to `m`), and rayon splits the work by rows or columns, never a sum,
 //! so the result does not depend on the thread count.
 
+use isoline_core::erosion;
 use isoline_core::kernel::{
     EDT_FAR, EDT_NONE_SQ, blur_px, blur_weights, edt_inside, edt_line, edt_shift,
 };
-use isoline_core::{Axis, BlurKind, Texture};
+use isoline_core::{Axis, BlurKind, HydraulicStage, Texture, ThermalStage};
 use rayon::prelude::*;
 
 /// One direction of a blur of `src` by `radius` (uv): every channel, on the
@@ -154,4 +156,61 @@ fn edt_texel(line: &[f32], x: usize, wrap: bool, sx: f32, sy: f32, shift: f32) -
         best.sqrt() - shift
     };
     if inside { -d } else { d }
+}
+
+/// Run `f` at every texel of a `w × h` grid, one row per rayon task, and
+/// store its `C` values as channel-major planes.
+fn per_texel<const C: usize>(w: u32, h: u32, f: impl Fn(i64, i64) -> [f32; C] + Sync) -> Vec<f32> {
+    let (w, h) = (w as usize, h as usize);
+    let rows: Vec<Vec<[f32; C]>> = (0..h)
+        .into_par_iter()
+        .map(|y| (0..w).map(|x| f(x as i64, y as i64)).collect())
+        .collect();
+    let plane = w * h;
+    let mut out = vec![0f32; C * plane];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, t) in row.iter().enumerate() {
+            for (c, &v) in t.iter().enumerate() {
+                out[c * plane + y * w + x] = v;
+            }
+        }
+    }
+    out
+}
+
+/// One pass of a thermal erosion step ([`erosion::thermal_outflow`] or
+/// [`erosion::thermal_apply`]) over `src`.
+pub fn thermal(src: &Texture, stage: ThermalStage, p: &erosion::Thermal) -> Vec<f32> {
+    match stage {
+        ThermalStage::Outflow => per_texel(src.width, src.height, |x, y| {
+            erosion::thermal_outflow(src, x, y, p)
+        }),
+        ThermalStage::Apply => per_texel(src.width, src.height, |x, y| {
+            [erosion::thermal_apply(src, x, y, p)]
+        }),
+    }
+}
+
+/// One pass of hydraulic erosion step `step` over the state and flux
+/// textures (see [`isoline_core::PassKind::Hydraulic`]).
+pub fn hydraulic(
+    stage: HydraulicStage,
+    state: &Texture,
+    flux: Option<&Texture>,
+    step: u32,
+    p: &erosion::Hydraulic,
+) -> Vec<f32> {
+    let (w, h) = (state.width, state.height);
+    match (stage, flux) {
+        (HydraulicStage::Flux, _) => per_texel(w, h, |x, y| {
+            erosion::hydraulic_flux(state, flux, x, y, step, p)
+        }),
+        (HydraulicStage::Erode, Some(f)) => per_texel(w, h, |x, y| {
+            erosion::hydraulic_erode(state, f, x, y, step, p)
+        }),
+        (HydraulicStage::Advect, Some(f)) => {
+            per_texel(w, h, |x, y| erosion::hydraulic_advect(state, f, x, y, p))
+        }
+        (_, None) => panic!("a hydraulic {} pass needs the flux", stage.name()),
+    }
 }
