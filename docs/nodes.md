@@ -16,7 +16,7 @@ argument can be piped (`h |> invert`) or used as a method receiver (`f.at(q)`).
 - **sdf → mask**: [`fill`](#fill) · [`outline`](#outline)
 - **adjust**: [`remap`](#remap) · [`invert`](#invert) · [`posterize`](#posterize) · [`levels`](#levels) · [`blend`](#blend) · [`gradient_map`](#gradient_map) · [`grayscale`](#grayscale) · [`saturate`](#saturate)
 - **derived**: [`normal_from_height`](#normal_from_height) · [`curvature`](#curvature) · [`ao_from_height`](#ao_from_height)
-- **multi-pass**: [`blur`](#blur) · [`distance_transform`](#distance_transform)
+- **multi-pass**: [`blur`](#blur) · [`distance_transform`](#distance_transform) · [`erode_thermal`](#erode_thermal) · [`erode_hydraulic`](#erode_hydraulic) · [`erosion_flow`](#erosion_flow) · [`erosion_deposit`](#erosion_deposit)
 - **color**: [`rgb`](#rgb) · [`rgba`](#rgba) · [`srgb`](#srgb) · [`srgba`](#srgba) · [`rgb8`](#rgb8) · [`rgba8`](#rgba8) · [`hsv`](#hsv) · [`hsva`](#hsva) · [`hsl`](#hsl) · [`hsla`](#hsla) · [`gray`](#gray) · [`graya`](#graya) · [`hex`](#hex)
 - **output**: [`pack`](#pack)
 - **math**: [`round`](#round-1) · [`abs`](#abs) · [`floor`](#floor) · [`ceil`](#ceil) · [`fract`](#fract) · [`sqrt`](#sqrt) · [`sin`](#sin) · [`cos`](#cos) · [`tan`](#tan) · [`exp`](#exp) · [`log`](#log) · [`sign`](#sign) · [`min`](#min) · [`max`](#max) · [`clamp`](#clamp) · [`mix`](#mix) · [`smoothstep`](#smoothstep) · [`step`](#step) · [`pow`](#pow) · [`atan2`](#atan2) · [`mod`](#mod) · [`length`](#length) · [`distance`](#distance) · [`dot`](#dot) · [`normalize`](#normalize) · [`vec2`](#vec2) · [`vec3`](#vec3) · [`vec4`](#vec4)
@@ -487,6 +487,38 @@ distance_transform(mask: field float, threshold: float = 0.5) -> sdf
 ```
 
 Signed distance (uv units) to the edge of the mask `mask ≥ threshold`, negative inside: the exact Euclidean distance transform over a pass at the bake size (or the `res` of the `pass` item it is the value of), tileable when the graph tiles. `distance_transform(image("m.png").a)` turns a mask image into an sdf.
+
+### `erode_thermal`
+
+```text
+erode_thermal(h: field float, steps: int, talus: float = 0.6, rate: float = 0.5, scale: float = 0.1) -> float
+```
+
+Thermal weathering of the height `h`: for `steps` steps, material slides to the neighbours below any slope steeper than `talus` (height over distance, with `scale` the height in uv that 1.0 stands for); each texel sends `rate`/2 of its largest excess over the talus, shared among them. A grid simulation on 512² (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles.
+
+### `erode_hydraulic`
+
+```text
+erode_hydraulic(h: field float, steps: int, rain: float = 0.01, capacity: float = 1, dissolve: float = 0.3, deposit: float = 0.3, evaporate: float = 0.015, scale: float = 0.1, seed: int = 0) -> float
+```
+
+Hydraulic erosion of the height `h`: `steps` steps of rain, water flowing downhill (a virtual-pipe model on the grid), dissolving the terrain where it flows fast and depositing sediment where it slows, then evaporating. A grid simulation on 512² (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles; `seed` jitters the rain. `erosion_flow` and `erosion_deposit` return the same simulation's water flow and deposition.
+
+### `erosion_flow`
+
+```text
+erosion_flow(h: field float, steps: int, rain: float = 0.01, capacity: float = 1, dissolve: float = 0.3, deposit: float = 0.3, evaporate: float = 0.015, scale: float = 0.1, seed: int = 0) -> float
+```
+
+The water flow of `erode_hydraulic` with the same arguments (the same simulation, computed once): the total water that left each texel over all steps, in units of `h`. About `steps · rain` on open slopes, much more along the channels.
+
+### `erosion_deposit`
+
+```text
+erosion_deposit(h: field float, steps: int, rain: float = 0.01, capacity: float = 1, dissolve: float = 0.3, deposit: float = 0.3, evaporate: float = 0.015, scale: float = 0.1, seed: int = 0) -> float
+```
+
+The net deposition of `erode_hydraulic` with the same arguments (the same simulation, computed once): the eroded height minus `h`, positive where sediment settled and negative where the water carved.
 
 
 ## color

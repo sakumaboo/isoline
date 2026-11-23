@@ -15,8 +15,8 @@
 //! every other op. A program without passes bakes exactly as [`bake`].
 //! An image input (`image()`, docs/DESIGN.md §11.4) is a pass whose texture
 //! is the decoded image itself, so it is sampled by the same code. Operator
-//! passes (`blur`, `distance_transform`, §19.5) run the kernels of
-//! [`kernels`] over the texture of the pass they read.
+//! passes (`blur`, `distance_transform`, the erosion steps, §19.5) run the
+//! kernels of [`kernels`] over the textures of the passes they read.
 
 pub mod kernels;
 
@@ -229,6 +229,24 @@ fn bake_pass(
             kernels::edt_columns(pass_texture(passes, src), threshold.value(uniforms))
         }
         &PassKind::EdtRows { src } => kernels::edt_rows(pass_texture(passes, src)),
+        PassKind::Thermal { src, stage, args } => kernels::thermal(
+            pass_texture(passes, *src),
+            *stage,
+            &args.constants(uniforms, w, h),
+        ),
+        PassKind::Hydraulic {
+            stage,
+            state,
+            flux,
+            step,
+            args,
+        } => kernels::hydraulic(
+            *stage,
+            pass_texture(passes, *state),
+            flux.map(|f| pass_texture(passes, f)),
+            *step,
+            &args.constants(uniforms, w, h),
+        ),
     };
     Texture::new(w, h, pass.channels as usize, pass.addr, data)
 }

@@ -548,6 +548,47 @@ mod tests {
         }
     }
 
+    /// Every erosion step is passes of the DAG (§19.5), so a long
+    /// simulation is cut into submissions and its textures count against
+    /// the budget like any others.
+    #[test]
+    fn erosion_steps_are_passes_in_submissions_and_the_budget() {
+        let src = "let f = fbm(uv, freq=3)
+                   pass e = erode_hydraulic(f, steps=40) with res=2048
+out o = e";
+        let c = isoline_lang::compile(
+            src,
+            &isoline_lang::Options {
+                width: 64,
+                height: 64,
+                ..isoline_lang::Options::default()
+            },
+        );
+        let s = c.staged.unwrap();
+        // The input, three passes per step, and the item's own pass.
+        assert_eq!(s.passes.len(), 1 + 3 * 40 + 1);
+        assert_eq!(submissions(s.passes.len(), PASSES_PER_SUBMISSION).len(), 8);
+        // A 2048² state or flux texture is 64 MiB; a submission writes 16 of
+        // them and keeps the state and flux it started from.
+        let p = check(&s, 64, 64, &limits(4 * GIB)).unwrap();
+        assert_eq!(p.bytes, 18 * 64 * MIB, "{p:?}");
+        let e = check(&s, 64, 64, &limits(GIB)).unwrap_err();
+        assert!(
+            e.starts_with("this bake needs about 1.1 GiB of GPU memory at its peak (while running"),
+            "{e}"
+        );
+        assert!(
+            e.contains("passes `e.") && e.contains("2048×2048 rgba32float (64 MiB)"),
+            "{e}"
+        );
+        // The same simulation at 256² fits easily.
+        let small = isoline_lang::compile(
+            &src.replace("2048", "256"),
+            &isoline_lang::Options::default(),
+        );
+        assert!(check(&small.staged.unwrap(), 64, 64, &limits(64 * MIB)).is_ok());
+    }
+
     #[test]
     fn byte_counts_read_well() {
         assert_eq!(fmt_bytes(100), "100 B");

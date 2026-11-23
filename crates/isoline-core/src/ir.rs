@@ -26,6 +26,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::erosion::{HydraulicStage, ThermalStage};
 use crate::kernel::{Axis, BlurKind};
 use crate::sample::{Addr, ImageData, Texture};
 use crate::types::Type;
@@ -463,15 +464,52 @@ pub enum Kernel {
     EdtColumns { src: PassId, threshold: Reg },
     /// The distance transform's row stage ([`PassKind::EdtRows`]).
     EdtRows { src: PassId },
+    /// One pass of a thermal erosion step ([`PassKind::Thermal`]):
+    /// `[talus, rate, scale]`.
+    Thermal {
+        src: PassId,
+        stage: ThermalStage,
+        args: [Reg; 3],
+    },
+    /// One pass of a hydraulic erosion step ([`PassKind::Hydraulic`]):
+    /// `[rain, capacity, dissolve, deposit, evaporate, scale, seed]`.
+    Hydraulic {
+        stage: HydraulicStage,
+        state: PassId,
+        flux: Option<PassId>,
+        step: u32,
+        args: [Reg; 7],
+    },
 }
 
 impl Kernel {
-    /// The pass the kernel reads.
+    /// The pass the kernel reads first, whose grid it runs on.
     pub fn src(self) -> PassId {
         match self {
-            Kernel::Blur { src, .. } | Kernel::EdtColumns { src, .. } | Kernel::EdtRows { src } => {
-                src
-            }
+            Kernel::Blur { src, .. }
+            | Kernel::EdtColumns { src, .. }
+            | Kernel::EdtRows { src }
+            | Kernel::Thermal { src, .. } => src,
+            Kernel::Hydraulic { state, .. } => state,
+        }
+    }
+
+    /// Every pass the kernel reads.
+    pub fn srcs(self) -> Vec<PassId> {
+        match self {
+            Kernel::Hydraulic { state, flux, .. } => std::iter::once(state).chain(flux).collect(),
+            k => vec![k.src()],
+        }
+    }
+
+    /// The kernel's scalar arguments.
+    fn scalars(&self) -> Vec<Reg> {
+        match *self {
+            Kernel::Blur { radius, .. } => vec![radius],
+            Kernel::EdtColumns { threshold, .. } => vec![threshold],
+            Kernel::EdtRows { .. } => vec![],
+            Kernel::Thermal { args, .. } => args.to_vec(),
+            Kernel::Hydraulic { args, .. } => args.to_vec(),
         }
     }
 
@@ -496,6 +534,36 @@ impl Kernel {
                 threshold: scalar(threshold),
             },
             Kernel::EdtRows { .. } => PassKind::EdtRows { src },
+            Kernel::Thermal { stage, args, .. } => PassKind::Thermal {
+                src,
+                stage,
+                args: ThermalArgs {
+                    talus: scalar(args[0]),
+                    rate: scalar(args[1]),
+                    scale: scalar(args[2]),
+                },
+            },
+            Kernel::Hydraulic {
+                stage,
+                flux,
+                step,
+                args,
+                ..
+            } => PassKind::Hydraulic {
+                stage,
+                state: src,
+                flux: flux.map(|f| remap[f as usize]),
+                step,
+                args: HydraulicArgs {
+                    rain: scalar(args[0]),
+                    capacity: scalar(args[1]),
+                    dissolve: scalar(args[2]),
+                    deposit: scalar(args[3]),
+                    evaporate: scalar(args[4]),
+                    scale: scalar(args[5]),
+                    seed: scalar(args[6]),
+                },
+            },
         }
     }
 }
@@ -629,10 +697,17 @@ impl Builder {
     pub fn kernel_pass(&mut self, name: &str, ty: Type, kernel: Kernel) -> PassId {
         let src = &self.passes[kernel.src() as usize].key;
         let (res, addr) = (src.res, src.addr);
-        if let Kernel::Blur { radius: r, .. } | Kernel::EdtColumns { threshold: r, .. } = kernel {
+        for r in kernel.scalars() {
             assert!(
                 matches!(self.ops[r as usize], Op::Const(_) | Op::Param(_)),
                 "pass `{name}`: a kernel argument must be a constant or a uniform slot"
+            );
+        }
+        for q in kernel.srcs() {
+            let k = &self.passes[q as usize].key;
+            assert!(
+                (k.res, k.addr) == (res, addr),
+                "pass `{name}`: a kernel reads passes on one grid"
             );
         }
         let key = PassKey {
@@ -840,7 +915,9 @@ impl Builder {
             let regs = match &def.key.kind {
                 DefKind::Eval(regs) => regs,
                 DefKind::Kernel(k) => {
-                    live[k.src() as usize] = true;
+                    for q in k.srcs() {
+                        live[q as usize] = true;
+                    }
                     continue;
                 }
                 DefKind::Image(_) => continue,
@@ -977,8 +1054,70 @@ impl fmt::Display for Scalar {
     }
 }
 
-/// How a pass computes its texels. Erosion kernels join these in a later
-/// issue (§19.11).
+/// The scalar arguments of a thermal erosion pass (`erode_thermal`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThermalArgs {
+    pub talus: Scalar,
+    pub rate: Scalar,
+    pub scale: Scalar,
+}
+
+/// The scalar arguments of a hydraulic erosion pass (`erode_hydraulic` and
+/// its siblings). `seed` is always a constant (it is structural).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HydraulicArgs {
+    pub rain: Scalar,
+    pub capacity: Scalar,
+    pub dissolve: Scalar,
+    pub deposit: Scalar,
+    pub evaporate: Scalar,
+    pub scale: Scalar,
+    pub seed: Scalar,
+}
+
+impl ThermalArgs {
+    fn scalars(&self) -> [Scalar; 3] {
+        [self.talus, self.rate, self.scale]
+    }
+
+    /// The kernel's constants on a `w × h` grid.
+    pub fn constants(&self, uniforms: &[f32], w: u32, h: u32) -> crate::erosion::Thermal {
+        let v = |s: Scalar| s.value(uniforms);
+        crate::erosion::Thermal::new(v(self.talus), v(self.rate), v(self.scale), w, h)
+    }
+}
+
+impl HydraulicArgs {
+    fn scalars(&self) -> [Scalar; 7] {
+        [
+            self.rain,
+            self.capacity,
+            self.dissolve,
+            self.deposit,
+            self.evaporate,
+            self.scale,
+            self.seed,
+        ]
+    }
+
+    /// The kernel's constants on a `w × h` grid.
+    pub fn constants(&self, uniforms: &[f32], w: u32, h: u32) -> crate::erosion::Hydraulic {
+        let v = |s: Scalar| s.value(uniforms);
+        crate::erosion::Hydraulic::new(
+            v(self.rain),
+            v(self.capacity),
+            v(self.dissolve),
+            v(self.deposit),
+            v(self.evaporate),
+            v(self.scale),
+            v(self.seed),
+            w,
+            h,
+        )
+    }
+}
+
+/// How a pass computes its texels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PassKind {
     /// Pointwise: the program is evaluated at every texel centre of the
@@ -1006,6 +1145,28 @@ pub enum PassKind {
     /// The distance transform's second stage over an `EdtColumns` pass:
     /// the signed distance in uv, negative inside ([`crate::kernel`]).
     EdtRows { src: PassId },
+    /// One pass of a thermal erosion step over `src` (same grid and
+    /// addressing, [`crate::erosion`]): `Outflow` reads the height (one
+    /// channel) and writes `(h, k)`; `Apply` reads that and writes the new
+    /// height.
+    Thermal {
+        src: PassId,
+        stage: ThermalStage,
+        args: ThermalArgs,
+    },
+    /// One pass of hydraulic erosion step `step` ([`crate::erosion`]), all
+    /// four channels: `Flux` reads the state `(b, d, s, a)` and the previous
+    /// flux (none before the first step) and writes the new flux; `Erode`
+    /// reads the state and the new flux and writes the eroded state;
+    /// `Advect` reads the eroded state and the flux and writes the next
+    /// state.
+    Hydraulic {
+        stage: HydraulicStage,
+        state: PassId,
+        flux: Option<PassId>,
+        step: u32,
+        args: HydraulicArgs,
+    },
 }
 
 impl Pass {
@@ -1016,7 +1177,11 @@ impl Pass {
             PassKind::Image(_) => Vec::new(),
             PassKind::Blur { src, .. }
             | PassKind::EdtColumns { src, .. }
-            | PassKind::EdtRows { src } => vec![*src],
+            | PassKind::EdtRows { src }
+            | PassKind::Thermal { src, .. } => vec![*src],
+            PassKind::Hydraulic { state, flux, .. } => {
+                std::iter::once(*state).chain(*flux).collect()
+            }
         }
     }
 
@@ -1043,7 +1208,14 @@ impl Pass {
             PassKind::Image(_) => {}
             PassKind::Blur { src, .. }
             | PassKind::EdtColumns { src, .. }
-            | PassKind::EdtRows { src } => *src = f(*src),
+            | PassKind::EdtRows { src }
+            | PassKind::Thermal { src, .. } => *src = f(*src),
+            PassKind::Hydraulic { state, flux, .. } => {
+                *state = f(*state);
+                if let Some(q) = flux {
+                    *q = f(*q);
+                }
+            }
         }
     }
 
@@ -1060,6 +1232,27 @@ impl Pass {
                 format!("distance columns threshold={threshold}")
             }
             PassKind::EdtRows { .. } => "distance rows".into(),
+            PassKind::Thermal { stage, args, .. } => format!(
+                "thermal {} talus={} rate={} scale={}",
+                stage.name(),
+                args.talus,
+                args.rate,
+                args.scale
+            ),
+            PassKind::Hydraulic {
+                stage, step, args, ..
+            } => format!(
+                "hydraulic {} step={step} rain={} capacity={} dissolve={} deposit={} \
+                 evaporate={} scale={} seed={}",
+                stage.name(),
+                args.rain,
+                args.capacity,
+                args.dissolve,
+                args.deposit,
+                args.evaporate,
+                args.scale,
+                args.seed
+            ),
         }
     }
 }
@@ -1172,17 +1365,37 @@ impl Staged {
     }
 
     fn validate_kernel(&self, k: usize, p: &Pass, kind: &PassKind) -> Result<(), String> {
-        let (src, scalar, channels) = match *kind {
-            PassKind::Blur { src, radius, .. } => (src, Some(radius), None),
-            PassKind::EdtColumns { src, threshold } => (src, Some(threshold), Some((1, 1))),
-            PassKind::EdtRows { src } => (src, None, Some((1, 1))),
+        let (src, scalars, channels): (PassId, Vec<Scalar>, Option<(u8, u8)>) = match kind {
+            PassKind::Blur { src, radius, .. } => (*src, vec![*radius], None),
+            PassKind::EdtColumns { src, threshold } => (*src, vec![*threshold], Some((1, 1))),
+            PassKind::EdtRows { src } => (*src, vec![], Some((1, 1))),
+            PassKind::Thermal { src, stage, args } => {
+                let ch = match stage {
+                    ThermalStage::Outflow => (1, 2),
+                    ThermalStage::Apply => (2, 1),
+                };
+                (*src, args.scalars().to_vec(), Some(ch))
+            }
+            PassKind::Hydraulic { state, args, .. } => {
+                (*state, args.scalars().to_vec(), Some((4, 4)))
+            }
             PassKind::Eval(_) | PassKind::Image(_) => return Ok(()),
         };
-        let Some(s) = self.passes.get(src as usize).filter(|_| (src as usize) < k) else {
-            return Err(format!("pass {k} reads pass {src}, which is not earlier"));
+        let earlier = |q: PassId| {
+            self.passes
+                .get(q as usize)
+                .filter(|_| (q as usize) < k)
+                .ok_or_else(|| format!("pass {k} reads pass {q}, which is not earlier"))
         };
-        if s.res != p.res || s.addr != p.addr {
-            return Err(format!("pass {k} is not on the grid of the pass it reads"));
+        let s = earlier(src)?;
+        for q in p.passes_read() {
+            let r = earlier(q)?;
+            if r.res != p.res || r.addr != p.addr {
+                return Err(format!("pass {k} is not on the grid of the pass it reads"));
+            }
+            if matches!(kind, PassKind::Hydraulic { .. }) && r.channels != 4 {
+                return Err(format!("pass {k} has the wrong channels for its kernel"));
+            }
         }
         let ok = match channels {
             None => s.channels == p.channels,
@@ -1191,17 +1404,54 @@ impl Staged {
         if !ok {
             return Err(format!("pass {k} has the wrong channels for its kernel"));
         }
-        if matches!(kind, PassKind::EdtRows { .. })
-            && !matches!(s.kind, PassKind::EdtColumns { .. })
-        {
-            return Err(format!("pass {k} must read a distance column pass"));
+        let kind_of = |q: PassId| &self.passes[q as usize].kind;
+        match kind {
+            PassKind::EdtRows { .. } if !matches!(s.kind, PassKind::EdtColumns { .. }) => {
+                return Err(format!("pass {k} must read a distance column pass"));
+            }
+            PassKind::Thermal {
+                stage: ThermalStage::Apply,
+                ..
+            } if !matches!(
+                s.kind,
+                PassKind::Thermal {
+                    stage: ThermalStage::Outflow,
+                    ..
+                }
+            ) =>
+            {
+                return Err(format!("pass {k} must read a thermal outflow pass"));
+            }
+            PassKind::Hydraulic {
+                stage, flux, args, ..
+            } => {
+                let flux_ok = match flux {
+                    None => *stage == HydraulicStage::Flux,
+                    Some(f) => matches!(
+                        kind_of(*f),
+                        PassKind::Hydraulic {
+                            stage: HydraulicStage::Flux,
+                            ..
+                        }
+                    ),
+                };
+                if !flux_ok {
+                    return Err(format!("pass {k} must read a hydraulic flux pass"));
+                }
+                if !matches!(args.seed, Scalar::Const(_)) {
+                    return Err(format!("pass {k} has a seed that is not a constant"));
+                }
+            }
+            _ => {}
         }
-        if let Some(Scalar::Slot(slot)) = scalar
-            && slot as usize >= self.main.uniforms.len()
-        {
-            return Err(format!(
-                "pass {k} reads uniform slot {slot}, which is not there"
-            ));
+        for scalar in scalars {
+            if let Scalar::Slot(slot) = scalar
+                && slot as usize >= self.main.uniforms.len()
+            {
+                return Err(format!(
+                    "pass {k} reads uniform slot {slot}, which is not there"
+                ));
+            }
         }
         Ok(())
     }
