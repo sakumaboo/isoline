@@ -395,6 +395,25 @@ pub fn line_col(text: &str, byte: usize) -> (usize, usize) {
     (line, col)
 }
 
+/// The byte offset of 1-based line `line`, column `col` (in chars), clamped
+/// to the end of that line and of the text.
+pub fn byte_at(text: &str, line: usize, col: usize) -> usize {
+    let mut start = 0;
+    for _ in 1..line.max(1) {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let line_text = text[start..end].trim_end_matches('\r');
+    start
+        + line_text
+            .char_indices()
+            .nth(col.max(1) - 1)
+            .map_or(line_text.len(), |(b, _)| b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

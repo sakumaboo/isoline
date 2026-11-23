@@ -238,6 +238,8 @@ pub struct Thumbs {
     hidden: bool,
     /// A finished bake waiting to be uploaded.
     pending: Option<Baked>,
+    /// The last bake, for `session snapshot node` (#104).
+    pub last: Option<Baked>,
     /// Time of the last thumbnail bake.
     pub elapsed: Option<Duration>,
     dirty: bool,
@@ -278,6 +280,7 @@ impl Thumbs {
 
     /// A finished thumbnail bake.
     pub fn receive(&mut self, baked: Baked, elapsed: Duration) {
+        self.last = Some(baked.clone());
         self.pending = Some(baked);
         self.elapsed = Some(elapsed);
     }

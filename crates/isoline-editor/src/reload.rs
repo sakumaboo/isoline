@@ -373,6 +373,43 @@ pub fn map_offset(old: &str, new: &str, at: usize) -> usize {
     crate::history::clamp_cursor(new, start + col.min(content))
 }
 
+/// Whether going from `old` to `new` changes the lines that bytes
+/// `range` of `old` lie on (#104): one of them is changed or removed, or
+/// lines are inserted between two of them. Lines inserted just above or
+/// below them do not count.
+pub fn touches(old: &str, new: &str, range: (usize, usize)) -> bool {
+    if old == new {
+        return false;
+    }
+    let (ol, nl) = (lines(old), lines(new));
+    if ol.is_empty() {
+        return true;
+    }
+    let line_of = |at: usize| {
+        let mut start = 0;
+        for (k, l) in ol.iter().enumerate() {
+            if at < start + l.len() {
+                return k;
+            }
+            start += l.len();
+        }
+        ol.len() - 1
+    };
+    let (a, b) = (line_of(range.0.min(range.1)), line_of(range.0.max(range.1)));
+    let m = line_matches(&ol, &nl);
+    let mut prev: Option<usize> = None;
+    for k in a..=b {
+        let Some(j) = m[k] else {
+            return true;
+        };
+        if prev.is_some_and(|p| j != p + 1) {
+            return true;
+        }
+        prev = Some(j);
+    }
+    false
+}
+
 // ---- show diff --------------------------------------------------------------
 
 /// A line of [`diff`].
@@ -617,5 +654,29 @@ mod tests {
                 .iter()
                 .all(|l| matches!(l, Line::Skip(_)))
         );
+    }
+
+    #[test]
+    fn touches_only_the_protected_lines() {
+        let old = "a\nb\nc\nd\n";
+        let at = |line: usize| {
+            old.split_inclusive('\n')
+                .take(line)
+                .map(str::len)
+                .sum::<usize>()
+        };
+        // Lines b..c protected.
+        let r = (at(1), at(2) + 1);
+        assert!(!touches(old, old, r));
+        assert!(!touches(old, "a\nb\nc\nd\ne\n", r), "append below");
+        assert!(!touches(old, "x\na\nb\nc\nd\n", r), "insert above");
+        assert!(!touches(old, "a\nb\nc\nX\n", r), "change another line");
+        assert!(!touches(old, "a\nnew\nb\nc\nd\n", r), "insert right above");
+        assert!(touches(old, "a\nB\nc\nd\n", r), "change a protected line");
+        assert!(touches(old, "a\nc\nd\n", r), "remove one");
+        assert!(touches(old, "a\nb\nnew\nc\nd\n", r), "insert between them");
+        // A collapsed cursor protects its line.
+        assert!(touches(old, "a\nb2\nc\nd\n", (at(1) + 1, at(1) + 1)));
+        assert!(!touches(old, "a\nb\nc2\nd\n", (at(1) + 1, at(1) + 1)));
     }
 }

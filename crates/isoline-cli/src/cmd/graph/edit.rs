@@ -167,6 +167,37 @@ impl Edit {
     }
 }
 
+impl Edit {
+    /// The edit as a `graph apply` entry; [`Edit::from_json`] reads it back.
+    /// `graph … --live` sends it to the running editor (#104).
+    pub fn to_json(&self) -> Value {
+        let mut v = match self {
+            Edit::Add {
+                entry,
+                name,
+                at,
+                from,
+            } => json!({"entry": entry, "name": name, "at": at.map(|(x, y)| [x, y]), "from": from}),
+            Edit::Rm(n) => json!({"nodes": n}),
+            Edit::Rename { node, to } => json!({"node": node, "to": to}),
+            Edit::Mv { node, at } => json!({"node": node, "at": [at.0, at.1]}),
+            Edit::Wire { from, to } => json!({"from": from, "to": to}),
+            Edit::Unwire { to, from } => json!({"to": to, "from": from}),
+            Edit::Set { to, value } => json!({"to": to, "value": value}),
+            Edit::Dup(n) | Edit::Promote(n) | Edit::Inline(n) => json!({"node": n}),
+            Edit::Collapse { node, on } => json!({"node": node, "on": on}),
+            Edit::Preview { node, output, on } => {
+                json!({"node": node, "output": output, "on": on})
+            }
+        };
+        if let Value::Object(o) = &mut v {
+            o.retain(|_, x| !x.is_null());
+        }
+        v["op"] = json!(self.op());
+        v
+    }
+}
+
 /// `X,Y` (or `X Y`) as grid units.
 pub fn parse_xy(s: &str) -> Result<(i64, i64), String> {
     let parts: Vec<&str> = s
@@ -678,4 +709,68 @@ pub fn applied_json(a: &Applied, path: &str, written: bool, diff: Option<&str>) 
         v["diff"] = json!(d);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_round_trip_through_json() {
+        let all = [
+            Edit::Add {
+                entry: "fbm".into(),
+                name: Some("n".into()),
+                at: Some((20, -40)),
+                from: Some("a.h".into()),
+            },
+            Edit::Add {
+                entry: "(_ + 7) / 4".into(),
+                name: None,
+                at: None,
+                from: None,
+            },
+            Edit::Rm(vec!["a".into(), "uv@b".into()]),
+            Edit::Rename {
+                node: "a".into(),
+                to: "b".into(),
+            },
+            Edit::Mv {
+                node: "a".into(),
+                at: (0, 20),
+            },
+            Edit::Wire {
+                from: "a".into(),
+                to: "b.x".into(),
+            },
+            Edit::Unwire {
+                to: "b.x".into(),
+                from: Some("a".into()),
+            },
+            Edit::Set {
+                to: "b.x".into(),
+                value: "0.5".into(),
+            },
+            Edit::Dup("a".into()),
+            Edit::Promote("a".into()),
+            Edit::Inline("a".into()),
+            Edit::Collapse {
+                node: "a".into(),
+                on: false,
+            },
+            Edit::Preview {
+                node: "a".into(),
+                output: Some("m".into()),
+                on: true,
+            },
+        ];
+        for e in all {
+            assert_eq!(
+                Edit::from_json(&e.to_json()).as_ref(),
+                Ok(&e),
+                "{}",
+                e.to_json()
+            );
+        }
+    }
 }

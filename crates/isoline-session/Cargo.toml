@@ -1,0 +1,15 @@
+[package]
+name = "isoline-session"
+description = "The live agent session of the isoline editor: protocol, transport and client (#104)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+interprocess = "2.2"
+getrandom = "0.3"
+serde_json = "1"
+
+[lints]
+workspace = true

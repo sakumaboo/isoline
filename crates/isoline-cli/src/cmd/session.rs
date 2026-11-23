@@ -1,0 +1,533 @@
+//! `isoline session`: work alongside a user in the running editor (#104,
+//! docs/DESIGN.md §14.5). Each command finds an editor through its session
+//! file, sends one request over the editor's local endpoint and prints the
+//! answer: text, or the response object with `--json`.
+//!
+//! `isoline graph … --live` goes through the same client ([`connect`],
+//! [`call`]).
+
+use std::path::{Path, PathBuf};
+
+use isoline_session::dir::Session;
+use isoline_session::{Request, client};
+use serde_json::{Value, json};
+
+use crate::term::{MessageFormat, Term};
+use crate::{EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
+
+#[derive(clap::Args)]
+pub struct SessionArgs {
+    #[command(subcommand)]
+    pub cmd: SessionCmd,
+}
+
+/// Flags of every command that talks to one editor.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct Pick {
+    /// The editor: its pid, or the file it has open (default: the only one)
+    #[arg(long, value_name = "PID|FILE")]
+    pub session: Option<String>,
+    /// Print the editor's response as one JSON object
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Subcommand)]
+pub enum SessionCmd {
+    /// The running editors: pid, file, dirty flag, what agents may do
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// What the user sees: file, mode, focus, selection, cursor, view,
+    /// preview, diagnostics, and the change counter
+    State {
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// The events after change counter N (selection, edit, mode, focus,
+    /// saved, reloaded, …); --wait long-polls for the next one
+    Events {
+        /// Events after this counter (`state` and every answer give it)
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Wait up to SECS for an event when there is none yet (max 60)
+        #[arg(long, value_name = "SECS")]
+        wait: Option<f64>,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Select nodes on the canvas
+    Select {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Select a node and frame it
+    Focus {
+        name: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Frame every node, or the selection
+    Frame {
+        #[arg(value_enum, default_value_t = FrameWhat::All)]
+        what: FrameWhat,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Open a node's code editor
+    Open {
+        name: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Show an output in the preview pane
+    Preview {
+        output: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Move the code cursor to LINE[:COL] (1-based)
+    Cursor {
+        #[arg(value_name = "LINE[:COL]")]
+        at: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Switch the editor to NORMAL or INSERT
+    Mode {
+        #[arg(value_enum)]
+        mode: ModeArg,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Point something out: outline nodes, or underline code
+    /// (`--code L1:C1-L2:C2`), in the agent colour with a label
+    Mark {
+        names: Vec<String>,
+        /// A code range instead of nodes: L1:C1-L2:C2 (1-based, end exclusive)
+        #[arg(long, value_name = "L1:C1-L2:C2")]
+        code: Option<String>,
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Remove the mark after SECS
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<f64>,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Remove a mark by id, or all of them
+    Unmark {
+        #[arg(default_value = "all")]
+        id: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Show a short message in the editor
+    Toast {
+        text: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Save a PNG of the preview, the canvas pane, or a node's thumbnail
+    Snapshot {
+        #[arg(value_enum)]
+        what: SnapWhat,
+        /// The node, for `node`
+        name: Option<String>,
+        /// Where to write it (default: a temp file, printed)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[command(flatten)]
+        pick: Pick,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameWhat {
+    All,
+    Selection,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeArg {
+    Normal,
+    Insert,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapWhat {
+    Preview,
+    Canvas,
+    Node,
+}
+
+/// A failed command: the message, the exit code and (for `--json`) the
+/// response or an error object.
+pub struct Failed {
+    pub message: String,
+    pub code: u8,
+    pub response: Value,
+}
+
+impl Failed {
+    fn local(message: String, code: u8, kind: &str) -> Failed {
+        Failed {
+            response: json!({
+                "v": isoline_session::PROTOCOL, "ok": false,
+                "error": {"code": kind, "message": message},
+            }),
+            message,
+            code,
+        }
+    }
+
+    /// Print it (on stdout as JSON with `json`, else on stderr) and give
+    /// its exit code.
+    pub fn report(&self, json: bool) -> u8 {
+        if json {
+            println!("{}", self.response);
+        } else {
+            Term::new(MessageFormat::Human).verb("error", &self.message);
+        }
+        self.code
+    }
+}
+
+/// The editor `spec` names (a pid or a file); with none, the one that has
+/// `file` open, else the only one running.
+pub fn connect(spec: Option<&str>, file: Option<&Path>) -> Result<Session, Failed> {
+    let d = isoline_session::dir::dir().map_err(|e| Failed::local(e, EXIT_IO, "no_session"))?;
+    let all = client::live(&d);
+    let file_spec = file.map(|f| f.to_string_lossy().into_owned());
+    let spec = spec.or(file_spec.as_deref());
+    isoline_session::dir::pick(&all, spec)
+        .cloned()
+        .map_err(|e| Failed::local(e, EXIT_IO, "no_session"))
+}
+
+/// Send `cmd` to `s`; the response, or why it failed.
+pub fn call(s: &Session, cmd: &str, args: Value) -> Result<Value, Failed> {
+    let r = client::send(s, &Request::new(cmd, args))
+        .map_err(|e| Failed::local(e.to_string(), EXIT_IO, "transport"))?;
+    if r["ok"] == true {
+        return Ok(r);
+    }
+    let code = r["error"]["code"].as_str().unwrap_or("");
+    let message = r["error"]["message"]
+        .as_str()
+        .unwrap_or("the editor refused")
+        .to_string();
+    Err(Failed {
+        message,
+        code: match code {
+            "usage" | "not_found" | "unknown_command" | "bad_request" => EXIT_USAGE,
+            "token" | "version" | "busy" | "gone" | "transport" => EXIT_IO,
+            _ => EXIT_DIAGNOSTICS,
+        },
+        response: r,
+    })
+}
+
+pub fn run(args: &SessionArgs) -> u8 {
+    use SessionCmd as S;
+    match &args.cmd {
+        S::Ls { json } => ls(*json),
+        S::State { pick } => send(pick, "state", json!({}), state_text),
+        S::Events { since, wait, pick } => {
+            let mut a = json!({"since": since});
+            if let Some(w) = wait {
+                a["wait"] = json!(w);
+            }
+            send(pick, "events", a, events_text)
+        }
+        S::Select { names, pick } => send(pick, "select", json!({"nodes": names}), |r| {
+            format!("selected {}\n", list(&r["selection"]))
+        }),
+        S::Focus { name, pick } => send(pick, "focus", json!({"node": name}), |_| {
+            format!("focused {name}\n")
+        }),
+        S::Frame { what, pick } => {
+            let w = match what {
+                FrameWhat::All => "all",
+                FrameWhat::Selection => "selection",
+            };
+            send(pick, "frame", json!({"what": w}), |_| {
+                format!("framed {w}\n")
+            })
+        }
+        S::Open { name, pick } => send(pick, "open", json!({"node": name}), |_| {
+            format!("opened {name}\n")
+        }),
+        S::Preview { output, pick } => send(pick, "preview", json!({"output": output}), |r| {
+            format!("previewing {}\n", r["output"].as_str().unwrap_or(output))
+        }),
+        S::Cursor { at, pick } => {
+            let (line, col) = match parse_line_col(at) {
+                Ok(lc) => lc,
+                Err(e) => return Failed::local(e, EXIT_USAGE, "usage").report(pick.json),
+            };
+            send(pick, "cursor", json!({"line": line, "col": col}), |r| {
+                format!("cursor at {}:{}\n", r["cursor"]["line"], r["cursor"]["col"])
+            })
+        }
+        S::Mode { mode, pick } => {
+            let m = match mode {
+                ModeArg::Normal => "normal",
+                ModeArg::Insert => "insert",
+            };
+            send(pick, "mode", json!({"mode": m}), |_| format!("mode {m}\n"))
+        }
+        S::Mark {
+            names,
+            code,
+            label,
+            ttl,
+            pick,
+        } => {
+            let mut a = json!({"label": label});
+            match code {
+                Some(c) => match parse_range(c) {
+                    Ok((from, to)) => {
+                        a["code"] = json!({"from": [from.0, from.1], "to": [to.0, to.1]})
+                    }
+                    Err(e) => return Failed::local(e, EXIT_USAGE, "usage").report(pick.json),
+                },
+                None if names.is_empty() => {
+                    return Failed::local(
+                        "name nodes to mark, or give --code L1:C1-L2:C2".into(),
+                        EXIT_USAGE,
+                        "usage",
+                    )
+                    .report(pick.json);
+                }
+                None => a["nodes"] = json!(names),
+            }
+            if let Some(t) = ttl {
+                a["ttl"] = json!(t);
+            }
+            send(pick, "mark", a, |r| format!("mark {}\n", r["mark"]["id"]))
+        }
+        S::Unmark { id, pick } => {
+            let a = match id.parse::<u64>() {
+                Ok(n) => json!({"id": n}),
+                Err(_) => json!({"id": id}),
+            };
+            send(pick, "unmark", a, |r| format!("removed {}\n", r["removed"]))
+        }
+        S::Toast { text, pick } => send(pick, "toast", json!({"text": text}), |_| String::new()),
+        S::Snapshot {
+            what,
+            name,
+            out,
+            pick,
+        } => {
+            let w = match what {
+                SnapWhat::Preview => "preview",
+                SnapWhat::Canvas => "canvas",
+                SnapWhat::Node => "node",
+            };
+            let mut a = json!({"what": w});
+            if *what == SnapWhat::Node {
+                match name {
+                    Some(n) => a["node"] = json!(n),
+                    None => {
+                        return Failed::local("snapshot node NAME".into(), EXIT_USAGE, "usage")
+                            .report(pick.json);
+                    }
+                }
+            }
+            if let Some(o) = out {
+                // The editor runs elsewhere: give it an absolute path.
+                a["out"] = json!(
+                    std::path::absolute(o)
+                        .unwrap_or(o.clone())
+                        .to_string_lossy()
+                );
+            }
+            send(pick, "snapshot", a, |r| {
+                format!("{}\n", r["path"].as_str().unwrap_or(""))
+            })
+        }
+    }
+}
+
+/// Send one command to the editor `pick` names; print `text(response)`, or
+/// the response with `--json`.
+fn send(pick: &Pick, cmd: &str, args: Value, text: impl FnOnce(&Value) -> String) -> u8 {
+    let r = connect(pick.session.as_deref(), None).and_then(|s| call(&s, cmd, args));
+    match r {
+        Ok(v) => {
+            if pick.json {
+                println!("{v}");
+            } else {
+                print!("{}", text(&v));
+            }
+            0
+        }
+        Err(f) => f.report(pick.json),
+    }
+}
+
+fn ls(json: bool) -> u8 {
+    let d = match isoline_session::dir::dir() {
+        Ok(d) => d,
+        Err(e) => return Failed::local(e, EXIT_IO, "no_session").report(json),
+    };
+    let rows: Vec<Value> = client::live(&d)
+        .iter()
+        .map(|s| {
+            let hello = call(s, "hello", json!({})).ok();
+            let state = call(s, "state", json!({})).ok();
+            json!({
+                "pid": s.pid,
+                "file": s.file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+                "dirty": state.as_ref().and_then(|v| v.get("dirty")).cloned(),
+                "permission": hello.as_ref().and_then(|v| v.get("permission")).cloned(),
+                "protocol": s.protocol,
+            })
+        })
+        .collect();
+    if json {
+        println!(
+            "{}",
+            json!({"v": isoline_session::PROTOCOL, "ok": true, "sessions": rows})
+        );
+    } else if rows.is_empty() {
+        println!("no running editor");
+    } else {
+        for r in &rows {
+            println!(
+                "{:>7}  {}{}  {}",
+                r["pid"],
+                r["file"].as_str().unwrap_or("(untitled)"),
+                if r["dirty"] == true { " [+]" } else { "" },
+                r["permission"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    0
+}
+
+fn list(v: &Value) -> String {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn state_text(v: &Value) -> String {
+    let mut s = format!(
+        "{}{}  rev {}  counter {}  agents: {}\n",
+        v["file"].as_str().unwrap_or("(untitled)"),
+        if v["dirty"] == true { " [+]" } else { "" },
+        v["revision"],
+        v["counter"],
+        v["permission"].as_str().unwrap_or("?"),
+    );
+    s += &format!(
+        "mode {}  focus {}\n",
+        v["mode"].as_str().unwrap_or("?"),
+        v["focus"].as_str().unwrap_or("?")
+    );
+    s += &format!("selection: {}\n", list(&v["selection"]["nodes"]));
+    if let Some(h) = v["hover"]["node"].as_str() {
+        s += &format!("hover: {h}\n");
+    }
+    let c = &v["code"]["cursor"];
+    s += &format!("cursor: {}:{}\n", c["line"], c["col"]);
+    if let Some(t) = v["code"]["selection"]["text"].as_str() {
+        s += &format!("selected: {t:?}\n");
+    }
+    s += &format!(
+        "preview: {}  on screen: {}\n",
+        v["preview"]["output"].as_str().unwrap_or("-"),
+        list(&v["canvas"]["on_screen"])
+    );
+    for d in v["diagnostics"].as_array().into_iter().flatten() {
+        s += &format!(
+            "{} {} {}:{} {}\n",
+            d["severity"].as_str().unwrap_or(""),
+            d["code"].as_str().unwrap_or(""),
+            d["line"],
+            d["col"],
+            d["message"].as_str().unwrap_or("")
+        );
+    }
+    s
+}
+
+fn events_text(v: &Value) -> String {
+    let mut s = String::new();
+    for e in v["events"].as_array().into_iter().flatten() {
+        let mut rest = e.clone();
+        if let Value::Object(o) = &mut rest {
+            for k in ["id", "kind", "actor", "time"] {
+                o.remove(k);
+            }
+        }
+        s += &format!(
+            "{:>5} {}{} {}\n",
+            e["id"],
+            e["kind"].as_str().unwrap_or(""),
+            e["actor"]
+                .as_str()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default(),
+            rest
+        );
+    }
+    s += &format!("counter {}\n", v["counter"]);
+    s
+}
+
+/// `LINE[:COL]`, 1-based.
+pub fn parse_line_col(s: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("expected LINE[:COL] (1-based), got `{s}`");
+    let (l, c) = match s.split_once(':') {
+        Some((l, c)) => (l, Some(c)),
+        None => (s, None),
+    };
+    let l: usize = l.trim().parse().map_err(|_| bad())?;
+    let c: usize = match c {
+        Some(c) => c.trim().parse().map_err(|_| bad())?,
+        None => 1,
+    };
+    if l == 0 || c == 0 {
+        return Err(bad());
+    }
+    Ok((l, c))
+}
+
+/// `L1:C1-L2:C2`.
+pub fn parse_range(s: &str) -> Result<((usize, usize), (usize, usize)), String> {
+    let (a, b) = s
+        .split_once('-')
+        .ok_or_else(|| format!("expected L1:C1-L2:C2, got `{s}`"))?;
+    let (a, b) = (parse_line_col(a)?, parse_line_col(b)?);
+    if b < a {
+        return Err(format!("`{s}` ends before it starts"));
+    }
+    Ok((a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_parse() {
+        assert_eq!(parse_line_col("3"), Ok((3, 1)));
+        assert_eq!(parse_line_col("3:7"), Ok((3, 7)));
+        assert!(parse_line_col("0:1").is_err());
+        assert!(parse_line_col("a").is_err());
+        assert_eq!(parse_range("2:1-4:5"), Ok(((2, 1), (4, 5))));
+        assert!(parse_range("4:1-2:1").is_err());
+    }
+}

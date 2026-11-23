@@ -1071,6 +1071,8 @@ pub struct Output {
     pub expand: Option<(usize, Expand)>,
     /// Each node's box on screen, by graph index.
     pub screen: Vec<Rect>,
+    /// The node or port under the pointer (#104: `session state`).
+    pub hover: Option<Hit>,
     /// Browse for a path row's file (#99): (node, input).
     pub path_pick: Option<(usize, usize)>,
     /// Write a path row's path relative or absolute (#99): (node, input).
@@ -1189,6 +1191,9 @@ pub struct Canvas {
     pub keys: bool,
     /// The colours of the file's literals, offered in the colour picker (#50).
     pub colours: Vec<[u8; 4]>,
+    /// Frame these nodes on the next draw (an agent's `session focus` /
+    /// `frame`, #104).
+    frame_keys: Option<Vec<NodeKey>>,
 }
 
 impl Default for Canvas {
@@ -1227,6 +1232,7 @@ impl Default for Canvas {
             renaming: None,
             keys: false,
             colours: Vec::new(),
+            frame_keys: None,
         }
     }
 }
@@ -1235,6 +1241,25 @@ impl Canvas {
     /// Fit every node in view on the next frame.
     pub fn request_fit(&mut self) {
         self.fit = true;
+    }
+
+    /// Frame the nodes `keys` on the next draw (#104); none: every node.
+    pub fn request_frame(&mut self, keys: Vec<NodeKey>) {
+        if keys.is_empty() {
+            self.fit = true;
+        } else {
+            self.frame_keys = Some(keys);
+        }
+    }
+
+    /// The selected nodes, in no particular order.
+    pub fn selected(&self) -> impl Iterator<Item = &NodeKey> {
+        self.selection.iter()
+    }
+
+    /// The selected wire, as (from, output, to, input) names (#56).
+    pub fn selected_wire(&self) -> Option<&WireKey> {
+        self.wire_sel.as_ref()
     }
 
     /// Forget positions (another file was opened). Transient nodes go too.
@@ -1343,6 +1368,19 @@ impl Canvas {
                 self.view = View::fit(b, rect, FIT_MARGIN);
             }
             self.fit = false;
+        }
+        if let Some(keys) = self.frame_keys.take()
+            && rect.is_positive()
+        {
+            let picked: Vec<Rect> = nodes
+                .iter()
+                .zip(&rects)
+                .filter(|(n, _)| keys.contains(&key(n)))
+                .map(|(_, r)| *r)
+                .collect();
+            if let Some(b) = bounds(&picked) {
+                self.view = View::fit(b, rect, FIT_MARGIN);
+            }
         }
 
         let resp = ui.interact(rect, Id::unique("isoline-canvas"), Sense::click_and_drag());
@@ -2623,6 +2661,7 @@ impl Canvas {
             self.fit = true;
         }
         out.screen = screen;
+        out.hover = hover;
         out
     }
 

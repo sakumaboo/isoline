@@ -68,6 +68,9 @@ enum Command {
     Nodes(cmd::nodes::NodesArgs),
     /// Inspect and edit a graph as the editor does (for agents and scripts)
     Graph(cmd::graph::GraphArgs),
+    /// Work alongside the user in the running editor: see what they see,
+    /// point things out, drive the view (graph … --live edits)
+    Session(cmd::session::SessionArgs),
     /// Write an isoline.toml and an example graph
     Init {
         /// Directory to initialise
@@ -126,6 +129,7 @@ fn main() -> ExitCode {
         } => cmd::ir::run(&file, emit, size, &compile),
         Command::Nodes(args) => cmd::nodes::run(&args),
         Command::Graph(args) => cmd::graph::run(&args),
+        Command::Session(args) => cmd::session::run(&args),
         Command::Init { dir } => cmd::init::run(&dir),
         Command::Edit { file } => edit(file),
     };

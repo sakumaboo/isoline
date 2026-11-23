@@ -42,6 +42,8 @@ use crate::reload::{self, Seen, Watch};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
 use crate::{args, palette, placement, ports, refactor, thumbs, widgets};
 
+mod agent;
+
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
 
@@ -262,6 +264,16 @@ pub struct App {
     disk_conflict: Option<DiskConflict>,
     /// A save that found newer text on disk, asking first.
     save_warn: Option<SaveWarn>,
+    /// The live agent session (#104).
+    agent: crate::session::Agent,
+    /// Agents' toasts and when each came.
+    toasts: Vec<(String, Instant)>,
+    /// The canvas pane, each node's box on screen and what the pointer is
+    /// on, as last drawn (for `session state` and marks).
+    canvas_rect: Rect,
+    screen: Vec<Rect>,
+    hover: Option<canvas::Hit>,
+    egui_ctx: egui::Context,
 }
 
 impl App {
@@ -349,7 +361,14 @@ impl App {
             exported: None,
             export_go: false,
             export_browse: false,
+            agent: crate::session::Agent::default(),
+            toasts: Vec::new(),
+            canvas_rect: Rect::NOTHING,
+            screen: Vec::new(),
+            hover: None,
+            egui_ctx: cc.egui_ctx.clone(),
         };
+        app.start_agent(cc.storage);
         if cc
             .storage
             .and_then(|s| s.get_string(thumbs::STORAGE_KEY))
@@ -971,6 +990,7 @@ impl App {
     /// Replace the buffer with `doc` (a new or opened file).
     fn load(&mut self, doc: Document) {
         self.doc = doc;
+        self.agent.set_file(self.doc.path.as_deref());
         self.disk = Watch::new(self.doc.path.as_deref(), self.doc.saved_text());
         self.disk_conflict = None;
         self.save_warn = None;
@@ -1147,6 +1167,11 @@ impl App {
             Ok(p) => {
                 // The editor's own write: no reload.
                 self.disk.saw(&p, &self.doc.text);
+                self.agent.events.push(
+                    "saved",
+                    Some("user"),
+                    serde_json::json!({"file": p.to_string_lossy()}),
+                );
                 (format!("wrote {}{fmt_note}{rebased}", p.display()), OK)
             }
             Err(e) => (e.to_string(), ERROR),
@@ -1229,6 +1254,10 @@ impl App {
             cursor: self.cursor,
         };
         self.history.record(before, Some(reload::LABEL.into()));
+        self.agent.expect_reload(&text);
+        self.agent
+            .events
+            .push("reloaded", None, serde_json::json!({}));
         self.cursor = reload::map_offset(&old, &text, self.cursor);
         self.jump = Some(doc::byte_to_char(&text, self.cursor));
         if let Some(ne) = &mut self.node_edit {
@@ -1973,6 +2002,7 @@ impl App {
                     self.code_swatches(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
+                    agent::paint_code_marks(ui, &out, &self.doc.text, &self.code_marks());
                     let text = self.doc.text.clone();
                     self.code_hover(ui, &out, &text, &|b| b);
                 });
@@ -2310,6 +2340,10 @@ Ctrl+Shift+O (NORMAL): choose a file
             &mut check,
             &tip,
         );
+        self.canvas_rect = rect;
+        self.screen = out.screen.clone();
+        self.hover = out.hover;
+        self.paint_node_marks(ui, rect);
         if self.graph.stale {
             let file = &self.doc.compiled.file;
             out.select = out.select.and_then(|s| {
@@ -3389,7 +3423,9 @@ Ctrl+Shift+O (NORMAL): choose a file
         self.message = Some(match self.history.undo(current) {
             Some(r) => {
                 self.restore(r.state);
-                (with_label("undone", r.label), DIM)
+                let what = with_label("undone", r.label);
+                self.agent.expect_user(&self.doc.text, what.clone());
+                (what, DIM)
             }
             None => ("nothing to undo".into(), DIM),
         });
@@ -3401,7 +3437,9 @@ Ctrl+Shift+O (NORMAL): choose a file
         self.message = Some(match self.history.redo(current) {
             Some(r) => {
                 self.restore(r.state);
-                (with_label("redone", r.label), DIM)
+                let what = with_label("redone", r.label);
+                self.agent.expect_user(&self.doc.text, what.clone());
+                (what, DIM)
             }
             None => ("nothing to redo".into(), DIM),
         });
@@ -3855,6 +3893,8 @@ Ctrl+Shift+O (NORMAL): choose a file
             sep(ui);
             let (ln, col) = doc::line_col(&self.doc.text, self.cursor);
             ui.colored_label(TEXT, format!("ln {ln}, col {col}"));
+            sep(ui);
+            self.agent_status(ui);
             sep(ui);
             // Before the message, so a long one cannot push it out of sight.
             if let Some((dir, msg)) = &self.exported
@@ -5071,6 +5111,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(layout::STORAGE_KEY, self.layout.encode());
         storage.set_string(thumbs::STORAGE_KEY, thumbs::encode(self.thumbs.hidden()));
+        storage.set_string(crate::session::STORAGE_KEY, self.agent.perm.name().into());
     }
 
     /// Only the pane sizes (and eframe's window size) persist, not egui's
@@ -5089,6 +5130,7 @@ impl App {
             self.ask(&ctx, Op::Exit);
         }
         self.receive();
+        self.serve_agent();
         if let Some(t) = self.pending
             && t.elapsed() >= DEBOUNCE
         {
@@ -5201,6 +5243,7 @@ impl App {
         if std::mem::take(&mut self.export_go) {
             self.start_export();
         }
+        self.agent_frame_end(&ctx);
     }
 }
 

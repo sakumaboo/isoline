@@ -1,0 +1,195 @@
+//! `isoline session` and `graph … --live` end to end (#104): the binary,
+//! a session file in a scratch directory, and a stand-in editor listening
+//! on a real named pipe / Unix socket. It records what it is asked and
+//! answers like the editor does (the editor's own side runs headless in
+//! its crate's tests).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use isoline_session::dir::new_session;
+use isoline_session::server::Server;
+use isoline_session::{Core, Error, EventLog, Request};
+use serde_json::{Value, json};
+
+struct Editor {
+    dir: PathBuf,
+    file: PathBuf,
+    asked: Arc<Mutex<Vec<Request>>>,
+    core: Core,
+    _server: Server,
+}
+
+fn editor(test: &str) -> Editor {
+    let dir =
+        std::env::temp_dir().join(format!("isoline-cli-session-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("g.isoline");
+    std::fs::write(&file, "param k = 2\nout k = k\n").unwrap();
+    let session = new_session(&dir.join("sessions"), Some(&file));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a2 = asked.clone();
+    let core = Core::new(
+        session.token.clone(),
+        json!({"pid": session.pid}),
+        Arc::new(EventLog::default()),
+        Arc::new(move |r: Request| {
+            a2.lock().unwrap().push(r.clone());
+            match r.cmd.as_str() {
+                "state" => Ok(json!({"file": "g.isoline", "dirty": true, "mode": "normal",
+                    "focus": "canvas", "revision": 3, "counter": 0,
+                    "selection": {"nodes": ["k"]}, "code": {"cursor": {"line": 1, "col": 1}},
+                    "permission": "edit"})),
+                "text" => Ok(json!({"text": "param k = 5\nout k = k\n", "revision": 3})),
+                "edit" => Ok(
+                    json!({"edits": [{"op": "set", "label": "agent: x", "note": ""}],
+                    "changed_text": true}),
+                ),
+                "select" => Ok(json!({"selection": r.args["nodes"]})),
+                "mark" => Ok(json!({"mark": {"id": 4}})),
+                "snapshot" => Ok(json!({"path": r.args["out"]})),
+                _ => Err(Error::new("conflict", "the user is typing")),
+            }
+        }),
+    );
+    let server = Server::start(session, core.clone()).unwrap();
+    Editor {
+        dir,
+        file,
+        asked,
+        core,
+        _server: server,
+    }
+}
+
+fn isoline(e: &Editor, args: &[&str]) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_isoline"))
+        .env("NO_COLOR", "1")
+        .env("ISOLINE_SESSION_DIR", e.dir.join("sessions"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn p(f: &Path) -> &str {
+    f.to_str().unwrap()
+}
+
+#[test]
+fn session_commands_reach_the_editor() {
+    let e = editor("cmds");
+    let (code, out, _) = isoline(&e, &["session", "ls"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("g.isoline") && out.contains("[+]") && out.contains("edit"),
+        "{out}"
+    );
+
+    let (code, out, _) = isoline(&e, &["session", "state", "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["selection"]["nodes"][0], "k");
+    let (_, out, _) = isoline(&e, &["session", "state"]);
+    assert!(
+        out.contains("mode normal") && out.contains("selection: k"),
+        "{out}"
+    );
+
+    let (code, out, _) = isoline(&e, &["session", "select", "k", "out:k"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("selected k, out:k"), "{out}");
+
+    let (code, _, _) = isoline(
+        &e,
+        &[
+            "session", "mark", "--code", "1:1-1:6", "--label", "here", "--ttl", "10",
+        ],
+    );
+    assert_eq!(code, 0);
+    let snap = e.dir.join("shot.png");
+    let (code, out, _) = isoline(&e, &["session", "snapshot", "canvas", "--out", p(&snap)]);
+    assert_eq!(code, 0);
+    assert!(out.trim().ends_with("shot.png"), "{out}");
+
+    // A refusal: exit 1, the message on stderr, the response with --json.
+    let (code, _, err) = isoline(&e, &["session", "mode", "normal"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("the user is typing"), "{err}");
+    let (code, out, _) = isoline(&e, &["session", "mode", "normal", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "conflict"
+    );
+
+    let asked = e.asked.lock().unwrap();
+    let mark = asked.iter().find(|r| r.cmd == "mark").unwrap();
+    assert_eq!(mark.args["code"], json!({"from": [1, 1], "to": [1, 6]}));
+    assert_eq!(mark.args["ttl"], 10.0);
+    let snap_req = asked.iter().find(|r| r.cmd == "snapshot").unwrap();
+    assert!(Path::new(snap_req.args["out"].as_str().unwrap()).is_absolute());
+}
+
+#[test]
+fn graph_live_goes_through_the_editor() {
+    let e = editor("live");
+    let disk = std::fs::read_to_string(&e.file).unwrap();
+    // Queries read the buffer, not the file.
+    let (code, out, _) = isoline(&e, &["graph", "node", p(&e.file), "k", "--live", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("param k = 5"), "{out}");
+    // An edit is sent, as JSON edits; the file is not touched.
+    let (code, _, err) = isoline(&e, &["graph", "set", p(&e.file), "k.value", "4", "--live"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("agent: x") && err.contains("one undo step"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&e.file).unwrap(), disk);
+    let edit = e
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.cmd == "edit")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        edit.args["edits"],
+        json!([{"op": "set", "to": "k.value", "value": "4"}])
+    );
+    // --dry-run --live diffs against the buffer.
+    let (code, out, _) = isoline(
+        &e,
+        &[
+            "graph",
+            "rename",
+            p(&e.file),
+            "k",
+            "kk",
+            "--live",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("+param kk = 5"), "{out}");
+    // Read-only: the edit is refused with the editor's reason.
+    e.core.set_permission(isoline_session::Permission::ReadOnly);
+    let (code, _, err) = isoline(&e, &["graph", "rm", p(&e.file), "k", "--live"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("read-only"), "{err}");
+    // No editor has this file open.
+    let other = e.dir.join("other.isoline");
+    std::fs::write(&other, "param a = 1\n").unwrap();
+    let (code, _, err) = isoline(&e, &["graph", "rm", p(&other), "a", "--live"]);
+    assert_eq!(code, 3);
+    assert!(err.contains("no running editor has"), "{err}");
+}
