@@ -263,7 +263,11 @@ fn thumbnails_show_values_that_read_images() {
     for s in [&extra.program, &extra.gpu_program] {
         let names: Vec<_> = s.main.outputs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["t", "q"]);
-        assert!(s.passes.iter().any(|p| matches!(p.kind, PassKind::Image(_))));
+        assert!(
+            s.passes
+                .iter()
+                .any(|p| matches!(p.kind, PassKind::Image(_)))
+        );
         assert!(s.passes.iter().any(|p| matches!(p.kind, PassKind::Eval(_))));
     }
 }

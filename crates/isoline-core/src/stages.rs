@@ -153,6 +153,35 @@ pub fn pass_keys(staged: &Staged, width: u32, height: u32) -> Vec<u64> {
                 "edt rows".hash(&mut h);
                 keys[src as usize].hash(&mut h);
             }
+            &PassKind::Thermal { src, stage, args } => {
+                "thermal".hash(&mut h);
+                (keys[src as usize], stage).hash(&mut h);
+                for s in [args.talus, args.rate, args.scale] {
+                    scalar(s, &mut h);
+                }
+            }
+            &PassKind::Hydraulic {
+                stage,
+                state,
+                flux,
+                step,
+                args,
+            } => {
+                "hydraulic".hash(&mut h);
+                let flux = flux.map(|f| keys[f as usize]);
+                (stage, keys[state as usize], flux, step).hash(&mut h);
+                for s in [
+                    args.rain,
+                    args.capacity,
+                    args.dissolve,
+                    args.deposit,
+                    args.evaporate,
+                    args.scale,
+                    args.seed,
+                ] {
+                    scalar(s, &mut h);
+                }
+            }
         }
         keys.push(h.finish());
     }

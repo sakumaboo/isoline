@@ -275,5 +275,14 @@ out o = a + b + c + soft.m + both
         assert_eq!(multipass_calls(s("soft")), ["distance_transform", "blur"]);
         assert_eq!(multipass_calls(s("both")), ["blur", "distance_transform"]);
         assert!(is_multipass("blur") && !is_multipass("fbm") && !is_multipass("nope"));
+        // From the registry: the erosion builtins (#78) are marked too.
+        for e in [
+            "erode_thermal",
+            "erode_hydraulic",
+            "erosion_flow",
+            "erosion_deposit",
+        ] {
+            assert!(is_multipass(e), "{e}");
+        }
     }
 }
