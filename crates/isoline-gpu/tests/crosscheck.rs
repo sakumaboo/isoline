@@ -369,13 +369,13 @@ fn non_structural_param_changes_reuse_the_pipeline() {
     }
 }
 
-/// The pass graph (`tests/passes/blur.isoline`, docs/DESIGN.md §19): a pass at
+/// The pass graph (`examples/blur.isoline`, docs/DESIGN.md §19): a pass at
 /// a fixed 256² grid, two `auto` passes that sample it, and outputs that load
 /// and sample them, at sizes where the `auto` passes differ.
 #[test]
 fn pass_example_agrees() {
     let Some(g) = gpu() else { return };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let src = std::fs::read_to_string(dir.join("blur.isoline")).unwrap();
     for (w, h) in [(96, 80), (128, 128), (37, 53)] {
         let c = compiled(&src, w, h, Vec::new());

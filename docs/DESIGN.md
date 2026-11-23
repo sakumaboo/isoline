@@ -2835,10 +2835,10 @@ and `curvature` take their step as at least one texel of every pass the field re
 preview bake graphs with passes through their stages on either backend
 (`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
 prints one shader per stage. Thumbnails leave out a block output that reads a pass.
-Graphs with passes live in `tests/passes/` (with goldens in `tests/golden/`); the GPU
-cross-check bakes them too (`pass_example_agrees`). Moving them to `examples/` needs
-the example-wide tests that assume single-stage graphs (in `isoline-lang` among
-others) to accept staged ones first.
+Graphs with passes are examples like any other (`examples/blur.isoline`, with goldens
+in `tests/golden/`), so the example-wide tests (goldens, seams, the GPU cross-check,
+`fmt`, the editor's) bake them through their stages; `tests/passes/` keeps only graphs
+that need test inputs (`image.isoline` reads `tests/images/`).
 
 ### 19.4 Semantics
 
@@ -2982,17 +2982,18 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - **Binding limits.** A stage may sample at most 16 textures
   (`max_sampled_textures_per_shader_stage`) and write at most 4
   (`max_storage_textures_per_shader_stage`; the hydraulic state fits 3 `rgba32float`
-  textures). An `Eval` stage that samples more than 16 distinct passes is split by
-  the compiler into a chain of stages **[decided]**, so the limit never reaches the
-  language.
+  textures). A stage that samples more passes than the adapter binds, or a pass grid
+  larger than `max_texture_dimension_2d`, fails the GPU bake before it starts with an
+  error naming the pass and suggesting `--backend cpu` **[decided, #91]**; the compiler
+  does not split such stages (§19.12, item 17).
 - **The output stage is still banded** exactly as today (§8.1): it writes the output
   storage buffer in row bands and samples whole pass textures. Pass stages are not
   banded, but long iterative kernels are split into several **submissions** (16 steps
   each **[decided]**) to stay under the OS GPU watchdog (2 s on Windows) and to give
   the editor a point at which to cancel.
 - Memory is estimated before the bake from the live passes. Over a budget derived
-  from the adapter's limits, the bake fails with a message naming the largest passes
-  instead of running out of memory.
+  from the adapter, the bake fails with a message naming the largest passes instead
+  of running out of memory.
 - Pipelines are cached per stage by WGSL hash, as today. Under #66 all stages share
   the one params uniform buffer, and the Gaussian weights are a small storage buffer
   written by the host (§19.8).
@@ -3012,7 +3013,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   param change on a pass graph creates no pipeline. A pass larger than
   `max_texture_dimension_2d`, or a stage that reads more than
   `max_sampled_textures_per_shader_stage` passes, fails the bake with a message naming
-  it (the compiler's splitting of wide stages is not implemented yet).
+  it (§19.12, item 17).
   **Differences from the CPU.** Texel addressing is exact. The arithmetic is the same
   `f32` sequence, but WGSL division is not correctly rounded (it enters through `uv`)
   and GPU compilers may fuse `u·W − 0.5` and the `mix` steps into FMAs, so weights can
@@ -3021,8 +3022,21 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   by at least 1. A coordinate exactly on a texel boundary may floor to the other side
   on the other backend; bilinear sampling is continuous there, so the difference stays
   within the same bound. Aligned `Load`s are robust to it (the coordinate sits half a
-  texel from any boundary). Not yet done: the memory estimate before a bake, and the
-  16-steps-per-submission split, which only iterative kernels need.
+  texel from any boundary).
+- **As implemented (#91).** Passes are recorded into GPU submissions of at most 16
+  passes (`budget::PASSES_PER_SUBMISSION`); the output is the same bit for bit as one
+  submission (tested on a 40-pass chain against 1, 3, 7, 16 and unlimited passes per
+  submission). A pass texture is dropped once the submission of its last reader is
+  submitted. Before anything is allocated, `budget::check` (pure, unit-tested) checks
+  the limits above and estimates the peak memory: for each submission, the textures
+  alive from their writer's submission to their last reader's, plus the output stage's
+  two band buffers (storage and readback) with the textures it samples. wgpu does not
+  report an adapter's memory, so the budget is 4 GiB on a discrete GPU and 2 GiB
+  otherwise, overridden by `ISOLINE_GPU_MEMORY_MIB` (or `Gpu::with_memory_budget`).
+  Over it, the bake fails naming the submission at the peak and its three largest
+  passes (size, format, bytes), and suggests a smaller size or `res`, `--backend cpu`,
+  or a larger budget. An out-of-memory error that still happens inside wgpu names the
+  submission's passes. An iterative kernel's steps (§19.5) will count as passes here.
 
 ### 19.8 Keeping the backends in agreement
 
@@ -3178,3 +3192,12 @@ the alternatives are kept as notes (see also §19.10).
     are uniforms from the start; blur and the distance transform first, erosion
     second. Alternative: implement before #66, with operator arguments as
     compile-time constants at first.
+17. **Oversize stages** **[decided, #91]**: a stage that samples more passes than the
+    adapter binds (at least 16), or a pass grid over `max_texture_dimension_2d`, is a
+    GPU bake error naming the pass, raised before the bake starts; the CPU backend
+    bakes it. The compiler does not split it. Splitting a wide stage exactly needs
+    intermediate passes on the reader's own grid holding the sampled values, read back
+    with aligned loads: more memory and passes for graphs that hand-written examples
+    do not reach. Splitting an oversized grid needs tiled textures and a tile lookup
+    in every read. Alternative: the compiler's split, as first specified, if real
+    graphs hit the limits.

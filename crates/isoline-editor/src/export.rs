@@ -1107,6 +1107,11 @@ size  = 64
     fn passes_and_images_export_like_isoline_build() {
         let root = temp("passes");
         copy_dir(&repo().join("tests/passes"), &root.join("passes"));
+        std::fs::copy(
+            repo().join("examples/blur.isoline"),
+            root.join("passes/blur.isoline"),
+        )
+        .unwrap();
         copy_dir(&repo().join("tests/images"), &root.join("images"));
         assert!(!root.join("passes/images").exists());
         for name in ["blur", "image"] {

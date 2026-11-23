@@ -95,6 +95,10 @@ form with alpha (`rgba8`, `hsva`, …). Arguments can be fields.
 Every command takes `--message-format json` where it reports results, and exits with
 0 (ok), 1 (diagnostics), 2 (usage) or 3 (I/O / GPU).
 
+A GPU bake of a graph with passes checks its peak memory first and fails, naming the
+largest passes, over a budget of 4 GiB (discrete GPU) or 2 GiB (other adapters); set
+`ISOLINE_GPU_MEMORY_MIB` to change it.
+
 ### Agents and scripts
 
 `isoline graph` does what the editor does to a graph, from the command line: it
