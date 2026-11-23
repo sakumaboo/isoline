@@ -552,8 +552,12 @@ pub mod headless {
 
     impl Headless {
         pub fn new(text: &str) -> Headless {
+            // One directory per rig: tests run in parallel, and a shared
+            // file could be read while another test rewrites it.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let d = std::env::temp_dir().join(format!(
-                "isoline-headless-{}-{}",
+                "isoline-headless-{}-{n}-{}",
                 std::process::id(),
                 hash(text)
             ));
