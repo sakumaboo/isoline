@@ -5,6 +5,7 @@ pub mod graph;
 pub mod init;
 pub mod ir;
 pub mod nodes;
+pub mod session;
 pub mod stamp;
 pub mod watch;
 

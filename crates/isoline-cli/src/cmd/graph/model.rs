@@ -92,6 +92,20 @@ pub fn display_name(n: &Node) -> String {
     }
 }
 
+/// [`display_name`], with `out:` before an `out` that shares its name with
+/// another node (`out:height`), so [`find`] takes it back to that node.
+pub fn spec_name(g: &Graph, n: &Node) -> String {
+    let shared = n.kind == Some(StmtKind::Out)
+        && g.nodes
+            .iter()
+            .any(|o| o.name == n.name && o.kind != Some(StmtKind::Out) && o.instance.is_none());
+    if shared {
+        format!("out:{}", n.name)
+    } else {
+        display_name(n)
+    }
+}
+
 /// The keyword of a node's kind: `param`, `let`, `block`, `out`, the
 /// implicit value's name (`uv`, `texel`), or `error` for a statement that
 /// does not parse.

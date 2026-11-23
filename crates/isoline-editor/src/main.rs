@@ -19,6 +19,7 @@ mod palette;
 mod preview;
 mod profile;
 mod reload;
+mod session;
 #[cfg(test)]
 mod stress;
 mod theme;

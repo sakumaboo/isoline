@@ -28,8 +28,21 @@ pub struct GraphArgs {
     pub cmd: GraphCmd,
 }
 
+/// Go through the running editor instead of the file on disk (#104).
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct Live {
+    /// Work on the running editor's buffer (unsaved edits included)
+    /// instead of the file: an edit becomes one undo step labelled
+    /// "agent: …" there
+    #[arg(long)]
+    pub live: bool,
+    /// With --live: the editor, by pid or file (default: the one with FILE open)
+    #[arg(long, value_name = "PID|FILE", requires = "live")]
+    pub session: Option<String>,
+}
+
 /// Output flags of every edit.
-#[derive(clap::Args, Clone, Copy, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 pub struct EditOut {
     /// Don't write: print the change as a unified diff
     #[arg(long)]
@@ -38,6 +51,8 @@ pub struct EditOut {
     /// statements, and diagnostics (with --dry-run, the diff too)
     #[arg(long)]
     pub json: bool,
+    #[command(flatten)]
+    pub live: Live,
 }
 
 fn xy(s: &str) -> Result<(i64, i64), String> {
@@ -52,6 +67,8 @@ pub enum GraphCmd {
         file: PathBuf,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        live: Live,
     },
     /// One node in full: its rows, code, span, help, deps and users
     Node {
@@ -60,6 +77,8 @@ pub enum GraphCmd {
         name: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        live: Live,
     },
     /// The nodes upstream of NAME (what it reads), breadth first
     Deps {
@@ -70,6 +89,8 @@ pub enum GraphCmd {
         depth: Option<usize>,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        live: Live,
     },
     /// The nodes downstream of NAME (what reads it), breadth first
     Users {
@@ -80,6 +101,8 @@ pub enum GraphCmd {
         depth: Option<usize>,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        live: Live,
     },
     /// The editor's help for a node of FILE, a fn of it, a builtin or uv / texel
     Doc {
@@ -87,6 +110,8 @@ pub enum GraphCmd {
         name: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        live: Live,
     },
     /// Add a palette entry (`fbm`, `empty block`, `param float`, `out`,
     /// `multiply`, a fn of the file) or a quick expression (`(_ + 7) / 4`)
@@ -96,7 +121,7 @@ pub enum GraphCmd {
         /// Name the new node (default: one derived from the entry)
         #[arg(long)]
         name: Option<String>,
-        /// Canvas position X,Y (default: right of --from, else of every node)
+        /// Canvas position X,Y (default: free space right of --from, else of the graph)
         #[arg(long, value_parser = xy, allow_hyphen_values = true)]
         at: Option<(i64, i64)>,
         /// Wire the new node from NODE[.OUTPUT], into its first input that takes it
@@ -212,10 +237,15 @@ pub enum GraphCmd {
 pub fn run(args: &GraphArgs) -> u8 {
     use GraphCmd as G;
     match &args.cmd {
-        G::Show { file, json } => query(file, *json, |m, path| {
+        G::Show { file, json, live } => query(file, *json, live, |m, path| {
             Ok((query::show_json(m, path), query::show_text(m)))
         }),
-        G::Node { file, name, json } => query(file, *json, |m, path| {
+        G::Node {
+            file,
+            name,
+            json,
+            live,
+        } => query(file, *json, live, |m, path| {
             let i = m.find(name)?;
             Ok((query::node_full_json(m, i, path), query::node_text(m, i)))
         }),
@@ -224,7 +254,8 @@ pub fn run(args: &GraphArgs) -> u8 {
             name,
             depth,
             json,
-        } => query(file, *json, |m, path| {
+            live,
+        } => query(file, *json, live, |m, path| {
             let i = m.find(name)?;
             Ok((
                 query::traverse_json(m, i, true, *depth, path),
@@ -236,14 +267,20 @@ pub fn run(args: &GraphArgs) -> u8 {
             name,
             depth,
             json,
-        } => query(file, *json, |m, path| {
+            live,
+        } => query(file, *json, live, |m, path| {
             let i = m.find(name)?;
             Ok((
                 query::traverse_json(m, i, false, *depth, path),
                 query::traverse_text(m, i, false, *depth),
             ))
         }),
-        G::Doc { file, name, json } => query(file, *json, |m, path| {
+        G::Doc {
+            file,
+            name,
+            json,
+            live,
+        } => query(file, *json, live, |m, path| {
             let (what, text) = query::doc(m, name)
                 .ok_or_else(|| format!("no node, fn or builtin named `{name}`"))?;
             Ok((
@@ -263,7 +300,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Add {
                 entry: entry.clone(),
                 name: name.clone(),
@@ -271,7 +308,7 @@ pub fn run(args: &GraphArgs) -> u8 {
                 from: from.clone(),
             }]),
         ),
-        G::Rm { file, names, out } => edits(file, *out, Ok(vec![Edit::Rm(names.clone())])),
+        G::Rm { file, names, out } => edits(file, out, Ok(vec![Edit::Rm(names.clone())])),
         G::Rename {
             file,
             name,
@@ -279,7 +316,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Rename {
                 node: name.clone(),
                 to: new.clone(),
@@ -292,7 +329,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Mv {
                 node: name.clone(),
                 at: *at,
@@ -305,7 +342,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Wire {
                 from: src.clone(),
                 to: dst.clone(),
@@ -318,7 +355,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Unwire {
                 to: dst.clone(),
                 from: from.clone(),
@@ -331,15 +368,15 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Set {
                 to: dst.clone(),
                 value: value.clone(),
             }]),
         ),
-        G::Dup { file, name, out } => edits(file, *out, Ok(vec![Edit::Dup(name.clone())])),
-        G::Promote { file, name, out } => edits(file, *out, Ok(vec![Edit::Promote(name.clone())])),
-        G::Inline { file, name, out } => edits(file, *out, Ok(vec![Edit::Inline(name.clone())])),
+        G::Dup { file, name, out } => edits(file, out, Ok(vec![Edit::Dup(name.clone())])),
+        G::Promote { file, name, out } => edits(file, out, Ok(vec![Edit::Promote(name.clone())])),
+        G::Inline { file, name, out } => edits(file, out, Ok(vec![Edit::Inline(name.clone())])),
         G::Collapse {
             file,
             name,
@@ -347,7 +384,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Collapse {
                 node: name.clone(),
                 on: !off,
@@ -361,7 +398,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             out,
         } => edits(
             file,
-            *out,
+            out,
             Ok(vec![Edit::Preview {
                 node: name.clone(),
                 output: output.clone(),
@@ -372,7 +409,7 @@ pub fn run(args: &GraphArgs) -> u8 {
             file,
             edits: list,
             out,
-        } => edits(file, *out, read_edits(list)),
+        } => edits(file, out, read_edits(list)),
     }
 }
 
@@ -445,11 +482,19 @@ fn read(file: &Path, json: bool) -> Result<String, u8> {
 fn query(
     file: &Path,
     json: bool,
+    live: &Live,
     f: impl FnOnce(&Model, &str) -> Result<(Value, String), String>,
 ) -> u8 {
-    let text = match read(file, json) {
-        Ok(t) => t,
-        Err(code) => return code,
+    let text = if live.live {
+        match live_text(file, live) {
+            Ok(t) => t,
+            Err(f) => return f.report(json),
+        }
+    } else {
+        match read(file, json) {
+            Ok(t) => t,
+            Err(code) => return code,
+        }
     };
     let path = crate::cmd::display_path(file);
     let m = Model::new(text, Some(file));
@@ -469,14 +514,24 @@ fn query(
 /// Run edits on `file`: write the result, or with `--dry-run` print its
 /// diff; refuse (writing nothing) when an edit fails or the result has new
 /// errors.
-fn edits(file: &Path, out: EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u8 {
+fn edits(file: &Path, out: &EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u8 {
     let list = match list {
         Ok(l) => l,
         Err((msg, code)) => return fail(out.json, &msg, code, None),
     };
-    let text = match read(file, out.json) {
-        Ok(t) => t,
-        Err(code) => return code,
+    if out.live.live && !out.dry_run {
+        return live_edits(file, out, &list);
+    }
+    let text = if out.live.live {
+        match live_text(file, &out.live) {
+            Ok(t) => t,
+            Err(f) => return f.report(out.json),
+        }
+    } else {
+        match read(file, out.json) {
+            Ok(t) => t,
+            Err(code) => return code,
+        }
     };
     let path = crate::cmd::display_path(file);
     let term = Term::new(MessageFormat::Human);
@@ -537,6 +592,72 @@ fn edits(file: &Path, out: EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u8
                 EXIT_DIAGNOSTICS,
                 Some(json!({ "diagnostics": diags })),
             )
+        }
+    }
+}
+
+/// The running editor's buffer of `file` (or `--session`'s).
+fn live_text(file: &Path, live: &Live) -> Result<String, crate::cmd::session::Failed> {
+    use crate::cmd::session::{call, connect};
+    let s = connect(live.session.as_deref(), Some(file))?;
+    let r = call(&s, "text", json!({}))?;
+    Ok(r["text"].as_str().unwrap_or_default().to_string())
+}
+
+/// `--live`: send the edits to the running editor, which applies them to
+/// its buffer as one undo step (refusing them as a CLI edit would, or when
+/// they touch what the user is typing in).
+fn live_edits(file: &Path, out: &EditOut, list: &[Edit]) -> u8 {
+    use crate::cmd::session::{call, connect};
+    let edits: Vec<Value> = list.iter().map(Edit::to_json).collect();
+    let r = connect(out.live.session.as_deref(), Some(file))
+        .and_then(|s| call(&s, "edit", json!({"edits": edits})));
+    match r {
+        Ok(v) => {
+            if out.json {
+                println!("{v}");
+            } else {
+                let term = Term::new(MessageFormat::Human);
+                for e in v["edits"].as_array().into_iter().flatten() {
+                    let note = e["note"].as_str().unwrap_or("");
+                    let note = if note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {note}")
+                    };
+                    term.verb(
+                        "edited",
+                        format!("{}{note}", e["label"].as_str().unwrap_or("")),
+                    );
+                }
+                if v["changed_text"] == true {
+                    term.verb(
+                        "live",
+                        "applied in the editor as one undo step (u undoes it)",
+                    );
+                } else {
+                    term.verb("note", "no change");
+                }
+            }
+            0
+        }
+        Err(f) => {
+            if !out.json {
+                for d in f.response["error"]["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    eprintln!(
+                        "  {} {}:{}: {}",
+                        d["code"].as_str().unwrap_or(""),
+                        d["line"],
+                        d["col"],
+                        d["message"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            f.report(out.json)
         }
     }
 }
