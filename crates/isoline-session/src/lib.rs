@@ -169,6 +169,7 @@ pub const COMMANDS: &[(&str, Class)] = &[
     ("mark", Class::Control),
     ("unmark", Class::Control),
     ("toast", Class::Control),
+    ("gpu-reset", Class::Control),
     ("edit", Class::Edit),
 ];
 

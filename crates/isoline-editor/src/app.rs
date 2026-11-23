@@ -18,6 +18,7 @@ use isoline_lang::Severity;
 use isoline_lang::ast::StmtKind;
 use isoline_lang::paths::{self, Mode};
 
+use crate::bakeinfo;
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::clip;
 use crate::colorpick;
@@ -171,6 +172,11 @@ pub struct App {
     bake_error: Option<String>,
     /// The running preview bake's progress through its passes (#79).
     bake_progress: Option<preview::Progress>,
+    /// The GPU device of the last GPU bake, as it was after it (#125).
+    gpu_device: Option<preview::Device>,
+    /// The slow-bake rule's count, and its run while the hint shows (#125).
+    slow: bakeinfo::SlowBakes,
+    slow_run: Option<u32>,
     /// One past the newest generation `:cancel` stopped (0: none yet).
     cancel_asked: u64,
     /// Text changed at this instant; recompile once it is `DEBOUNCE` old.
@@ -321,6 +327,9 @@ impl App {
             texture_dirty: false,
             bake_error: None,
             bake_progress: None,
+            gpu_device: None,
+            slow: bakeinfo::SlowBakes::default(),
+            slow_run: None,
             cancel_asked: 0,
             pending: None,
             submitted: u64::MAX,
@@ -488,6 +497,20 @@ impl App {
         self.preview.cancel(p.generation);
     }
 
+    /// Drop the preview's GPU device, its pipeline cache and the GPU pass
+    /// cache, and re-bake on a new device (`:gpu-reset`, the palette,
+    /// `isoline session gpu-reset`; #125).
+    fn reset_gpu(&mut self) {
+        self.preview.reset_gpu();
+        self.slow.clear();
+        self.slow_run = None;
+        self.message = Some((
+            "resetting the GPU: the next bake opens a new device".into(),
+            WARNING,
+        ));
+        self.force_rebake();
+    }
+
     fn force_rebake(&mut self) {
         self.submitted = u64::MAX;
         self.submit();
@@ -509,17 +532,37 @@ impl App {
         {
             self.bake_progress = Some(p);
         }
-        if let Some(Done {
-            generation,
-            outcome,
-            backend,
-            timing,
-            note,
-        }) = self.preview.poll()
-        {
+        if let Some(done) = self.preview.poll() {
+            if self.profile.on() {
+                eprintln!("{}", bakeinfo::profile_line(&done));
+            }
+            let Done {
+                generation,
+                outcome,
+                backend,
+                timing,
+                note,
+                device,
+            } = done;
             if let Some(n) = note {
+                let reset = n.starts_with("GPU reset");
                 self.log.push(n.clone());
-                self.message = Some((n, DIM));
+                self.message = Some((n, if reset { WARNING } else { DIM }));
+                if reset {
+                    self.slow.clear();
+                }
+            }
+            if let Some(d) = device {
+                if d.health.is_lost() {
+                    self.message = Some((
+                        format!(
+                            "{} · the next bake opens a new device (:gpu-reset now)",
+                            d.health
+                        ),
+                        ERROR,
+                    ));
+                }
+                self.gpu_device = Some(d);
             }
             if self
                 .bake_progress
@@ -527,6 +570,26 @@ impl App {
                 .is_some_and(|p| p.generation <= generation)
             {
                 self.bake_progress = None;
+            }
+            if !matches!(outcome, Outcome::Cancelled) {
+                let run = if matches!(outcome, Outcome::Failed(_)) {
+                    self.slow.clear();
+                    None
+                } else {
+                    self.slow
+                        .record(backend, timing.elapsed, timing.same_structure)
+                };
+                if let Some(n) = run {
+                    self.message = Some((bakeinfo::slow_hint(n, timing.elapsed), WARNING));
+                } else if self.slow_run.is_some()
+                    && self
+                        .message
+                        .as_ref()
+                        .is_some_and(|(m, _)| m.starts_with("bakes are slow"))
+                {
+                    self.message = None;
+                }
+                self.slow_run = run;
             }
             match outcome {
                 Outcome::Baked(baked) => {
@@ -819,6 +882,7 @@ impl App {
             }
             Command::Help => self.overlay = Overlay::Help,
             Command::Cancel => self.cancel_bake(),
+            Command::GpuReset => self.reset_gpu(),
             Command::Paths(m) => self.paths_all(m),
             Command::Path(m) => self.code_path(m),
         }
@@ -3864,6 +3928,12 @@ Ctrl+Shift+O (NORMAL): choose a file
                 if let Some(e) = &self.bake_error {
                     ui.colored_label(ERROR, format!("preview: {e}"));
                 }
+                if let Some(d) = &self.gpu_device
+                    && let Some(l) = bakeinfo::health_line(&d.health)
+                {
+                    let color = if d.health.is_lost() { ERROR } else { WARNING };
+                    ui.colored_label(color, l);
+                }
                 if !self.log.is_empty() {
                     ui.add_space(4.0);
                     for l in &self.log {
@@ -3947,7 +4017,9 @@ Ctrl+Shift+O (NORMAL): choose a file
                 };
                 ui.colored_label(ACCENT, at);
                 if ui
-                    .add(egui::Label::new(egui::RichText::new("✕").color(DIM)).sense(Sense::click()))
+                    .add(
+                        egui::Label::new(egui::RichText::new("✕").color(DIM)).sense(Sense::click()),
+                    )
                     .on_hover_text("cancel the preview bake (:cancel); the last image stays")
                     .clicked()
                 {
@@ -3963,17 +4035,37 @@ Ctrl+Shift+O (NORMAL): choose a file
                         .map(|t| format!(" · thumbs {}", fmt_ms(t)))
                         .unwrap_or_default();
                     let passes = pass_counts(l.timing.passes);
+                    let device = self
+                        .gpu_device
+                        .as_ref()
+                        .filter(|_| l.backend == PreviewBackend::Gpu);
+                    // A software adapter is flagged where the time is.
+                    let soft = if device.is_some_and(|d| d.info.software) {
+                        " (software)"
+                    } else {
+                        ""
+                    };
+                    let color = match device.map(|d| &d.health) {
+                        Some(h) if h.is_lost() => ERROR,
+                        Some(h) if !h.is_ok() => WARNING,
+                        _ if self.slow_run.is_some() || !soft.is_empty() => WARNING,
+                        _ => TEXT,
+                    };
                     ui.colored_label(
-                        TEXT,
+                        color,
                         format!(
-                            "{} {}{passes}{thumbs}",
+                            "{}{soft} {}{passes}{thumbs}",
                             l.backend.name(),
                             fmt_ms(l.timing.elapsed)
                         ),
                     )
-                    .on_hover_text(
-                        "preview bake time; with passes, how many ran and how many                          came from the pass cache",
-                    )
+                    .on_hover_text(bakeinfo::tooltip(
+                        l.backend,
+                        l.generation,
+                        &l.timing,
+                        self.thumbs.elapsed,
+                        device,
+                    ))
                 }
                 None => ui.colored_label(DIM, self.backend.name()),
             };
@@ -4895,6 +4987,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 ":cancel",
                 "stop a long preview bake between passes (or click ✕ by `pass 3/7` in the status line); the last image stays",
+            ),
+            (
+                ":gpu-reset",
+                "drop the preview's GPU device and pipelines and open a new one (bakes turned slow, or the device was lost); hover the bake time for where it goes",
             ),
             (":help", "this help"),
         ],

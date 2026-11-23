@@ -17,6 +17,7 @@ use isoline_session::{Error, Permission, Reply, Request};
 use serde_json::{Value, json};
 
 use super::{App, CODE_ID, Overlay};
+use crate::bakeinfo;
 use crate::canvas::{self, Expand, Hit};
 use crate::doc;
 use crate::reload;
@@ -520,6 +521,21 @@ impl Host for App {
                 "size": self.doc.size,
             },
             "diagnostics": diagnostics,
+            "bake": self.last.as_ref().map(|l| {
+                let device = self
+                    .gpu_device
+                    .as_ref()
+                    .filter(|_| l.backend == crate::commands::PreviewBackend::Gpu);
+                bakeinfo::bake_json(&bakeinfo::Report {
+                    backend: l.backend,
+                    generation: l.generation,
+                    timing: &l.timing,
+                    thumbs: self.thumbs.elapsed,
+                    device,
+                    slow: self.slow_run,
+                    error: self.bake_error.as_deref(),
+                })
+            }),
         })
     }
 
@@ -605,6 +621,10 @@ impl Host for App {
                 self.jump = Some(doc::byte_to_char(&self.doc.text, at));
                 let (l, c) = doc::line_col(&self.doc.text, at);
                 Ok(json!({"cursor": {"line": l, "col": c}}))
+            }
+            "gpu-reset" => {
+                self.reset_gpu();
+                Ok(json!({"reset": "requested", "generation": self.doc.generation}))
             }
             "mode" => match req.str("mode") {
                 Some("insert") => {

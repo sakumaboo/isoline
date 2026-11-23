@@ -21,15 +21,25 @@
 //!   a [`Preview::cancel`]; either stops the bake there, keeping the passes
 //!   already computed, and the preview keeps its last good image.
 //!
-//! [`bake`] is the one place bakes are timed ([`Timing`]).
+//! [`bake`] is the one place bakes are timed ([`Timing`]); a GPU bake also
+//! reports where its time went ([`isoline_gpu::BakeTiming`]) and the device
+//! it ran on ([`Device`]).
+//!
+//! **GPU health and reset** (#125). After each GPU bake the worker reads the
+//! device's [`GpuHealth`]. A lost device is dropped before the next main
+//! bake, which opens a new one (an automatic reset, reported in
+//! [`Done::note`]); [`Preview::reset_gpu`] asks for the same thing
+//! (`:gpu-reset`, `isoline session gpu-reset`). A reset drops the device, its
+//! pipeline cache and the GPU pass cache (its textures belong to the old
+//! device); the CPU pass cache stays.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use isoline_core::{Baked, Staged, Texture};
-use isoline_gpu::wgpu;
+use isoline_core::{Baked, Pass, PassKind, Staged, Texture};
+use isoline_gpu::{BakeTiming, GpuHealth, GpuInfo, wgpu};
 use isoline_lang::Extra;
 
 use crate::commands::PreviewBackend;
@@ -59,12 +69,31 @@ pub enum Outcome {
 
 /// How long a bake took and what it ran. Every bake is measured by
 /// [`bake`], and only there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
     pub elapsed: Duration,
     /// Passes computed and passes read from the cache (zero for a graph
     /// without passes).
     pub passes: PassCounts,
+    /// Where a GPU bake's time went (`None` on the CPU, or when the GPU
+    /// bake failed or was stopped).
+    pub gpu: Option<BakeTiming>,
+    /// The program has the structure of the previous main bake's: the same
+    /// stages, whatever their uniform values (set by the worker on main
+    /// bakes, for the slow-bake hint).
+    pub same_structure: bool,
+}
+
+/// The GPU device a bake ran on, as it was after the bake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub info: GpuInfo,
+    /// Compute pipelines in the device's cache.
+    pub cached_pipelines: usize,
+    pub health: GpuHealth,
+    /// Devices dropped and reopened this session (asked for, or after a
+    /// loss).
+    pub resets: u64,
 }
 
 /// A finished thumbnail bake.
@@ -79,8 +108,11 @@ pub struct Done {
     /// Backend actually used.
     pub backend: PreviewBackend,
     pub timing: Timing,
-    /// One-off message, e.g. the GPU adapter name or a fallback notice.
+    /// One-off message, e.g. the GPU adapter name, a fallback notice or a
+    /// reset.
     pub note: Option<String>,
+    /// The GPU device, when the bake ran on one.
+    pub device: Option<Device>,
 }
 
 /// The main bake of job `generation` is about to run a pass (`pass`) or its
@@ -101,6 +133,8 @@ pub struct Preview {
     /// Jobs below this generation are cancelled (0: none; generations
     /// start at 0).
     cancel: Arc<AtomicU64>,
+    /// A GPU reset asked for and not yet done.
+    reset: Arc<AtomicBool>,
 }
 
 impl Preview {
@@ -111,12 +145,14 @@ impl Preview {
         let (thumbs_done, thumbs) = channel::<ThumbsDone>();
         let (progress_tx, progress) = channel::<Progress>();
         let cancel = Arc::new(AtomicU64::new(0));
+        let reset = Arc::new(AtomicBool::new(false));
         let ch = Channels {
             jobs,
             done,
             thumbs: thumbs_done,
             progress: progress_tx,
             cancel: cancel.clone(),
+            reset: reset.clone(),
         };
         std::thread::Builder::new()
             .name("isoline-preview".into())
@@ -128,6 +164,7 @@ impl Preview {
             thumbs,
             progress,
             cancel,
+            reset,
         }
     }
 
@@ -139,6 +176,13 @@ impl Preview {
     /// boundary (`:cancel`).
     pub fn cancel(&self, generation: u64) {
         self.cancel.fetch_max(generation + 1, Ordering::Relaxed);
+    }
+
+    /// Drop the GPU device, its pipeline cache and the GPU pass cache before
+    /// the next main bake, which opens a new device (`:gpu-reset`, #125).
+    /// Submit a job to have one.
+    pub fn reset_gpu(&self) {
+        self.reset.store(true, Ordering::Relaxed);
     }
 
     /// The newest finished result, if any arrived since the last call.
@@ -163,6 +207,7 @@ struct Channels {
     thumbs: Sender<ThumbsDone>,
     progress: Sender<Progress>,
     cancel: Arc<AtomicU64>,
+    reset: Arc<AtomicBool>,
 }
 
 type GpuSlot = Option<Result<isoline_gpu::Gpu, String>>;
@@ -172,6 +217,10 @@ struct State {
     gpu: GpuSlot,
     cpu_passes: PassCache<Texture>,
     gpu_passes: PassCache<wgpu::Texture>,
+    /// GPU resets so far ([`Device::resets`]).
+    resets: u64,
+    /// Why the GPU was last reset, until a bake reports it.
+    reset_why: Option<String>,
 }
 
 impl State {
@@ -180,8 +229,52 @@ impl State {
             gpu: None,
             cpu_passes: PassCache::new(passcache::CAP),
             gpu_passes: PassCache::new(passcache::CAP),
+            resets: 0,
+            reset_why: None,
         }
     }
+
+    /// Before a main bake: drop the GPU device when `asked` to or when it
+    /// is lost, with the pass textures made on it; the next GPU bake opens a
+    /// new one. A GPU that failed to open is tried again after a reset.
+    fn prepare(&mut self, asked: bool) {
+        let lost = match &self.gpu {
+            Some(Ok(g)) => match g.health() {
+                GpuHealth::Lost { reason, .. } => Some(reason),
+                _ => None,
+            },
+            _ => None,
+        };
+        let why = match (asked, lost) {
+            (true, _) => "as asked".to_string(),
+            (false, Some(reason)) => format!("the device was lost: {reason}"),
+            (false, None) => return,
+        };
+        // The textures first: they belong to the old device.
+        self.gpu_passes = PassCache::new(passcache::CAP);
+        self.gpu = None;
+        self.resets += 1;
+        self.reset_why = Some(why);
+    }
+}
+
+/// Do two staged programs have the same structure: the same stages,
+/// whatever their uniform values ([`isoline_core::Program::same_structure`])?
+/// Such programs bake on the same GPU pipelines.
+pub fn same_structure(a: &Staged, b: &Staged) -> bool {
+    let pass = |p: &Pass, q: &Pass| {
+        p.name == q.name
+            && p.res == q.res
+            && p.addr == q.addr
+            && p.channels == q.channels
+            && match (&p.kind, &q.kind) {
+                (PassKind::Eval(x), PassKind::Eval(y)) => x.same_structure(y),
+                (x, y) => x == y,
+            }
+    };
+    a.main.same_structure(&b.main)
+        && a.passes.len() == b.passes.len()
+        && a.passes.iter().zip(&b.passes).all(|(p, q)| pass(p, q))
 }
 
 fn cpu_bytes(w: u32, h: u32, channels: u8) -> u64 {
@@ -195,7 +288,8 @@ type Control<'a> = &'a mut dyn FnMut(isoline_core::Progress<'_>) -> bool;
 /// Bake at `size`² on `backend`: `program` on the CPU, `gpu_program` on the
 /// GPU, falling back to the CPU, through the pass caches in `state`, with
 /// `control` asked before each pass. Returns the outcome, the backend used,
-/// how long it took and a one-off note (GPU adapter or fallback). A graph
+/// how long it took, a one-off note (GPU adapter, fallback or reset) and the
+/// GPU device, as a [`Done`] of generation 0 (the caller sets it). A graph
 /// without passes bakes exactly as a single [`isoline_core::Program`].
 fn bake(
     state: &mut State,
@@ -204,25 +298,31 @@ fn bake(
     gpu_program: &Staged,
     size: u32,
     control: Control,
-) -> (Outcome, PreviewBackend, Timing, Option<String>) {
+) -> Done {
     let t = Instant::now();
     let mut note = None;
     let use_gpu = match backend {
         PreviewBackend::Cpu => false,
         PreviewBackend::Gpu | PreviewBackend::Auto => {
-            // `None` = not tried yet; `Some(Err)` = unavailable, don't retry.
+            // `None` = not tried yet; `Some(Err)` = unavailable, don't retry
+            // (until a reset).
+            let why = &mut state.reset_why;
             let g = state.gpu.get_or_insert_with(|| {
                 let r = isoline_gpu::Gpu::new().map_err(|e| e.to_string());
-                note = Some(match &r {
+                let now = match &r {
                     Ok(g) => format!("gpu: {}", g.adapter_name()),
                     Err(e) => format!("no GPU ({e}); previewing on the CPU"),
+                };
+                note = Some(match why.take() {
+                    Some(w) => format!("GPU reset ({w}) · {now}"),
+                    None => now,
                 });
                 r
             });
             g.is_ok()
         }
     };
-    let (outcome, used, passes) = if let (true, Some(Ok(g))) = (use_gpu, &state.gpu) {
+    let (outcome, used, passes, gpu) = if let (true, Some(Ok(g))) = (use_gpu, &state.gpu) {
         let mut hooks = passcache::Hooks::new(
             &mut state.gpu_passes,
             gpu_program,
@@ -230,12 +330,14 @@ fn bake(
             isoline_gpu::budget::texture_bytes,
             &mut *control,
         );
-        let outcome = match g.bake_staged_with(gpu_program, size, size, &mut hooks) {
-            Ok(Some(b)) => Outcome::Baked(b),
-            Ok(None) => Outcome::Cancelled,
-            Err(e) => Outcome::Failed(e.to_string()),
+        let (outcome, timing) = match g.bake_staged_with_timed(gpu_program, size, size, &mut hooks)
+        {
+            Ok(Some((b, t))) => (Outcome::Baked(b), Some(t)),
+            Ok(None) => (Outcome::Cancelled, None),
+            Err(e) => (Outcome::Failed(e.to_string()), None),
         };
-        (outcome, PreviewBackend::Gpu, hooks.counts(gpu_program))
+        let counts = hooks.counts(gpu_program);
+        (outcome, PreviewBackend::Gpu, counts, timing)
     } else {
         let mut hooks = passcache::Hooks::new(
             &mut state.cpu_passes,
@@ -248,13 +350,39 @@ fn bake(
             Some(b) => Outcome::Baked(b),
             None => Outcome::Cancelled,
         };
-        (outcome, PreviewBackend::Cpu, hooks.counts(program))
+        (outcome, PreviewBackend::Cpu, hooks.counts(program), None)
     };
+    let device = match (&state.gpu, used) {
+        (Some(Ok(g)), PreviewBackend::Gpu) => Some(Device {
+            info: g.info(),
+            cached_pipelines: g.cached_pipelines(),
+            health: g.health(),
+            resets: state.resets,
+        }),
+        _ => None,
+    };
+    if note.is_none()
+        && let Some(why) = state.reset_why.take()
+    {
+        // Reset while previewing on the CPU: a GPU bake opens a new device.
+        note = Some(format!(
+            "GPU reset ({why}); the next GPU preview opens a new device"
+        ));
+    }
     let timing = Timing {
         elapsed: t.elapsed(),
         passes,
+        gpu,
+        same_structure: false,
     };
-    (outcome, used, timing, note)
+    Done {
+        generation: 0,
+        outcome,
+        backend: used,
+        timing,
+        note,
+        device,
+    }
 }
 
 fn worker(ch: Channels, wake: impl Fn()) {
@@ -263,6 +391,8 @@ fn worker(ch: Channels, wake: impl Fn()) {
     // or while a bake was running.
     let mut next: Option<Job> = None;
     let mut last_thumbs: Option<Instant> = None;
+    // The last main bake's GPU program, for `Timing::same_structure`.
+    let mut previous: Option<Arc<Staged>> = None;
     loop {
         let mut job = match next.take() {
             Some(j) => j,
@@ -296,7 +426,8 @@ fn worker(ch: Channels, wake: impl Fn()) {
             }
             !stopped(&mut next)
         };
-        let (outcome, backend, timing, note) = bake(
+        state.prepare(ch.reset.swap(false, Ordering::Relaxed));
+        let mut msg = bake(
             &mut state,
             job.backend,
             &job.program,
@@ -304,14 +435,12 @@ fn worker(ch: Channels, wake: impl Fn()) {
             job.size,
             &mut control,
         );
-        let cancelled = matches!(outcome, Outcome::Cancelled);
-        let msg = Done {
-            generation,
-            outcome,
-            backend,
-            timing,
-            note,
-        };
+        msg.generation = generation;
+        msg.timing.same_structure = previous
+            .as_ref()
+            .is_some_and(|p| same_structure(p, &job.gpu_program));
+        previous = Some(job.gpu_program.clone());
+        let cancelled = matches!(msg.outcome, Outcome::Cancelled);
         if ch.done.send(msg).is_err() {
             return;
         }
@@ -339,7 +468,9 @@ fn worker(ch: Channels, wake: impl Fn()) {
             }
             ch.cancel.load(Ordering::Relaxed) <= generation
         };
-        let (outcome, _, timing, _) = bake(
+        let Done {
+            outcome, timing, ..
+        } = bake(
             &mut state,
             job.backend,
             &extra.program,
@@ -404,11 +535,134 @@ mod tests {
         }
     }
 
+    /// [`bake`], as a tuple.
+    fn run(
+        state: &mut State,
+        backend: PreviewBackend,
+        program: &Staged,
+        gpu_program: &Staged,
+        size: u32,
+        control: Control,
+    ) -> (Outcome, PreviewBackend, Timing, Option<String>) {
+        let d = bake(state, backend, program, gpu_program, size, control);
+        (d.outcome, d.backend, d.timing, d.note)
+    }
+
+    /// Programs differing only in uniform values have the same structure;
+    /// a structural edit or an added pass does not.
+    #[test]
+    fn same_structure_ignores_uniform_values() {
+        let gpu = |src: &str| compiled(src).gpu_staged.unwrap();
+        let a = gpu(
+            "param k = 0.2 in 0.0..1.0\npass p = fbm(uv) * k with res=16\nout o = p.at(uv) + k",
+        );
+        let b = gpu(
+            "param k = 0.7 in 0.0..1.0\npass p = fbm(uv) * k with res=16\nout o = p.at(uv) + k",
+        );
+        assert_ne!(a, b);
+        assert!(same_structure(&a, &b));
+        let c = gpu(
+            "param k = 0.2 in 0.0..1.0\npass p = fbm(uv) * k with res=16\nout o = p.at(uv) - k",
+        );
+        assert!(!same_structure(&a, &c));
+        let d = gpu(
+            "param k = 0.2 in 0.0..1.0\npass p = fbm(uv) * k with res=32\nout o = p.at(uv) + k",
+        );
+        assert!(!same_structure(&a, &d));
+        let e = gpu("out o = uv.x");
+        assert!(same_structure(&e, &e) && !same_structure(&a, &e));
+    }
+
+    /// A reset asked for drops the GPU slot (also a failed one, so it is
+    /// tried again) and the GPU pass cache, counts itself, and the next bake
+    /// says so; without one, `prepare` changes nothing.
+    #[test]
+    fn a_reset_drops_the_gpu_and_the_next_bake_reports_it() {
+        let (a, b) = pair();
+        let mut state = no_gpu();
+        state.prepare(false);
+        assert!(matches!(state.gpu, Some(Err(_))) && state.resets == 0);
+        state.prepare(true);
+        assert!(state.gpu.is_none() && state.resets == 1);
+        // On the CPU, the note says the GPU reopens later.
+        let (_, _, _, note) = run(
+            &mut state,
+            PreviewBackend::Cpu,
+            &st(&a),
+            &st(&b),
+            8,
+            &mut go,
+        );
+        let note = note.unwrap();
+        assert!(note.starts_with("GPU reset (as asked)"), "{note}");
+        // Reported once.
+        let (_, _, _, note) = run(
+            &mut state,
+            PreviewBackend::Cpu,
+            &st(&a),
+            &st(&b),
+            8,
+            &mut go,
+        );
+        assert_eq!(note, None);
+    }
+
+    /// On a GPU (skipped without one): a lost device is reported in the
+    /// bake's health, and the next main bake opens a new device, saying so.
+    #[test]
+    fn a_lost_gpu_is_reset_before_the_next_bake() {
+        let (a, b) = pair();
+        let mut state = State::new();
+        let d = bake(
+            &mut state,
+            PreviewBackend::Auto,
+            &st(&a),
+            &st(&b),
+            8,
+            &mut go,
+        );
+        let Some(dev) = d.device else {
+            eprintln!("a_lost_gpu_is_reset: SKIPPED, no GPU");
+            return;
+        };
+        assert_eq!((dev.health, dev.resets), (GpuHealth::Ok, 0));
+        assert!(dev.cached_pipelines >= 1 && d.timing.gpu.is_some());
+        let Some(Ok(g)) = &state.gpu else {
+            unreachable!()
+        };
+        g.simulate_device_loss();
+        let d = bake(
+            &mut state,
+            PreviewBackend::Auto,
+            &st(&a),
+            &st(&b),
+            8,
+            &mut go,
+        );
+        assert!(matches!(d.outcome, Outcome::Failed(_)), "{:?}", d.outcome);
+        assert!(d.device.unwrap().health.is_lost());
+        state.prepare(false);
+        assert!(state.gpu.is_none() && state.resets == 1);
+        let d = bake(
+            &mut state,
+            PreviewBackend::Auto,
+            &st(&a),
+            &st(&b),
+            8,
+            &mut go,
+        );
+        assert!(matches!(d.outcome, Outcome::Baked(_)), "{:?}", d.outcome);
+        let note = d.note.unwrap();
+        assert!(note.starts_with("GPU reset (the device was lost"), "{note}");
+        let dev = d.device.unwrap();
+        assert_eq!((dev.health, dev.resets), (GpuHealth::Ok, 1));
+    }
+
     #[test]
     fn the_cpu_bakes_the_canonical_program() {
         let (a, b) = pair();
         let mut state = State::new();
-        let (o, used, _, note) = bake(
+        let (o, used, _, note) = run(
             &mut state,
             PreviewBackend::Cpu,
             &st(&a),
@@ -429,7 +683,7 @@ mod tests {
         let (a, b) = pair();
         for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
             let mut state = no_gpu();
-            let (o, used, _, _) = bake(&mut state, backend, &st(&a), &st(&b), 8, &mut go);
+            let (o, used, _, _) = run(&mut state, backend, &st(&a), &st(&b), 8, &mut go);
             assert_eq!(baked(o), isoline_cpu::bake(&a, 8, 8));
             assert_eq!(used, PreviewBackend::Cpu);
         }
@@ -447,7 +701,7 @@ out o = p.at(uv * 2)",
         assert_eq!(s.passes.len(), 1);
         let want = isoline_cpu::bake_staged(&s, 8, 8);
         let mut state = State::new();
-        let (o, used, _, note) = bake(&mut state, PreviewBackend::Cpu, &s, &g, 8, &mut go);
+        let (o, used, _, note) = run(&mut state, PreviewBackend::Cpu, &s, &g, 8, &mut go);
         assert_eq!(baked(o), want);
         assert_eq!(used, PreviewBackend::Cpu);
         assert!(
@@ -455,7 +709,7 @@ out o = p.at(uv * 2)",
             "the GPU is never opened"
         );
         for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
-            let (o, used, _, _) = bake(&mut state, backend, &s, &g, 8, &mut go);
+            let (o, used, _, _) = run(&mut state, backend, &s, &g, 8, &mut go);
             let b = baked(o);
             if used == PreviewBackend::Cpu {
                 assert_eq!(b, want);
@@ -468,7 +722,7 @@ out o = p.at(uv * 2)",
         // Without a GPU, both fall back to the CPU.
         let mut none = no_gpu();
         for backend in [PreviewBackend::Auto, PreviewBackend::Gpu] {
-            let (o, used, _, _) = bake(&mut none, backend, &s, &g, 8, &mut go);
+            let (o, used, _, _) = run(&mut none, backend, &s, &g, 8, &mut go);
             assert_eq!((baked(o), used), (want.clone(), PreviewBackend::Cpu));
         }
     }
@@ -487,16 +741,16 @@ out o = p.at(uv * 2)",
             seen.push((p.done, p.total));
             p.done < 1
         };
-        let (o, _, t, _) = bake(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut stop);
+        let (o, _, t, _) = run(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut stop);
         assert!(matches!(o, Outcome::Cancelled), "{o:?}");
         assert_eq!(seen, vec![(0, 3), (1, 3)]);
         assert_eq!(t.passes, PassCounts { run: 1, reused: 0 });
         // Resumed: the first pass comes from the cache.
-        let (o, _, t, _) = bake(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut go);
+        let (o, _, t, _) = run(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut go);
         assert_eq!(baked(o), want);
         assert_eq!(t.passes, PassCounts { run: 2, reused: 1 });
         // Again: nothing runs.
-        let (o, _, t, _) = bake(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut go);
+        let (o, _, t, _) = run(&mut state, PreviewBackend::Auto, &s, &g, 16, &mut go);
         assert_eq!(baked(o), want);
         assert_eq!(t.passes, PassCounts { run: 0, reused: 1 });
     }
@@ -515,7 +769,7 @@ out o = p.at(uv * 2)",
         for gap in [0.02, 0.06, 0.09] {
             let c = compiled(&src(gap));
             let (p, g) = (c.program.unwrap(), c.gpu_program.unwrap());
-            let (o, used, _, _) = bake(
+            let (o, used, _, _) = run(
                 &mut state,
                 PreviewBackend::Auto,
                 &st(&p),

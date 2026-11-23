@@ -1,0 +1,458 @@
+//! Where the preview's bake time goes, and the GPU it ran on (#125): the
+//! status line's tooltip, `isoline session state`'s `bake` object, the
+//! `ISOLINE_PROFILE=1` line per bake, the GPU health line in diagnostics, and
+//! the slow-bake hint ([`SlowBakes`]). All pure, from what the preview
+//! worker reports ([`preview::Done`]).
+
+use std::time::Duration;
+
+use isoline_gpu::{BakeTiming, GpuHealth};
+use serde_json::{Value, json};
+
+use crate::commands::PreviewBackend;
+use crate::preview::{self, Device, Timing};
+
+/// A bake slower than this counts towards the slow-bake hint.
+pub const SLOW: Duration = Duration::from_secs(3);
+/// This many slow bakes in a row of one structure show the hint.
+pub const SLOW_RUN: u32 = 3;
+
+/// The slow-bake rule: [`SLOW_RUN`] or more GPU bakes in a row, of programs
+/// with one structure (so no pipeline to compile, only uniforms changed),
+/// each over [`SLOW`], suggest a GPU reset. A device that has turned slow
+/// (#125: 40–50 s bakes cured by a relaunch) shows this way; a graph that is
+/// slow from its first bake shows it too, which is harmless: it is a hint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowBakes {
+    /// Slow bakes in a row of the current structure.
+    run: u32,
+}
+
+impl SlowBakes {
+    /// Record a finished main bake: on `backend`, taking `elapsed`, with
+    /// the structure of the bake before it or not. Returns the length of the
+    /// slow run when the hint should show.
+    pub fn record(
+        &mut self,
+        backend: PreviewBackend,
+        elapsed: Duration,
+        same_structure: bool,
+    ) -> Option<u32> {
+        self.run = match (backend == PreviewBackend::Gpu, elapsed > SLOW) {
+            (true, true) if same_structure => self.run + 1,
+            // The first slow bake of a new structure.
+            (true, true) => 1,
+            // A CPU bake is not helped by a GPU reset; a quick bake ends
+            // the run.
+            _ => 0,
+        };
+        (self.run >= SLOW_RUN).then_some(self.run)
+    }
+
+    /// After a GPU reset: start counting again.
+    pub fn clear(&mut self) {
+        self.run = 0;
+    }
+}
+
+/// The status message of the slow-bake hint.
+pub fn slow_hint(run: u32, elapsed: Duration) -> String {
+    format!(
+        "bakes are slow ({:.0} s, {run} in a row) · reset the GPU? (:gpu-reset)",
+        elapsed.as_secs_f64()
+    )
+}
+
+fn ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1e4).round() / 10.0
+}
+
+fn fmt(d: Duration) -> String {
+    format!("{:.1} ms", d.as_secs_f64() * 1e3)
+}
+
+/// `ok`, `degraded` or `lost`.
+pub fn health_name(h: &GpuHealth) -> &'static str {
+    match h {
+        GpuHealth::Ok => "ok",
+        GpuHealth::Degraded { .. } => "degraded",
+        GpuHealth::Lost { .. } => "lost",
+    }
+}
+
+/// The diagnostics line for a GPU that is not ok, if any.
+pub fn health_line(h: &GpuHealth) -> Option<String> {
+    match h {
+        GpuHealth::Ok => None,
+        GpuHealth::Degraded { .. } => Some(format!(
+            "gpu: {h} · if previews turn slow or wrong, :gpu-reset"
+        )),
+        GpuHealth::Lost { .. } => Some(format!(
+            "gpu: {h} · the next bake opens a new device (or :gpu-reset now)"
+        )),
+    }
+}
+
+/// The adapter in one line: `NVIDIA GeForce RTX 4060 · Vulkan · discrete`,
+/// flagging a software adapter.
+pub fn adapter_line(d: &Device) -> String {
+    let i = &d.info;
+    let mut s = format!("{} · {} · {}", i.adapter, i.backend, i.device_type);
+    if i.software {
+        s += " · SOFTWARE adapter (CPU emulation, much slower than a GPU)";
+    }
+    s
+}
+
+/// The status line's bake-time tooltip.
+pub fn tooltip(
+    backend: PreviewBackend,
+    generation: u64,
+    t: &Timing,
+    thumbs: Option<Duration>,
+    device: Option<&Device>,
+) -> String {
+    let mut lines = vec![format!(
+        "preview bake (generation {generation}) on the {}: {}",
+        match backend {
+            PreviewBackend::Cpu => "CPU",
+            _ => "GPU",
+        },
+        fmt(t.elapsed)
+    )];
+    if let Some(g) = &t.gpu {
+        lines.push(format!(
+            "  pipelines {} ({} cached, {} compiled in {})",
+            fmt(g.pipeline),
+            g.cache_hits,
+            g.cache_misses,
+            fmt(g.compile)
+        ));
+        lines.push(format!(
+            "  upload {} · GPU {} in {} submission{} · readback {} · other {}",
+            fmt(g.upload),
+            fmt(g.gpu),
+            g.submissions.len(),
+            if g.submissions.len() == 1 { "" } else { "s" },
+            fmt(g.readback),
+            fmt(g.other())
+        ));
+    }
+    let p = t.passes;
+    if p.run + p.reused > 0 {
+        lines.push(format!(
+            "passes: {} run, {} from the pass cache",
+            p.run, p.reused
+        ));
+    }
+    if let Some(th) = thumbs {
+        lines.push(format!("thumbnails: {}", fmt(th)));
+    }
+    if let Some(d) = device {
+        lines.push(format!("adapter: {}", adapter_line(d)));
+        if !d.info.driver.is_empty() {
+            lines.push(format!("driver: {}", d.info.driver));
+        }
+        lines.push(format!(
+            "pipelines cached: {} · health: {} · resets: {}",
+            d.cached_pipelines, d.health, d.resets
+        ));
+    }
+    lines.push("slow or stuck? :gpu-reset opens a new GPU device".into());
+    lines.join("\n")
+}
+
+fn timing_json(g: &BakeTiming) -> Value {
+    json!({
+        "total_ms": ms(g.total),
+        "pipeline_ms": ms(g.pipeline),
+        "compile_ms": ms(g.compile),
+        "cache_hits": g.cache_hits,
+        "cache_misses": g.cache_misses,
+        "upload_ms": ms(g.upload),
+        "gpu_ms": ms(g.gpu),
+        "readback_ms": ms(g.readback),
+        "other_ms": ms(g.other()),
+        "submissions": g.submissions.len(),
+    })
+}
+
+/// The device as `state` reports it.
+pub fn device_json(d: &Device) -> Value {
+    let i = &d.info;
+    let mut v = json!({
+        "adapter": i.adapter,
+        "backend": i.backend,
+        "device_type": i.device_type,
+        "driver": i.driver,
+        "software": i.software,
+        "cached_pipelines": d.cached_pipelines,
+        "health": health_name(&d.health),
+        "resets": d.resets,
+    });
+    if !d.health.is_ok() {
+        v["health_detail"] = json!(d.health.to_string());
+    }
+    v
+}
+
+/// What `state`'s `bake` object says about the last bake.
+pub struct Report<'a> {
+    pub backend: PreviewBackend,
+    pub generation: u64,
+    pub timing: &'a Timing,
+    pub thumbs: Option<Duration>,
+    pub device: Option<&'a Device>,
+    /// The slow-bake hint's run, while it shows.
+    pub slow: Option<u32>,
+    pub error: Option<&'a str>,
+}
+
+/// `isoline session state`'s `bake` object: the tooltip's fields.
+pub fn bake_json(r: &Report) -> Value {
+    let t = r.timing;
+    json!({
+        "backend": r.backend.name(),
+        "generation": r.generation,
+        "ms": ms(t.elapsed),
+        "timing": t.gpu.as_ref().map(timing_json),
+        "passes": {"run": t.passes.run, "cached": t.passes.reused},
+        "thumbs_ms": r.thumbs.map(ms),
+        "gpu": r.device.map(device_json),
+        "slow": r.slow,
+        "error": r.error,
+    })
+}
+
+/// The `ISOLINE_PROFILE=1` line of one bake.
+pub fn profile_line(d: &preview::Done) -> String {
+    let t = &d.timing;
+    let mut s = format!(
+        "isoline bake: generation {} on {} in {}",
+        d.generation,
+        d.backend.name(),
+        fmt(t.elapsed)
+    );
+    if t.passes.run + t.passes.reused > 0 {
+        s += &format!(" · passes {} run {} cached", t.passes.run, t.passes.reused);
+    }
+    if let Some(g) = &t.gpu {
+        s += &format!(" · {g}");
+    }
+    if let Some(dev) = &d.device {
+        s += &format!(
+            " · {} · {} pipelines cached · health {}",
+            adapter_line(dev),
+            dev.cached_pipelines,
+            health_name(&dev.health)
+        );
+    }
+    match &d.outcome {
+        preview::Outcome::Baked(_) => {}
+        preview::Outcome::Failed(e) => s += &format!(" · failed: {e}"),
+        preview::Outcome::Cancelled => s += " · cancelled",
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::passcache::PassCounts;
+    use isoline_gpu::{GpuInfo, Submission};
+
+    const GPU: PreviewBackend = PreviewBackend::Gpu;
+
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    #[test]
+    fn three_slow_bakes_of_one_structure_suggest_a_reset() {
+        let mut s = SlowBakes::default();
+        // The first bake of a structure (it compiles) starts the run.
+        assert_eq!(s.record(GPU, secs(40.0), false), None);
+        assert_eq!(s.record(GPU, secs(41.0), true), None);
+        assert_eq!(s.record(GPU, secs(45.0), true), Some(3));
+        assert_eq!(s.record(GPU, secs(45.0), true), Some(4));
+        // A quick bake ends it.
+        assert_eq!(s.record(GPU, secs(0.2), true), None);
+        assert_eq!(s.record(GPU, secs(4.0), true), None);
+        assert_eq!(s.record(GPU, secs(4.0), true), None);
+        // A structural edit starts a new run, counting itself.
+        assert_eq!(s.record(GPU, secs(4.0), false), None);
+        assert_eq!(s.record(GPU, secs(4.0), true), None);
+        assert_eq!(s.record(GPU, secs(4.0), true), Some(3));
+        // Exactly 3 s is not slow.
+        let mut s = SlowBakes::default();
+        for _ in 0..5 {
+            assert_eq!(s.record(GPU, SLOW, true), None);
+        }
+        // CPU bakes never suggest a GPU reset.
+        for _ in 0..5 {
+            assert_eq!(s.record(PreviewBackend::Cpu, secs(10.0), true), None);
+        }
+        // Nor after a reset, until the run builds up again.
+        let mut s = SlowBakes::default();
+        for _ in 0..3 {
+            s.record(GPU, secs(10.0), true);
+        }
+        s.clear();
+        assert_eq!(s.record(GPU, secs(10.0), true), None);
+        assert_eq!(
+            slow_hint(3, secs(42.4)),
+            "bakes are slow (42 s, 3 in a row) · reset the GPU? (:gpu-reset)"
+        );
+    }
+
+    fn device(software: bool, health: GpuHealth) -> Device {
+        Device {
+            info: GpuInfo {
+                adapter: "Test GPU".into(),
+                backend: "Vulkan",
+                device_type: if software { "cpu" } else { "discrete" },
+                driver: "drv 1.2".into(),
+                software,
+            },
+            cached_pipelines: 7,
+            health,
+            resets: 1,
+        }
+    }
+
+    fn timing() -> Timing {
+        let mut g = BakeTiming {
+            total: Duration::from_millis(20),
+            pipeline: Duration::from_millis(3),
+            compile: Duration::from_millis(2),
+            cache_hits: 2,
+            cache_misses: 1,
+            upload: Duration::from_millis(1),
+            readback: Duration::from_millis(2),
+            ..Default::default()
+        };
+        g.gpu = Duration::from_millis(10);
+        g.submissions.push(isoline_gpu::SubmissionTiming {
+            submission: Submission::Band { y0: 0, rows: 8 },
+            gpu: g.gpu,
+        });
+        Timing {
+            elapsed: Duration::from_millis(21),
+            passes: PassCounts { run: 2, reused: 3 },
+            gpu: Some(g),
+            same_structure: true,
+        }
+    }
+
+    #[test]
+    fn the_tooltip_breaks_the_bake_down_and_flags_software_adapters() {
+        let t = timing();
+        let d = device(false, GpuHealth::Ok);
+        let tip = tooltip(GPU, 12, &t, Some(Duration::from_millis(5)), Some(&d));
+        for want in [
+            "preview bake (generation 12) on the GPU: 21.0 ms",
+            "pipelines 3.0 ms (2 cached, 1 compiled in 2.0 ms)",
+            "upload 1.0 ms · GPU 10.0 ms in 1 submission · readback 2.0 ms · other 4.0 ms",
+            "passes: 2 run, 3 from the pass cache",
+            "thumbnails: 5.0 ms",
+            "adapter: Test GPU · Vulkan · discrete",
+            "driver: drv 1.2",
+            "pipelines cached: 7 · health: ok · resets: 1",
+            ":gpu-reset",
+        ] {
+            assert!(tip.contains(want), "{want:?} in\n{tip}");
+        }
+        assert!(!tip.contains("SOFTWARE"));
+        let sw = device(true, GpuHealth::Ok);
+        let tip = tooltip(GPU, 12, &t, None, Some(&sw));
+        assert!(tip.contains("cpu · SOFTWARE adapter"), "{tip}");
+        assert!(!tip.contains("thumbnails"));
+        // A CPU bake: no GPU parts, no adapter.
+        let cpu = Timing {
+            gpu: None,
+            passes: PassCounts::default(),
+            ..timing()
+        };
+        let tip = tooltip(PreviewBackend::Cpu, 3, &cpu, None, None);
+        assert_eq!(
+            tip,
+            "preview bake (generation 3) on the CPU: 21.0 ms\nslow or stuck? :gpu-reset opens a new GPU device"
+        );
+    }
+
+    #[test]
+    fn state_reports_the_same_fields() {
+        let t = timing();
+        let d = device(
+            false,
+            GpuHealth::Degraded {
+                errors: 2,
+                last_error: "oops".into(),
+            },
+        );
+        let v = bake_json(&Report {
+            backend: GPU,
+            generation: 12,
+            timing: &t,
+            thumbs: Some(Duration::from_micros(5200)),
+            device: Some(&d),
+            slow: Some(3),
+            error: None,
+        });
+        assert_eq!(v["backend"], "gpu");
+        assert_eq!(v["generation"], 12);
+        assert_eq!(v["ms"], 21.0);
+        assert_eq!(v["timing"]["cache_hits"], 2);
+        assert_eq!(v["timing"]["cache_misses"], 1);
+        assert_eq!(v["timing"]["gpu_ms"], 10.0);
+        assert_eq!(v["timing"]["other_ms"], 4.0);
+        assert_eq!(v["timing"]["submissions"], 1);
+        assert_eq!(v["passes"], json!({"run": 2, "cached": 3}));
+        assert_eq!(v["thumbs_ms"], 5.2);
+        assert_eq!(v["gpu"]["adapter"], "Test GPU");
+        assert_eq!(v["gpu"]["backend"], "Vulkan");
+        assert_eq!(v["gpu"]["software"], false);
+        assert_eq!(v["gpu"]["cached_pipelines"], 7);
+        assert_eq!(v["gpu"]["health"], "degraded");
+        assert_eq!(
+            v["gpu"]["health_detail"],
+            "2 uncaptured GPU errors, last: oops"
+        );
+        assert_eq!(v["gpu"]["resets"], 1);
+        assert_eq!(v["slow"], 3);
+        assert_eq!(v["error"], Value::Null);
+    }
+
+    #[test]
+    fn health_lines_and_the_profile_line() {
+        assert_eq!(health_line(&GpuHealth::Ok), None);
+        let lost = GpuHealth::Lost {
+            reason: "driver or device error".into(),
+            last_error: None,
+        };
+        let l = health_line(&lost).unwrap();
+        assert!(
+            l.contains("GPU device lost") && l.contains("next bake"),
+            "{l}"
+        );
+        let done = preview::Done {
+            generation: 4,
+            outcome: preview::Outcome::Failed("boom".into()),
+            backend: GPU,
+            timing: timing(),
+            note: None,
+            device: Some(device(false, lost)),
+        };
+        let line = profile_line(&done);
+        for want in [
+            "isoline bake: generation 4 on gpu in 21.0 ms",
+            "passes 2 run 3 cached",
+            "total 20.0 ms: pipeline 3.0 ms",
+            "Test GPU · Vulkan · discrete · 7 pipelines cached · health lost",
+            "failed: boom",
+        ] {
+            assert!(line.contains(want), "{want:?} in {line}");
+        }
+        assert!(!line.contains('\n'));
+    }
+}
