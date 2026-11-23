@@ -1239,13 +1239,14 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 - 3D: `perlin3`, `worley3`, `simplex3`, tileable 3D noise (all axes wrapped), `field3d`
   slices and volume outputs (v2).
 - Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
-- Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
+- Flood fill / cell-id lookups (need multi-pass). `distance_transform` of masks:
+  built (§19.5, #77).
 - Image inputs: built (`image("x.png")`, §11.4, #70), in the catalogue's own
   **image** category (#97), where later image tools go too. **Texture-to-SDF** (a
-  signed distance field from a mask image) is deferred to `distance_transform`
-  (#77): it is `distance_transform(image("mask.png").a)`, an exact EDT over the
-  image read as a field, so it needs no builtin of its own and is built there on
-  top of `image()`.
+  signed distance field from a mask image): **built** (#77), as
+  `distance_transform(image("mask.png").a)` (`.r` for a greyscale mask), the exact
+  EDT over the image read as a field, with no builtin of its own
+  (`tests/passes/texture_sdf.isoline`).
 - Erosion (iterative, multi-pass — needs a pass graph, see open questions).
 - User functions: built (§5.8, #68).
 
@@ -1387,8 +1388,12 @@ for any field). `image("h.exr").r` is a float field; alpha is `.a`.
 | E0311 | a string where a value is expected, or a non-string `path` | `` `path` of `image` must be a string `` · `` expected `T` for `P` of `F`, found a string `` · "a string is not a value" | label: "expected a file path, such as \"rock.png\"" / "a string is not a value" |
 
   A file that fails is reported once, at its first read.
-- **Texture-to-SDF** is not a builtin of its own: `distance_transform` (#77) over a
-  mask read with `image()` gives it (§11.2).
+- **Texture-to-SDF** **[built, #77]** is not a builtin of its own:
+  `distance_transform(image("mask.png").r)` over a mask read with `image()` gives it
+  (§11.2, §19.5). The image is a pass on its own grid; the distance transform's
+  input pass samples it at the operator's grid (the bake size, or the `res` of the
+  `pass` item). Tested against brute force over `tests/images/mask.png`
+  (`isoline-cpu/tests/kernels.rs`) and on the GPU (`operator_examples_agree`).
 
 ## 12. Outputs, formats and channel packing
 
@@ -2527,7 +2532,8 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
 Status: **specified, being implemented** (the staged IR and the CPU runner landed in
-#74, the `pass` item in #75, GPU stages in #76). The owner accepted every default
+#74, the `pass` item in #75, GPU stages in #76, `blur` and `distance_transform` in
+#77). The owner accepted every default
 proposed in this spec (2026-11-21); they are marked **[decided]** and listed in
 §19.12. Implementation issues follow §19.11. This section answers open question 9.
 
@@ -2753,6 +2759,69 @@ Notes:
   IR has no control flow and cannot express them. Each kernel is small and has its
   own unit tests and cross-check graph.
 
+**As implemented (#77): `blur` and `distance_transform`.**
+
+- **Builtins.** Both are in the catalogue's **multi-pass** category.
+  `blur(f: field T, radius: const float, kind = gaussian|box) -> T` (`sdf` →
+  `float`) and `distance_transform(mask: field float, threshold: const float = 0.5)
+  -> sdf`. `radius` and `threshold` must fold to constants (E0303 otherwise); params
+  are allowed and stay *uniform* (not structural), so dragging them re-runs the
+  kernels on the same pipelines. `kind` is an enum and so structural.
+- **Stages.** A call lowers its field argument as an `Eval` pass named `NAME.in` on
+  the operator's grid, then the kernel passes: `NAME.x` and `NAME` (`PassKind::Blur`,
+  one per axis) or `NAME.columns` and `NAME` (`PassKind::EdtColumns`,
+  `PassKind::EdtRows`), all on that grid with its addressing. `NAME` is the builtin's
+  name, or the `pass` item's when the call is the item's whole value; then the
+  operator runs at the item's `res`/`addr` and its result *is* the pass (no copy).
+  Otherwise the grid is `auto` with the graph's addressing. An input that is
+  exactly an aligned read of a pass on the same grid (`blur(p, r)` of a `pass p`)
+  reuses that pass. A constant input folds: a blur to the constant, a distance
+  transform to `±√2`. Kernel arguments are `Scalar::Const` or `Scalar::Slot` (a
+  uniform slot), passed to the builder as registers (`Builder::kernel_pass`,
+  `Kernel`). Calls in block and `fn` bodies and under `at()` work like any builtin.
+- **Blur.** `r_px = radius · n` along each axis (`n` = W or H). Taps run from `−m`
+  to `m` in that order with weights `isoline_core::kernel::blur_weights`: `gaussian`
+  is `exp(−k²/2σ²)` with `σ = r_px/3`, `box` is 1, for `|k| ≤ floor(r_px)`, plus one
+  tap at `floor(r_px) + 1` scaled by the fraction of `r_px`, so the result changes
+  continuously with the radius (also for `box`, the "linearly weighted end taps").
+  Weights are normalised in `f64` on the host and uploaded to the GPU as a storage
+  buffer. A radius over 512 texels of the grid is **E0312** (`` the blur radius of
+  `NAME` is N texels; the limit is 512 ``, label "R uv at GRID", note: a smaller
+  radius or a `pass` item with a lower `res`); lowering reports it, so the graph
+  has no program. The kernels also clamp `r_px` to 512, for a uniform radius
+  changed without recompiling.
+- **Distance transform.** Exact and separable, but not Felzenszwalb–Huttenlocher:
+  1. *Columns* (one invocation per column on the GPU): each texel gets the distance
+     in texels to the nearest texel of the *other* class in its column, negative
+     inside, `±1e9` when the column has none. One linear sweep writes each run of
+     one class from its two ends; with `wrap` the line starts at a class boundary
+     and is periodic.
+  2. *Rows* (one invocation per texel): the nearest texel of the other class in the
+     grid, `min over x′ of (Δx/W)² + (a(x′)/H)²`, where `a(x′)` is column `x′`'s
+     distance (0 when `(x′, y)` is itself of the other class), searched outwards from
+     `x` until `(k/W)²` is no better than the best candidate (periodic under `wrap`).
+  The result is `±(√best − 0.5/max(W, H))`, negative inside (`mask ≥ threshold`; NaN
+  is outside): shifted by half a texel so the zero level lies on the texel edges
+  between the classes and the slope near the edge is 1. A grid of one class gives
+  `±√2` everywhere. Distances are Euclidean in uv, so non-square grids are handled
+  exactly. Both backends run this same algorithm: gather-only, no scratch memory,
+  and an exact minimum, so they differ only by `f32` rounding (well under `1e-3`).
+  The row stage costs `O(d)` per texel for a distance of `d` texels, so `O(N·d̄)` in
+  all rather than `O(N)`: cheap for masks whose shapes are not far apart, slower for
+  a few shapes in a large empty grid. A lower-envelope (Felzenszwalb–Huttenlocher)
+  row stage on the CPU is a later optimisation; it needs per-line scratch memory,
+  which the GPU's one-invocation-per-line form would need for every line at once.
+- **Tests.** `isoline-cpu/tests/kernels.rs` checks both operators against
+  brute-force references on small square and non-square grids, wrapped and clamped
+  (and the weights against an independent formula), plus seams, thread-count
+  determinism, uniform arguments, one-class masks, a disc against its circle sdf,
+  and texture-to-SDF over `tests/images/mask.png`. `isoline-gpu/tests/crosscheck.rs`
+  (`operators_agree`, `operator_params_reuse_their_pipelines`,
+  `operator_examples_agree`) bakes them on both backends within `1e-3`.
+  `isoline-lang/tests/operators.rs` covers lowering. The examples are
+  `tests/passes/blur_mask.isoline` and `tests/passes/texture_sdf.isoline`, with
+  goldens; they move to `examples/` with the other pass graphs (#91).
+
 ### 19.6 IR and pipeline
 
 ```rust
@@ -2833,6 +2902,13 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   banded, but long iterative kernels are split into several **submissions** (16 steps
   each **[decided]**) to stay under the OS GPU watchdog (2 s on Windows) and to give
   the editor a point at which to cancel.
+- **Operator kernels (#77).** `blur` and the distance transform's two stages are
+  fixed WGSL (`kernels.wgsl` with `kernel_blur.wgsl` / `kernel_edt.wgsl`, the
+  output format substituted). They bind a small uniform block of their own (`Kp`:
+  grid size, tap count, addressing, axis, `1/W`, `1/H`, shift, threshold) at
+  binding 0, the output storage texture at 1, the input texture at 2 and, for the
+  blur, the host's weights as a read-only storage buffer at 3. Each is one dispatch
+  and one submission, cached by WGSL hash and entry point like every stage.
 - Memory is estimated before the bake from the live passes. Over a budget derived
   from the adapter's limits, the bake fails with a message naming the largest passes
   instead of running out of memory.

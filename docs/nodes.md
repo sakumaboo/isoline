@@ -16,6 +16,7 @@ argument can be piped (`h |> invert`) or used as a method receiver (`f.at(q)`).
 - **sdf → mask**: [`fill`](#fill) · [`outline`](#outline)
 - **adjust**: [`remap`](#remap) · [`invert`](#invert) · [`posterize`](#posterize) · [`levels`](#levels) · [`blend`](#blend) · [`gradient_map`](#gradient_map) · [`grayscale`](#grayscale) · [`saturate`](#saturate)
 - **derived**: [`normal_from_height`](#normal_from_height) · [`curvature`](#curvature) · [`ao_from_height`](#ao_from_height)
+- **multi-pass**: [`blur`](#blur) · [`distance_transform`](#distance_transform)
 - **color**: [`rgb`](#rgb) · [`rgba`](#rgba) · [`srgb`](#srgb) · [`srgba`](#srgba) · [`rgb8`](#rgb8) · [`rgba8`](#rgba8) · [`hsv`](#hsv) · [`hsva`](#hsva) · [`hsl`](#hsl) · [`hsla`](#hsla) · [`gray`](#gray) · [`graya`](#graya) · [`hex`](#hex)
 - **output**: [`pack`](#pack)
 - **math**: [`round`](#round-1) · [`abs`](#abs) · [`floor`](#floor) · [`ceil`](#ceil) · [`fract`](#fract) · [`sqrt`](#sqrt) · [`sin`](#sin) · [`cos`](#cos) · [`tan`](#tan) · [`exp`](#exp) · [`log`](#log) · [`sign`](#sign) · [`min`](#min) · [`max`](#max) · [`clamp`](#clamp) · [`mix`](#mix) · [`smoothstep`](#smoothstep) · [`step`](#step) · [`pow`](#pow) · [`atan2`](#atan2) · [`mod`](#mod) · [`length`](#length) · [`distance`](#distance) · [`dot`](#dot) · [`normalize`](#normalize) · [`vec2`](#vec2) · [`vec3`](#vec3) · [`vec4`](#vec4)
@@ -467,6 +468,25 @@ ao_from_height(h: field float, radius: float = 0.02, strength: float = 1) -> flo
 ```
 
 Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are.
+
+
+## multi-pass
+
+### `blur`
+
+```text
+blur(f: field T, radius: float, kind: gaussian|box = gaussian) -> T
+```
+
+Blur `f` by `radius` (uv units): a separable convolution over a pass at the bake size (or the `res` of the `pass` item it is the value of), wrapped when the graph tiles. `gaussian` has σ = radius/3, truncated at the radius; `box` is uniform over [−radius, radius]. At most 512 texels.
+
+### `distance_transform`
+
+```text
+distance_transform(mask: field float, threshold: float = 0.5) -> sdf
+```
+
+Signed distance (uv units) to the edge of the mask `mask ≥ threshold`, negative inside: the exact Euclidean distance transform over a pass at the bake size (or the `res` of the `pass` item it is the value of), tileable when the graph tiles. `distance_transform(image("m.png").a)` turns a mask image into an sdf.
 
 
 ## color
