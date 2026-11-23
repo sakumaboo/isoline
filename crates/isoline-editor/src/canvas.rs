@@ -1218,7 +1218,7 @@ pub struct Canvas {
     pub keys: bool,
     /// The colours of the file's literals, offered in the colour picker (#50).
     pub colours: Vec<[u8; 4]>,
-    /// Frame these nodes on the next draw (an agent's `session focus` /
+    /// Frame these nodes on the next draw (a caller's `session focus` /
     /// `frame`, #104).
     frame_keys: Option<Vec<NodeKey>>,
 }

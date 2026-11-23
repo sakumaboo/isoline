@@ -21,7 +21,8 @@ pub struct Event {
     /// `selection`, `edit`, `mode`, `focus`, `saved`, `reloaded`, `opened`,
     /// `undo`, `redo`, `mark`, `permission`.
     pub kind: String,
-    /// Who made it, where it matters: `user` or `agent`.
+    /// Who made it, where it matters: `user`, or an external program: its
+    /// `--as` name, else `external`.
     pub actor: Option<String>,
     pub data: Value,
     /// Milliseconds since the Unix epoch.
@@ -120,7 +121,7 @@ mod tests {
         let log = Arc::new(EventLog::default());
         assert_eq!(log.since(0, Duration::ZERO), (vec![], 0));
         log.push("mode", Some("user"), json!({"mode": "insert"}));
-        log.push("selection", Some("agent"), json!({"nodes": ["a"]}));
+        log.push("selection", Some("external"), json!({"nodes": ["a"]}));
         let (ev, c) = log.since(1, Duration::ZERO);
         assert_eq!(c, 2);
         assert_eq!(ev.len(), 1);

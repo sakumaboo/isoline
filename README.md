@@ -79,7 +79,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline lsp` | the language server, on stdin/stdout ([editor integrations](#editor-integrations)) |
 | `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
 | `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`, `--live`); `graph apply FILE edits.json` runs several, all or nothing |
-| `isoline session ls\|state\|events\|select\|focus\|mark\|snapshot\|…` | work alongside the user in the running editor ([below](#an-agent-alongside-the-editor)) |
+| `isoline session ls\|state\|events\|select\|focus\|mark\|snapshot\|…` | drive the open editor from outside, alongside its user ([below](#driving-the-open-editor-from-outside)) |
 
 Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
 (`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
@@ -135,12 +135,13 @@ one JSON object with `"schema": 1`, and every failure `{"ok": false, "type": "er
 "message": …}`; [DESIGN §14.4](docs/DESIGN.md) documents the schema and the edit list
 format.
 
-### An agent alongside the editor
+### Driving the open editor from outside
 
-While the user has the editor open, an agent can see what they see, point things
-out, and edit the open buffer live, with `isoline session` and `--live`. The editor
-listens on a local named pipe (a Unix socket elsewhere), never the network, and every
-request carries a token from a session file only the user can read.
+While the user has the editor open, an external program (a script, an agent, a file
+watcher, a test harness, …) can see what they see, point things out, and edit the open
+buffer live, with `isoline session` and `--live`, or by speaking the JSON protocol
+directly. The editor listens on a local named pipe (a Unix socket elsewhere), never the
+network, and every request carries a token from a session file only the user can read.
 
 ```console
 $ isoline session ls                                  # running editors
@@ -151,14 +152,17 @@ $ isoline session mark mask --label "this blurs the edge" --ttl 60
 $ isoline session mark --code 12:5-12:30 --label "typo"
 $ isoline graph set bricks.isoline mask.soft 0.02 --live   # edit the buffer, not the file
 $ isoline session snapshot preview --out preview.png
-$ isoline session toast "done: softened the mask"
+$ isoline session toast "softened the mask" --as claude   # shows "claude: softened the mask"
 ```
 
 A live edit is checked like any `graph` edit (it must compile) and becomes one undo
-step labelled `agent: …`; it is refused if it touches the lines the user is typing
-in. The status bar shows `agent: edits`; clicking it switches between allow edits,
-read-only (look, don't touch) and off. [DESIGN §14.6](docs/DESIGN.md) documents the
-JSON protocol.
+step labelled `external: …`; it is refused if it touches the lines the user is typing
+in. `--as NAME` on a `graph … --live` edit, `session mark` or `session toast` puts a
+name there instead (`--as claude` gives the undo step `claude: set mask.soft`), and in
+the mark, the toast and the event log; a name is 1 to 32 printable characters. The
+status bar shows `external: edits`; clicking it switches between allow edits,
+read-only (look, don't touch) and off, for every caller. [DESIGN §14.6](docs/DESIGN.md)
+documents the JSON protocol.
 
 ## Editor
 

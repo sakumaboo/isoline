@@ -66,10 +66,11 @@ enum Command {
     },
     /// List builtins, or a graph file's blocks and fns; show one's signature and docs
     Nodes(cmd::nodes::NodesArgs),
-    /// Inspect and edit a graph as the editor does (for agents and scripts)
+    /// Inspect and edit a graph as the editor does (for scripts and agents)
     Graph(cmd::graph::GraphArgs),
-    /// Work alongside the user in the running editor: see what they see,
-    /// point things out, drive the view (graph … --live edits)
+    /// Drive the running editor from outside (a script, an agent, …): see
+    /// what the user sees, point things out, drive the view (graph … --live
+    /// edits)
     Session(cmd::session::SessionArgs),
     /// Run the language server on stdin/stdout (for VS Code, Neovim, Zed, …)
     Lsp,

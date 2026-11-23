@@ -264,9 +264,9 @@ pub struct App {
     disk_conflict: Option<DiskConflict>,
     /// A save that found newer text on disk, asking first.
     save_warn: Option<SaveWarn>,
-    /// The live agent session (#104).
+    /// The live session for external programs (#104).
     agent: crate::session::Agent,
-    /// Agents' toasts and when each came.
+    /// External programs' toasts (`NAME: text`) and when each came.
     toasts: Vec<(String, Instant)>,
     /// The canvas pane, each node's box on screen and what the pointer is
     /// on, as last drawn (for `session state` and marks).

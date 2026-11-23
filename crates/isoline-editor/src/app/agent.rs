@@ -1,7 +1,8 @@
-//! The live agent session in the running editor (#104): `App` as a
-//! [`Host`], the requests served on the UI thread, the events diff, the
-//! marks and toasts drawn in the agent colour, and the status bar's
-//! indicator with its allow edits / read-only / off toggle.
+//! The live session in the running editor (#104, #122): `App` as a
+//! [`Host`] for external programs (a script, an agent, …), the requests
+//! served on the UI thread, the events diff, the marks and toasts drawn in
+//! the session colour, and the status bar's indicator with its allow edits /
+//! read-only / off toggle.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use crate::theme::{self, AGENT, DIM, WARNING};
 const TOAST: Duration = Duration::from_secs(5);
 
 impl App {
-    /// Listen for agents with the saved permission.
+    /// Listen for external programs with the saved permission.
     pub(super) fn start_agent(&mut self, storage: Option<&dyn eframe::Storage>) {
         let perm = storage
             .and_then(|s| s.get_string(session::STORAGE_KEY))
@@ -77,7 +78,8 @@ impl App {
                             .stroke(Stroke::new(1.0, AGENT))
                             .inner_margin(8.0)
                             .show(ui, |ui| {
-                                ui.colored_label(AGENT, format!("agent: {t}"));
+                                // `NAME: text`, named by the session.
+                                ui.colored_label(AGENT, t);
                             });
                     }
                 });
@@ -165,7 +167,7 @@ impl App {
 
     // ---- drawing ----------------------------------------------------------
 
-    /// Outline the nodes agents marked, with their labels (#104).
+    /// Outline the marked nodes, with their captions (#104).
     pub(super) fn paint_node_marks(&self, ui: &Ui, clip: Rect) {
         if self.agent.marks.is_empty() {
             return;
@@ -185,11 +187,11 @@ impl App {
                 };
                 let r = r.expand(5.0);
                 painter.rect_stroke(r, 9.0, Stroke::new(2.0, AGENT), StrokeKind::Outside);
-                if first && !m.label.is_empty() {
+                if first {
                     painter.text(
                         r.left_top() - vec2(0.0, 4.0),
                         egui::Align2::LEFT_BOTTOM,
-                        &m.label,
+                        m.caption(),
                         theme::mono(),
                         AGENT,
                     );
@@ -199,7 +201,7 @@ impl App {
         }
     }
 
-    /// The code ranges agents marked, as bytes, with their labels.
+    /// The marked code ranges, as bytes, with their captions.
     pub(super) fn code_marks(&self) -> Vec<(Range<usize>, String)> {
         self.agent
             .marks
@@ -208,34 +210,35 @@ impl App {
                 Target::Code { from, to } => {
                     let a = doc::byte_at(&self.doc.text, from.0, from.1);
                     let b = doc::byte_at(&self.doc.text, to.0, to.1).max(a);
-                    Some((a..b, m.label.clone()))
+                    Some((a..b, m.caption()))
                 }
                 Target::Nodes(_) => None,
             })
             .collect()
     }
 
-    /// The status bar's agent indicator: whether one is connected and what
-    /// it may do; a click switches allow edits → read-only → off.
+    /// The status bar's session indicator: whether an external program is
+    /// connected and what it may do; a click switches allow edits →
+    /// read-only → off.
     pub(super) fn agent_status(&mut self, ui: &mut Ui) {
         let perm = self.agent.perm;
         let on = self.agent.connected() && perm != Permission::Off;
         let (text, color) = match perm {
-            Permission::Edit => ("agent: edits", if on { AGENT } else { DIM }),
-            Permission::ReadOnly => ("agent: read-only", if on { WARNING } else { DIM }),
-            Permission::Off => ("agent: off", DIM),
+            Permission::Edit => ("external: edits", if on { AGENT } else { DIM }),
+            Permission::ReadOnly => ("external: read-only", if on { WARNING } else { DIM }),
+            Permission::Off => ("external: off", DIM),
         };
         let dot = if on { "● " } else { "○ " };
         let mut tip = match perm {
             Permission::Edit => {
-                "Agents may look, point things out, drive the view and make live edits (each one undo step, labelled \"agent: …\")."
+                "External programs (a script, an agent, …) may look, point things out, drive the view and make live edits (each one undo step, labelled \"external: …\" or with the caller's --as name)."
                     .to_string()
             }
             Permission::ReadOnly => {
-                "Agents may look (state, events, snapshots) but not edit or drive the editor."
+                "External programs may look (state, events, snapshots) but not edit or drive the editor."
                     .to_string()
             }
-            Permission::Off => "No agent endpoint: `isoline session` can't see this editor.".to_string(),
+            Permission::Off => "No session endpoint: `isoline session` can't see this editor.".to_string(),
         };
         if let Some(s) = self.agent.session() {
             tip.push_str(&format!("\nsession {} · {}", s.pid, s.endpoint));
@@ -257,9 +260,11 @@ impl App {
             self.agent.set_permission(next, file.as_deref(), wake);
             self.message = Some((
                 match next {
-                    Permission::Edit => "agents may edit (every change is one undo step)",
-                    Permission::ReadOnly => "agents are read-only",
-                    Permission::Off => "agents disconnected",
+                    Permission::Edit => {
+                        "external programs may edit (every change is one undo step)"
+                    }
+                    Permission::ReadOnly => "external programs are read-only",
+                    Permission::Off => "external access off",
                 }
                 .into(),
                 DIM,
@@ -314,7 +319,7 @@ fn written(out: &Path, bytes: &[u8], w: u32, h: u32) -> Reply {
     Ok(json!({"path": out.to_string_lossy(), "width": w, "height": h}))
 }
 
-/// The code mark underlines and labels in a code view (#104).
+/// The code mark underlines and captions in a code view (#104).
 pub(super) fn paint_code_marks(
     ui: &Ui,
     out: &egui::text_edit::TextEditOutput,
@@ -331,7 +336,7 @@ pub(super) fn paint_code_marks(
             .pos_from_cursor(c)
             .translate(out.galley_pos.to_vec2())
     };
-    for (r, label) in marks {
+    for (r, caption) in marks {
         if r.start > text.len() {
             continue;
         }
@@ -357,7 +362,7 @@ pub(super) fn paint_code_marks(
             }
             start = eol + 1;
         }
-        if !label.is_empty() {
+        if !caption.is_empty() {
             let line_end = text[r.start..]
                 .find('\n')
                 .map_or(text.len(), |i| r.start + i);
@@ -365,7 +370,7 @@ pub(super) fn paint_code_marks(
             painter.text(
                 p.right_top() + vec2(theme::char_width(ui) * 3.0, 0.0),
                 egui::Align2::LEFT_TOP,
-                format!("◂ agent: {label}"),
+                format!("◂ {caption}"),
                 theme::mono(),
                 AGENT,
             );
