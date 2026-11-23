@@ -1,7 +1,9 @@
-//! `isoline session`: work alongside a user in the running editor (#104,
-//! docs/DESIGN.md §14.5). Each command finds an editor through its session
+//! `isoline session`: drive the running editor from outside, alongside its
+//! user (#104, #122, docs/DESIGN.md §14.6), for any external program (a
+//! script, an agent, …). Each command finds an editor through its session
 //! file, sends one request over the editor's local endpoint and prints the
-//! answer: text, or the response object with `--json`.
+//! answer: text, or the response object with `--json`. `mark`, `toast` and
+//! `graph … --live` edits take `--as NAME`: who they are from.
 //!
 //! `isoline graph … --live` goes through the same client ([`connect`],
 //! [`call`]).
@@ -34,7 +36,8 @@ pub struct Pick {
 
 #[derive(clap::Subcommand)]
 pub enum SessionCmd {
-    /// The running editors: pid, file, dirty flag, what agents may do
+    /// The running editors: pid, file, dirty flag, what external programs
+    /// may do
     Ls {
         #[arg(long)]
         json: bool,
@@ -104,7 +107,7 @@ pub enum SessionCmd {
         pick: Pick,
     },
     /// Point something out: outline nodes, or underline code
-    /// (`--code L1:C1-L2:C2`), in the agent colour with a label
+    /// (`--code L1:C1-L2:C2`), in the session colour with `NAME: label`
     Mark {
         names: Vec<String>,
         /// A code range instead of nodes: L1:C1-L2:C2 (1-based, end exclusive)
@@ -115,6 +118,9 @@ pub enum SessionCmd {
         /// Remove the mark after SECS
         #[arg(long, value_name = "SECS")]
         ttl: Option<f64>,
+        /// Who the mark is from (1-32 printable characters; default: external)
+        #[arg(long = "as", value_name = "NAME")]
+        as_: Option<String>,
         #[command(flatten)]
         pick: Pick,
     },
@@ -125,9 +131,12 @@ pub enum SessionCmd {
         #[command(flatten)]
         pick: Pick,
     },
-    /// Show a short message in the editor
+    /// Show a short message in the editor, as `NAME: text`
     Toast {
         text: String,
+        /// Who the message is from (1-32 printable characters; default: external)
+        #[arg(long = "as", value_name = "NAME")]
+        as_: Option<String>,
         #[command(flatten)]
         pick: Pick,
     },
@@ -210,7 +219,12 @@ pub fn connect(spec: Option<&str>, file: Option<&Path>) -> Result<Session, Faile
 
 /// Send `cmd` to `s`; the response, or why it failed.
 pub fn call(s: &Session, cmd: &str, args: Value) -> Result<Value, Failed> {
-    let r = client::send(s, &Request::new(cmd, args))
+    call_as(s, None, cmd, args)
+}
+
+/// [`call`] from `actor` (`--as`; `None`: the default, and no `"as"`).
+pub fn call_as(s: &Session, actor: Option<&str>, cmd: &str, args: Value) -> Result<Value, Failed> {
+    let r = client::send(s, &Request::new(cmd, args).by(actor))
         .map_err(|e| Failed::local(e.to_string(), EXIT_IO, "transport"))?;
     if r["ok"] == true {
         return Ok(r);
@@ -285,6 +299,7 @@ pub fn run(args: &SessionArgs) -> u8 {
             code,
             label,
             ttl,
+            as_,
             pick,
         } => {
             let mut a = json!({"label": label});
@@ -308,7 +323,9 @@ pub fn run(args: &SessionArgs) -> u8 {
             if let Some(t) = ttl {
                 a["ttl"] = json!(t);
             }
-            send(pick, "mark", a, |r| format!("mark {}\n", r["mark"]["id"]))
+            send_as(pick, as_.as_deref(), "mark", a, |r| {
+                format!("mark {}\n", r["mark"]["id"])
+            })
         }
         S::Unmark { id, pick } => {
             let a = match id.parse::<u64>() {
@@ -317,7 +334,11 @@ pub fn run(args: &SessionArgs) -> u8 {
             };
             send(pick, "unmark", a, |r| format!("removed {}\n", r["removed"]))
         }
-        S::Toast { text, pick } => send(pick, "toast", json!({"text": text}), |_| String::new()),
+        S::Toast { text, as_, pick } => {
+            send_as(pick, as_.as_deref(), "toast", json!({"text": text}), |_| {
+                String::new()
+            })
+        }
         S::Snapshot {
             what,
             name,
@@ -357,7 +378,24 @@ pub fn run(args: &SessionArgs) -> u8 {
 /// Send one command to the editor `pick` names; print `text(response)`, or
 /// the response with `--json`.
 fn send(pick: &Pick, cmd: &str, args: Value, text: impl FnOnce(&Value) -> String) -> u8 {
-    let r = connect(pick.session.as_deref(), None).and_then(|s| call(&s, cmd, args));
+    send_as(pick, None, cmd, args, text)
+}
+
+/// [`send`] from `actor` (`--as`), checked here first so a bad name fails
+/// the same way with or without an editor.
+fn send_as(
+    pick: &Pick,
+    actor: Option<&str>,
+    cmd: &str,
+    args: Value,
+    text: impl FnOnce(&Value) -> String,
+) -> u8 {
+    if let Some(a) = actor
+        && let Err(m) = isoline_session::check_actor(a)
+    {
+        return Failed::local(format!("--as: {m}"), EXIT_USAGE, "usage").report(pick.json);
+    }
+    let r = connect(pick.session.as_deref(), None).and_then(|s| call_as(&s, actor, cmd, args));
     match r {
         Ok(v) => {
             if pick.json {
@@ -424,7 +462,7 @@ fn list(v: &Value) -> String {
 
 fn state_text(v: &Value) -> String {
     let mut s = format!(
-        "{}{}  rev {}  counter {}  agents: {}\n",
+        "{}{}  rev {}  counter {}  external: {}\n",
         v["file"].as_str().unwrap_or("(untitled)"),
         if v["dirty"] == true { " [+]" } else { "" },
         v["revision"],

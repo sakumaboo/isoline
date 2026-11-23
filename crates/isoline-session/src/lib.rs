@@ -1,4 +1,6 @@
-//! The live agent session of the isoline editor (#104, docs/DESIGN.md §14.5).
+//! The live session of the isoline editor (#104, #122, docs/DESIGN.md
+//! §14.6): how an external program (a script, an agent, a file watcher, a
+//! test harness, …) drives the open editor.
 //!
 //! Each running `isoline-editor` listens on a **local** endpoint (a named
 //! pipe on Windows, a Unix socket elsewhere; never the network) and writes a
@@ -28,12 +30,59 @@ pub use events::{Event, EventLog};
 
 /// The protocol version: `"v"` of every request and response. A request for
 /// another version is refused with `"code": "version"`.
+///
+/// It changes only when a change would break a client or an editor of the
+/// same version. New **optional** request fields (`"as"`, #122) keep it:
+/// an editor that predates a field ignores it, and a request without one
+/// means what it always did.
 pub const PROTOCOL: u64 = 1;
+
+/// Who a request is from when it gives no `"as"`: undo labels, marks,
+/// toasts and events say `external`.
+pub const DEFAULT_ACTOR: &str = "external";
+
+/// The longest `"as"` name, in characters.
+pub const MAX_ACTOR: usize = 32;
+
+/// Check an `"as"` name (`--as NAME`): 1 to [`MAX_ACTOR`] printable
+/// characters, not all spaces, with no control characters (newlines, tabs,
+/// …) and no invisible formatting ones (zero-width, bidi overrides); and not
+/// `user`, which is the person at the editor.
+pub fn check_actor(name: &str) -> Result<(), String> {
+    let n = name.chars().count();
+    if name.trim().is_empty() {
+        return Err(format!(
+            "the name is empty; give 1 to {MAX_ACTOR} printable characters"
+        ));
+    }
+    if n > MAX_ACTOR {
+        return Err(format!(
+            "the name is {n} characters long; at most {MAX_ACTOR}"
+        ));
+    }
+    if let Some(c) = name.chars().find(|c| c.is_control() || invisible(*c)) {
+        return Err(format!(
+            "the name has the unprintable character U+{:04X}; use printable characters only (no newlines)",
+            c as u32
+        ));
+    }
+    if name.trim() == "user" {
+        return Err("`user` is the person at the editor; pick another name".into());
+    }
+    Ok(())
+}
+
+/// Characters that print as nothing or reorder the text around them.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
 
 /// The longest `events --wait`.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
 
-/// What the user lets agents do, from the status bar (#104). Saved per
+/// What the user lets external programs do, from the status bar (#104). Saved per
 /// user by the editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Permission {
@@ -136,11 +185,14 @@ pub fn allows(perm: Permission, k: Class) -> bool {
     }
 }
 
-/// A request: `{"v": 1, "token": "…", "cmd": "state", "args": {…}}`.
+/// A request: `{"v": 1, "token": "…", "cmd": "state", "args": {…}}`, and
+/// optionally `"as": "NAME"`, who it is from (#122).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub cmd: String,
     pub args: Value,
+    /// The `"as"` name, checked by [`check_actor`]; `None` for the default.
+    pub actor: Option<String>,
 }
 
 impl Request {
@@ -148,12 +200,29 @@ impl Request {
         Request {
             cmd: cmd.to_string(),
             args,
+            actor: None,
         }
     }
 
-    /// The request as one line of JSON, with `token`.
+    /// The request, from `actor` (`None`: the default).
+    pub fn by(mut self, actor: Option<&str>) -> Request {
+        self.actor = actor.map(str::to_string);
+        self
+    }
+
+    /// Who it is from: its `"as"`, else [`DEFAULT_ACTOR`].
+    pub fn actor(&self) -> &str {
+        self.actor.as_deref().unwrap_or(DEFAULT_ACTOR)
+    }
+
+    /// The request as one line of JSON, with `token`; `"as"` only when set,
+    /// so a request without a name is the line it was before #122.
     pub fn line(&self, token: &str) -> String {
-        json!({"v": PROTOCOL, "token": token, "cmd": self.cmd, "args": self.args}).to_string()
+        let mut v = json!({"v": PROTOCOL, "token": token, "cmd": self.cmd, "args": self.args});
+        if let Some(a) = &self.actor {
+            v["as"] = json!(a);
+        }
+        v.to_string()
     }
 
     /// A string argument.
@@ -301,7 +370,15 @@ impl Core {
             .get("cmd")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::new("bad_request", "the request has no \"cmd\""))?;
-        let req = Request::new(cmd, v.get("args").cloned().unwrap_or(json!({})));
+        let actor = match v.get("as") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(a)) => {
+                check_actor(a).map_err(|m| Error::usage(format!("\"as\": {m}")))?;
+                Some(a.as_str())
+            }
+            Some(_) => return Err(Error::usage("\"as\": the name is a string")),
+        };
+        let req = Request::new(cmd, v.get("args").cloned().unwrap_or(json!({}))).by(actor);
         let k = class(cmd)
             .ok_or_else(|| Error::new("unknown_command", format!("unknown command `{cmd}`")))?;
         let perm = self.permission();
@@ -310,9 +387,9 @@ impl Core {
                 "permission",
                 match perm {
                     Permission::ReadOnly => format!(
-                        "the editor is read-only for agents: `{cmd}` is refused (the user can allow edits in the status bar)"
+                        "the editor is read-only for external programs: `{cmd}` is refused (the user can allow edits in the status bar)"
                     ),
-                    _ => "the editor has disconnected agents".to_string(),
+                    _ => "the editor has switched external access off".to_string(),
                 },
             ));
         }
@@ -449,6 +526,66 @@ mod tests {
         let r = ask(&c, json!({"v": 1, "token": "secret", "cmd": "edit"}));
         assert_eq!(r["error"]["code"], "refused");
         assert_eq!(r["error"]["diagnostics"][0], 1);
+    }
+
+    #[test]
+    fn as_names_the_caller_and_is_checked() {
+        let c = core(Arc::new(|r: Request| {
+            Ok(json!({"actor": r.actor(), "named": r.actor.is_some()}))
+        }));
+        // No "as": the default, as before #122.
+        let r = ask(&c, json!({"v": 1, "token": "secret", "cmd": "toast"}));
+        assert_eq!(r["actor"], "external", "{r}");
+        assert_eq!(r["named"], false, "{r}");
+        let r = ask(
+            &c,
+            json!({"v": 1, "token": "secret", "cmd": "toast", "as": null}),
+        );
+        assert_eq!(r["actor"], "external", "{r}");
+        let r = ask(
+            &c,
+            json!({"v": 1, "token": "secret", "cmd": "toast", "as": "claude"}),
+        );
+        assert_eq!(r["actor"], "claude", "{r}");
+        let r = ask(
+            &c,
+            json!({"v": 1, "token": "secret", "cmd": "toast", "as": "ünï code"}),
+        );
+        assert_eq!(r["actor"], "ünï code", "{r}");
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("two\nlines"),
+            json!("tab\there"),
+            json!("bell\u{7}"),
+            json!("rtl\u{202e}"),
+            json!("zero\u{200b}width"),
+            json!("x".repeat(33)),
+            json!("user"),
+            json!(7),
+        ] {
+            let r = ask(
+                &c,
+                json!({"v": 1, "token": "secret", "cmd": "toast", "as": bad}),
+            );
+            assert_eq!(r["ok"], false, "{bad}: {r}");
+            assert_eq!(r["error"]["code"], "usage", "{bad}: {r}");
+            let m = r["error"]["message"].as_str().unwrap();
+            assert!(m.starts_with("\"as\": "), "{r}");
+        }
+        assert!(
+            check_actor(&"é".repeat(32)).is_ok(),
+            "characters, not bytes"
+        );
+        assert!(check_actor(&"é".repeat(33)).is_err());
+        // The line carries "as" only when it is set.
+        let plain: Value =
+            serde_json::from_str(&Request::new("toast", json!({})).line("t")).unwrap();
+        assert!(plain.get("as").is_none(), "{plain}");
+        let named: Value =
+            serde_json::from_str(&Request::new("toast", json!({})).by(Some("ci")).line("t"))
+                .unwrap();
+        assert_eq!(named["as"], "ci");
     }
 
     #[test]

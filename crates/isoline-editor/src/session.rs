@@ -1,5 +1,6 @@
-//! The editor's side of the live agent session (#104, docs/DESIGN.md
-//! §14.5): what `isoline session …` and `isoline graph … --live` reach.
+//! The editor's side of the live session (#104, #122, docs/DESIGN.md
+//! §14.6): what an external program (a script, an agent, …) reaches with
+//! `isoline session …` and `isoline graph … --live`.
 //!
 //! Window-free, so it runs headless in tests:
 //!
@@ -30,7 +31,8 @@ use serde_json::{Value, json};
 /// How long a server thread waits for the UI thread to answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long the status bar shows "agent" after the last request.
+/// How long the status bar shows a caller as connected after its last
+/// request.
 pub const CONNECTED_FOR: Duration = Duration::from_secs(30);
 
 /// The storage key of the permission (eframe's per-user storage).
@@ -42,13 +44,15 @@ pub struct Pending {
     pub reply: Sender<Reply>,
 }
 
-/// What an agent pointed out: nodes or a code range, outlined in the agent
-/// colour with a label.
+/// What an external program pointed out: nodes or a code range, outlined
+/// in the session colour with a label.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub id: u64,
     pub target: Target,
     pub label: String,
+    /// Who made it: the request's `--as` name, else `external`.
+    pub actor: String,
     pub until: Option<Instant>,
 }
 
@@ -63,8 +67,17 @@ pub enum Target {
 }
 
 impl Mark {
+    /// What the editor draws by the mark: `actor: label`, or the actor.
+    pub fn caption(&self) -> String {
+        if self.label.is_empty() {
+            self.actor.clone()
+        } else {
+            format!("{}: {}", self.actor, self.label)
+        }
+    }
+
     pub fn to_json(&self) -> Value {
-        let mut v = json!({"id": self.id, "label": self.label});
+        let mut v = json!({"id": self.id, "label": self.label, "actor": self.actor});
         match &self.target {
             Target::Nodes(n) => v["nodes"] = json!(n),
             Target::Code { from, to } => {
@@ -125,13 +138,24 @@ pub struct Agent {
     seen: Option<Observed>,
     /// The text revision: bumped on every change of the buffer's text.
     pub revision: u64,
-    /// The hash of a text an agent edit (or a reload) is about to make, and
-    /// who made it: the next text change with that hash is theirs.
-    expect: Option<(u64, &'static str, Option<String>)>,
+    /// The hash of a text a live edit (or a reload, or the user's undo) is
+    /// about to make, and who made it: the next text change with that hash
+    /// is theirs.
+    expect: Option<(u64, Expect)>,
     /// When the last request came.
     pub last_request: Option<Instant>,
     pub perm: Permission,
     shots: u64,
+}
+
+/// Who makes an expected text change.
+#[derive(Clone, Debug, PartialEq)]
+enum Expect {
+    /// A reload: no `edit` event.
+    Reload,
+    /// An `edit` event by `actor` (`user`, or the caller's name), with the
+    /// undo label.
+    Edit { actor: String, label: String },
 }
 
 /// The content hash of a text.
@@ -221,7 +245,7 @@ impl Agent {
         self.server.as_ref().map(|s| &s.session)
     }
 
-    /// Change what agents may do. `Off` stops listening; leaving `Off`
+    /// Change what external programs may do. `Off` stops listening; leaving `Off`
     /// starts again (a new token).
     pub fn set_permission(
         &mut self,
@@ -254,7 +278,7 @@ impl Agent {
         }
     }
 
-    /// Whether an agent spoke recently.
+    /// Whether an external program spoke recently.
     pub fn connected(&self) -> bool {
         self.last_request
             .is_some_and(|t| t.elapsed() < CONNECTED_FOR)
@@ -292,7 +316,9 @@ impl Agent {
             "unmark" => self.unmark(req),
             "toast" => match req.str("text") {
                 Some(t) if !t.trim().is_empty() => {
-                    host.toast(t);
+                    let actor = req.actor();
+                    host.toast(&format!("{actor}: {t}"));
+                    self.events.push("toast", Some(actor), json!({"text": t}));
                     Ok(json!({}))
                 }
                 _ => Err(Error::usage("toast needs \"text\"")),
@@ -399,10 +425,16 @@ impl Agent {
             .map(|s| s.label.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let label = format!("agent: {summary}");
+        let label = format!("{}: {summary}", req.actor());
         let changed = applied.text != text;
         if changed {
-            self.expect = Some((hash(&applied.text), "agent", Some(label.clone())));
+            self.expect = Some((
+                hash(&applied.text),
+                Expect::Edit {
+                    actor: req.actor().to_string(),
+                    label: label.clone(),
+                },
+            ));
             host.agent_edit(applied.text.clone(), label.clone());
         }
         let mut v = edit::applied_json(&applied, &shown, false, None);
@@ -450,11 +482,12 @@ impl Agent {
             id: self.next_mark,
             target,
             label,
+            actor: req.actor().to_string(),
             until,
         };
         let v = m.to_json();
         self.events
-            .push("mark", Some("agent"), json!({"mark": v.clone()}));
+            .push("mark", Some(req.actor()), json!({"mark": v.clone()}));
         self.marks.push(m);
         Ok(json!({"mark": v}))
     }
@@ -487,12 +520,18 @@ impl Agent {
     /// The next text change to `text` is the user's undo or redo, labelled
     /// `label`.
     pub fn expect_user(&mut self, text: &str, label: String) {
-        self.expect = Some((hash(text), "user", Some(label)));
+        self.expect = Some((
+            hash(text),
+            Expect::Edit {
+                actor: "user".into(),
+                label,
+            },
+        ));
     }
 
     /// The next text change to `text` was a reload, not the user's typing.
     pub fn expect_reload(&mut self, text: &str) {
-        self.expect = Some((hash(text), "reload", None));
+        self.expect = Some((hash(text), Expect::Reload));
     }
 
     /// Compare this frame with the last; push the events that differ.
@@ -503,11 +542,11 @@ impl Agent {
         if now.text_hash != seen.text_hash {
             self.revision += 1;
             match self.expect.take() {
-                Some((h, "reload", _)) if h == now.text_hash => {}
-                Some((h, actor, label)) if h == now.text_hash => {
+                Some((h, Expect::Reload)) if h == now.text_hash => {}
+                Some((h, Expect::Edit { actor, label })) if h == now.text_hash => {
                     self.events.push(
                         "edit",
-                        Some(actor),
+                        Some(&actor),
                         json!({"revision": self.revision, "label": label}),
                     );
                 }
@@ -710,7 +749,7 @@ mod tests {
                 token.clone(),
                 json!({}),
                 agent.events.clone(),
-                Arc::new(|r: Request| Ok(json!({"forward": r.cmd}))),
+                Arc::new(|r: Request| Ok(json!({"forward": r.actor}))),
             );
             let mut r = Rig {
                 agent,
@@ -731,13 +770,22 @@ mod tests {
         /// Send `cmd` through the core, then (if it was forwarded) run it
         /// on the editor side; the JSON response.
         fn ask(&mut self, cmd: &str, args: Value) -> Value {
-            let line = json!({"v": 1, "token": self.token, "cmd": cmd, "args": args});
+            self.ask_as(None, cmd, args)
+        }
+
+        /// [`Rig::ask`] with `"as": actor`.
+        fn ask_as(&mut self, actor: Option<&str>, cmd: &str, args: Value) -> Value {
+            let mut line = json!({"v": 1, "token": self.token, "cmd": cmd, "args": args});
+            if let Some(a) = actor {
+                line["as"] = json!(a);
+            }
             let first: Value = serde_json::from_str(&self.core.handle(&line.to_string())).unwrap();
             if first.get("forward").is_none() {
                 return first;
             }
+            assert_eq!(first["forward"], json!(actor), "the core passes \"as\" on");
             let (tx, _rx) = std::sync::mpsc::channel();
-            let req = Request::new(cmd, args);
+            let req = Request::new(cmd, args).by(actor);
             let reply = self
                 .agent
                 .handle(&mut self.host, &req, &tx)
@@ -783,7 +831,7 @@ mod tests {
             json!({"edits": [{"op": "rename", "node": "a", "to": "bump"}]}),
         );
         assert_eq!(e["ok"], true, "{e}");
-        assert_eq!(e["label"], "agent: renamed a → bump");
+        assert_eq!(e["label"], "external: renamed a → bump");
         assert!(
             r.host.doc.text.contains("let bump = k * 2"),
             "{}",
@@ -800,10 +848,10 @@ mod tests {
             .find(|e| e["kind"] == "edit")
             .unwrap()
             .clone();
-        assert_eq!(edit["actor"], "agent", "{ev}");
-        assert_eq!(edit["label"], "agent: renamed a → bump");
+        assert_eq!(edit["actor"], "external", "{ev}");
+        assert_eq!(edit["label"], "external: renamed a → bump");
         // Undo takes back exactly that step, with its label.
-        assert_eq!(r.host.undo().as_deref(), Some("agent: renamed a → bump"));
+        assert_eq!(r.host.undo().as_deref(), Some("external: renamed a → bump"));
         assert_eq!(r.host.doc.text, SRC);
         r.frame();
         let ev = r.ask("events", json!({"since": edit["id"]}));
@@ -909,6 +957,8 @@ mod tests {
             json!({"code": {"from": [2, 1], "to": [2, 6]}, "label": "here", "ttl": 0.05}),
         );
         assert_eq!(m2["mark"]["id"], 2, "{m2}");
+        assert_eq!(m2["mark"]["actor"], "external", "{m2}");
+        assert_eq!(r.agent.marks[1].caption(), "external: here");
         assert_eq!(
             r.ask("state", json!({}))["marks"].as_array().unwrap().len(),
             2
@@ -926,7 +976,61 @@ mod tests {
             "usage"
         );
         r.ask("toast", json!({"text": "done"}));
-        assert_eq!(r.host.toasts, ["done"]);
+        assert_eq!(r.host.toasts, ["external: done"]);
+    }
+
+    #[test]
+    fn as_names_the_caller_everywhere_it_shows() {
+        let mut r = Rig::new(SRC);
+        let c0 = r.agent.events.counter();
+        // The undo label, the edit's answer and its event.
+        let e = r.ask_as(
+            Some("claude"),
+            "edit",
+            json!({"edits": [{"op": "rename", "node": "a", "to": "bump"}]}),
+        );
+        assert_eq!(e["label"], "claude: renamed a → bump", "{e}");
+        // The mark, its answer, its caption and its event.
+        let m = r.ask_as(Some("ci"), "mark", json!({"nodes": ["k"], "label": "look"}));
+        assert_eq!(m["mark"]["actor"], "ci", "{m}");
+        assert_eq!(r.agent.marks[0].caption(), "ci: look");
+        let m = r.ask_as(Some("watcher"), "mark", json!({"nodes": ["k"]}));
+        assert_eq!(m["mark"]["actor"], "watcher", "{m}");
+        assert_eq!(r.agent.marks[1].caption(), "watcher", "no label: the name");
+        // The toast and its event.
+        r.ask_as(Some("claude"), "toast", json!({"text": "done"}));
+        assert_eq!(r.host.toasts, ["claude: done"]);
+        let ev = r.ask("events", json!({"since": c0}));
+        let by: Vec<(String, String)> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["actor"].as_str().unwrap_or("-").to_string(),
+                )
+            })
+            .collect();
+        let want: Vec<(String, String)> = [
+            ("edit", "claude"),
+            ("mark", "ci"),
+            ("mark", "watcher"),
+            ("toast", "claude"),
+        ]
+        .iter()
+        .map(|(k, a)| (k.to_string(), a.to_string()))
+        .collect();
+        assert_eq!(by, want, "{ev}");
+        assert_eq!(ev["events"][0]["label"], "claude: renamed a → bump");
+        assert_eq!(ev["events"][3]["text"], "done");
+        assert_eq!(r.host.undo().as_deref(), Some("claude: renamed a → bump"));
+        // A bad name: refused before it reaches the editor, nothing changes.
+        for bad in ["", "two\nlines", "user", &"x".repeat(33)] {
+            let e = r.ask_as(Some(bad), "toast", json!({"text": "hi"}));
+            assert_eq!(e["error"]["code"], "usage", "{bad:?}: {e}");
+        }
+        assert_eq!(r.host.toasts.len(), 1);
     }
 
     #[test]

@@ -44,11 +44,12 @@ fn editor(test: &str) -> Editor {
                     "permission": "edit"})),
                 "text" => Ok(json!({"text": "param k = 5\nout k = k\n", "revision": 3})),
                 "edit" => Ok(
-                    json!({"edits": [{"op": "set", "label": "agent: x", "note": ""}],
+                    json!({"edits": [{"op": "set", "label": format!("{}: x", r.actor()), "note": ""}],
                     "changed_text": true}),
                 ),
                 "select" => Ok(json!({"selection": r.args["nodes"]})),
-                "mark" => Ok(json!({"mark": {"id": 4}})),
+                "mark" => Ok(json!({"mark": {"id": 4, "actor": r.actor()}})),
+                "toast" => Ok(json!({})),
                 "snapshot" => Ok(json!({"path": r.args["out"]})),
                 _ => Err(Error::new("conflict", "the user is typing")),
             }
@@ -150,7 +151,7 @@ fn graph_live_goes_through_the_editor() {
     let (code, _, err) = isoline(&e, &["graph", "set", p(&e.file), "k.value", "4", "--live"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("agent: x") && err.contains("one undo step"),
+        err.contains("external: x") && err.contains("one undo step"),
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(&e.file).unwrap(), disk);
@@ -166,6 +167,7 @@ fn graph_live_goes_through_the_editor() {
         edit.args["edits"],
         json!([{"op": "set", "to": "k.value", "value": "4"}])
     );
+    assert_eq!(edit.actor, None, "no --as: no \"as\" field");
     // --dry-run --live diffs against the buffer.
     let (code, out, _) = isoline(
         &e,
@@ -192,4 +194,107 @@ fn graph_live_goes_through_the_editor() {
     let (code, _, err) = isoline(&e, &["graph", "rm", p(&other), "a", "--live"]);
     assert_eq!(code, 3);
     assert!(err.contains("no running editor has"), "{err}");
+}
+
+#[test]
+fn as_names_the_caller() {
+    let e = editor("as");
+    // A live edit, a mark and a toast carry the name.
+    let (code, _, err) = isoline(
+        &e,
+        &[
+            "graph",
+            "set",
+            p(&e.file),
+            "k.value",
+            "4",
+            "--live",
+            "--as",
+            "claude",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("claude: x"), "{err}");
+    let (code, out, _) = isoline(
+        &e,
+        &[
+            "session", "mark", "k", "--label", "look", "--as", "ci", "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["mark"]["actor"],
+        "ci"
+    );
+    let (code, _, _) = isoline(&e, &["session", "toast", "done", "--as", "my script"]);
+    assert_eq!(code, 0);
+    let (code, _, _) = isoline(&e, &["session", "toast", "plain"]);
+    assert_eq!(code, 0);
+    {
+        let asked = e.asked.lock().unwrap();
+        let by = |cmd: &str| -> Vec<Option<String>> {
+            asked
+                .iter()
+                .filter(|r| r.cmd == cmd)
+                .map(|r| r.actor.clone())
+                .collect()
+        };
+        assert_eq!(by("edit"), [Some("claude".to_string())]);
+        assert_eq!(by("mark"), [Some("ci".to_string())]);
+        assert_eq!(by("toast"), [Some("my script".to_string()), None]);
+    }
+
+    // A bad name: exit 2 with a clear message, or a JSON error with --json;
+    // nothing reaches the editor.
+    let before = e.asked.lock().unwrap().len();
+    let long = "x".repeat(33);
+    for bad in ["", "two\nlines", "tab\there", "user", long.as_str()] {
+        let (code, _, err) = isoline(&e, &["session", "toast", "hi", "--as", bad]);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(err.contains("--as"), "{bad:?}: {err}");
+        let (code, out, _) = isoline(&e, &["session", "mark", "k", "--as", bad, "--json"]);
+        assert_eq!(code, 2, "{bad:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "usage", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("--as: "),
+            "{v}"
+        );
+        let (code, out, _) = isoline(
+            &e,
+            &[
+                "graph",
+                "set",
+                p(&e.file),
+                "k.value",
+                "4",
+                "--live",
+                "--as",
+                bad,
+                "--json",
+            ],
+        );
+        assert_eq!(code, 2, "{bad:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["message"].as_str().unwrap().starts_with("--as: "), "{v}");
+    }
+    let (_, _, err) = isoline(&e, &["session", "toast", "hi", "--as", "two\nlines"]);
+    assert!(
+        err.contains("U+000A") && err.contains("no newlines"),
+        "{err}"
+    );
+    assert_eq!(e.asked.lock().unwrap().len(), before);
+
+    // --as needs --live on a graph edit.
+    let (code, _, err) = isoline(
+        &e,
+        &["graph", "set", p(&e.file), "k.value", "4", "--as", "x"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--live"), "{err}");
 }

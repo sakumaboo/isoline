@@ -20,7 +20,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xb0, 0x00);
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
 pub const WARNING: Color32 = Color32::from_rgb(0xd7, 0xaf, 0x5f);
 pub const OK: Color32 = Color32::from_rgb(0x87, 0xaf, 0x87);
-/// What an agent points out, changes or says (#104): marks, toasts, the
+/// What an external program points out, changes or says (#104): marks, toasts, the
 /// status bar's indicator.
 pub const AGENT: Color32 = Color32::from_rgb(0xd7, 0x87, 0xff);
 

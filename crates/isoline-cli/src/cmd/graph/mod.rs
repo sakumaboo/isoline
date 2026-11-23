@@ -33,7 +33,7 @@ pub struct GraphArgs {
 pub struct Live {
     /// Work on the running editor's buffer (unsaved edits included)
     /// instead of the file: an edit becomes one undo step labelled
-    /// "agent: …" there
+    /// "external: …" there (or with the --as name)
     #[arg(long)]
     pub live: bool,
     /// With --live: the editor, by pid or file (default: the one with FILE open)
@@ -53,6 +53,10 @@ pub struct EditOut {
     pub json: bool,
     #[command(flatten)]
     pub live: Live,
+    /// With --live: who the edit is from, shown in the editor's undo label
+    /// and event log (1-32 printable characters; default: external)
+    #[arg(long = "as", value_name = "NAME", requires = "live")]
+    pub as_: Option<String>,
 }
 
 fn xy(s: &str) -> Result<(i64, i64), String> {
@@ -519,6 +523,11 @@ fn edits(file: &Path, out: &EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u
         Ok(l) => l,
         Err((msg, code)) => return fail(out.json, &msg, code, None),
     };
+    if let Some(name) = &out.as_
+        && let Err(m) = isoline_session::check_actor(name)
+    {
+        return fail(out.json, &format!("--as: {m}"), EXIT_USAGE, None);
+    }
     if out.live.live && !out.dry_run {
         return live_edits(file, out, &list);
     }
@@ -608,10 +617,10 @@ fn live_text(file: &Path, live: &Live) -> Result<String, crate::cmd::session::Fa
 /// its buffer as one undo step (refusing them as a CLI edit would, or when
 /// they touch what the user is typing in).
 fn live_edits(file: &Path, out: &EditOut, list: &[Edit]) -> u8 {
-    use crate::cmd::session::{call, connect};
+    use crate::cmd::session::{call_as, connect};
     let edits: Vec<Value> = list.iter().map(Edit::to_json).collect();
     let r = connect(out.live.session.as_deref(), Some(file))
-        .and_then(|s| call(&s, "edit", json!({"edits": edits})));
+        .and_then(|s| call_as(&s, out.as_.as_deref(), "edit", json!({"edits": edits})));
     match r {
         Ok(v) => {
             if out.json {
