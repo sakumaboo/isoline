@@ -35,6 +35,11 @@ pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
 /// The stripe on a block node's left edge.
 pub const BLOCK: Color32 = Color32::from_rgb(0x5f, 0x87, 0xaf);
 
+/// The stripe on a `pass` node's left edge, and the `▦` mark on nodes that
+/// call a multi-pass builtin (#79, docs/DESIGN.md §19.9): a muted blue,
+/// greyer and darker than [`BLOCK`] so the two kinds stay apart.
+pub const PASS: Color32 = Color32::from_rgb(0x5a, 0x6e, 0x96);
+
 // Port colours by type: muted, so the amber accent stays for selection.
 pub const TY_FLOAT: Color32 = Color32::from_rgb(0xa0, 0xa8, 0xb0);
 pub const TY_INT: Color32 = Color32::from_rgb(0x7f, 0x8a, 0x96);

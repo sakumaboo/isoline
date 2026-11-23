@@ -21,6 +21,7 @@ pub mod instances;
 pub mod lines;
 pub mod literal;
 pub mod palette;
+pub mod passes;
 pub mod pathops;
 pub mod placement;
 pub mod ports;

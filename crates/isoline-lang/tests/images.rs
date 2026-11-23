@@ -258,12 +258,17 @@ fn thumbnails_show_values_that_read_images() {
     let (c, extra) = compile_with_extra_outputs(src, &opts(mem()), (8, 8), pick);
     assert!(!c.has_errors(), "{:?}", c.diagnostics);
     let extra = extra.unwrap();
-    // `t` reads only the image and is kept; `q` reads a computed pass.
+    // Both are kept: `t` reads only the image, and `q` reads a computed
+    // pass, which the thumbnail program carries (#79).
     for s in [&extra.program, &extra.gpu_program] {
         let names: Vec<_> = s.main.outputs.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["t"]);
-        assert_eq!(s.passes.len(), 1);
-        assert!(matches!(s.passes[0].kind, PassKind::Image(_)));
+        assert_eq!(names, ["t", "q"]);
+        assert!(
+            s.passes
+                .iter()
+                .any(|p| matches!(p.kind, PassKind::Image(_)))
+        );
+        assert!(s.passes.iter().any(|p| matches!(p.kind, PassKind::Eval(_))));
     }
 }
 

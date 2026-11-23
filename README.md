@@ -78,7 +78,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline edit [FILE]` | open the editor |
 | `isoline lsp` | the language server, on stdin/stdout ([editor integrations](#editor-integrations)) |
 | `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
-| `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`, `--live`); `graph apply FILE edits.json` runs several, all or nothing |
+| `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|materialise\|dematerialise\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`, `--live`); `graph apply FILE edits.json` runs several, all or nothing |
 | `isoline session ls\|state\|events\|select\|focus\|mark\|snapshot\|…` | drive the open editor from outside, alongside its user ([below](#driving-the-open-editor-from-outside)) |
 
 Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
@@ -206,7 +206,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | `F2` · `Ctrl+D` · `Del` | rename · duplicate · delete |
 | `Ctrl+C` · `Ctrl+X` · `Ctrl+V` on the canvas (or the node / canvas menu) | copy · cut the selected nodes to the clipboard as isoline text · paste it under the mouse, keeping the layout: names the file has get fresh ones (the pasted nodes stay wired to each other), names it lacks are unwired; one undo step |
 | `p`, or right-click empty canvas | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
-| right-click a node | edit, show / hide preview (any block, `let`, `out` or vector / colour `param`), set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, … |
+| right-click a node | edit, show / hide preview (any block, `let`, `out` or vector / colour `param`), set colour… / edit doc (`#[color]`, `#[doc]`), collapse, promote to block / inline, materialise as pass / make plain let, … |
 | hover a node, a port, a palette entry or a name in code | what it is: a builtin's signature and doc, a block's header, a param's type and range, a `#[doc]` |
 | `u` / `Ctrl+Z` · `Ctrl+Shift+Z` / `Ctrl+Y` | undo · redo (one history for canvas, nodes and code) |
 | `i` · `Esc` · `:` · `Ctrl+P` | edit text (INSERT) · back to NORMAL · command line · palette |
@@ -221,6 +221,17 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | `Ctrl+Shift+E` · `:export` | File → Export…: pick a folder, size, outputs, PNG / EXR and bit depth per output, and backend; bakes through `isoline build`'s code, so the files are the same bytes. "Remember settings" writes them as a `[[target]]` in `isoline.toml`, so `isoline build` reproduces the export |
 | `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
+
+**Passes.** A `pass` node has a muted blue stripe and its grid as subtitle (`pass 512²
+clamp`, `pass auto wrap`); a node that calls a multi-pass builtin (`blur`,
+`distance_transform`, …) has a `▦` mark, and its tooltip says at what size. The
+node menu's "materialise as pass" turns a `let` into a `pass` (and "make plain let"
+back), as one undo step; the add-node list has "pass" too. The preview keeps the
+results of passes in memory (up to 512 MiB per backend, least recently used first
+out), so an edit re-runs only the passes it reaches: dragging a colour after a blur
+does not re-run the blur. While a long chain of passes bakes, the status line shows
+`pass 3/7 · NAME` with a `✕`; an edit, the `✕` or `:cancel` stops it between passes
+and the preview keeps its last image. Thumbnails show values that read passes too.
 
 Press `?` inside the editor for every key and mouse action.
 

@@ -20,6 +20,8 @@ pub enum Entry {
     Param(Type),
     /// `out NAME = …` (#47).
     Out,
+    /// `pass NAME = …` (#79): the wired value, computed once on a grid.
+    Pass,
     /// A call to the `fn` defined by statement `.0` of the file (#68).
     Fn(usize),
     /// An expression preset: index into [`crate::args::PRESETS`] (#85).
@@ -122,12 +124,14 @@ fn param_value(t: Type) -> &'static str {
     }
 }
 const OUT_BASE: &str = "output";
+/// A new pass's name (`pass` itself is a keyword).
+const PASS_BASE: &str = "stored";
 /// The value of an `out` not opened from a port: a float field, so the
 /// output shows a visible ramp.
 const OUT_PLACEHOLDER: &str = "uv.x";
 
 /// The param and out entries, as the empty-canvas menu lists them.
-pub const IO_ENTRIES: [(&str, Entry); 7] = [
+pub const IO_ENTRIES: [(&str, Entry); 8] = [
     ("param int", Entry::Param(Type::Int)),
     ("param float", Entry::Param(Type::Float)),
     ("param vec2", Entry::Param(Type::Vec2)),
@@ -135,6 +139,7 @@ pub const IO_ENTRIES: [(&str, Entry); 7] = [
     ("param vec4", Entry::Param(Type::Vec4)),
     ("param color", Entry::Param(Type::Color)),
     ("out", Entry::Out),
+    ("pass", Entry::Pass),
 ];
 
 /// Every entry, in palette order: "empty block", the param and out
@@ -156,6 +161,7 @@ pub fn items() -> Vec<Item> {
         "A new vec4 param, a slider per component from 0 to 1.",
         "A new colour param with a colour picker.",
         "A new output: wired from the port it was opened from, else uv.x.",
+        "A new pass (docs/DESIGN.md §19.2): the value of the port it was opened from,          computed once on a grid at the bake size and sampled by what reads it.",
     ];
     for ((name, entry), doc) in IO_ENTRIES.into_iter().zip(docs) {
         v.push(Item {
@@ -325,7 +331,9 @@ pub fn visible(items: &[Item], query: &str, from: Option<Option<Type>>) -> Vec<u
         .collect()
 }
 
-pub const KEYWORDS: [&str; 7] = ["param", "let", "out", "set", "block", "fn", "in"];
+pub const KEYWORDS: [&str; 9] = [
+    "param", "let", "out", "set", "block", "fn", "in", "pass", "with",
+];
 /// Implicit values and constants, which the checker will not let a
 /// statement redefine.
 pub const RESERVED: [&str; 6] = ["uv", "texel", "pi", "tau", "true", "false"];
@@ -571,6 +579,7 @@ pub fn insert(
         Entry::EmptyBlock => BLOCK_BASE,
         Entry::Param(t) => param_base(t),
         Entry::Out => OUT_BASE,
+        Entry::Pass => PASS_BASE,
         Entry::Fn(_) => func.map_or("call", |f| f.1),
         Entry::Expr(j) => crate::args::PRESETS.get(j).ok_or("no such preset")?.0,
         Entry::Input(n) => n,
@@ -595,6 +604,7 @@ pub fn insert(
         Entry::EmptyBlock => StmtKind::Block,
         Entry::Param(_) => StmtKind::Param,
         Entry::Out => StmtKind::Out,
+        Entry::Pass => StmtKind::Pass,
     };
     // The candidate statements, in order of preference.
     let bodies: Vec<String> = match entry {
@@ -642,6 +652,10 @@ pub fn insert(
             "out {name} = {}",
             src.as_deref().unwrap_or(OUT_PLACEHOLDER)
         )],
+        Entry::Pass => vec![format!(
+            "pass {name} = {}",
+            src.as_deref().unwrap_or(OUT_PLACEHOLDER)
+        )],
         Entry::Input(_) => Vec::new(),
     };
     let mut first_error = None;
@@ -660,6 +674,7 @@ pub fn insert(
         Entry::EmptyBlock => "an empty block",
         Entry::Param(_) => "a param",
         Entry::Out => "an out",
+        Entry::Pass => "a pass",
         Entry::Expr(j) => crate::args::PRESETS[j].0,
         Entry::Input(n) => n,
     };
@@ -1081,6 +1096,41 @@ let color = #ffffff
         assert_eq!(r2.name, "output2");
     }
 
+    /// "pass" (#79): `pass NAME = source`, right after the source, wired.
+    #[test]
+    fn passes_take_the_port_they_were_opened_from() {
+        let t = example();
+        let file = compiled(&t).file;
+        let mask = From {
+            src: Source {
+                name: "mask".into(),
+                output: None,
+            },
+            ty: Some(Type::Float),
+        };
+        let r = insert(&t, &file, Entry::Pass, (900, 40), Some(&mask)).unwrap();
+        assert_eq!(r.name, "stored");
+        assert!(
+            r.text.contains(
+                "pass stored = mask
+"
+            ),
+            "{}",
+            r.text
+        );
+        clean(&r.text);
+        let c = compiled(&r.text);
+        let g = crate::graph::build(&r.text, &c);
+        let p = g
+            .nodes
+            .iter()
+            .position(|n| n.name == "stored" && n.kind == Some(StmtKind::Pass))
+            .unwrap();
+        let m = g.nodes.iter().position(|n| n.name == "mask").unwrap();
+        assert!(g.edges.iter().any(|e| e.from == m && e.to == p));
+        assert_eq!(crate::graph::subtitle(&g.nodes[p]), "pass auto wrap");
+    }
+
     #[test]
     fn vector_and_colour_params_compile() {
         let t = "out o = uv.x\n";
@@ -1183,10 +1233,11 @@ let color = #ffffff
             Entry::Builtin(b) => b.params.iter().any(|p| kind_takes(p.kind, Type::Sdf)),
             _ => true,
         }));
-        // An untyped port only hides the params and the implicit values.
+        // An untyped port only hides the params and the implicit values
+        // (the IO entries less "out" and "pass").
         assert_eq!(
             visible(&items, "", Some(None)).len(),
-            visible(&items, "", None).len() - IO_ENTRIES.len() + 1 - crate::graph::IMPLICIT.len()
+            visible(&items, "", None).len() - IO_ENTRIES.len() + 2 - crate::graph::IMPLICIT.len()
         );
     }
 
@@ -1216,7 +1267,8 @@ let color = #ffffff
                 "param vec3",
                 "param vec4",
                 "param color",
-                "out"
+                "out",
+                "pass"
             ]
         );
         assert_eq!(items[search(&items, "param fl")[0]].name, "param float");

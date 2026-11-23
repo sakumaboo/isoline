@@ -331,7 +331,7 @@ pub struct ExtraOutput {
 pub enum ExtraTarget {
     /// Output `output` of block `block`.
     BlockOutput { block: String, output: String },
-    /// The top-level `let` of this name.
+    /// The top-level `let` (or `pass` item, #79) of this name.
     Let(String),
     /// The param of this name, at its current value.
     Param(String),
@@ -363,7 +363,20 @@ fn extra_lets(
                 ExtraTarget::BlockOutput { block, output } => {
                     let_expr(find_let(&format!("{block}.{output}"))?)
                 }
-                ExtraTarget::Let(name) => let_expr(find_let(name)?),
+                // A `pass` item is read like a `let` (#79).
+                ExtraTarget::Let(name) => match find_let(name) {
+                    Some(i) => let_expr(i),
+                    None => {
+                        let i = checked.passes.iter().rposition(|p| p.name == *name)?;
+                        let p = &checked.passes[i];
+                        check::TExpr {
+                            kind: check::TKind::Pass(i),
+                            ty: p.ty,
+                            span: p.span,
+                            konst: None,
+                        }
+                    }
+                },
                 ExtraTarget::Param(name) => {
                     let index = checked.params.iter().position(|p| p.name == *name)?;
                     let p = &checked.params[index];

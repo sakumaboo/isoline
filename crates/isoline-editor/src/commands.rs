@@ -46,6 +46,8 @@ pub enum Command {
     Fmt,
     /// `:help`
     Help,
+    /// `:cancel`: stop the running preview bake at its next pass (#79).
+    Cancel,
     /// `:paths relative|absolute`: every path argument (#99).
     Paths(isoline_lang::paths::Mode),
     /// `:path relative|absolute|browse`: the path string under the cursor
@@ -73,6 +75,10 @@ pub const PALETTE: &[(&str, &str)] = &[
     ("size 1024", "preview at 1024²"),
     ("backend cpu", "preview on the CPU (deterministic; default)"),
     ("backend gpu", "preview on the GPU (faster at large sizes)"),
+    (
+        "cancel",
+        "stop a long preview bake between passes (keeps the last image)",
+    ),
     ("help", "keys and commands"),
     ("q", "quit"),
 ];
@@ -114,6 +120,7 @@ pub fn parse(input: &str) -> Result<Command, String> {
         },
         "fmt" => Command::Fmt,
         "help" | "h" => Command::Help,
+        "cancel" => Command::Cancel,
         "paths" => match arg.and_then(isoline_lang::paths::Mode::parse) {
             Some(m) => Command::Paths(m),
             None => return Err("usage: :paths relative|absolute".into()),
@@ -150,6 +157,7 @@ mod tests {
         );
         assert!(parse(":paths sideways").is_err() && parse(":path").is_err());
         assert_eq!(parse(":w").unwrap(), Command::Write(None));
+        assert_eq!(parse(":cancel").unwrap(), Command::Cancel);
         assert_eq!(
             parse("w out/x.isoline").unwrap(),
             Command::Write(Some("out/x.isoline".into()))

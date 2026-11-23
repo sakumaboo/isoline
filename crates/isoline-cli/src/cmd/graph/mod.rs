@@ -209,6 +209,20 @@ pub enum GraphCmd {
         #[command(flatten)]
         out: EditOut,
     },
+    /// Turn a let into a pass: computed once on a grid, then sampled
+    Materialise {
+        file: PathBuf,
+        name: String,
+        #[command(flatten)]
+        out: EditOut,
+    },
+    /// Turn a pass back into a plain let (drops its `with` settings)
+    Dematerialise {
+        file: PathBuf,
+        name: String,
+        #[command(flatten)]
+        out: EditOut,
+    },
     /// Collapse a node to its header (#[collapsed]); --off expands it
     Collapse {
         file: PathBuf,
@@ -381,6 +395,12 @@ pub fn run(args: &GraphArgs) -> u8 {
         G::Dup { file, name, out } => edits(file, out, Ok(vec![Edit::Dup(name.clone())])),
         G::Promote { file, name, out } => edits(file, out, Ok(vec![Edit::Promote(name.clone())])),
         G::Inline { file, name, out } => edits(file, out, Ok(vec![Edit::Inline(name.clone())])),
+        G::Materialise { file, name, out } => {
+            edits(file, out, Ok(vec![Edit::Materialise(name.clone())]))
+        }
+        G::Dematerialise { file, name, out } => {
+            edits(file, out, Ok(vec![Edit::Dematerialise(name.clone())]))
+        }
         G::Collapse {
             file,
             name,

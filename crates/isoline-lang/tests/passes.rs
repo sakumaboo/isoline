@@ -511,7 +511,7 @@ fn ir_text_has_a_header_per_pass() {
 }
 
 #[test]
-fn thumbnails_leave_out_block_outputs_that_read_a_pass() {
+fn thumbnails_keep_block_outputs_that_read_a_pass() {
     let src = format!(
         "pass p = {FIELD}\nblock a(h: float = p) -> m: float {{\n    h\n}}\nblock b() -> m: float {{\n    uv.x\n}}\nout o = a + b"
     );
@@ -537,10 +537,10 @@ fn thumbnails_leave_out_block_outputs_that_read_a_pass() {
         .iter()
         .map(|o| o.name.as_str())
         .collect();
-    assert_eq!(names, ["b"]);
-    assert_eq!(extra.gpu_program.main.outputs.len(), 1);
-    // Thumbnails never compute a pass.
-    assert!(extra.program.is_single() && extra.gpu_program.is_single());
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(extra.gpu_program.main.outputs.len(), 2);
+    // `a` reads `p`, so the thumbnail program computes it (#79).
+    assert!(!extra.program.is_single() && !extra.gpu_program.is_single());
 }
 
 #[test]

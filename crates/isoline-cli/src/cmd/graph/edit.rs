@@ -50,6 +50,10 @@ pub enum Edit {
     Dup(String),
     Promote(String),
     Inline(String),
+    /// `let` → `pass` (#79).
+    Materialise(String),
+    /// `pass` → `let` (#79).
+    Dematerialise(String),
     Collapse {
         node: String,
         on: bool,
@@ -75,6 +79,8 @@ impl Edit {
             Edit::Dup(_) => "dup",
             Edit::Promote(_) => "promote",
             Edit::Inline(_) => "inline",
+            Edit::Materialise(_) => "materialise",
+            Edit::Dematerialise(_) => "dematerialise",
             Edit::Collapse { .. } => "collapse",
             Edit::Preview { .. } => "preview",
         }
@@ -153,6 +159,8 @@ impl Edit {
             "dup" => Edit::Dup(s("node")?),
             "promote" => Edit::Promote(s("node")?),
             "inline" => Edit::Inline(s("node")?),
+            "materialise" => Edit::Materialise(s("node")?),
+            "dematerialise" => Edit::Dematerialise(s("node")?),
             "collapse" => Edit::Collapse {
                 node: s("node")?,
                 on: on(),
@@ -184,7 +192,11 @@ impl Edit {
             Edit::Wire { from, to } => json!({"from": from, "to": to}),
             Edit::Unwire { to, from } => json!({"to": to, "from": from}),
             Edit::Set { to, value } => json!({"to": to, "value": value}),
-            Edit::Dup(n) | Edit::Promote(n) | Edit::Inline(n) => json!({"node": n}),
+            Edit::Dup(n)
+            | Edit::Promote(n)
+            | Edit::Inline(n)
+            | Edit::Materialise(n)
+            | Edit::Dematerialise(n) => json!({"node": n}),
             Edit::Collapse { node, on } => json!({"node": node, "on": on}),
             Edit::Preview { node, output, on } => {
                 json!({"node": node, "output": output, "on": on})
@@ -352,6 +364,16 @@ pub fn apply_one(text: &str, path: Option<&Path>, e: &Edit) -> Result<(String, S
             let s = m.stmt(node)?;
             let t = refactor::inline(text, &m.compiled, s)?;
             done(t, format!("inlined {node}"))
+        }
+        Edit::Materialise(node) => {
+            let s = m.stmt(node)?;
+            let t = isoline_edit::passes::materialise(text, &m.compiled, s)?;
+            done(t, format!("materialised {node} as a pass"))
+        }
+        Edit::Dematerialise(node) => {
+            let s = m.stmt(node)?;
+            let t = isoline_edit::passes::make_plain(text, &m.compiled, s)?;
+            done(t, format!("made {node} a plain let"))
         }
         Edit::Collapse { node, on } => {
             let s = m.stmt(node)?;
@@ -754,6 +776,8 @@ mod tests {
             Edit::Dup("a".into()),
             Edit::Promote("a".into()),
             Edit::Inline("a".into()),
+            Edit::Materialise("a".into()),
+            Edit::Dematerialise("a".into()),
             Edit::Collapse {
                 node: "a".into(),
                 on: false,

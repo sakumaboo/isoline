@@ -202,11 +202,19 @@ pub fn node(g: &Graph, i: usize, file: &File, src: &str) -> Option<String> {
         let kw = match kind {
             StmtKind::Param => "param",
             StmtKind::Out => "out",
+            StmtKind::Pass => "pass",
             _ => "let",
         };
         let mut head = format!("{kw} {}{}", n.name, typed(ty));
         if let Some(v) = value {
             head += &format!(" = {v}");
+        }
+        if let Some(w) = stmt
+            .and_then(|s| s.pass.as_deref())
+            .and_then(|p| Some(p.with?.to(p.settings.last()?.span)))
+            .and_then(|w| src.get(w.range()))
+        {
+            head += &format!(" {}", squash(w, 40));
         }
         if let Some((lo, hi)) = stmt.and_then(|s| s.range.as_ref())
             && let (Some(lo), Some(hi)) = (src.get(lo.span.range()), src.get(hi.span.range()))

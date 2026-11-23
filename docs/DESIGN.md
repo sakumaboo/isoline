@@ -1504,11 +1504,7 @@ the command line, not the source. The codes are in a range of their own for the 
 | Code | Meaning |
 |---|---|
 | E0901 | `--only` names no `out`, `let`, param or block output (or none of the prefix's kind) |
-| E0902 | `--only` names a value that reads a computed pass |
-
-**Known limitation (pending #79).** A value that reads a computed `pass` cannot be baked
-on its own yet (E0902), because the extra program never runs a pass (§19.9). Bake an
-`out` that uses it instead.
+| E0902 | retired in #79: a value that reads a computed pass now bakes on its own, through its stages |
 
 `isoline nodes FILE.isoline` lists the file's `block`s and `fn`s in source order, each
 with its signature and `#[doc("…")]`; `isoline nodes FILE NAME` shows one, with its
@@ -2444,6 +2440,7 @@ json` objects.
 | `set FILE DST.INPUT VALUE` | an inline widget: numbers, `x, y` / `vec2(x, y)` and colours are checked as the widget checks them (`literal::checked`, `actions::set_value`) |
 | `dup FILE NAME` | duplicate (`refactor::duplicate`) |
 | `promote FILE NAME` / `inline FILE NAME` | promote a `let` to a block / inline a block (`refactor::promote`, `refactor::inline`) |
+| `materialise FILE NAME` / `dematerialise FILE NAME` | turn a `let` into a `pass` / a `pass` into a plain `let`, dropping its settings (`passes::materialise`, `passes::make_plain`, #79) |
 | `collapse FILE NAME [--off]` | `#[collapsed]` (`placement::set_flag`) |
 | `preview FILE NAME [--output O] [--off]` | `#[preview]` (`placement::set_preview`) |
 | `apply FILE EDITS.json` | several of the above, in order |
@@ -2963,7 +2960,8 @@ and `curvature` take their step as at least one texel of every pass the field re
 (same IR, same text for `isoline ir`, same stamps). `isoline build` and the editor's
 preview bake graphs with passes through their stages on either backend
 (`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
-prints one shader per stage. Thumbnails leave out a block output that reads a pass.
+prints one shader per stage. Thumbnails and `isoline build --only` values that read a
+pass bake through their stages too (#79, §19.9).
 Graphs with passes are examples like any other (`examples/blur.isoline`, with goldens
 in `tests/golden/`), so the example-wide tests (goldens, seams, the GPU cross-check,
 `fmt`, the editor's) bake them through their stages; `tests/passes/` keeps only graphs
@@ -3384,6 +3382,40 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - **Uniforms (#66).** Pass resolution, addressing, `steps` and the blur's `kind` are
   structural; every other operator argument becomes a uniform. A pass whose inputs did
   not change is not recomputed, even when its pipeline is reused.
+- **As implemented (#79).**
+  - *Runner hooks.* `isoline_core::stages` holds the pure rules: `pass_keys` gives
+    each pass a key from its IR, the values of the uniform slots it reads (by value,
+    not slot index), its grid with `auto` resolved, addressing, channels, its image's
+    hash and the keys of the passes it reads; `plan` picks the passes a bake runs
+    when some are already at hand (a kept pass also spares everything only it
+    reads). Both runners take a `StageHooks` (`isoline_cpu::bake_staged_with`,
+    `Gpu::bake_staged_with`): `cached` offers kept textures, `computed` hands back
+    new ones, and `proceed` is called before each pass (each GPU submission) and
+    before the output stage, and may stop the bake there (`None`). The GPU runner
+    waits for each submission before the next `proceed`, so progress is work done.
+    A dispatch is never stopped half-way.
+  - *Pass cache.* The preview worker keeps one LRU cache per backend (CPU planes,
+    GPU textures), shared by the preview and the thumbnails, capped at 512 MiB of
+    textures each (`passcache::CAP`); a texture over the cap is not kept. The
+    thumbnails' program is lowered at the thumbnail size, so its `auto` passes are
+    recomputed there (a few thousand texels) while fixed-grid passes come from the
+    preview's bake. Nothing is invalidated explicitly: a relevant edit changes the
+    key, and stale entries age out.
+  - *Progress and cancel.* The status line shows `pass 3/7 · NAME` and a `✕` while a
+    bake runs passes; a newer job or `:cancel` (or the `✕`) stops it at the next
+    boundary, the passes already computed stay cached, and the preview keeps its last
+    image. After a bake it shows how many passes ran and how many were cached. Bake
+    timing is measured in one place, `preview::bake` (`Timing`).
+  - *Canvas.* `pass` nodes have the `theme::PASS` stripe (`#5a6e96`, since `BLOCK`
+    already uses `#5f87af`) and the subtitle `pass RES ADDR` (`pass 512² clamp`,
+    `pass auto wrap`; the addressing default shown when not written). The `▦` mark
+    and its tooltip come from the builtin registry (`Category::Pass`), so new
+    multi-pass builtins get them unchanged. The node menu's "materialise as pass" /
+    "make plain let" are `isoline_edit::passes::{materialise, make_plain}` (also
+    `isoline graph materialise|dematerialise NAME`): one text edit and one undo step,
+    refused when the graph has errors or the result would not compile; making a pass
+    plain drops its `with` settings. The palette's "pass" inserts `pass stored =
+    SOURCE`.
 
 ### 19.10 Alternatives considered
 
