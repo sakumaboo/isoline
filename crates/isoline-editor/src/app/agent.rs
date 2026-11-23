@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{Id, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand, vec2};
-use isoline_cli::cmd::graph::model::{self, display_name};
+use isoline_cli::cmd::graph::model::{self, spec_name};
 use isoline_session::{Error, Permission, Reply, Request};
 use serde_json::{Value, json};
 
@@ -102,7 +102,7 @@ impl App {
             .nodes
             .iter()
             .filter(|n| sel.contains(&&canvas::key(n)))
-            .map(display_name)
+            .map(|n| spec_name(&self.graph, n))
             .collect();
         out.sort();
         out
@@ -434,13 +434,13 @@ impl Host for App {
             let f = nodes.iter().find(|n| canvas::key(n) == w.from)?;
             let t = nodes.iter().find(|n| canvas::key(n) == w.to)?;
             Some(json!({
-                "from": format!("{}.{}", display_name(f), f.outputs.get(w.out)?.name),
-                "to": format!("{}.{}", display_name(t), t.inputs.get(w.input)?.name),
+                "from": format!("{}.{}", spec_name(&self.graph, f), f.outputs.get(w.out)?.name),
+                "to": format!("{}.{}", spec_name(&self.graph, t), t.inputs.get(w.input)?.name),
             }))
         });
         let hover = self.hover.and_then(|h| {
             let n = nodes.get(h.node())?;
-            let mut v = json!({"node": display_name(n)});
+            let mut v = json!({"node": spec_name(&self.graph, n)});
             match h {
                 Hit::Input(_, k) => v["input"] = json!(n.inputs.get(k)?.name),
                 Hit::Output(_, k) => v["output"] = json!(n.outputs.get(k)?.name),
@@ -464,7 +464,7 @@ impl Host for App {
             .iter()
             .zip(&self.screen)
             .filter(|(_, s)| s.intersects(r))
-            .map(|(n, _)| display_name(n))
+            .map(|(n, _)| spec_name(&self.graph, n))
             .collect();
         let outputs: Vec<String> = self.output_names().into_iter().map(|(n, _)| n).collect();
         let diagnostics: Vec<Value> = self

@@ -453,7 +453,8 @@ impl Agent {
             until,
         };
         let v = m.to_json();
-        self.events.push("mark", Some("agent"), v.clone());
+        self.events
+            .push("mark", Some("agent"), json!({"mark": v.clone()}));
         self.marks.push(m);
         Ok(json!({"mark": v}))
     }

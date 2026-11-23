@@ -29,15 +29,18 @@ pub struct Event {
 }
 
 impl Event {
+    /// The event as JSON: its data's fields, then `id`, `kind`, `actor` and
+    /// `time` (which a field of the same name never hides).
     pub fn to_json(&self) -> Value {
-        let mut v = json!({"id": self.id, "kind": self.kind, "time": self.time});
+        let mut v = match &self.data {
+            Value::Object(_) => self.data.clone(),
+            _ => json!({}),
+        };
+        v["id"] = json!(self.id);
+        v["kind"] = json!(self.kind);
+        v["time"] = json!(self.time);
         if let Some(a) = &self.actor {
             v["actor"] = json!(a);
-        }
-        if let Value::Object(o) = &self.data {
-            for (k, x) in o {
-                v[k] = x.clone();
-            }
         }
         v
     }
@@ -122,16 +125,21 @@ mod tests {
         assert_eq!(c, 2);
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].to_json()["nodes"][0], "a");
+        // A field named like the envelope does not hide it.
+        log.push("mark", None, json!({"id": 99, "kind": "x"}));
+        let (ev, _) = log.since(2, Duration::ZERO);
+        assert_eq!(ev[0].to_json()["id"], 3);
+        assert_eq!(ev[0].to_json()["kind"], "mark");
         // A long poll wakes when an event arrives.
         let l2 = log.clone();
-        let t = std::thread::spawn(move || l2.since(2, Duration::from_secs(10)));
+        let t = std::thread::spawn(move || l2.since(3, Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(50));
         log.push("saved", None, json!({}));
         let (ev, c) = t.join().unwrap();
-        assert_eq!((ev.len(), c), (1, 3));
+        assert_eq!((ev.len(), c), (1, 4));
         // And returns empty when it times out.
         let start = Instant::now();
-        assert!(log.since(3, Duration::from_millis(60)).0.is_empty());
+        assert!(log.since(4, Duration::from_millis(60)).0.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(50));
     }
 
