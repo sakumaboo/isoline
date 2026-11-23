@@ -111,7 +111,7 @@ fn baking_passes_is_deterministic() {
     let size = 70;
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/passes/blur.isoline"
+        "/../../examples/blur.isoline"
     ))
     .unwrap();
     let s = staged(&src, size);

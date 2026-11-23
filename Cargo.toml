@@ -14,6 +14,8 @@ isoline-lang = { path = "crates/isoline-lang" }
 isoline-cpu = { path = "crates/isoline-cpu" }
 isoline-gpu = { path = "crates/isoline-gpu" }
 isoline-io = { path = "crates/isoline-io" }
+isoline-edit = { path = "crates/isoline-edit" }
+isoline-lsp = { path = "crates/isoline-lsp" }
 libm = "0.2"
 rayon = "1.10"
 

@@ -2,39 +2,32 @@
 //! Launch directly or via `isoline edit [FILE]`.
 
 mod app;
-mod args;
 mod canvas;
-mod clip;
 mod colorpick;
 mod commands;
 mod complete;
 mod doc;
 mod export;
 mod files;
-mod graph;
-mod help;
 mod highlight;
-mod history;
 mod instances;
 mod keys;
 mod layout;
-mod lines;
 mod nodecode;
 mod palette;
-mod pathops;
-mod placement;
-mod ports;
 mod preview;
 mod profile;
-mod quick;
-mod refactor;
 mod reload;
 #[cfg(test)]
 mod stress;
 mod theme;
 mod thumbs;
 mod widgets;
-mod wiring;
+
+// The graph model and its text edits (#101), under their old paths.
+use isoline_edit::{
+    args, clip, graph, help, history, lines, pathops, placement, ports, quick, refactor,
+};
 
 use std::path::PathBuf;
 

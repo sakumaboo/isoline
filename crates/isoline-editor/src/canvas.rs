@@ -56,7 +56,7 @@ use egui::{
 use isoline_lang::Compiled;
 use isoline_lang::ast::{File, StmtKind};
 
-use crate::graph::{Binding, Edge, Form, Graph, Node, Port};
+use crate::graph::{Binding, Edge, Graph, Node, Port};
 use crate::palette;
 use crate::placement::{self, GRID};
 use crate::theme::{
@@ -64,6 +64,9 @@ use crate::theme::{
     WARNING,
 };
 use crate::widgets::{self, Lit};
+pub use isoline_edit::actions::{Wire, can_connect, remove_wire};
+pub use isoline_edit::graph::{ERROR_KIND, NodeKey, key, source_label, transient_key};
+pub use isoline_edit::instances::takes_implicit;
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.0;
@@ -108,82 +111,6 @@ const STRIP_GAP: f32 = 4.0;
 const WIRE_SLOP: f32 = 5.0;
 /// Fill of an inline widget.
 const WIDGET_FILL: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
-
-/// A wiring edit requested from the canvas (graph indices).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire {
-    /// Make output `out` of node `from` the source input of plain node `to`.
-    Connect { from: usize, out: usize, to: usize },
-    /// Bind input `input` of block `to` to output `out` of node `from`.
-    Port {
-        from: usize,
-        out: usize,
-        to: usize,
-        input: usize,
-    },
-    /// Remove the wire into input `input` of block `node`.
-    Disconnect { node: usize, input: usize },
-    /// Remove the wire from output `out` of node `from` into plain node `to`
-    /// (#56): its references there become a literal default.
-    Unplug { from: usize, out: usize, to: usize },
-    /// Remove the wire from output `out` of node `from` into the expression
-    /// chip of call row `input` of node `to` (#85): its references in that
-    /// argument become a literal default.
-    UnplugRow {
-        from: usize,
-        out: usize,
-        to: usize,
-        input: usize,
-    },
-    /// Move the wire into input `input` of block `node` to input `to_input`
-    /// of block `to`.
-    Move {
-        node: usize,
-        input: usize,
-        to: usize,
-        to_input: usize,
-    },
-    /// Replace references to `node` inside `inside` by `node`'s input.
-    Bypass { node: usize, inside: usize },
-    /// Write implicit value `name` (`uv`, `texel`) into input `input` of
-    /// node `to`, from the palette opened on that input (#97). It comes with
-    /// an [`Adopt`] that gives `to` its own node of it.
-    Implicit {
-        name: &'static str,
-        to: usize,
-        input: usize,
-    },
-}
-
-/// The edit that removes wire `e` (#56): a block input or call row reverts
-/// by the #11 rules; in a call row's expression chip or an `out`, the
-/// source's references become a literal by the delete rule (#17), and in an
-/// expression node too, unless the wire replaced a literal operand this
-/// session, which comes back (#94).
-pub fn remove_wire(nodes: &[Node], e: &Edge) -> Wire {
-    let t = &nodes[e.to];
-    let chip = matches!(
-        t.inputs.get(e.input).map(|p| &p.binding),
-        Some(Binding::Chip(_))
-    );
-    match &t.form {
-        Form::Call { .. } if chip => Wire::UnplugRow {
-            from: e.from,
-            out: e.out,
-            to: e.to,
-            input: e.input,
-        },
-        Form::Block | Form::Call { .. } | Form::Expr(_) => Wire::Disconnect {
-            node: e.to,
-            input: e.input,
-        },
-        _ => Wire::Unplug {
-            from: e.from,
-            out: e.out,
-            to: e.to,
-        },
-    }
-}
 
 /// A wire, by its ends, so a selection survives the graph being rebuilt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,47 +217,6 @@ impl View {
             pan: viewport.center() - viewport.min - bounds.center().to_vec2() * zoom,
             zoom,
         }
-    }
-}
-
-/// Identifies a node across recompiles: its name plus its kind, since a `let`
-/// and an `out` may share a name.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NodeKey {
-    pub name: String,
-    pub kind: &'static str,
-}
-
-/// The [`NodeKey::kind`] of an error node (#49).
-pub const ERROR_KIND: &str = "error";
-
-/// The key of transient node `id` of implicit value `name` (#97).
-pub fn transient_key(name: &str, id: u32) -> NodeKey {
-    NodeKey {
-        name: format!("{name} ~{id}"),
-        kind: "uv",
-    }
-}
-
-pub fn key(n: &Node) -> NodeKey {
-    if let Some(id) = n.transient {
-        return transient_key(&n.name, id);
-    }
-    // An implicit value's own node of one consumer (#94): keyed by its owner,
-    // so it is selected and placed by itself.
-    if let Some(inst) = &n.instance {
-        return NodeKey {
-            name: format!("{}@{} {}", n.name, inst.owner_kind, inst.owner_name),
-            kind: "uv",
-        };
-    }
-    NodeKey {
-        name: n.name.clone(),
-        kind: if n.broken.is_some() {
-            ERROR_KIND
-        } else {
-            n.kind.map_or("uv", StmtKind::keyword)
-        },
     }
 }
 
@@ -805,27 +691,6 @@ pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32, pch: f32) ->
     }
 }
 
-/// Whether a wire from node `from` may be dropped on the body of node `to`.
-/// Expression and `out` nodes take it as their source input (the M5 rule);
-/// a block or call node takes wires only on its input rows, which are
-/// checked one by one ([`crate::ports`], [`crate::args`]).
-pub fn can_connect(nodes: &[Node], from: usize, to: usize) -> Result<(), String> {
-    let t = &nodes[to];
-    if t.per_port() {
-        return Err(format!(
-            "drop the wire on one of `{}`'s input ports",
-            t.name
-        ));
-    }
-    if t.stmt.is_none() {
-        return Err(format!("`{}` has no inputs", t.name));
-    }
-    if from == to {
-        return Err(format!("can't connect `{}` to itself", t.name));
-    }
-    Ok(())
-}
-
 /// The output a wire pulled from an input would be dropped on at `h`: an
 /// output port, or the body of a node with exactly one output.
 pub fn output_of(nodes: &[Node], h: Hit) -> Option<(usize, usize)> {
@@ -916,15 +781,6 @@ pub fn grid_step(zoom: f32) -> (f32, f32) {
         step *= 2.0;
     }
     (step, zoom.clamp(0.3, 1.0))
-}
-
-/// What feeds wire `e`: its source's name, or `block.output`.
-pub fn source_label(nodes: &[Node], e: &Edge) -> String {
-    let s = &nodes[e.from];
-    match s.outputs.get(e.out) {
-        Some(o) if s.is_block() => format!("{}.{}", s.name, o.name),
-        _ => s.name.clone(),
-    }
 }
 
 /// The hover text for a port: its name and type, and what feeds an input.
@@ -1247,17 +1103,6 @@ pub fn adopt(nodes: &[Node], rects: &[Rect], from: usize, to: usize) -> Option<A
             at: crate::instances::offset(rects.get(from)?.min, rects.get(to)?.min),
         },
     })
-}
-
-/// Whether input `k` of `n` may take a fresh `uv` / `texel` node (#97): a
-/// vec2 row of a node with a statement, not wired yet.
-pub fn takes_implicit(n: &Node, k: usize) -> bool {
-    n.stmt.is_some()
-        && n.broken.is_none()
-        && crate::args::row(n, k).is_some()
-        && n.inputs
-            .get(k)
-            .is_some_and(|p| p.ty == Some(isoline_core::Type::Vec2) && p.binding != Binding::Wire)
 }
 
 /// A wire from an implicit value saved as its consumer's own instance (#97).
@@ -4214,6 +4059,7 @@ fn wire_shape(a: Pos2, b: Pos2, zoom: f32, stroke: Stroke) -> CubicBezierShape {
 mod tests {
     use super::*;
     use crate::graph;
+    use crate::graph::Form;
 
     fn close(a: Pos2, b: Pos2) -> bool {
         a.distance(b) < 1e-3
@@ -4850,8 +4696,8 @@ out o = mix2
     #[test]
     fn removing_a_wire_follows_its_target() {
         let g = graph::build(
-            graph::tests::BLOCKS,
-            &crate::doc::compile_at(graph::tests::BLOCKS, 16),
+            isoline_edit::fixtures::BLOCKS,
+            &crate::doc::compile_at(isoline_edit::fixtures::BLOCKS, 16),
         );
         let find = |from: &str, to: &str| {
             *g.edges
@@ -4895,12 +4741,12 @@ out o = mix2
         // A selected wire is found again in a rebuilt graph, by its ends.
         let k = wire_key(&g.nodes, &e);
         let again = graph::build(
-            graph::tests::BLOCKS,
-            &crate::doc::compile_at(graph::tests::BLOCKS, 16),
+            isoline_edit::fixtures::BLOCKS,
+            &crate::doc::compile_at(isoline_edit::fixtures::BLOCKS, 16),
         );
         assert_eq!(find_wire(&again, &k).map(|w| again.edges[w]), Some(e));
-        let gone =
-            graph::tests::BLOCKS.replace("terrain.height.at(uv + warp)", "terrain.height.at(uv)");
+        let gone = isoline_edit::fixtures::BLOCKS
+            .replace("terrain.height.at(uv + warp)", "terrain.height.at(uv)");
         let gone = graph::build(&gone, &crate::doc::compile_at(&gone, 16));
         assert_eq!(find_wire(&gone, &k), None);
     }

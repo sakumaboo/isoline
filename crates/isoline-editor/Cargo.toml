@@ -16,6 +16,7 @@ isoline-lang.workspace = true
 isoline-cpu.workspace = true
 isoline-gpu.workspace = true
 isoline-io.workspace = true
+isoline-edit.workspace = true
 isoline-cli = { path = "../isoline-cli" }
 eframe = { version = "0.37", features = ["persistence"] }
 egui = "0.37"

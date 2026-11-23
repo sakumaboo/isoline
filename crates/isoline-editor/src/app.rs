@@ -40,7 +40,7 @@ use crate::profile::Profile;
 use crate::quick;
 use crate::reload::{self, Seen, Watch};
 use crate::theme::{self, ACCENT, BG, BORDER, DIM, ERROR, OK, TEXT, WARNING};
-use crate::{args, palette, placement, ports, refactor, thumbs, widgets, wiring};
+use crate::{args, palette, placement, ports, refactor, thumbs, widgets};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
@@ -2253,30 +2253,6 @@ Ctrl+Shift+O (NORMAL): choose a file
         }
     }
 
-    /// What a node computes, shown under it on the canvas. Types come from
-    /// the graph's ports, so they stay while a parse error keeps the last
-    /// good graph.
-    fn subtitle(&self, n: &graph::Node) -> String {
-        let ty = |p: Option<&graph::Port>| p.and_then(|p| p.ty);
-        if let Some(b) = &n.broken {
-            return graph::broken_subtitle(b);
-        }
-        match n.kind {
-            // Placed from the palette, not in the text yet (#97).
-            None if n.transient.is_some() => instances::TRANSIENT_HINT.into(),
-            None => "input".into(),
-            Some(StmtKind::Param) => {
-                ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
-            }
-            Some(StmtKind::Out) => {
-                ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}"))
-            }
-            Some(StmtKind::Block) => String::new(),
-            _ if n.op.is_empty() => "let".into(),
-            _ => n.op.clone(),
-        }
-    }
-
     fn graph_canvas(&mut self, ui: &mut Ui, rect: Rect) {
         let file = &self.doc.compiled.file;
         let mut selected = self.doc.statement_at(self.cursor).or_else(|| {
@@ -2297,7 +2273,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                     .stmt
             });
         }
-        let subtitles: Vec<String> = self.graph.nodes.iter().map(|n| self.subtitle(n)).collect();
+        let subtitles: Vec<String> = self.graph.nodes.iter().map(graph::subtitle).collect();
         // Whether a wire may go into an input row (a block input, a call
         // argument or an expression's name, #85): the edit is made on a
         // scratch copy and checked (docs/DESIGN.md §14.3).
@@ -3182,42 +3158,11 @@ Ctrl+Shift+O (NORMAL): choose a file
         let Some(n) = self.graph.nodes.get(c.node) else {
             return;
         };
-        let Some(stmt) = n.stmt else {
-            return;
-        };
         let file = &self.doc.compiled.file;
-        let (label, result) = match n.inputs.get(c.input) {
-            // A call argument (#85): written by name when it was omitted,
-            // removed when set back to its default.
-            Some(p) if matches!(n.form, graph::Form::Call { .. }) => (
-                format!("set {}.{}", n.name, p.name),
-                args::set_value(&self.doc.text, file, stmt, c.input, &c.text),
-            ),
-            // An expression's literal operand (#94): rewritten in place.
-            Some(p) if matches!(n.form, graph::Form::Expr(_)) => (
-                format!("set {}.{}", n.name, p.name),
-                match args::row(n, c.input) {
-                    Some(args::Row::Lit(k)) => {
-                        args::set_operand(&self.doc.text, file, stmt, k, &c.text)
-                    }
-                    _ => Err(format!("{}.{} is not a value", n.name, p.name)),
-                },
-            ),
-            Some(p) => (
-                format!("set {}.{}", n.name, p.name),
-                widgets::set_literal(&self.doc.text, file, stmt, c.input, &c.text),
-            ),
-            // A swatch in the node's strip (#50): its colour literal's span.
-            None => {
-                let j = c.input - n.inputs.len();
-                let Some(s) = n.swatches.get(j) else {
-                    return;
-                };
-                (
-                    format!("set {} colour {}", n.name, j + 1),
-                    widgets::set_span(&self.doc.text, s.span, &c.text),
-                )
-            }
+        let Some((label, result)) =
+            isoline_edit::actions::set_value(&self.doc.text, file, n, c.input, &c.text)
+        else {
+            return;
         };
         match result {
             Ok(new) if new != self.doc.text => {
@@ -3368,206 +3313,23 @@ Ctrl+Shift+O (NORMAL): choose a file
             self.message = Some(("fix the parse error to wire nodes".into(), WARNING));
             return;
         }
-        let text = &self.doc.text;
-        let file = &self.doc.compiled.file;
-        let nodes = &self.graph.nodes;
-        let name = |i: usize| nodes[i].name.clone();
-        let port_name = |i: usize, k: usize| {
-            format!(
-                "{}.{}",
-                name(i),
-                nodes[i].inputs.get(k).map_or("?", |p| p.name.as_str())
-            )
-        };
-        // The new text and its undo label, plus a note for the status line.
-        let mut record = None;
-        let result: Result<(String, String, String), String> = match w {
-            Wire::Connect { from, out, to } => match nodes[to].stmt {
-                Some(s) => {
-                    let src = ports::source(nodes, from, out).text();
-                    wiring::connect(text, file, &name(from), &src, s).map(|(e, moved)| {
-                        let label = format!("connected {src} → {}", name(to));
-                        let note = moved
-                            .map(|m| format!(" · moved {m} above {}", name(to)))
-                            .unwrap_or_default();
-                        (ports::finish(text, e), label, note)
-                    })
-                }
-                None => Err(format!("`{}` has no inputs", name(to))),
-            },
-            Wire::Port {
-                from,
-                out,
-                to,
-                input,
-            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
-                (Some(s), Some(row)) => {
-                    let src = ports::source(nodes, from, out);
-                    let types = (
-                        nodes[from].outputs.get(out).and_then(|p| p.ty),
-                        nodes[to].inputs.get(input).and_then(|p| p.ty),
-                    );
-                    let target = port_name(to, input);
-                    let compiled = &self.doc.compiled;
-                    args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
-                        let key = (name(to), record_name(&row, &nodes[to].inputs[input], &src));
-                        record = r.replaced.map(|lit| (key, lit));
-                        let note = r
-                            .moved
-                            .map(|m| format!(" · moved {m} above {}", name(to)))
-                            .unwrap_or_default();
-                        (r.text, format!("connected {} → {target}", src.text()), note)
-                    })
-                }
-                _ => Err("no such input".into()),
-            },
-            // A block input or a call row reverts (#11, #85); an expression
-            // row's references become a literal (#56).
-            Wire::Disconnect { node, input } => {
-                let edge = self
-                    .graph
-                    .edges
-                    .iter()
-                    .find(|e| e.to == node && e.input == input);
-                match (nodes[node].stmt, args::row(&nodes[node], input), edge) {
-                    (Some(s), Some(row), Some(e)) => {
-                        let src = ports::source(nodes, e.from, e.out);
-                        let key = (name(node), nodes[node].inputs[input].name.clone());
-                        let ty = nodes[node].inputs[input].ty;
-                        let recorded = self.replaced.get(&key).map(String::as_str);
-                        let compiled = &self.doc.compiled;
-                        args::disconnect_row(text, compiled, s, &row, &src, ty, recorded).map(
-                            |(t, note)| {
-                                let label = format!("disconnected {}", port_name(node, input));
-                                (t, label, format!(" · {note}"))
-                            },
-                        )
-                    }
-                    _ => Err(format!("{} is not connected", port_name(node, input))),
-                }
-            }
-            // One wire into a call argument's expression chip (#85).
-            Wire::UnplugRow {
-                from,
-                out,
-                to,
-                input,
-            } => match (nodes[to].stmt, args::row(&nodes[to], input)) {
-                (Some(s), Some(row)) => {
-                    let src = ports::source(nodes, from, out);
-                    let ty = nodes[to].inputs[input].ty;
-                    let compiled = &self.doc.compiled;
-                    args::disconnect_row(text, compiled, s, &row, &src, ty, None).map(
-                        |(t, note)| {
-                            let label =
-                                format!("disconnected {} → {}", src.text(), port_name(to, input));
-                            (t, label, format!(" · {note}"))
-                        },
-                    )
-                }
-                _ => Err("no such input".into()),
-            },
-            // A plain `let` / `out` input (#56): the reference becomes a
-            // literal, as when its source is deleted (#17).
-            Wire::Unplug { from, out, to } => match nodes[to].stmt {
-                Some(s) => {
-                    let src = ports::source(nodes, from, out);
-                    refactor::unplug(
-                        text,
-                        &self.doc.compiled,
-                        s,
-                        &src.name,
-                        src.output.as_deref(),
-                    )
-                    .map(|u| {
-                        let label = format!("disconnected {} → {}", src.text(), name(to));
-                        (u.text, label, format!(" · = {}", u.literal))
-                    })
-                }
-                None => Err(format!("`{}` has no inputs", name(to))),
-            },
-            Wire::Move {
-                node,
-                input,
-                to,
-                to_input,
-            } => match (
-                nodes[node].stmt,
-                nodes[to].stmt,
-                args::row(&nodes[node], input),
-                args::row(&nodes[to], to_input),
-            ) {
-                (Some(s), Some(t), Some(old_row), Some(row)) => {
-                    let edge = self
-                        .graph
-                        .edges
-                        .iter()
-                        .find(|e| e.to == node && e.input == input);
-                    match edge {
-                        Some(e) => {
-                            let src = ports::source(nodes, e.from, e.out);
-                            let types = (
-                                nodes[e.from].outputs.get(e.out).and_then(|p| p.ty),
-                                nodes[to].inputs.get(to_input).and_then(|p| p.ty),
-                            );
-                            let key = (name(node), nodes[node].inputs[input].name.clone());
-                            let old_ty = nodes[node].inputs[input].ty;
-                            let recorded = self.replaced.get(&key).map(String::as_str);
-                            let target = port_name(to, to_input);
-                            args::rewire_row(
-                                text,
-                                &self.doc.compiled,
-                                &src,
-                                (s, &old_row),
-                                t,
-                                &row,
-                                types,
-                                (old_ty, recorded),
-                            )
-                            .map(|r| {
-                                let port = &nodes[to].inputs[to_input];
-                                let key = (name(to), record_name(&row, port, &src));
-                                record = r.replaced.map(|lit| (key, lit));
-                                let note = r
-                                    .moved
-                                    .map(|m| format!(" · moved {m} above {}", name(to)))
-                                    .unwrap_or_default();
-                                let label = format!(
-                                    "moved {} → {target} (was {})",
-                                    src.text(),
-                                    port_name(node, input)
-                                );
-                                (r.text, label, note)
-                            })
-                        }
-                        None => Err(format!("{} is not connected", port_name(node, input))),
-                    }
-                }
-                _ => Err("no such input".into()),
-            },
-            // A fresh `uv` / `texel` node from the palette opened on an
-            // input (#97); `adopt` gives the consumer its own node.
-            Wire::Implicit { name: v, to, input } => {
-                match (nodes[to].stmt, args::row(&nodes[to], input)) {
-                    (Some(s), Some(row)) => {
-                        let ty = nodes[to].inputs.get(input).and_then(|p| p.ty);
-                        let target = port_name(to, input);
-                        instances::connect_new(text, &self.doc.compiled, v, s, &row, ty)
-                            .map(|t| (t, format!("connected {v} → {target}"), String::new()))
-                    }
-                    _ => Err("no such input".into()),
-                }
-            }
-            Wire::Bypass { node, inside } => match nodes[inside].stmt {
-                Some(s) => wiring::bypass(text, file, &name(node), s).map(|e| {
-                    let label = format!("bypassed {} in {}", name(node), name(inside));
-                    (wiring::apply(text, e), label, String::new())
-                }),
-                None => Err("nothing to bypass".into()),
-            },
-        };
+        let result = isoline_edit::actions::wire(
+            &self.doc.text,
+            &self.doc.compiled,
+            &self.graph,
+            w,
+            &self.replaced,
+        );
         match result {
-            Ok((new, label, note)) => {
+            Ok(isoline_edit::actions::Wired {
+                done:
+                    isoline_edit::actions::Done {
+                        text: new,
+                        label,
+                        note,
+                    },
+                record,
+            }) => {
                 if let Some((key, lit)) = record {
                     self.replaced.insert(key, lit);
                 }
@@ -5218,16 +4980,6 @@ fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
 }
 
-/// The row name a replaced literal is recorded under, for unwiring to put
-/// it back: the row's own name, or for an expression's operand row (#94),
-/// the source's (the row the wire lands in reads it).
-fn record_name(row: &args::Row, port: &graph::Port, src: &ports::Source) -> String {
-    match row {
-        args::Row::Lit(_) => src.text(),
-        _ => port.name.clone(),
-    }
-}
-
 /// The byte cursor of the text field `id` over `text`, for
 /// [`code_layout`] (kept while the field is unfocused, so NORMAL mode still
 /// shows the cursor line's attributes readable).
@@ -5474,7 +5226,7 @@ mod help_tests {
         include_str!("complete.rs"),
         include_str!("palette.rs"),
         include_str!("nodecode.rs"),
-        include_str!("refactor.rs"),
+        include_str!("../../isoline-edit/src/refactor.rs"),
     ];
 
     const MOUSE: &[&str] = &["click", "drag", "wheel", "pinch", "hover"];

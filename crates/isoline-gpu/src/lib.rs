@@ -10,19 +10,24 @@
 //! program that differs only in them reuses the pipeline.
 //!
 //! **Stages** (docs/DESIGN.md §19.7). [`Gpu::bake_staged`] runs a [`Staged`]
-//! program's passes in order, one compute dispatch and one submission each,
-//! into intermediate `r32float` / `rgba32float` textures on their own grids;
-//! the main stage then samples those textures while it writes the output in
-//! row bands as above. Pass reads are hand-written bilinear from
-//! `textureLoad`, mirroring [`isoline_core::sample`]. Each pass texture is
-//! dropped after the last stage that reads it. A program without passes bakes
-//! exactly as [`Gpu::bake`] does. An image input (`image()`, docs/DESIGN.md
-//! §11.4) is a pass whose texture is uploaded from its decoded `f32`
-//! texels instead of computed. An operator pass (`blur`,
-//! `distance_transform`, §19.5) is a fixed WGSL kernel over the texture of
-//! the pass it reads; the blur's weights are computed on the host and
-//! uploaded, so both backends use the same ones (§19.8).
+//! program's passes in order, one compute dispatch each, recorded into
+//! submissions of at most [`budget::PASSES_PER_SUBMISSION`] passes, into
+//! intermediate `r32float` / `rgba32float` textures on their own grids; the
+//! main stage then samples those textures while it writes the output in row
+//! bands as above. Pass reads are hand-written bilinear from `textureLoad`,
+//! mirroring [`isoline_core::sample`]. Each pass texture is dropped once the
+//! submission of the last stage that reads it is submitted. Before anything
+//! is allocated, the bake is checked against the device's limits and a
+//! memory budget ([`budget`]). A program without passes bakes exactly as
+//! [`Gpu::bake`] does. An image input (`image()`, docs/DESIGN.md §11.4) is a
+//! pass whose texture is uploaded from its decoded `f32` texels instead of
+//! computed.
+//! An operator pass (`blur`, `distance_transform`, §19.5) is a fixed WGSL
+//! kernel over the texture of the pass it reads; the blur's weights are
+//! computed on the host and uploaded, so both backends use the same ones
+//! (§19.8).
 
+pub mod budget;
 pub mod wgsl;
 
 use std::collections::HashMap;
@@ -76,6 +81,10 @@ pub struct Gpu {
     /// Pipelines created so far (cache misses).
     created: AtomicUsize,
     max_binding: u64,
+    /// The memory budget of a staged bake, in bytes ([`budget`]).
+    budget: u64,
+    /// Passes recorded into one submission.
+    per_submission: usize,
 }
 
 /// The layout entry of a texture read with `textureLoad` (never through a
@@ -183,6 +192,15 @@ impl Gpu {
         }));
         let max_binding =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let env = std::env::var(budget::BUDGET_ENV).ok();
+        let memory = match budget::budget_from_env(env.as_deref()) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("isoline-gpu: {e}; using the default budget");
+                None
+            }
+        };
+        let memory = memory.unwrap_or_else(|| budget::default_budget(info.device_type));
         Ok(Gpu {
             device,
             queue,
@@ -192,6 +210,8 @@ impl Gpu {
             cache: Mutex::new(HashMap::new()),
             created: AtomicUsize::new(0),
             max_binding,
+            budget: memory,
+            per_submission: budget::PASSES_PER_SUBMISSION,
         })
     }
 
@@ -203,6 +223,39 @@ impl Gpu {
     /// Is this a software (CPU) adapter such as lavapipe or WARP?
     pub fn is_software(&self) -> bool {
         self.info.device_type == wgpu::DeviceType::Cpu
+    }
+
+    /// The memory budget of a staged bake, in bytes: set by
+    /// `ISOLINE_GPU_MEMORY_MIB`, else by the adapter's type
+    /// ([`budget::default_budget`]).
+    pub fn memory_budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// This device with a memory budget of `bytes` for staged bakes.
+    pub fn with_memory_budget(mut self, bytes: u64) -> Gpu {
+        self.budget = bytes;
+        self
+    }
+
+    /// This device recording at most `n` passes (at least 1) into one GPU
+    /// submission instead of [`budget::PASSES_PER_SUBMISSION`]. The output
+    /// is the same bit for bit; fewer passes per submission keep each one
+    /// shorter (the OS GPU watchdog) and free textures sooner.
+    pub fn with_passes_per_submission(mut self, n: usize) -> Gpu {
+        self.per_submission = n.max(1);
+        self
+    }
+
+    /// The limits a staged bake is checked against ([`budget::check`]).
+    pub fn bake_limits(&self) -> budget::Limits {
+        budget::Limits {
+            max_texture_dimension: self.limits.max_texture_dimension_2d,
+            max_sampled_textures: self.limits.max_sampled_textures_per_shader_stage,
+            max_binding: self.max_binding,
+            budget: self.budget,
+            per_submission: self.per_submission,
+        }
     }
 
     /// How many compute pipelines this device has created: one per program
@@ -313,14 +366,19 @@ impl Gpu {
 
     /// Bake a staged program at `width × height` (the size of the main stage
     /// and of every `auto` pass), §19.7. Each pass is one dispatch into its
-    /// own texture, submitted on its own; then the main stage samples them
-    /// and writes the output in bands. A program without passes bakes exactly
-    /// as [`Self::bake`]. Pipelines are cached per stage, so a param change
-    /// creates none.
+    /// own texture; passes are recorded into submissions of at most
+    /// [`budget::PASSES_PER_SUBMISSION`] (see
+    /// [`Self::with_passes_per_submission`]), and a texture is freed once the
+    /// submission of its last reader is submitted. Then the main stage
+    /// samples them and writes the output in bands. A program without passes
+    /// bakes exactly as [`Self::bake`]. Pipelines are cached per stage, so a
+    /// param change creates none.
     ///
-    /// Fails, naming the pass, when a pass grid exceeds the device's
-    /// `max_texture_dimension_2d`, or when one stage samples more passes than
-    /// `max_sampled_textures_per_shader_stage`.
+    /// Fails before allocating anything ([`budget::check`]), naming the
+    /// pass, when a pass grid exceeds the device's
+    /// `max_texture_dimension_2d` or one stage samples more passes than
+    /// `max_sampled_textures_per_shader_stage`; and, naming the largest
+    /// passes, when the bake's peak memory is over [`Self::memory_budget`].
     pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
         if staged.is_single() {
             return self.bake(&staged.main, width, height);
@@ -331,7 +389,7 @@ impl Gpu {
         if width == 0 || height == 0 || staged.main.channel_count() == 0 {
             return Ok(Baked::new(&staged.main, width, height));
         }
-        self.check_limits(staged, width, height)?;
+        budget::check(staged, width, height, &self.bake_limits()).map_err(err)?;
         let uniform = self.uniform_buffer(&staged.main);
         // Pass stages see the whole bake as one band.
         self.queue.write_buffer(
@@ -341,46 +399,49 @@ impl Gpu {
         );
         let last = staged.last_use();
         let mut textures: Vec<Option<wgpu::Texture>> = vec![None; staged.passes.len()];
-        for k in 0..staged.passes.len() {
-            let tex = self.bake_pass(staged, k, width, height, &uniform, &textures)?;
-            textures[k] = Some(tex);
-            // Freed once its last reader is submitted (wgpu keeps it alive
-            // until that work finishes).
+        for group in budget::submissions(staged.passes.len(), self.per_submission) {
+            let names = || {
+                let (a, b) = (&staged.passes[group.start], &staged.passes[group.end - 1]);
+                if group.len() == 1 {
+                    format!("pass `{}`", a.name)
+                } else {
+                    format!("passes `{}`–`{}`", a.name, b.name)
+                }
+            };
+            let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("isoline passes"),
+                });
+            for k in group.clone() {
+                let tex =
+                    self.record_pass(staged, k, width, height, &uniform, &textures, &mut enc)?;
+                textures[k] = Some(tex);
+            }
+            self.queue.submit([enc.finish()]);
+            let failed = pollster::block_on(scope.pop());
+            let oom = pollster::block_on(oom.pop());
+            if let Some(e) = failed {
+                return Err(err(format!("GPU bake of {} failed: {e}", names())));
+            }
+            if let Some(e) = oom {
+                return Err(err(format!(
+                    "the GPU ran out of memory running {} ({e}); lower {} or use --backend cpu",
+                    names(),
+                    budget::BUDGET_ENV
+                )));
+            }
+            // Freed once their last reader is submitted (wgpu keeps them
+            // alive until that work finishes).
             for (t, &l) in textures.iter_mut().zip(&last) {
-                if l == k {
+                if l < group.end {
                     *t = None;
                 }
             }
         }
         self.bake_main(&staged.main, width, height, &staged.passes, &textures)
-    }
-
-    fn check_limits(&self, staged: &Staged, width: u32, height: u32) -> Result<(), GpuError> {
-        let max_dim = self.limits.max_texture_dimension_2d;
-        for p in &staged.passes {
-            let (w, h) = p.res.size(width, height);
-            if w > max_dim || h > max_dim {
-                return Err(err(format!(
-                    "pass `{}` is {w}×{h}, larger than this GPU allows ({max_dim}×{max_dim}); \
-                     use --backend cpu or a smaller res",
-                    p.name
-                )));
-            }
-        }
-        let max_tex = self.limits.max_sampled_textures_per_shader_stage as usize;
-        for stage in 0..=staged.passes.len() {
-            let n = staged.stage_reads(stage).len();
-            if n > max_tex {
-                let name = staged
-                    .passes
-                    .get(stage)
-                    .map_or("the outputs".to_string(), |p| format!("pass `{}`", p.name));
-                return Err(err(format!(
-                    "{name} reads {n} passes; this GPU binds at most {max_tex} per stage"
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn uniform_buffer(&self, program: &Program) -> wgpu::Buffer {
@@ -444,9 +505,12 @@ impl Gpu {
             .collect()
     }
 
-    /// Run pass `k` into a new texture on its grid: one dispatch, one
-    /// submission.
-    fn bake_pass(
+    /// Record pass `k` into `enc`: one dispatch into a new texture on its
+    /// grid. An image input is uploaded instead, and an operator pass's
+    /// uniforms and weights are written by the queue (both before `enc` is
+    /// submitted).
+    #[allow(clippy::too_many_arguments)]
+    fn record_pass(
         &self,
         staged: &Staged,
         k: usize,
@@ -454,12 +518,13 @@ impl Gpu {
         height: u32,
         uniform: &wgpu::Buffer,
         textures: &[Option<wgpu::Texture>],
+        enc: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, GpuError> {
         let pass: &Pass = &staged.passes[k];
         let program = match &pass.kind {
             PassKind::Eval(program) => program,
             PassKind::Image(image) => return Ok(self.upload_image(&pass.name, image)),
-            _ => return self.bake_kernel(staged, k, width, height, textures),
+            _ => return self.record_kernel(staged, k, width, height, textures, enc),
         };
         let (w, h) = pass.res.size(width, height);
         let target = Target::Texture {
@@ -483,7 +548,7 @@ impl Gpu {
             &Self::reads(program, textures),
         );
         let groups = (w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP));
-        self.dispatch(&pass.name, &pipeline, &bind, groups)?;
+        record_dispatch(enc, &pass.name, &pipeline, &bind, groups);
         Ok(tex)
     }
 
@@ -505,16 +570,17 @@ impl Gpu {
         })
     }
 
-    /// Run an operator pass (§19.5) into a new texture: its fixed kernel over
-    /// the texture of the pass it reads, with its own uniform block and, for
-    /// the blur, the host's weights. One dispatch, one submission.
-    fn bake_kernel(
+    /// Record an operator pass (§19.5) into `enc`: its fixed kernel over the
+    /// texture of the pass it reads, with its own uniform block and, for the
+    /// blur, the host's weights. One dispatch into a new texture.
+    fn record_kernel(
         &self,
         staged: &Staged,
         k: usize,
         width: u32,
         height: u32,
         textures: &[Option<wgpu::Texture>],
+        enc: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, GpuError> {
         let pass = &staged.passes[k];
         let (w, h) = pass.res.size(width, height);
@@ -584,38 +650,8 @@ impl Gpu {
         } else {
             (w.div_ceil(wgsl::WORKGROUP), h.div_ceil(wgsl::WORKGROUP))
         };
-        self.dispatch(&pass.name, &pipeline, &bind, groups)?;
+        record_dispatch(enc, &pass.name, &pipeline, &bind, groups);
         Ok(tex)
-    }
-
-    /// Record one dispatch of `groups` workgroups and submit it on its own.
-    fn dispatch(
-        &self,
-        name: &str,
-        pipeline: &wgpu::ComputePipeline,
-        bind: &wgpu::BindGroup,
-        groups: (u32, u32),
-    ) -> Result<(), GpuError> {
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("isoline pass"),
-            });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("isoline pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, bind, &[]);
-            cpass.dispatch_workgroups(groups.0, groups.1, 1);
-        }
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.queue.submit([enc.finish()]);
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            return Err(err(format!("GPU bake of pass `{name}` failed: {e}")));
-        }
-        Ok(())
     }
 
     /// Upload an image input (docs/DESIGN.md §11.4) as an `rgba32float`
@@ -689,12 +725,11 @@ impl Gpu {
             layout,
         )?;
         let row_bytes = nc as u64 * width as u64 * 4;
-        if row_bytes > self.max_binding {
+        let Some(band_rows) = budget::band_rows(row_bytes, self.max_binding, height) else {
             return Err(err(format!(
                 "a single row ({row_bytes} bytes) exceeds the device's storage binding limit"
             )));
-        }
-        let band_rows = ((self.max_binding / row_bytes).min(height as u64)).max(1) as u32;
+        };
         let band_bytes = row_bytes * band_rows as u64;
         let storage = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("isoline out"),
@@ -778,4 +813,21 @@ impl Gpu {
         self.max_binding = bytes;
         self
     }
+}
+
+/// Record one dispatch of `groups` workgroups into `enc`.
+fn record_dispatch(
+    enc: &mut wgpu::CommandEncoder,
+    name: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bind: &wgpu::BindGroup,
+    groups: (u32, u32),
+) {
+    let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(name),
+        timestamp_writes: None,
+    });
+    cpass.set_pipeline(pipeline);
+    cpass.set_bind_group(0, bind, &[]);
+    cpass.dispatch_workgroups(groups.0, groups.1, 1);
 }

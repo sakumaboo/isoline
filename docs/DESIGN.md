@@ -1453,9 +1453,14 @@ isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
 isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
         --json                 JSON instead of text (also for builtins)
+isoline lsp                    the language server on stdin/stdout (§14.5, #102)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
+isoline graph show|node|deps|users|doc FILE …   inspect a graph as the canvas does (§14.4)
+isoline graph add|rm|rename|mv|wire|unwire|set|dup|promote|inline|collapse|preview FILE …
+isoline graph apply FILE EDITS.json             edit it as the canvas does, all or nothing
+        --json --dry-run
 ```
 
 `--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
@@ -1859,7 +1864,7 @@ stacked on the right, above a full-width status line.
   list `fb` filters. The list is keyboard-only. The context is classified from the
   tokens (it works while the statement does not parse); scope comes from the AST
   of the current text, types from the last compile (`Compiled::params`,
-  `let_types`, `blocks`). The pure parts are in `complete.rs`.
+  `let_types`, `blocks`). The pure parts are in `isoline_edit::complete` (shared with `isoline lsp`, §14.5).
 - **Canvas keys** (when no text field has the keyboard): `Tab` add a node at the
   cursor, `Enter` open the one selected node's editor, `F2` rename, `Ctrl+D`
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
@@ -1930,6 +1935,12 @@ a library (`isoline_cli::cmd::build`) and `:bake` calls it in-process with a
 capturing terminal, so editor bakes and `isoline build` cannot diverge. Params
 without a declared range get a slider range fixed when first seen. `:fmt` and save
 both run `isoline fmt` (save skips it while the buffer has parse errors).
+
+The graph model (nodes, ports, wires built from the text) and every structural
+edit the canvas makes (wiring, rename, promote / inline, delete, duplicate,
+placement, `uv` instances, quick expressions, literal widgets' parsers) live in
+the `isoline-edit` crate, which has no egui dependency (#101). Each edit is a pure
+function from text to text, so the CLI runs the same code as the canvas.
 
 **Vector and colour params (#50).** The params pane shows one slider row per
 component of a `vec2`/`vec3`/`vec4` param (labelled `x`, `y`, `z`, `w`; the declared
@@ -2354,6 +2365,148 @@ tag carries a `◆`, with a hover note that changing it rebuilds the pipeline.
 - **Help and examples** (#20): the grouped `?` help, the README's block example and
   editor section, and block-form starters for `isoline init` and new editor buffers.
 
+### 14.4 The graph from the command line (`isoline graph`, #101)
+
+Everything the canvas does to a graph, an agent or a script can do with `isoline
+graph`, without the GUI and without editing text by hand. The model and the edits are
+the `isoline-edit` crate (§15), shared with the editor: each edit command calls the
+same function as the canvas action it mirrors, so the bytes written are the same.
+
+**Naming nodes.** A node is named as in the text. `KIND:NAME` picks one of a `let`
+and an `out` that share a name (`out:height`; a bare name means the statement, not the
+`out`). An implicit value's own node (#94) is `uv@CONSUMER`. A port is `NODE.PORT`:
+an input row by the label the canvas shows (a call's parameter, a block input, an
+expression's name or literal operand `a`, `b`, …), an output by its name.
+
+**Queries** print text, or with `--json` one JSON object on stdout:
+
+| Command | Result |
+|---|---|
+| `graph show FILE` | `nodes`, `wires`, `fns`, `diagnostics` |
+| `graph node FILE NAME` | one node: as in `nodes`, plus `code`, `span`, `help`, `deps`, `users` |
+| `graph deps FILE NAME [--depth N]` / `users` | `nodes`: `{name, kind, depth}`, breadth first, upstream / downstream |
+| `graph doc FILE NAME` | `found` (`node`, `fn`, `builtin`, `implicit`) and `text`: the editor's hover help |
+
+A node in JSON:
+
+```json
+{"name": "mask", "kind": "block", "subtitle": "", "form": "block",
+ "pos": [600, 80], "collapsed": false, "preview": true, "error": false,
+ "doc": "…", "color": "#rrggbbaa", "op": "worley",
+ "inputs": [{"name": "d", "type": "sdf",
+             "binding": {"kind": "wire", "from": ["shape.s"]}},
+            {"name": "soft", "type": "float",
+             "binding": {"kind": "value", "text": "0.004", "from": []}}],
+ "outputs": [{"name": "m", "type": "float"}],
+ "instance": {"of": "uv", "consumer": "height", "offset": [-160, 0], "written": true},
+ "broken": {"text": "…", "message": "…"}}
+```
+
+`kind` is the statement keyword, `uv` / `texel` for an implicit value, or `error` for a
+statement that does not parse (#49, with `broken`). `form` is `compact`, `block`,
+`call` or `expr` (#85). `preview` is `null`, `true`, or the output `#[preview(o)]`
+names. `binding.kind` is `wire`, `value` (a literal or expression written there),
+`default` (an omitted call argument), `expr` (a read-only chip, with the names it
+reads in `from`) or `none`. `op`, `doc`, `color`, `instance` and `broken` appear only
+when they apply; `type` is `null` when the checker does not know it. A wire is
+`{from, output, to, input, secondary}`; diagnostics are the `check --message-format
+json` objects.
+
+**Edits**, each one canvas action:
+
+| Command | Editor action (`isoline-edit` call) |
+|---|---|
+| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | the palette: a palette entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`), or a quick expression (`'(_ + 7) / 4'`); its own `uv` node (`palette::insert` / `quick::insert`, `instances::with_own`) |
+| `rm FILE NAME…` | delete: readers get a literal default; `uv@C` deletes an implicit node (`refactor::delete`, `instances::delete`) |
+| `rename FILE NAME NEW` | rename, scope-aware (`refactor::rename`) |
+| `mv FILE NAME X,Y` | drag, snapped to the grid (`placement::set_positions`, `instances::apply`) |
+| `wire FILE SRC[.OUT] DST[.INPUT]` | drop a wire on an input row, or on a plain node's body; `uv` / `texel` as SRC gives DST its own node (`actions::wire`) |
+| `unwire FILE DST[.INPUT] [--from SRC]` | remove that wire: the input reverts by the #11 / #56 rules (`actions::remove_wire`, `actions::wire`) |
+| `set FILE DST.INPUT VALUE` | an inline widget: numbers, `x, y` / `vec2(x, y)` and colours are checked as the widget checks them (`literal::checked`, `actions::set_value`) |
+| `dup FILE NAME` | duplicate (`refactor::duplicate`) |
+| `promote FILE NAME` / `inline FILE NAME` | promote a `let` to a block / inline a block (`refactor::promote`, `refactor::inline`) |
+| `collapse FILE NAME [--off]` | `#[collapsed]` (`placement::set_flag`) |
+| `preview FILE NAME [--output O] [--off]` | `#[preview]` (`placement::set_preview`) |
+| `apply FILE EDITS.json` | several of the above, in order |
+
+Every edit writes formatted text (when the file was formatted) that compiles with no
+more errors than before, or writes nothing and exits 1 with the reason (and the new
+diagnostics). `--dry-run` prints a unified diff instead of writing. `--json` prints
+`{"schema": 1, "ok": true, "file", "written", "edits": [{op, label, note}], "new",
+"changed", "removed", "diagnostics"}` (and `diff` with `--dry-run`): `label` is the
+editor's undo label (`connected gap → mask.soft`); `new`, `changed` and `removed` are
+statement names (`out:NAME` for an `out`).
+
+`graph apply` reads a JSON list of edits (or `{"edits": […]}`; `-` is stdin). Each is
+an object with `op` and the command's arguments by name, applied to the result of the
+previous one; if any fails, or the result would not compile, nothing is written and the
+error names it (`"edit": 1`, 0-based):
+
+```json
+[{"op": "add", "entry": "fbm", "name": "detail", "at": [880, 400], "from": "mask"},
+ {"op": "rename", "node": "mask", "to": "cutout"},
+ {"op": "wire", "from": "gap", "to": "cutout.soft"},
+ {"op": "unwire", "to": "cutout.soft", "from": "gap"},
+ {"op": "set", "to": "detail.octaves", "value": "6"},
+ {"op": "mv", "node": "detail", "at": [880, 520]},
+ {"op": "rm", "nodes": ["detail"]},
+ {"op": "dup", "node": "shape"}, {"op": "promote", "node": "height"},
+ {"op": "inline", "node": "height"},
+ {"op": "collapse", "node": "shape", "on": true},
+ {"op": "preview", "node": "shape", "output": "s", "on": false}]
+```
+
+**Errors** with `--json` are `{"schema": 1, "ok": false, "type": "error", "message",
+…}` on stdout (with `edit` and `op` for a refused edit, `diagnostics` for a result that
+would not compile). Exit codes are §13's: 1 an edit refused, 2 a usage error (an
+unknown node in a query), 3 a file that can't be read or written.
+
+The schema is versioned: a change that removes or renames a field bumps `schema`; new
+fields may appear without a bump.
+
+The editor keeps some session state the CLI does not: the literal a wire replaced
+(#94) is put back when the editor unwires it in the same session; the CLI starts each
+command with none, so unwiring reverts to the default. Transient `uv` nodes (#97) exist
+only in the editor.
+
+### 14.5 Language server (`isoline lsp`, #102)
+
+`isoline lsp` is a Language Server Protocol server on stdin/stdout, so other editors
+(VS Code, Neovim, Zed, …) get what the code pane has. It lives in the `isoline-lsp`
+crate, built on `lsp-server` and `lsp-types` (the scaffold rust-analyzer uses:
+synchronous, with no async runtime). Every answer comes from code the editor and the
+CLI already share. Nothing is reimplemented for the protocol:
+
+| LSP request | From |
+|---|---|
+| `publishDiagnostics` | `isoline_lang::compile`: each diagnostic at its primary span, with its code (`E0213`), the label and notes in the message, and secondary labels as related information |
+| `completion` | `isoline_edit::complete` (#57): the code pane's `site`, `candidates`, `rank` and `insert`. A builtin writes its required arguments, and with snippet support the first one is a tab stop. Each entry's documentation is its help tooltip (`tip`) |
+| `signatureHelp` | `complete::hint`: one signature per overload (or the file's `fn`), with the current parameter |
+| `hover` | `help::ident` (#40), the signature as code |
+| `definition` | the item's own name, or `help::definition` (`gd`) |
+| `references` | `refactor::refs` for a param, `let`, block or pass; a `fn`'s calls by token |
+| `prepareRename`, `rename` | `refactor::rename` (#17), refused with its reason (a taken, keyword, builtin or swizzle name, or new errors); a `fn` renames its calls, with the same checks |
+| `formatting` | `isoline_lang::fmt::format`; a file that does not parse gets no edits |
+| `documentColor`, `colorPresentation` | `literal::colours` (#50, #98): colour literals and colour constructor calls with literal arguments. The picked colour is written back in the same form (`Hex::write`: `rgb8(…)` stays `rgb8(…)`, `#F80` keeps its case and length), with a plain literal as a second choice for a call |
+| `documentSymbol` | the file's items with their kind and type; a block's inputs and outputs as children |
+
+Documents are synced whole (`TextDocumentSyncKind::FULL`) and compiled on every
+change: graphs are small, and a full compile is what the editor does per keystroke.
+`image()` inputs are read relative to the document's folder with the CLI's cached
+loader, so a missing file is a diagnostic. Completion types names from the last text
+that compiled, as the code pane does. Positions are UTF-16 columns, the protocol's
+default. Rename and formatting return one edit for the changed middle of the text (the
+common prefix and suffix are kept), so the client's cursor and folds survive.
+
+The completion logic moved from `isoline-editor` into `isoline_edit::complete` for this
+(a mechanical move). The editor keeps the egui popup, its keys and the hint drawing.
+
+`editors/vscode` is a minimal, unpublished VS Code extension: a TextMate grammar
+(keywords, types, numbers, colour literals, strings, `#[...]` attributes, comments), a
+language configuration (brackets, `//` comments), and a `vscode-languageclient` client
+that starts `isoline lsp` (`isoline.server.path`). Its TypeScript is built with
+`npm run compile` and is not part of the Cargo build or tests.
+
 ## 15. Workspace layout
 
 ```text
@@ -2366,8 +2519,12 @@ isoline/
 │  ├─ isoline-cpu/            batch IR evaluator, rayon baking
 │  ├─ isoline-gpu/            headless wgpu context, WGSL codegen + prelude, banded bake
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
-│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
+│  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
+│  │                          the editor and `isoline graph`
+│  ├─ isoline-lsp/            the language server (`isoline lsp`, §14.5)
+│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
+├─ editors/vscode/            minimal VS Code extension: TextMate grammar + LSP client
 ├─ examples/                  sample graphs (also used by tests)
 ├─ tests/golden/              golden PNGs (CPU backend), regenerated with ISOLINE_BLESS=1
 ├─ docs/DESIGN.md
@@ -2684,10 +2841,10 @@ and `curvature` take their step as at least one texel of every pass the field re
 preview bake graphs with passes through their stages on either backend
 (`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
 prints one shader per stage. Thumbnails leave out a block output that reads a pass.
-Graphs with passes live in `tests/passes/` (with goldens in `tests/golden/`); the GPU
-cross-check bakes them too (`pass_example_agrees`). Moving them to `examples/` needs
-the example-wide tests that assume single-stage graphs (in `isoline-lang` among
-others) to accept staged ones first.
+Graphs with passes are examples like any other (`examples/blur.isoline`, with goldens
+in `tests/golden/`), so the example-wide tests (goldens, seams, the GPU cross-check,
+`fmt`, the editor's) bake them through their stages; `tests/passes/` keeps only graphs
+that need test inputs (`image.isoline` reads `tests/images/`).
 
 ### 19.4 Semantics
 
@@ -2894,9 +3051,10 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - **Binding limits.** A stage may sample at most 16 textures
   (`max_sampled_textures_per_shader_stage`) and write at most 4
   (`max_storage_textures_per_shader_stage`; the hydraulic state fits 3 `rgba32float`
-  textures). An `Eval` stage that samples more than 16 distinct passes is split by
-  the compiler into a chain of stages **[decided]**, so the limit never reaches the
-  language.
+  textures). A stage that samples more passes than the adapter binds, or a pass grid
+  larger than `max_texture_dimension_2d`, fails the GPU bake before it starts with an
+  error naming the pass and suggesting `--backend cpu` **[decided, #91]**; the compiler
+  does not split such stages (§19.12, item 17).
 - **The output stage is still banded** exactly as today (§8.1): it writes the output
   storage buffer in row bands and samples whole pass textures. Pass stages are not
   banded, but long iterative kernels are split into several **submissions** (16 steps
@@ -2910,8 +3068,8 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   blur, the host's weights as a read-only storage buffer at 3. Each is one dispatch
   and one submission, cached by WGSL hash and entry point like every stage.
 - Memory is estimated before the bake from the live passes. Over a budget derived
-  from the adapter's limits, the bake fails with a message naming the largest passes
-  instead of running out of memory.
+  from the adapter, the bake fails with a message naming the largest passes instead
+  of running out of memory.
 - Pipelines are cached per stage by WGSL hash, as today. Under #66 all stages share
   the one params uniform buffer, and the Gaussian weights are a small storage buffer
   written by the host (§19.8).
@@ -2931,7 +3089,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   param change on a pass graph creates no pipeline. A pass larger than
   `max_texture_dimension_2d`, or a stage that reads more than
   `max_sampled_textures_per_shader_stage` passes, fails the bake with a message naming
-  it (the compiler's splitting of wide stages is not implemented yet).
+  it (§19.12, item 17).
   **Differences from the CPU.** Texel addressing is exact. The arithmetic is the same
   `f32` sequence, but WGSL division is not correctly rounded (it enters through `uv`)
   and GPU compilers may fuse `u·W − 0.5` and the `mix` steps into FMAs, so weights can
@@ -2940,8 +3098,21 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   by at least 1. A coordinate exactly on a texel boundary may floor to the other side
   on the other backend; bilinear sampling is continuous there, so the difference stays
   within the same bound. Aligned `Load`s are robust to it (the coordinate sits half a
-  texel from any boundary). Not yet done: the memory estimate before a bake, and the
-  16-steps-per-submission split, which only iterative kernels need.
+  texel from any boundary).
+- **As implemented (#91).** Passes are recorded into GPU submissions of at most 16
+  passes (`budget::PASSES_PER_SUBMISSION`); the output is the same bit for bit as one
+  submission (tested on a 40-pass chain against 1, 3, 7, 16 and unlimited passes per
+  submission). A pass texture is dropped once the submission of its last reader is
+  submitted. Before anything is allocated, `budget::check` (pure, unit-tested) checks
+  the limits above and estimates the peak memory: for each submission, the textures
+  alive from their writer's submission to their last reader's, plus the output stage's
+  two band buffers (storage and readback) with the textures it samples. wgpu does not
+  report an adapter's memory, so the budget is 4 GiB on a discrete GPU and 2 GiB
+  otherwise, overridden by `ISOLINE_GPU_MEMORY_MIB` (or `Gpu::with_memory_budget`).
+  Over it, the bake fails naming the submission at the peak and its three largest
+  passes (size, format, bytes), and suggests a smaller size or `res`, `--backend cpu`,
+  or a larger budget. An out-of-memory error that still happens inside wgpu names the
+  submission's passes. An iterative kernel's steps (§19.5) will count as passes here.
 
 ### 19.8 Keeping the backends in agreement
 
@@ -3097,3 +3268,12 @@ the alternatives are kept as notes (see also §19.10).
     are uniforms from the start; blur and the distance transform first, erosion
     second. Alternative: implement before #66, with operator arguments as
     compile-time constants at first.
+17. **Oversize stages** **[decided, #91]**: a stage that samples more passes than the
+    adapter binds (at least 16), or a pass grid over `max_texture_dimension_2d`, is a
+    GPU bake error naming the pass, raised before the bake starts; the CPU backend
+    bakes it. The compiler does not split it. Splitting a wide stage exactly needs
+    intermediate passes on the reader's own grid holding the sampled values, read back
+    with aligned loads: more memory and passes for graphs that hand-written examples
+    do not reach. Splitting an oversized grid needs tiled textures and a tile lookup
+    in every read. Alternative: the compiler's split, as first specified, if real
+    graphs hit the limits.

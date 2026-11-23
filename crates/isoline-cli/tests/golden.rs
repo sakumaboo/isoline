@@ -11,14 +11,12 @@
 //! no goldens of its own: it is compared with `X`'s, and blessing never
 //! rewrites them from the block form.
 //!
-//! Graphs with passes (docs/DESIGN.md §19) live in `tests/passes/` for now,
-//! with goldens named by the file (`tests/passes/blur.isoline` →
-//! `blur_*.png`). They move to `examples/` once the example-wide tests that
-//! assume single-stage graphs accept staged ones (the GPU bakes them since
-//! #76). Every graph is
-//! baked by the CPU stage runner; one without passes is a single stage,
-//! baked exactly as before. Image inputs (`image()`, #70) are passes too:
-//! `tests/passes/image.isoline` reads the tiny textures in `tests/images/`.
+//! Graphs with passes (docs/DESIGN.md §19) are examples like any other
+//! (`examples/blur.isoline` → `blur_*.png`), baked by the CPU stage runner;
+//! one without passes is a single stage, baked exactly as before. Graphs
+//! that need test-only inputs live in `tests/passes/`: image inputs
+//! (`image()`, #70), as `tests/passes/image.isoline` reads the tiny textures
+//! in `tests/images/`.
 
 use std::path::{Path, PathBuf};
 
@@ -137,16 +135,13 @@ fn block_form_examples_share_their_flat_goldens() {
 
 #[test]
 fn pass_examples_have_passes() {
-    let blur = program(&root().join("tests/passes/blur.isoline"));
+    let blur = program(&root().join("examples/blur.isoline"));
     assert_eq!(blur.passes.len(), 3, "{blur}");
+    // Everything in `tests/passes/` is there for its passes.
     for path in examples() {
-        let in_passes = path.parent().is_some_and(|d| d.ends_with("passes"));
-        assert_eq!(
-            !program(&path).is_single(),
-            in_passes,
-            "{}: graphs with passes go in tests/passes/ for now",
-            path.display()
-        );
+        if path.parent().is_some_and(|d| d.ends_with("passes")) {
+            assert!(!program(&path).is_single(), "{}", path.display());
+        }
     }
 }
 

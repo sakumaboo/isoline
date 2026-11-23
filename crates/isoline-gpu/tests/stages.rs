@@ -358,3 +358,97 @@ fn pixel_centres_of_a_pass_grid_match_the_cpu() {
         }
     }
 }
+
+/// A chain of `n` passes, long enough to need several submissions: each
+/// pass samples the one before at a warped coordinate and adds noise; every
+/// fifth also reads the pass five back, and the grids alternate between
+/// `auto` and fixed, one channel and three. Main samples the last two.
+fn long_chain(n: usize) -> Staged {
+    let mut b = Builder::new();
+    let u = b.coord_u();
+    let v = b.coord_v();
+    let k = b.param(0.3);
+    let mut passes = Vec::new();
+    for i in 0..n {
+        let f = noise(&mut b, u, v, 2.0 + (i % 5) as f32, i as f32);
+        let x = match passes.last() {
+            Some(&p) => {
+                let s = b.un(UnOp::Sin, v);
+                let s = b.bin(BinOp::Mul, s, k);
+                let wu = b.bin(BinOp::Add, u, s);
+                let a = b.sample(p, 0, wu, v);
+                let a = b.bin(BinOp::Mul, a, k);
+                b.bin(BinOp::Add, a, f)
+            }
+            None => f,
+        };
+        let x = match i.checked_sub(5).map(|j| passes[j]) {
+            Some(p) if i % 5 == 0 => {
+                let back = b.sample(p, 0, v, u);
+                b.bin(BinOp::Sub, x, back)
+            }
+            _ => x,
+        };
+        let (res, addr) = if i % 2 == 0 {
+            (Res::Auto, Addr::Wrap)
+        } else {
+            (Res::Fixed(19 + i as u32), Addr::Clamp)
+        };
+        let p = if i % 3 == 0 {
+            b.eval_pass(&format!("c{i}"), Type::Vec3, vec![x, u, x], res, addr)
+        } else {
+            b.eval_pass(&format!("c{i}"), Type::Float, vec![x], res, addr)
+        };
+        passes.push(p);
+    }
+    let (p, q) = (passes[n - 1], passes[n - 2]);
+    let a = b.sample(p, 0, u, v);
+    let c = b.sample(q, 0, v, u);
+    b.finish_staged(vec![out("o", Type::Vec2, vec![a, c])])
+}
+
+#[test]
+fn split_submissions_are_bit_identical_to_one() {
+    let Some(g) = gpu() else { return };
+    let staged = long_chain(40);
+    assert_eq!(staged.validate(), Ok(()));
+    assert_eq!(
+        isoline_gpu::budget::submissions(40, isoline_gpu::budget::PASSES_PER_SUBMISSION).len(),
+        3
+    );
+    let (w, h) = (45, 31);
+    // The default: submissions of at most 16 passes.
+    let split = g.bake_staged(&staged, w, h).unwrap();
+    let one = Gpu::new()
+        .unwrap()
+        .with_passes_per_submission(usize::MAX)
+        .bake_staged(&staged, w, h)
+        .unwrap();
+    assert_eq!(bits(&split), bits(&one), "16 per submission");
+    for n in [1, 3, 7] {
+        let small = Gpu::new().unwrap().with_passes_per_submission(n);
+        let b = small.bake_staged(&staged, w, h).unwrap();
+        assert_eq!(bits(&b), bits(&one), "{n} per submission");
+    }
+    // And it is the right answer.
+    assert_agree(g, &staged, w, h, 1e-3);
+}
+
+#[test]
+fn a_bake_over_the_memory_budget_fails_before_it_starts() {
+    if gpu().is_none() {
+        return;
+    }
+    let staged = three_stage(0.4);
+    // At 512² the `auto` pass is 1 MiB and the output buffers 12 MiB.
+    let g = Gpu::new().unwrap().with_memory_budget(2 << 20);
+    let e = g.bake_staged(&staged, 512, 512).unwrap_err().to_string();
+    assert!(e.contains("over the 2 MiB budget"), "{e}");
+    assert!(e.contains("`n0` 512×512 r32float (1 MiB)"), "{e}");
+    assert!(e.contains("ISOLINE_GPU_MEMORY_MIB"), "{e}");
+    // Nothing was compiled: the check comes first.
+    assert_eq!(g.pipelines_created(), 0);
+    // Smaller, it fits.
+    g.bake_staged(&staged, 64, 64).unwrap();
+    assert!(g.memory_budget() == 2 << 20);
+}
