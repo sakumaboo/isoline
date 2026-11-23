@@ -1460,7 +1460,10 @@ isoline edit [FILE]            launch the editor (execs the isoline-editor binar
 isoline graph show|node|deps|users|doc FILE …   inspect a graph as the canvas does (§14.4)
 isoline graph add|rm|rename|mv|wire|unwire|set|dup|promote|inline|collapse|preview FILE …
 isoline graph apply FILE EDITS.json             edit it as the canvas does, all or nothing
-        --json --dry-run
+        --json --dry-run --live
+isoline session ls|state|events|select|focus|frame|open|preview|cursor|mode|
+                mark|unmark|toast|snapshot …    the running editor, for agents (§14.6)
+        --session PID|FILE --json
 ```
 
 `--only` (also in `watch` and a target's `only`) takes an `out`'s name, or any other
@@ -2507,6 +2510,91 @@ language configuration (brackets, `//` comments), and a `vscode-languageclient` 
 that starts `isoline lsp` (`isoline.server.path`). Its TypeScript is built with
 `npm run compile` and is not part of the Cargo build or tests.
 
+### 14.6 The live agent session (`isoline session`, `graph --live`, #104)
+
+An agent works **alongside** the user in the running editor: it sees what they see,
+points things out, drives the view and makes live edits, through ordinary commands
+that print text or one JSON object (`--json`). It polls; nothing streams.
+
+**Transport.** Each `isoline-editor` listens on a local endpoint only: a named pipe on
+Windows, a Unix socket elsewhere. There is no network listener. It writes a session
+file `<pid>.json` with `{"protocol", "pid", "file", "endpoint", "token", "started"}`
+into a per-user directory: `%LOCALAPPDATA%\isoline\sessions` on Windows,
+`$XDG_RUNTIME_DIR/isoline` (else `~/.local/state/isoline/sessions`, mode `0700`,
+files `0600`) elsewhere; `ISOLINE_SESSION_DIR` overrides it. The token is 128 random
+bits from the OS, and every request carries it (compared in constant time). Closing
+the editor, or switching agents off, removes the file; `isoline session ls` prunes the
+files of editors that died. A command picks its editor from `--session PID|FILE`,
+else (for `graph … --live`) the editor with FILE open, else the only one running.
+
+**Protocol (version 1).** One request per connection, one line of JSON each way:
+
+```text
+→ {"v": 1, "token": "…", "cmd": "state", "args": {…}}
+← {"v": 1, "ok": true, …fields}
+← {"v": 1, "ok": false, "error": {"code": "…", "message": "…", …}}
+```
+
+A request of another `"v"` gets `"code": "version"`; a wrong token `"token"`. Other
+codes: `bad_request`, `unknown_command`, `usage` (bad arguments), `not_found` (no such
+node, output or mark), `permission`, `refused` (an edit that fails or would not
+compile), `conflict` (the user is typing there), `stale` (`revision` moved on),
+`busy` (the UI thread did not answer in 15 s), `failed`. The CLI exits 2 for `usage`,
+`not_found` and `unknown_command`; 3 when it can't reach an editor; 1 otherwise.
+
+| `cmd` | `args` | answers |
+|---|---|---|
+| `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
+| `state` | | `file`, `dirty`, `revision`, `counter`, `permission`, `mode` (`normal`/`insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?/output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks` |
+| `events` | `since`, `wait` (s, ≤ 60) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
+| `text` | | `text`, `file`, `revision` (the buffer, unsaved edits included) |
+| `select` | `nodes` | `selection` |
+| `focus` | `node` | selects it and frames it |
+| `frame` | `what`: `all` \| `selection` | |
+| `open` | `node` | opens its node editor |
+| `preview` | `output` | shows that output in the preview pane |
+| `cursor` | `line`, `col` (1-based) | `cursor` |
+| `mode` | `mode`: `normal` \| `insert` | |
+| `mark` | `nodes`, or `code` `{from: [l, c], to: [l, c]}`; `label`, `ttl` (s) | `mark` `{id, …}` |
+| `unmark` | `id` (a number or `"all"`) | `removed` |
+| `toast` | `text` | |
+| `snapshot` | `what`: `preview` \| `canvas` \| `node`; `node`, `out` (absolute path) | `path`, `width`, `height` |
+| `edit` | `edits` (the `graph apply` list, §14.4), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics` |
+
+Nodes are named as `isoline graph` names them (`out:NAME`, `uv@NODE`). Event kinds:
+`selection`, `mode`, `focus`, `edit` (`actor` `user` or `agent`, `revision`, the undo
+`label`), `saved`, `reloaded` (#103; a reload is not an `edit`), `opened`, `mark`,
+`permission`. The counter numbers them; the log keeps the last 1000 (an older `since`
+sees `"truncated": true` on its first event). `hello` and `events` are answered on the
+endpoint's own thread, so a long poll never waits on the editor's frame; every other
+command runs on the UI thread between frames.
+
+**Live edits.** `graph <edit> … --live` and `graph apply … --live` send the edits
+(`Edit::to_json`, the `graph apply` format) to the editor, which runs the same code as
+the CLI (`graph::edit::apply`) on its **buffer**: all or nothing, formatted when the
+buffer was, refused with the diagnostics if the result has new errors. A change is one
+undo step labelled `agent: <labels>`, shown in the status line. While the user is in
+INSERT, an edit that changes, removes or inserts between the lines of their selection
+(their cursor's line; the whole region of an open node editor) is refused with
+`conflict`; edits elsewhere go through, and the user's cursor and selection stay on
+their text (`reload::map_offset`). `open`, `cursor` and `mode normal` are refused while
+the user is in INSERT too: they would take the keyboard. `graph` queries with `--live`
+read the buffer (`text`); `--dry-run --live` prints the diff against it.
+
+**User control.** The status bar shows `○ agent: edits` (`●` while an agent spoke in
+the last 30 s). A click cycles **allow edits → read-only → off**, saved per user with
+the pane sizes (allow edits until changed). Read-only answers `hello`, `state`,
+`events`, `text` and `snapshot` and refuses everything else (`permission`); off closes
+the endpoint and removes the session file (turning it back on makes a new token).
+Marks are drawn in the agent colour (an outline around nodes, an underline in the
+code pane, each with its label); toasts show at the bottom right for 5 s.
+
+**Code.** `crates/isoline-session` holds the protocol (`Core::handle`: the checks and
+`events`), the session files, the endpoint (`interprocess`) and the client.
+`isoline-editor`'s `session` module is the window-free editor side (`Agent` and the
+`Host` trait; its tests drive a headless host over a real `Document` and `History`),
+and `app/agent.rs` is `App` as a `Host`.
+
 ## 15. Workspace layout
 
 ```text
@@ -2522,6 +2610,7 @@ isoline/
 │  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
 │  │                          the editor and `isoline graph`
 │  ├─ isoline-lsp/            the language server (`isoline lsp`, §14.5)
+│  ├─ isoline-session/        the live agent session: protocol, endpoint, client (§14.6)
 │  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
 ├─ editors/vscode/            minimal VS Code extension: TextMate grammar + LSP client

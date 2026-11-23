@@ -78,7 +78,8 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline edit [FILE]` | open the editor |
 | `isoline lsp` | the language server, on stdin/stdout ([editor integrations](#editor-integrations)) |
 | `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
-| `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`); `graph apply FILE edits.json` runs several, all or nothing |
+| `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`, `--live`); `graph apply FILE edits.json` runs several, all or nothing |
+| `isoline session ls\|state\|events\|select\|focus\|mark\|snapshot\|…` | work alongside the user in the running editor ([below](#an-agent-alongside-the-editor)) |
 
 Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
 (`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
@@ -133,6 +134,31 @@ Nodes are named as in the text (`out:NAME` for an `out` that shares a `let`'s na
 one JSON object with `"schema": 1`, and every failure `{"ok": false, "type": "error",
 "message": …}`; [DESIGN §14.4](docs/DESIGN.md) documents the schema and the edit list
 format.
+
+### An agent alongside the editor
+
+While the user has the editor open, an agent can see what they see, point things
+out, and edit the open buffer live, with `isoline session` and `--live`. The editor
+listens on a local named pipe (a Unix socket elsewhere), never the network, and every
+request carries a token from a session file only the user can read.
+
+```console
+$ isoline session ls                                  # running editors
+$ isoline session state --json                        # file, mode, focus, selection, cursor, view, diagnostics
+$ isoline session events --since 12 --wait 30         # what changed since counter 12 (long-polls)
+$ isoline session focus mask                          # select and frame a node
+$ isoline session mark mask --label "this blurs the edge" --ttl 60
+$ isoline session mark --code 12:5-12:30 --label "typo"
+$ isoline graph set bricks.isoline mask.soft 0.02 --live   # edit the buffer, not the file
+$ isoline session snapshot preview --out preview.png
+$ isoline session toast "done: softened the mask"
+```
+
+A live edit is checked like any `graph` edit (it must compile) and becomes one undo
+step labelled `agent: …`; it is refused if it touches the lines the user is typing
+in. The status bar shows `agent: edits`; clicking it switches between allow edits,
+read-only (look, don't touch) and off. [DESIGN §14.6](docs/DESIGN.md) documents the
+JSON protocol.
 
 ## Editor
 
