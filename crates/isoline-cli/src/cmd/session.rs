@@ -505,8 +505,11 @@ pub fn parse_line_col(s: &str) -> Result<(usize, usize), String> {
     Ok((l, c))
 }
 
+/// A 1-based line and column.
+pub type LineCol = (usize, usize);
+
 /// `L1:C1-L2:C2`.
-pub fn parse_range(s: &str) -> Result<((usize, usize), (usize, usize)), String> {
+pub fn parse_range(s: &str) -> Result<(LineCol, LineCol), String> {
     let (a, b) = s
         .split_once('-')
         .ok_or_else(|| format!("expected L1:C1-L2:C2, got `{s}`"))?;

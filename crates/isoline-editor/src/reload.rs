@@ -398,8 +398,8 @@ pub fn touches(old: &str, new: &str, range: (usize, usize)) -> bool {
     let (a, b) = (line_of(range.0.min(range.1)), line_of(range.0.max(range.1)));
     let m = line_matches(&ol, &nl);
     let mut prev: Option<usize> = None;
-    for k in a..=b {
-        let Some(j) = m[k] else {
+    for &mk in &m[a..=b] {
+        let Some(j) = mk else {
             return true;
         };
         if prev.is_some_and(|p| j != p + 1) {
