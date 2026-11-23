@@ -9,6 +9,7 @@ pub mod kernel;
 pub mod noise;
 pub mod sample;
 pub mod scalar;
+pub mod stages;
 pub mod types;
 
 pub use image::{Baked, BakedOutput, pixel_center};
@@ -18,4 +19,5 @@ pub use ir::{
 };
 pub use kernel::{Axis, BlurKind};
 pub use sample::{Addr, ColorSpace, ImageData, ImageLoader, Texture};
+pub use stages::{NoHooks, Plan, Progress, StageHooks};
 pub use types::Type;

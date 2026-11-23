@@ -528,8 +528,6 @@ fn only_names_text(groups: &[(&str, Vec<String>)]) -> String {
 
 /// `--only` names no `out`, `let`, param or block output (exit 2).
 pub const E_ONLY_UNKNOWN: &str = "E0901";
-/// `--only` names a value that reads a computed pass (exit 2).
-pub const E_ONLY_READS_PASS: &str = "E0902";
 
 /// Report a `--only` name that cannot be baked: an error line, and in JSON
 /// mode a diagnostic with `code`, the name and every valid name (#100).
@@ -621,15 +619,15 @@ fn build_one(
                 let lowered = extra
                     .as_ref()
                     .is_some_and(|x| x.program.main.outputs.iter().any(|o| o.name == name));
+                // Every value is lowered, passes and all (#79); a stale
+                // pick is the only miss.
                 if !lowered {
                     return only_error(
                         term,
                         &l,
-                        E_ONLY_READS_PASS,
+                        E_ONLY_UNKNOWN,
                         name,
-                        format!(
-                            "`{name}` reads a pass, so it cannot be baked on its own yet (#79); bake an `out` that uses it"
-                        ),
+                        format!("`{name}` cannot be baked on its own"),
                     );
                 }
                 values.push(name);

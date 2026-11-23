@@ -174,6 +174,11 @@ pub struct Node {
     /// its consumer's own instance once wired. The id keeps it apart from
     /// other transient nodes.
     pub transient: Option<u32>,
+    /// A `pass` item's subtitle, `pass 512² wrap` (docs/DESIGN.md §19.9).
+    pub pass: Option<String>,
+    /// The multi-pass builtins the statement calls (`blur`, …): the node's
+    /// `▦` mark (#79, [`crate::passes::multipass_calls`]).
+    pub multipass: Vec<String>,
 }
 
 /// A colour literal or colour constructor call (#98) in a node's statement,
@@ -711,6 +716,8 @@ fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instan
         tint: None,
         instance,
         transient: None,
+        pass: None,
+        multipass: Vec::new(),
     }
 }
 
@@ -835,6 +842,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 tint: None,
                 instance: None,
                 transient: None,
+                pass: None,
+                multipass: Vec::new(),
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -881,6 +890,8 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             tint: color_attr(src, s),
             instance: None,
             transient: None,
+            pass: None,
+            multipass: Vec::new(),
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {
@@ -1000,6 +1011,10 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             }
         }
         node.swatches = swatches(src, s, &node.inputs, &node.form);
+        if s.kind == StmtKind::Pass {
+            node.pass = Some(crate::passes::subtitle(src, s, compiled.tile));
+        }
+        node.multipass = crate::passes::multipass_calls(s);
         // Implicit nodes may have been added while resolving inputs, so this
         // node's index is only known now.
         let me = g.nodes.len();
@@ -1106,6 +1121,7 @@ pub fn subtitle(n: &Node) -> String {
         }
         Some(StmtKind::Out) => ty(n.inputs.first()).map_or("out".into(), |t| format!("out {t}")),
         Some(StmtKind::Block) => String::new(),
+        Some(StmtKind::Pass) => n.pass.clone().unwrap_or_else(|| "pass".into()),
         _ if n.op.is_empty() => "let".into(),
         _ => n.op.clone(),
     }
@@ -1220,7 +1236,8 @@ out o = a
     }
 
     /// A graph with passes (docs/DESIGN.md §19) builds; a `pass` item is a
-    /// plain node until the canvas shows passes (§19.9).
+    /// node with its grid as subtitle, and a node calling a multi-pass
+    /// builtin lists it (§19.9, #79).
     #[test]
     fn pass_items_are_nodes() {
         let src = include_str!("../../../examples/blur.isoline");
@@ -1229,7 +1246,8 @@ out o = a
         assert!(c.has_passes());
         let g = build(src, &c);
         for name in ["mask", "soft_x", "soft"] {
-            find(&g, name, Some(StmtKind::Pass));
+            let (_, n) = find(&g, name, Some(StmtKind::Pass));
+            assert!(subtitle(n).starts_with("pass "), "{}", subtitle(n));
         }
         find(&g, "height", Some(StmtKind::Out));
     }

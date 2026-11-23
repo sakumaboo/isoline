@@ -101,7 +101,8 @@ pub fn key(kind: StmtKind, name: &str) -> String {
 /// a block, a plain `let`, a param or an out (#86).
 pub fn node_key(n: &Node) -> Option<String> {
     match n.kind? {
-        k @ (StmtKind::Block | StmtKind::Let | StmtKind::Param | StmtKind::Out) => {
+        k
+        @ (StmtKind::Block | StmtKind::Let | StmtKind::Pass | StmtKind::Param | StmtKind::Out) => {
             Some(key(k, &n.name))
         }
         _ => None,
@@ -123,7 +124,8 @@ pub fn marked(file: &File) -> Vec<(String, ExtraTarget)> {
         .filter_map(|s| {
             let name = s.name.name.clone();
             let target = match s.kind {
-                StmtKind::Let => ExtraTarget::Let(name.clone()),
+                // A pass shows its texture, sampled at the thumbnail size.
+                StmtKind::Let | StmtKind::Pass => ExtraTarget::Let(name.clone()),
                 StmtKind::Param => ExtraTarget::Param(name.clone()),
                 StmtKind::Out => ExtraTarget::Out(name.clone()),
                 _ => return None,
@@ -213,7 +215,7 @@ pub fn wanted(compiled: &Compiled) -> HashMap<String, usize> {
         .filter(|s| s.attr(ATTR).is_some())
     {
         let shows = match s.kind {
-            StmtKind::Let | StmtKind::Out => true,
+            StmtKind::Let | StmtKind::Pass | StmtKind::Out => true,
             StmtKind::Param => compiled
                 .params
                 .iter()
@@ -530,6 +532,50 @@ mod tests {
         let file = isoline_lang::parser::parse(&text).file;
         let back = set_preview(&text, &file, 3, &PreviewAttr::Off);
         assert!(!wanted(&compile(&back, 16, true, Default::default()).0).contains_key("wave"));
+    }
+
+    /// Values that read passes have thumbnails (#79): a `pass` item marked
+    /// `#[preview]` shows its texture, and a `let` reading a pass, its
+    /// value; the thumbnail program bakes through its stages, and a
+    /// fixed-grid pass has the preview's key, so the pass cache shares it.
+    #[test]
+    fn passes_and_values_that_read_them_get_thumbnails() {
+        let src = "#[preview]
+pass p = fbm(uv, freq=3) with res=32
+#[preview]
+let b = blur(p, 0.05) * 0.5
+out o = b + p
+";
+        let (c, extra) = compile(src, 64, true, Default::default());
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let mut want: Vec<_> = wanted(&c).into_keys().collect();
+        want.sort();
+        assert_eq!(want, ["b", "p"]);
+        let extra = extra.expect("a thumbnail program");
+        let names: Vec<&str> = extra
+            .program
+            .main
+            .outputs
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(names, ["p", "b"]);
+        assert!(!extra.program.passes.is_empty());
+        let baked = isoline_cpu::bake_staged(&extra.program, SIZE, SIZE);
+        assert!(baked.data.iter().all(|x| x.is_finite()));
+        // The fixed-grid pass has one key in both programs.
+        let main = c.staged.unwrap();
+        let k = isoline_core::stages::pass_keys(&main, 64, 64);
+        let t = isoline_core::stages::pass_keys(&extra.program, SIZE, SIZE);
+        let fixed = |s: &isoline_core::Staged, keys: &[u64]| {
+            s.passes
+                .iter()
+                .zip(keys)
+                .find(|(p, _)| p.res == isoline_core::Res::Fixed(32))
+                .map(|(_, k)| *k)
+                .unwrap()
+        };
+        assert_eq!(fixed(&main, &k), fixed(&extra.program, &t));
     }
 
     #[test]

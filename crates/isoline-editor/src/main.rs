@@ -16,6 +16,7 @@ mod keys;
 mod layout;
 mod nodecode;
 mod palette;
+mod passcache;
 mod preview;
 mod profile;
 mod reload;

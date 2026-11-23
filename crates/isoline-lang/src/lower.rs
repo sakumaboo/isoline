@@ -262,10 +262,11 @@ pub fn lower_uniform(
 /// named by its pair's string; used for the editor's node thumbnails (#14,
 /// #86). The main program from [`lower`] is
 /// untouched: this is a second, independent lowering of the same tree.
-/// A let that reads a computed pass is left out (the editor shows passes in a
-/// later issue, docs/DESIGN.md §19.9); image inputs (§11.4) cost nothing to
-/// bind, so a let that reads only those is kept, and the result is staged
-/// with the image passes it reads.
+/// The result is staged with the passes its values read (image inputs and
+/// computed passes alike, #79): `auto` passes on its own grid
+/// (`width × height`), fixed ones on theirs, so the editor's pass cache
+/// gives a thumbnail the fixed-grid passes the preview already ran
+/// (docs/DESIGN.md §19.9).
 pub fn lower_lets(
     checked: &Checked,
     lets: &[(String, TExpr)],
@@ -294,9 +295,6 @@ fn lower_lets_mode(
         let ty = if e.ty == Type::Int { Type::Float } else { e.ty };
         let val = lw.expr(e);
         let val = lw.convert(val, ty.components());
-        if lw.reads_computed_pass(val.regs()) {
-            continue;
-        }
         outputs.push(Output {
             name: name.clone(),
             ty,
@@ -856,13 +854,6 @@ impl<'a> Lowerer<'a> {
     fn varies(&self, regs: &[Reg]) -> bool {
         self.depends(regs, |op| {
             matches!(op, Op::CoordU | Op::CoordV) || op.pass().is_some()
-        })
-    }
-
-    /// Does a value read a computed pass (not only image inputs)?
-    fn reads_computed_pass(&self, regs: &[Reg]) -> bool {
-        self.depends(regs, |op| {
-            op.pass().is_some_and(|p| !self.b.is_image_pass(p))
         })
     }
 

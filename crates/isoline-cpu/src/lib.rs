@@ -21,6 +21,7 @@
 pub mod kernels;
 
 use isoline_core::ir::{MAX_INTRINSIC_ARGS, pass_texture};
+use isoline_core::stages::{self, NoHooks, Progress, StageHooks};
 use isoline_core::{Baked, Op, PassKind, Program, Staged, Texture, pixel_center, scalar};
 use rayon::prelude::*;
 
@@ -248,24 +249,67 @@ fn validated(staged: &Staged) {
 /// # Panics
 /// If `staged` is invalid ([`Staged::validate`]).
 pub fn bake_staged(staged: &Staged, width: u32, height: u32) -> Baked {
+    bake_staged_with(staged, width, height, &mut NoHooks).expect("NoHooks never stops a bake")
+}
+
+/// [`bake_staged`] with the caller in the loop (docs/DESIGN.md §19.9):
+/// passes that `hooks` kept are reused, and the passes only they read are
+/// not run ([`isoline_core::stages::plan`]); each computed pass is handed to
+/// `hooks`; and `hooks` can stop the bake before each pass and before the
+/// output stage, which returns `None`. A pass is never stopped half-way.
+///
+/// # Panics
+/// If `staged` is invalid ([`Staged::validate`]).
+pub fn bake_staged_with(
+    staged: &Staged,
+    width: u32,
+    height: u32,
+    hooks: &mut dyn StageHooks<Texture>,
+) -> Option<Baked> {
     if staged.is_single() {
-        return bake(&staged.main, width, height);
+        return Some(bake(&staged.main, width, height));
     }
     validated(staged);
     if width == 0 || height == 0 || staged.main.channel_count() == 0 {
-        return Baked::new(&staged.main, width, height);
+        return Some(Baked::new(&staged.main, width, height));
     }
     let n = staged.passes.len();
-    let last = staged.last_use();
-    let mut textures: Vec<Option<Texture>> = vec![None; n];
-    for k in 0..n {
+    let mut textures: Vec<Option<Texture>> = (0..n).map(|k| hooks.cached(k)).collect();
+    let have: Vec<bool> = textures.iter().map(Option::is_some).collect();
+    let plan = stages::plan(staged, &have);
+    for (t, &reuse) in textures.iter_mut().zip(&plan.reuse) {
+        if !reuse {
+            *t = None;
+        }
+    }
+    let total = plan.runs();
+    let mut done = 0;
+    for k in (0..n).filter(|&k| plan.run[k]) {
+        let progress = Progress {
+            done,
+            total,
+            next: Some(&staged.passes[k].name),
+        };
+        if !hooks.proceed(progress) {
+            return None;
+        }
         let views: Vec<Option<&Texture>> = textures.iter().map(Option::as_ref).collect();
         let t = bake_pass(staged, k, width, height, &views);
+        hooks.computed(k, &t);
         textures[k] = Some(t);
-        free_dead(&mut textures, &last, k);
+        done += 1;
+        free_dead(&mut textures, &plan.last, k);
+    }
+    let progress = Progress {
+        done,
+        total,
+        next: None,
+    };
+    if !hooks.proceed(progress) {
+        return None;
     }
     let views: Vec<Option<&Texture>> = textures.iter().map(Option::as_ref).collect();
-    bake_with(&staged.main, width, height, &views)
+    Some(bake_with(&staged.main, width, height, &views))
 }
 
 /// Free the textures whose last reader is stage `stage`.

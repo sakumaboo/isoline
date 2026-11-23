@@ -552,7 +552,7 @@ fn image_inputs_build_and_rebuild_when_the_file_changes() {
 
 /// #100: `--only` bakes any top-level `let`, param or block output, named
 /// like an output; a second run is fresh; an unknown name lists the valid
-/// ones; a value that reads a pass is refused.
+/// ones; a value that reads a pass bakes too (#79).
 #[test]
 fn build_only_bakes_lets_params_and_block_outputs() {
     let out = scratch("only-values");
@@ -599,8 +599,8 @@ fn build_only_bakes_lets_params_and_block_outputs() {
         .arg(&graph)
         .args(["--size", "16", "--backend", "cpu", "--only", "b", "--out"])
         .arg(&out));
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("`b` reads a pass"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.join("pass_b.png").is_file());
 }
 
 /// A baked `let` is the same pixels as an `out` of the same value.
@@ -792,7 +792,16 @@ out v = 1.0 - v
         "pass h = fbm(uv, freq=4)\nlet b = h * 0.5\nout o = b\n",
     )
     .unwrap();
-    let d = json_err(&pass, "b");
-    assert_eq!(d["code"], "E0902");
-    assert_eq!(d["valid_names"]["outputs"], serde_json::json!(["o"]));
+    // A value that reads a pass bakes on its own, through its stages, as
+    // the out of the same value does (#79; E0902 until then).
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&pass)
+        .args(["--size", "16", "--backend", "cpu", "--only", "o,b", "--out"])
+        .arg(&out));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read(out.join("pass_o.png")).unwrap(),
+        std::fs::read(out.join("pass_b.png")).unwrap(),
+    );
 }

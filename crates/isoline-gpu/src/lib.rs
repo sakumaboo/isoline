@@ -30,12 +30,17 @@
 pub mod budget;
 pub mod wgsl;
 
+/// The wgpu this crate is built on, so callers can name its textures
+/// ([`Gpu::bake_staged_with`]) without depending on it themselves.
+pub use wgpu;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+use isoline_core::stages::{self, NoHooks, Progress, StageHooks};
 use isoline_core::{Baked, ImageData, Pass, PassKind, Program, Staged};
 
 use wgsl::Target;
@@ -380,14 +385,34 @@ impl Gpu {
     /// `max_sampled_textures_per_shader_stage`; and, naming the largest
     /// passes, when the bake's peak memory is over [`Self::memory_budget`].
     pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
+        let baked = self.bake_staged_with(staged, width, height, &mut NoHooks)?;
+        Ok(baked.expect("NoHooks never stops a bake"))
+    }
+
+    /// [`Self::bake_staged`] with the caller in the loop (docs/DESIGN.md
+    /// §19.9): pass textures that `hooks` kept are reused, and the passes
+    /// only they read are not run ([`isoline_core::stages::plan`]); each
+    /// computed pass's texture is handed to `hooks` once its submission is
+    /// submitted; and `hooks` can stop the bake before each submission and
+    /// before the output stage, which returns `Ok(None)`. Before each
+    /// submission after the first, the runner waits for the previous one to
+    /// finish, so the progress it reports is work done, not work queued. A
+    /// dispatch is never stopped half-way.
+    pub fn bake_staged_with(
+        &self,
+        staged: &Staged,
+        width: u32,
+        height: u32,
+        hooks: &mut dyn StageHooks<wgpu::Texture>,
+    ) -> Result<Option<Baked>, GpuError> {
         if staged.is_single() {
-            return self.bake(&staged.main, width, height);
+            return self.bake(&staged.main, width, height).map(Some);
         }
         staged
             .validate()
             .map_err(|e| err(format!("invalid staged program: {e}")))?;
         if width == 0 || height == 0 || staged.main.channel_count() == 0 {
-            return Ok(Baked::new(&staged.main, width, height));
+            return Ok(Some(Baked::new(&staged.main, width, height)));
         }
         budget::check(staged, width, height, &self.bake_limits()).map_err(err)?;
         let uniform = self.uniform_buffer(&staged.main);
@@ -397,12 +422,42 @@ impl Gpu {
             0,
             &wgsl::params_bytes(&staged.main, width, height, 0, height),
         );
-        let last = staged.last_use();
-        let mut textures: Vec<Option<wgpu::Texture>> = vec![None; staged.passes.len()];
-        for group in budget::submissions(staged.passes.len(), self.per_submission) {
+        let n = staged.passes.len();
+        let mut textures: Vec<Option<wgpu::Texture>> = (0..n).map(|k| hooks.cached(k)).collect();
+        let have: Vec<bool> = textures.iter().map(Option::is_some).collect();
+        let plan = stages::plan(staged, &have);
+        for (t, &reuse) in textures.iter_mut().zip(&plan.reuse) {
+            if !reuse {
+                *t = None;
+            }
+        }
+        let order: Vec<usize> = (0..n).filter(|&k| plan.run[k]).collect();
+        let total = order.len();
+        let mut done = 0;
+        let mut last = None;
+        for group in budget::submissions(total, self.per_submission) {
+            let ks = &order[group];
+            // Wait for this bake's own previous submission, not the device's
+            // latest: other threads may be submitting to the same device.
+            if let Some(index) = last.take() {
+                self.device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(index),
+                        timeout: None,
+                    })
+                    .map_err(|e| err(format!("GPU device lost while baking: {e}")))?;
+            }
+            let progress = Progress {
+                done,
+                total,
+                next: Some(&staged.passes[ks[0]].name),
+            };
+            if !hooks.proceed(progress) {
+                return Ok(None);
+            }
             let names = || {
-                let (a, b) = (&staged.passes[group.start], &staged.passes[group.end - 1]);
-                if group.len() == 1 {
+                let (a, b) = (&staged.passes[ks[0]], &staged.passes[ks[ks.len() - 1]]);
+                if ks.len() == 1 {
                     format!("pass `{}`", a.name)
                 } else {
                     format!("passes `{}`–`{}`", a.name, b.name)
@@ -415,12 +470,12 @@ impl Gpu {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("isoline passes"),
                 });
-            for k in group.clone() {
+            for &k in ks {
                 let tex =
                     self.record_pass(staged, k, width, height, &uniform, &textures, &mut enc)?;
                 textures[k] = Some(tex);
             }
-            self.queue.submit([enc.finish()]);
+            last = Some(self.queue.submit([enc.finish()]));
             let failed = pollster::block_on(scope.pop());
             let oom = pollster::block_on(oom.pop());
             if let Some(e) = failed {
@@ -433,15 +488,31 @@ impl Gpu {
                     budget::BUDGET_ENV
                 )));
             }
+            for &k in ks {
+                if let Some(t) = &textures[k] {
+                    hooks.computed(k, t);
+                }
+            }
+            done += ks.len();
             // Freed once their last reader is submitted (wgpu keeps them
             // alive until that work finishes).
-            for (t, &l) in textures.iter_mut().zip(&last) {
-                if l < group.end {
+            let end = ks[ks.len() - 1];
+            for (t, &l) in textures.iter_mut().zip(&plan.last) {
+                if l <= end {
                     *t = None;
                 }
             }
         }
+        let progress = Progress {
+            done,
+            total,
+            next: None,
+        };
+        if !hooks.proceed(progress) {
+            return Ok(None);
+        }
         self.bake_main(&staged.main, width, height, &staged.passes, &textures)
+            .map(Some)
     }
 
     fn uniform_buffer(&self, program: &Program) -> wgpu::Buffer {

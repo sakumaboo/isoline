@@ -35,7 +35,7 @@ use crate::keys::{self, HistoryKey, Normal, Replay};
 use crate::layout::{self, Border, Layout};
 use crate::lines::{self, Clip};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
-use crate::preview::{Done, Job, Preview};
+use crate::preview::{self, Done, Job, Outcome, Preview};
 use crate::profile::Profile;
 use crate::quick;
 use crate::reload::{self, Seen, Watch};
@@ -145,8 +145,20 @@ struct SaveWarn {
 struct LastBake {
     baked: Baked,
     backend: PreviewBackend,
-    elapsed: Duration,
+    timing: preview::Timing,
     generation: u64,
+}
+
+/// The status line's pass counts after the bake time: ` · 2 passes, 3
+/// cached` (empty for a graph without passes).
+fn pass_counts(c: crate::passcache::PassCounts) -> String {
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    match (c.run, c.reused) {
+        (0, 0) => String::new(),
+        (r, 0) => format!(" · {}", n(r, "pass", "passes")),
+        (0, k) => format!(" · {} cached", n(k, "pass", "passes")),
+        (r, k) => format!(" · {}, {k} cached", n(r, "pass", "passes")),
+    }
 }
 
 pub struct App {
@@ -157,6 +169,10 @@ pub struct App {
     texture_dirty: bool,
     /// Bake error from the worker (shown in diagnostics).
     bake_error: Option<String>,
+    /// The running preview bake's progress through its passes (#79).
+    bake_progress: Option<preview::Progress>,
+    /// The newest generation `:cancel` stopped.
+    cancel_asked: u64,
     /// Text changed at this instant; recompile once it is `DEBOUNCE` old.
     pending: Option<Instant>,
     submitted: u64,
@@ -304,6 +320,8 @@ impl App {
             last: None,
             texture_dirty: false,
             bake_error: None,
+            bake_progress: None,
+            cancel_asked: 0,
             pending: None,
             submitted: u64::MAX,
             overlay: Overlay::None,
@@ -458,6 +476,18 @@ impl App {
         }
     }
 
+    /// Stop the running preview bake at its next pass (`:cancel`, the
+    /// status line's ✕): the preview keeps its last image until the next
+    /// edit (#79).
+    fn cancel_bake(&mut self) {
+        let Some(p) = &self.bake_progress else {
+            self.message = Some(("no preview bake is running".into(), DIM));
+            return;
+        };
+        self.cancel_asked = self.cancel_asked.max(p.generation);
+        self.preview.cancel(p.generation);
+    }
+
     fn force_rebake(&mut self) {
         self.submitted = u64::MAX;
         self.submit();
@@ -471,11 +501,19 @@ impl App {
         {
             self.thumbs.receive(baked, t.elapsed);
         }
+        if let Some(p) = self.preview.poll_progress()
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|l| l.generation < p.generation)
+        {
+            self.bake_progress = Some(p);
+        }
         if let Some(Done {
             generation,
-            baked,
+            outcome,
             backend,
-            elapsed,
+            timing,
             note,
         }) = self.preview.poll()
         {
@@ -483,18 +521,35 @@ impl App {
                 self.log.push(n.clone());
                 self.message = Some((n, DIM));
             }
-            match baked {
-                Ok(baked) => {
+            if self
+                .bake_progress
+                .as_ref()
+                .is_some_and(|p| p.generation <= generation)
+            {
+                self.bake_progress = None;
+            }
+            match outcome {
+                Outcome::Baked(baked) => {
                     self.last = Some(LastBake {
                         baked,
                         backend,
-                        elapsed,
+                        timing,
                         generation,
                     });
                     self.bake_error = None;
                     self.texture_dirty = true;
                 }
-                Err(e) => self.bake_error = Some(e),
+                Outcome::Failed(e) => self.bake_error = Some(e),
+                // A newer job is on its way, or the user stopped this one
+                // (:cancel); the last image stays.
+                Outcome::Cancelled => {
+                    if self.cancel_asked >= generation {
+                        self.message = Some((
+                            "preview bake cancelled; showing the last image".into(),
+                            WARNING,
+                        ));
+                    }
+                }
             }
         }
         if let Some(rx) = &self.bake_job
@@ -763,6 +818,7 @@ impl App {
                 });
             }
             Command::Help => self.overlay = Overlay::Help,
+            Command::Cancel => self.cancel_bake(),
             Command::Paths(m) => self.paths_all(m),
             Command::Path(m) => self.code_path(m),
         }
@@ -3034,6 +3090,8 @@ Ctrl+Shift+O (NORMAL): choose a file
             | canvas::NodeOp::Cut { items, .. } => items.iter().any(|&(s, _)| broken(s)),
             canvas::NodeOp::Promote(s)
             | canvas::NodeOp::Inline(s)
+            | canvas::NodeOp::Materialise(s)
+            | canvas::NodeOp::MakePlain(s)
             | canvas::NodeOp::Rename { stmt: s, .. }
             | canvas::NodeOp::Collapse { stmt: s, .. } => broken(*s),
         };
@@ -3124,6 +3182,17 @@ Ctrl+Shift+O (NORMAL): choose a file
                 .map(|t| (t, format!("promoted {} to a block", name(s)), String::new())),
             canvas::NodeOp::Inline(s) => refactor::inline(text, compiled, s)
                 .map(|t| (t, format!("inlined {}", name(s)), String::new())),
+            // One text edit, one undo step; the IR changes (#79).
+            canvas::NodeOp::Materialise(s) => isoline_edit::passes::materialise(text, compiled, s)
+                .map(|t| {
+                    (
+                        t,
+                        format!("materialised {} as a pass", name(s)),
+                        String::new(),
+                    )
+                }),
+            canvas::NodeOp::MakePlain(s) => isoline_edit::passes::make_plain(text, compiled, s)
+                .map(|t| (t, format!("made {} a plain let", name(s)), String::new())),
             canvas::NodeOp::Rename { stmt, to } => {
                 refactor::rename(text, compiled, stmt, &to).map(|t| {
                     (
@@ -3869,6 +3938,23 @@ Ctrl+Shift+O (NORMAL): choose a file
                 );
             }
             sep(ui);
+            if let Some(p) = &self.bake_progress {
+                // A long pass chain (#79): where the bake is, and a ✕ to stop
+                // it (as :cancel).
+                let at = match &p.pass {
+                    Some(name) => format!("pass {}/{} · {name}", p.done + 1, p.total),
+                    None => format!("{} passes · output", p.total),
+                };
+                ui.colored_label(ACCENT, at);
+                if ui
+                    .add(egui::Label::new(egui::RichText::new("✕").color(DIM)).sense(Sense::click()))
+                    .on_hover_text("cancel the preview bake (:cancel); the last image stays")
+                    .clicked()
+                {
+                    self.cancel_bake();
+                }
+                sep(ui);
+            }
             match &self.last {
                 Some(l) => {
                     let thumbs = self
@@ -3876,9 +3962,17 @@ Ctrl+Shift+O (NORMAL): choose a file
                         .elapsed
                         .map(|t| format!(" · thumbs {}", fmt_ms(t)))
                         .unwrap_or_default();
+                    let passes = pass_counts(l.timing.passes);
                     ui.colored_label(
                         TEXT,
-                        format!("{} {}{thumbs}", l.backend.name(), fmt_ms(l.elapsed)),
+                        format!(
+                            "{} {}{passes}{thumbs}",
+                            l.backend.name(),
+                            fmt_ms(l.timing.elapsed)
+                        ),
+                    )
+                    .on_hover_text(
+                        "preview bake time; with passes, how many ran and how many                          came from the pass cache",
                     )
                 }
                 None => ui.colored_label(DIM, self.backend.name()),
@@ -4584,7 +4678,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, bypass",
+                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, materialise as pass / make plain let (a `pass` node has a blue stripe and its grid as subtitle; ▦ marks a node calling blur, distance_transform, …), bypass",
             ),
             (
                 "dbl-click red error node",
@@ -4798,6 +4892,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "preview backend (auto: GPU if available)",
             ),
             (":tile 1|2|3", "tile view"),
+            (
+                ":cancel",
+                "stop a long preview bake between passes (or click ✕ by `pass 3/7` in the status line); the last image stays",
+            ),
             (":help", "this help"),
         ],
     ),

@@ -420,13 +420,17 @@ pub const IMPLICIT: [(&str, &str); 4] = [
 ];
 
 /// Statement keywords, at the top level.
-pub const KEYWORDS: [(&str, &str); 6] = [
+pub const KEYWORDS: [(&str, &str); 7] = [
     (
         "param",
         "param NAME[: TYPE] = VALUE [in LO..HI]: a tweakable constant",
     ),
     ("let", "let NAME[: TYPE] = EXPR: a named sub-expression"),
     ("out", "out NAME[: TYPE] = EXPR: an output texture"),
+    (
+        "pass",
+        "pass NAME[: TYPE] = EXPR [with res=N|auto, addr=wrap|clamp]: a field computed once on a grid and sampled",
+    ),
     ("set", "set NAME = EXPR: a graph setting (tile, seed)"),
     (
         "block",
@@ -1354,7 +1358,10 @@ mod tests {
     #[test]
     fn keywords_attributes_members_and_arguments() {
         let v = list("param a = 1\n|", "param a = 1\n");
-        assert_eq!(names(&v), ["param", "let", "out", "set", "block", "fn"]);
+        assert_eq!(
+            names(&v),
+            ["param", "let", "out", "pass", "set", "block", "fn"]
+        );
         assert_eq!(list("param a = 1\nl|", "")[0].name, "let");
         let v = list("#[|", "");
         assert_eq!(names(&v), ["pos", "preview", "collapsed", "color", "doc"]);

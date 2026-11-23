@@ -778,7 +778,7 @@ pub fn can_preview(n: &Node) -> bool {
         return false;
     }
     match n.kind {
-        Some(StmtKind::Block | StmtKind::Let | StmtKind::Out) => true,
+        Some(StmtKind::Block | StmtKind::Let | StmtKind::Pass | StmtKind::Out) => true,
         Some(StmtKind::Param) => n
             .outputs
             .first()
@@ -1034,6 +1034,10 @@ pub enum NodeOp {
     Promote(usize),
     /// Replace a single-expression block by a plain `let` (#16).
     Inline(usize),
+    /// Turn a `let` into a `pass` item (#79, docs/DESIGN.md §19.9).
+    Materialise(usize),
+    /// Turn a `pass` item back into a plain `let` (#79).
+    MakePlain(usize),
     /// Rename an item and every reference to it (#17).
     Rename { stmt: usize, to: String },
     /// Duplicate items; each with its node's top-left corner (snapped), for
@@ -2099,6 +2103,17 @@ impl Canvas {
                     ERROR,
                 );
             }
+            // Calls a multi-pass builtin (#79): the `▦` mark, left of the
+            // error dot's place.
+            if text_ok && !n.multipass.is_empty() {
+                painter.text(
+                    pos2(r.right() - 18.0 * z, header_y),
+                    Align2::CENTER_CENTER,
+                    isoline_edit::passes::MARK,
+                    sub_font.clone(),
+                    theme::PASS,
+                );
+            }
             if n.has_rows() && !n.collapsed {
                 let y = r.top() + HEADER_H * z;
                 painter.line_segment(
@@ -2666,6 +2681,25 @@ impl Canvas {
             };
             if let Some((label, op)) = refactor
                 && ui.button(label).clicked()
+            {
+                out.op = Some(op);
+                ui.close();
+            }
+            // Materialise / make plain (#79): swap `let` and `pass`.
+            let toggle = match (n.kind, n.stmt) {
+                (Some(StmtKind::Let), Some(s)) => {
+                    Some(("materialise as pass", NodeOp::Materialise(s)))
+                }
+                (Some(StmtKind::Pass), Some(s)) => Some(("make plain let", NodeOp::MakePlain(s))),
+                _ => None,
+            };
+            if let Some((label, op)) = toggle
+                && ui
+                    .button(label)
+                    .on_hover_text(
+                        "compute the value once on a grid and sample it (docs/DESIGN.md §19.2);                          one undo step",
+                    )
+                    .clicked()
             {
                 out.op = Some(op);
                 ui.close();
@@ -4092,6 +4126,7 @@ pub fn kind_color(n: &Node) -> Color32 {
         Some(StmtKind::Param) => WARNING,
         Some(StmtKind::Out) => OK,
         Some(StmtKind::Block) => theme::BLOCK,
+        Some(StmtKind::Pass) => theme::PASS,
         None => DIM,
         _ => TEXT,
     }
