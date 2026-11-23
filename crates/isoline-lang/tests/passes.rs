@@ -313,7 +313,7 @@ fn let_types_include_passes() {
 #[test]
 fn single_pass_files_lower_exactly_as_before() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut n = 0;
+    let (mut n, mut staged) = (0, 0);
     for e in std::fs::read_dir(dir).unwrap() {
         let path = e.unwrap().path();
         if path.extension().is_none_or(|e| e != "isoline") {
@@ -321,13 +321,19 @@ fn single_pass_files_lower_exactly_as_before() {
         }
         let c = compile(&std::fs::read_to_string(&path).unwrap(), &opts(64));
         let (s, g) = (c.staged.unwrap(), c.gpu_staged.unwrap());
-        assert!(s.is_single() && g.is_single(), "{}", path.display());
+        // Examples with passes (`examples/blur.isoline`) are staged; the
+        // rest must lower to exactly one program, as before passes existed.
+        if !s.is_single() {
+            staged += 1;
+            continue;
+        }
+        assert!(g.is_single(), "{}", path.display());
         assert_eq!(c.program.as_ref(), Some(&s.main));
         assert_eq!(c.gpu_program.as_ref(), Some(&g.main));
         assert_eq!(s.to_string(), s.main.to_string());
         n += 1;
     }
-    assert!(n > 0);
+    assert!(n > 0 && staged > 0, "{n} single-stage, {staged} staged");
 }
 
 #[test]
@@ -539,7 +545,7 @@ fn thumbnails_leave_out_block_outputs_that_read_a_pass() {
 
 #[test]
 fn the_pass_example_compiles_cleanly() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes/blur.isoline");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/blur.isoline");
     let src = std::fs::read_to_string(path).unwrap();
     let c = compiled(&src);
     assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);

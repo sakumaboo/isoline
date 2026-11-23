@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use isoline_core::{Op, Program};
+use isoline_core::{Op, Program, Staged, Texture};
 use isoline_lang::{Compiled, Options, compile, render};
 
 fn opts_with(params: Vec<(String, Vec<f64>)>) -> Options {
@@ -57,13 +57,18 @@ fn slots(p: &Program) -> usize {
 /// The two programs agree at a grid of coordinates. They differ only in
 /// where constants come from, so the values are the same bit for bit.
 fn assert_same_values(a: &Program, b: &Program, what: &str) {
+    assert_same_values_with(a, b, &[], what);
+}
+
+/// [`assert_same_values`] for stages that read passes, from `passes`.
+fn assert_same_values_with(a: &Program, b: &Program, passes: &[Option<&Texture>], what: &str) {
     let names =
         |p: &Program| -> Vec<_> { p.outputs.iter().map(|o| (o.name.clone(), o.ty)).collect() };
     assert_eq!(names(a), names(b), "{what}: outputs");
     for j in 0..7 {
         for i in 0..7 {
             let (u, v) = ((i as f32 + 0.3) / 7.0, (j as f32 + 0.6) / 7.0);
-            let (x, y) = (a.eval_at(u, v), b.eval_at(u, v));
+            let (x, y) = (a.eval_at_with(u, v, passes), b.eval_at_with(u, v, passes));
             for (ox, oy) in x.iter().zip(&y) {
                 for (p, q) in ox.iter().zip(oy) {
                     assert!(
@@ -215,6 +220,29 @@ fn random_params(c: &Compiled, rng: &mut Lcg) -> Vec<(String, Vec<f64>)> {
         .collect()
 }
 
+/// Every stage of `a` computes what the same stage of `b` does, each pass
+/// read from the same stand-in texture (a 5×5 grid of distinct values), as
+/// the stages differ only in where constants come from.
+fn assert_same_stages(a: &Staged, b: &Staged, what: &str) {
+    assert_eq!(a.passes.len(), b.passes.len(), "{what}: passes");
+    let textures: Vec<Texture> = a
+        .passes
+        .iter()
+        .map(|p| {
+            let n = p.channels as usize * 25;
+            let data = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+            Texture::new(5, 5, p.channels as usize, p.addr, data)
+        })
+        .collect();
+    let passes: Vec<Option<&Texture>> = textures.iter().map(Some).collect();
+    for (k, (pa, pb)) in a.passes.iter().zip(&b.passes).enumerate() {
+        if let (Some(x), Some(y)) = (pa.program(), pb.program()) {
+            assert_same_values_with(x, y, &passes, &format!("{what}, pass {k}"));
+        }
+    }
+    assert_same_values_with(&a.main, &b.main, &passes, what);
+}
+
 #[test]
 fn every_example_computes_the_same_values_with_random_params() {
     let mut rng = Lcg(66);
@@ -227,18 +255,26 @@ fn every_example_computes_the_same_values_with_random_params() {
         let src = std::fs::read_to_string(&path).unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let c = clean(&src);
-        let g = c.gpu_program.as_ref().unwrap();
-        assert_same_values(c.program.as_ref().unwrap(), g, &name);
+        let g = c.gpu_staged.as_ref().unwrap();
+        assert_same_stages(c.staged.as_ref().unwrap(), g, &name);
         for _ in 0..3 {
             let params = random_params(&c, &mut rng);
             let r = clean_with(&src, params.clone());
-            let rg = r.gpu_program.as_ref().unwrap();
+            let rg = r.gpu_staged.as_ref().unwrap();
             assert!(
-                g.same_structure(rg),
+                g.passes.len() == rg.passes.len()
+                    && g.main.same_structure(&rg.main)
+                    && g.passes.iter().zip(&rg.passes).all(|(a, b)| {
+                        a.res == b.res
+                            && match (a.program(), b.program()) {
+                                (Some(a), Some(b)) => a.same_structure(b),
+                                (a, b) => a.is_none() && b.is_none(),
+                            }
+                    }),
                 "{name}: {params:?} changed the structure"
             );
-            assert_same_values(
-                r.program.as_ref().unwrap(),
+            assert_same_stages(
+                r.staged.as_ref().unwrap(),
                 rg,
                 &format!("{name} {params:?}"),
             );

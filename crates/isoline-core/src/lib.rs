@@ -5,6 +5,7 @@
 
 pub mod image;
 pub mod ir;
+pub mod kernel;
 pub mod noise;
 pub mod sample;
 pub mod scalar;
@@ -12,8 +13,9 @@ pub mod types;
 
 pub use image::{Baked, BakedOutput, pixel_center};
 pub use ir::{
-    BinOp, Builder, Intrinsic, Op, Output, Pass, PassId, PassKind, Program, Reg, Res, Staged,
-    TernOp, UnOp,
+    BinOp, Builder, Intrinsic, Kernel, Op, Output, Pass, PassId, PassKind, Program, Reg, Res,
+    Scalar, Staged, TernOp, UnOp,
 };
+pub use kernel::{Axis, BlurKind};
 pub use sample::{Addr, ColorSpace, ImageData, ImageLoader, Texture};
 pub use types::Type;

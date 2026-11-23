@@ -1239,13 +1239,14 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 - 3D: `perlin3`, `worley3`, `simplex3`, tileable 3D noise (all axes wrapped), `field3d`
   slices and volume outputs (v2).
 - Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
-- Flood fill / cell-id lookups, `distance_transform` of masks (needs multi-pass).
+- Flood fill / cell-id lookups (need multi-pass). `distance_transform` of masks:
+  built (§19.5, #77).
 - Image inputs: built (`image("x.png")`, §11.4, #70), in the catalogue's own
   **image** category (#97), where later image tools go too. **Texture-to-SDF** (a
-  signed distance field from a mask image) is deferred to `distance_transform`
-  (#77): it is `distance_transform(image("mask.png").a)`, an exact EDT over the
-  image read as a field, so it needs no builtin of its own and is built there on
-  top of `image()`.
+  signed distance field from a mask image): **built** (#77), as
+  `distance_transform(image("mask.png").a)` (`.r` for a greyscale mask), the exact
+  EDT over the image read as a field, with no builtin of its own
+  (`tests/passes/texture_sdf.isoline`).
 - Erosion (iterative, multi-pass — needs a pass graph, see open questions).
 - User functions: built (§5.8, #68).
 
@@ -1387,8 +1388,12 @@ for any field). `image("h.exr").r` is a float field; alpha is `.a`.
 | E0311 | a string where a value is expected, or a non-string `path` | `` `path` of `image` must be a string `` · `` expected `T` for `P` of `F`, found a string `` · "a string is not a value" | label: "expected a file path, such as \"rock.png\"" / "a string is not a value" |
 
   A file that fails is reported once, at its first read.
-- **Texture-to-SDF** is not a builtin of its own: `distance_transform` (#77) over a
-  mask read with `image()` gives it (§11.2).
+- **Texture-to-SDF** **[built, #77]** is not a builtin of its own:
+  `distance_transform(image("mask.png").r)` over a mask read with `image()` gives it
+  (§11.2, §19.5). The image is a pass on its own grid; the distance transform's
+  input pass samples it at the operator's grid (the bake size, or the `res` of the
+  `pass` item). Tested against brute force over `tests/images/mask.png`
+  (`isoline-cpu/tests/kernels.rs`) and on the GPU (`operator_examples_agree`).
 
 ## 12. Outputs, formats and channel packing
 
@@ -1448,6 +1453,7 @@ isoline ir FILE [--emit ir|wgsl]   dump the optimised IR or generated WGSL
 isoline nodes [NAME]           list builtins / show a signature and docs
 isoline nodes FILE [NAME]      list a graph's blocks and fns / show one (#100)
         --json                 JSON instead of text (also for builtins)
+isoline lsp                    the language server on stdin/stdout (§14.5, #102)
 isoline init                   write an isoline.toml and an example graph
 isoline fmt PATHS... [--check] format graph files (M3)
 isoline edit [FILE]            launch the editor (execs the isoline-editor binary)
@@ -1858,7 +1864,7 @@ stacked on the right, above a full-width status line.
   list `fb` filters. The list is keyboard-only. The context is classified from the
   tokens (it works while the statement does not parse); scope comes from the AST
   of the current text, types from the last compile (`Compiled::params`,
-  `let_types`, `blocks`). The pure parts are in `complete.rs`.
+  `let_types`, `blocks`). The pure parts are in `isoline_edit::complete` (shared with `isoline lsp`, §14.5).
 - **Canvas keys** (when no text field has the keyboard): `Tab` add a node at the
   cursor, `Enter` open the one selected node's editor, `F2` rename, `Ctrl+D`
   duplicate, `Del` delete. The `?` help lists every key and mouse action, grouped;
@@ -2463,6 +2469,44 @@ The editor keeps some session state the CLI does not: the literal a wire replace
 command with none, so unwiring reverts to the default. Transient `uv` nodes (#97) exist
 only in the editor.
 
+### 14.5 Language server (`isoline lsp`, #102)
+
+`isoline lsp` is a Language Server Protocol server on stdin/stdout, so other editors
+(VS Code, Neovim, Zed, …) get what the code pane has. It lives in the `isoline-lsp`
+crate, built on `lsp-server` and `lsp-types` (the scaffold rust-analyzer uses:
+synchronous, with no async runtime). Every answer comes from code the editor and the
+CLI already share. Nothing is reimplemented for the protocol:
+
+| LSP request | From |
+|---|---|
+| `publishDiagnostics` | `isoline_lang::compile`: each diagnostic at its primary span, with its code (`E0213`), the label and notes in the message, and secondary labels as related information |
+| `completion` | `isoline_edit::complete` (#57): the code pane's `site`, `candidates`, `rank` and `insert`. A builtin writes its required arguments, and with snippet support the first one is a tab stop. Each entry's documentation is its help tooltip (`tip`) |
+| `signatureHelp` | `complete::hint`: one signature per overload (or the file's `fn`), with the current parameter |
+| `hover` | `help::ident` (#40), the signature as code |
+| `definition` | the item's own name, or `help::definition` (`gd`) |
+| `references` | `refactor::refs` for a param, `let`, block or pass; a `fn`'s calls by token |
+| `prepareRename`, `rename` | `refactor::rename` (#17), refused with its reason (a taken, keyword, builtin or swizzle name, or new errors); a `fn` renames its calls, with the same checks |
+| `formatting` | `isoline_lang::fmt::format`; a file that does not parse gets no edits |
+| `documentColor`, `colorPresentation` | `literal::colours` (#50, #98): colour literals and colour constructor calls with literal arguments. The picked colour is written back in the same form (`Hex::write`: `rgb8(…)` stays `rgb8(…)`, `#F80` keeps its case and length), with a plain literal as a second choice for a call |
+| `documentSymbol` | the file's items with their kind and type; a block's inputs and outputs as children |
+
+Documents are synced whole (`TextDocumentSyncKind::FULL`) and compiled on every
+change: graphs are small, and a full compile is what the editor does per keystroke.
+`image()` inputs are read relative to the document's folder with the CLI's cached
+loader, so a missing file is a diagnostic. Completion types names from the last text
+that compiled, as the code pane does. Positions are UTF-16 columns, the protocol's
+default. Rename and formatting return one edit for the changed middle of the text (the
+common prefix and suffix are kept), so the client's cursor and folds survive.
+
+The completion logic moved from `isoline-editor` into `isoline_edit::complete` for this
+(a mechanical move). The editor keeps the egui popup, its keys and the hint drawing.
+
+`editors/vscode` is a minimal, unpublished VS Code extension: a TextMate grammar
+(keywords, types, numbers, colour literals, strings, `#[...]` attributes, comments), a
+language configuration (brackets, `//` comments), and a `vscode-languageclient` client
+that starts `isoline lsp` (`isoline.server.path`). Its TypeScript is built with
+`npm run compile` and is not part of the Cargo build or tests.
+
 ## 15. Workspace layout
 
 ```text
@@ -2477,8 +2521,10 @@ isoline/
 │  ├─ isoline-io/             PNG/EXR writers, encodings, packing, manifest model
 │  ├─ isoline-edit/           graph model + structural text edits (no egui), shared by
 │  │                          the editor and `isoline graph`
-│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init
+│  ├─ isoline-lsp/            the language server (`isoline lsp`, §14.5)
+│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
+├─ editors/vscode/            minimal VS Code extension: TextMate grammar + LSP client
 ├─ examples/                  sample graphs (also used by tests)
 ├─ tests/golden/              golden PNGs (CPU backend), regenerated with ISOLINE_BLESS=1
 ├─ docs/DESIGN.md
@@ -2643,7 +2689,8 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
 Status: **specified, being implemented** (the staged IR and the CPU runner landed in
-#74, the `pass` item in #75, GPU stages in #76). The owner accepted every default
+#74, the `pass` item in #75, GPU stages in #76, `blur` and `distance_transform` in
+#77). The owner accepted every default
 proposed in this spec (2026-11-21); they are marked **[decided]** and listed in
 §19.12. Implementation issues follow §19.11. This section answers open question 9.
 
@@ -2794,10 +2841,10 @@ and `curvature` take their step as at least one texel of every pass the field re
 preview bake graphs with passes through their stages on either backend
 (`isoline_cpu::bake_staged`, `Gpu::bake_staged`, §19.7), and `isoline ir --emit wgsl`
 prints one shader per stage. Thumbnails leave out a block output that reads a pass.
-Graphs with passes live in `tests/passes/` (with goldens in `tests/golden/`); the GPU
-cross-check bakes them too (`pass_example_agrees`). Moving them to `examples/` needs
-the example-wide tests that assume single-stage graphs (in `isoline-lang` among
-others) to accept staged ones first.
+Graphs with passes are examples like any other (`examples/blur.isoline`, with goldens
+in `tests/golden/`), so the example-wide tests (goldens, seams, the GPU cross-check,
+`fmt`, the editor's) bake them through their stages; `tests/passes/` keeps only graphs
+that need test inputs (`image.isoline` reads `tests/images/`).
 
 ### 19.4 Semantics
 
@@ -2868,6 +2915,69 @@ Notes:
 - Kernels are hand-written on both backends, like the noise intrinsics (§8.3): the
   IR has no control flow and cannot express them. Each kernel is small and has its
   own unit tests and cross-check graph.
+
+**As implemented (#77): `blur` and `distance_transform`.**
+
+- **Builtins.** Both are in the catalogue's **multi-pass** category.
+  `blur(f: field T, radius: const float, kind = gaussian|box) -> T` (`sdf` →
+  `float`) and `distance_transform(mask: field float, threshold: const float = 0.5)
+  -> sdf`. `radius` and `threshold` must fold to constants (E0303 otherwise); params
+  are allowed and stay *uniform* (not structural), so dragging them re-runs the
+  kernels on the same pipelines. `kind` is an enum and so structural.
+- **Stages.** A call lowers its field argument as an `Eval` pass named `NAME.in` on
+  the operator's grid, then the kernel passes: `NAME.x` and `NAME` (`PassKind::Blur`,
+  one per axis) or `NAME.columns` and `NAME` (`PassKind::EdtColumns`,
+  `PassKind::EdtRows`), all on that grid with its addressing. `NAME` is the builtin's
+  name, or the `pass` item's when the call is the item's whole value; then the
+  operator runs at the item's `res`/`addr` and its result *is* the pass (no copy).
+  Otherwise the grid is `auto` with the graph's addressing. An input that is
+  exactly an aligned read of a pass on the same grid (`blur(p, r)` of a `pass p`)
+  reuses that pass. A constant input folds: a blur to the constant, a distance
+  transform to `±√2`. Kernel arguments are `Scalar::Const` or `Scalar::Slot` (a
+  uniform slot), passed to the builder as registers (`Builder::kernel_pass`,
+  `Kernel`). Calls in block and `fn` bodies and under `at()` work like any builtin.
+- **Blur.** `r_px = radius · n` along each axis (`n` = W or H). Taps run from `−m`
+  to `m` in that order with weights `isoline_core::kernel::blur_weights`: `gaussian`
+  is `exp(−k²/2σ²)` with `σ = r_px/3`, `box` is 1, for `|k| ≤ floor(r_px)`, plus one
+  tap at `floor(r_px) + 1` scaled by the fraction of `r_px`, so the result changes
+  continuously with the radius (also for `box`, the "linearly weighted end taps").
+  Weights are normalised in `f64` on the host and uploaded to the GPU as a storage
+  buffer. A radius over 512 texels of the grid is **E0312** (`` the blur radius of
+  `NAME` is N texels; the limit is 512 ``, label "R uv at GRID", note: a smaller
+  radius or a `pass` item with a lower `res`); lowering reports it, so the graph
+  has no program. The kernels also clamp `r_px` to 512, for a uniform radius
+  changed without recompiling.
+- **Distance transform.** Exact and separable, but not Felzenszwalb–Huttenlocher:
+  1. *Columns* (one invocation per column on the GPU): each texel gets the distance
+     in texels to the nearest texel of the *other* class in its column, negative
+     inside, `±1e9` when the column has none. One linear sweep writes each run of
+     one class from its two ends; with `wrap` the line starts at a class boundary
+     and is periodic.
+  2. *Rows* (one invocation per texel): the nearest texel of the other class in the
+     grid, `min over x′ of (Δx/W)² + (a(x′)/H)²`, where `a(x′)` is column `x′`'s
+     distance (0 when `(x′, y)` is itself of the other class), searched outwards from
+     `x` until `(k/W)²` is no better than the best candidate (periodic under `wrap`).
+  The result is `±(√best − 0.5/max(W, H))`, negative inside (`mask ≥ threshold`; NaN
+  is outside): shifted by half a texel so the zero level lies on the texel edges
+  between the classes and the slope near the edge is 1. A grid of one class gives
+  `±√2` everywhere. Distances are Euclidean in uv, so non-square grids are handled
+  exactly. Both backends run this same algorithm: gather-only, no scratch memory,
+  and an exact minimum, so they differ only by `f32` rounding (well under `1e-3`).
+  The row stage costs `O(d)` per texel for a distance of `d` texels, so `O(N·d̄)` in
+  all rather than `O(N)`: cheap for masks whose shapes are not far apart, slower for
+  a few shapes in a large empty grid. A lower-envelope (Felzenszwalb–Huttenlocher)
+  row stage on the CPU is a later optimisation; it needs per-line scratch memory,
+  which the GPU's one-invocation-per-line form would need for every line at once.
+- **Tests.** `isoline-cpu/tests/kernels.rs` checks both operators against
+  brute-force references on small square and non-square grids, wrapped and clamped
+  (and the weights against an independent formula), plus seams, thread-count
+  determinism, uniform arguments, one-class masks, a disc against its circle sdf,
+  and texture-to-SDF over `tests/images/mask.png`. `isoline-gpu/tests/crosscheck.rs`
+  (`operators_agree`, `operator_params_reuse_their_pipelines`,
+  `operator_examples_agree`) bakes them on both backends within `1e-3`.
+  `isoline-lang/tests/operators.rs` covers lowering. The examples are
+  `tests/passes/blur_mask.isoline` and `tests/passes/texture_sdf.isoline`, with
+  goldens; they move to `examples/` with the other pass graphs (#91).
 
 ### 19.6 IR and pipeline
 
@@ -2941,17 +3051,25 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
 - **Binding limits.** A stage may sample at most 16 textures
   (`max_sampled_textures_per_shader_stage`) and write at most 4
   (`max_storage_textures_per_shader_stage`; the hydraulic state fits 3 `rgba32float`
-  textures). An `Eval` stage that samples more than 16 distinct passes is split by
-  the compiler into a chain of stages **[decided]**, so the limit never reaches the
-  language.
+  textures). A stage that samples more passes than the adapter binds, or a pass grid
+  larger than `max_texture_dimension_2d`, fails the GPU bake before it starts with an
+  error naming the pass and suggesting `--backend cpu` **[decided, #91]**; the compiler
+  does not split such stages (§19.12, item 17).
 - **The output stage is still banded** exactly as today (§8.1): it writes the output
   storage buffer in row bands and samples whole pass textures. Pass stages are not
   banded, but long iterative kernels are split into several **submissions** (16 steps
   each **[decided]**) to stay under the OS GPU watchdog (2 s on Windows) and to give
   the editor a point at which to cancel.
+- **Operator kernels (#77).** `blur` and the distance transform's two stages are
+  fixed WGSL (`kernels.wgsl` with `kernel_blur.wgsl` / `kernel_edt.wgsl`, the
+  output format substituted). They bind a small uniform block of their own (`Kp`:
+  grid size, tap count, addressing, axis, `1/W`, `1/H`, shift, threshold) at
+  binding 0, the output storage texture at 1, the input texture at 2 and, for the
+  blur, the host's weights as a read-only storage buffer at 3. Each is one dispatch
+  and one submission, cached by WGSL hash and entry point like every stage.
 - Memory is estimated before the bake from the live passes. Over a budget derived
-  from the adapter's limits, the bake fails with a message naming the largest passes
-  instead of running out of memory.
+  from the adapter, the bake fails with a message naming the largest passes instead
+  of running out of memory.
 - Pipelines are cached per stage by WGSL hash, as today. Under #66 all stages share
   the one params uniform buffer, and the Gaussian weights are a small storage buffer
   written by the host (§19.8).
@@ -2971,7 +3089,7 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   param change on a pass graph creates no pipeline. A pass larger than
   `max_texture_dimension_2d`, or a stage that reads more than
   `max_sampled_textures_per_shader_stage` passes, fails the bake with a message naming
-  it (the compiler's splitting of wide stages is not implemented yet).
+  it (§19.12, item 17).
   **Differences from the CPU.** Texel addressing is exact. The arithmetic is the same
   `f32` sequence, but WGSL division is not correctly rounded (it enters through `uv`)
   and GPU compilers may fuse `u·W − 0.5` and the `mix` steps into FMAs, so weights can
@@ -2980,8 +3098,21 @@ Op::Load   { pass: PassId, chan: u8 }                  // aligned read (§19.4)
   by at least 1. A coordinate exactly on a texel boundary may floor to the other side
   on the other backend; bilinear sampling is continuous there, so the difference stays
   within the same bound. Aligned `Load`s are robust to it (the coordinate sits half a
-  texel from any boundary). Not yet done: the memory estimate before a bake, and the
-  16-steps-per-submission split, which only iterative kernels need.
+  texel from any boundary).
+- **As implemented (#91).** Passes are recorded into GPU submissions of at most 16
+  passes (`budget::PASSES_PER_SUBMISSION`); the output is the same bit for bit as one
+  submission (tested on a 40-pass chain against 1, 3, 7, 16 and unlimited passes per
+  submission). A pass texture is dropped once the submission of its last reader is
+  submitted. Before anything is allocated, `budget::check` (pure, unit-tested) checks
+  the limits above and estimates the peak memory: for each submission, the textures
+  alive from their writer's submission to their last reader's, plus the output stage's
+  two band buffers (storage and readback) with the textures it samples. wgpu does not
+  report an adapter's memory, so the budget is 4 GiB on a discrete GPU and 2 GiB
+  otherwise, overridden by `ISOLINE_GPU_MEMORY_MIB` (or `Gpu::with_memory_budget`).
+  Over it, the bake fails naming the submission at the peak and its three largest
+  passes (size, format, bytes), and suggests a smaller size or `res`, `--backend cpu`,
+  or a larger budget. An out-of-memory error that still happens inside wgpu names the
+  submission's passes. An iterative kernel's steps (§19.5) will count as passes here.
 
 ### 19.8 Keeping the backends in agreement
 
@@ -3137,3 +3268,12 @@ the alternatives are kept as notes (see also §19.10).
     are uniforms from the start; blur and the distance transform first, erosion
     second. Alternative: implement before #66, with operator arguments as
     compile-time constants at first.
+17. **Oversize stages** **[decided, #91]**: a stage that samples more passes than the
+    adapter binds (at least 16), or a pass grid over `max_texture_dimension_2d`, is a
+    GPU bake error naming the pass, raised before the bake starts; the CPU backend
+    bakes it. The compiler does not split it. Splitting a wide stage exactly needs
+    intermediate passes on the reader's own grid holding the sampled values, read back
+    with aligned loads: more memory and passes for graphs that hand-written examples
+    do not reach. Splitting an oversized grid needs tiled textures and a tile lookup
+    in every read. Alternative: the compiler's split, as first specified, if real
+    graphs hit the limits.

@@ -76,6 +76,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline nodes FILE [NAME] [--json]` | a graph's blocks and `fn`s, with signatures and `#[doc]` |
 | `isoline ir FILE [--emit wgsl]` | dump the optimised IR or the generated shader |
 | `isoline edit [FILE]` | open the editor |
+| `isoline lsp` | the language server, on stdin/stdout ([editor integrations](#editor-integrations)) |
 | `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
 | `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`); `graph apply FILE edits.json` runs several, all or nothing |
 
@@ -93,6 +94,10 @@ form with alpha (`rgba8`, `hsva`, …). Arguments can be fields.
 
 Every command takes `--message-format json` where it reports results, and exits with
 0 (ok), 1 (diagnostics), 2 (usage) or 3 (I/O / GPU).
+
+A GPU bake of a graph with passes checks its peak memory first and fails, naming the
+largest passes, over a budget of 4 GiB (discrete GPU) or 2 GiB (other adapters); set
+`ISOLINE_GPU_MEMORY_MIB` to change it.
 
 ### Agents and scripts
 
@@ -190,6 +195,26 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 Press `?` inside the editor for every key and mouse action.
 
 New files start from a small block graph, and so does `isoline init`.
+
+## Editor integrations
+
+`isoline lsp` is a language server (LSP, on stdin/stdout). Any editor with an LSP
+client gets what the code pane has:
+
+- diagnostics as you type
+- completion and signature help
+- hover docs
+- go to definition and find references
+- rename
+- formatting (`isoline fmt`)
+- colour swatches with a picker: a colour call such as `rgb8(255, 136, 0)` is written
+  back in its own form
+- the outline
+
+[`editors/vscode`](editors/vscode) is a minimal VS Code extension. It has syntax
+highlighting and starts `isoline lsp`. It isn't published: build it with
+`npm install && npm run compile` and run it from that folder (see its
+[README](editors/vscode/README.md), which also shows a Neovim setup).
 
 ## Building
 

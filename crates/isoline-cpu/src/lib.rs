@@ -14,7 +14,11 @@
 //! is [`Texture::sample`] / [`Texture::load`], so it is as deterministic as
 //! every other op. A program without passes bakes exactly as [`bake`].
 //! An image input (`image()`, docs/DESIGN.md §11.4) is a pass whose texture
-//! is the decoded image itself, so it is sampled by the same code.
+//! is the decoded image itself, so it is sampled by the same code. Operator
+//! passes (`blur`, `distance_transform`, §19.5) run the kernels of
+//! [`kernels`] over the texture of the pass they read.
+
+pub mod kernels;
 
 use isoline_core::ir::{MAX_INTRINSIC_ARGS, pass_texture};
 use isoline_core::{Baked, Op, PassKind, Program, Staged, Texture, pixel_center, scalar};
@@ -205,14 +209,28 @@ fn bake_pass(
 ) -> Texture {
     let pass = &staged.passes[k];
     let (w, h) = pass.res.size(width, height);
-    match &pass.kind {
-        PassKind::Eval(program) => {
-            let baked = bake_with(program, w, h, passes);
-            Texture::new(w, h, pass.channels as usize, pass.addr, baked.data)
-        }
+    let uniforms = &staged.main.uniforms;
+    let data = match &pass.kind {
+        PassKind::Eval(program) => bake_with(program, w, h, passes).data,
         // An image input is its decoded planes, shared, not copied.
-        PassKind::Image(image) => image.texture(pass.addr),
-    }
+        PassKind::Image(image) => return image.texture(pass.addr),
+        &PassKind::Blur {
+            src,
+            axis,
+            kind,
+            radius,
+        } => kernels::blur(
+            pass_texture(passes, src),
+            axis,
+            kind,
+            radius.value(uniforms),
+        ),
+        &PassKind::EdtColumns { src, threshold } => {
+            kernels::edt_columns(pass_texture(passes, src), threshold.value(uniforms))
+        }
+        &PassKind::EdtRows { src } => kernels::edt_rows(pass_texture(passes, src)),
+    };
+    Texture::new(w, h, pass.channels as usize, pass.addr, data)
 }
 
 fn validated(staged: &Staged) {

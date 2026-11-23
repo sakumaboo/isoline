@@ -285,7 +285,14 @@ pub fn compile_with_extra_outputs(
     out.seed = checked.seed;
     if !diagnostics.iter().any(|d| d.is_error()) {
         let (program, lower_diags) = lower::lower(&checked, opts.width, opts.height, opts.seed);
+        // Lowering reports few errors (a blur radius over the limit, E0312);
+        // with one, there is nothing to bake.
+        let lower_failed = lower_diags.iter().any(|d| d.is_error());
         diagnostics.extend(lower_diags);
+        if lower_failed {
+            out.diagnostics = diagnostics;
+            return (out, extra);
+        }
         let lets = extra_lets(&checked, select);
         let (gpu_program, gpu_extra, structural) = lower::lower_uniform(
             &checked,

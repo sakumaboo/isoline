@@ -448,7 +448,7 @@ fn targets_share_a_gpu_pipeline() {
 /// either backend (`--backend gpu` is skipped without a GPU adapter).
 #[test]
 fn pass_graphs_bake_on_either_backend() {
-    let graph = root().join("tests/passes/blur.isoline");
+    let graph = root().join("examples/blur.isoline");
     for backend in ["cpu", "auto", "gpu"] {
         let out = scratch(&format!("passes-{backend}"));
         let (code, _, err) = run(bin()
@@ -474,7 +474,7 @@ fn pass_graphs_bake_on_either_backend() {
 
 #[test]
 fn ir_and_check_show_passes() {
-    let graph = root().join("tests/passes/blur.isoline");
+    let graph = root().join("examples/blur.isoline");
     let (code, out, _) = run(bin().arg("ir").arg(&graph));
     assert_eq!(code, 0);
     assert!(

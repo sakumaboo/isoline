@@ -1223,7 +1223,7 @@ out o = a
     /// plain node until the canvas shows passes (§19.9).
     #[test]
     fn pass_items_are_nodes() {
-        let src = include_str!("../../../tests/passes/blur.isoline");
+        let src = include_str!("../../../examples/blur.isoline");
         let c = compile(src);
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert!(c.has_passes());

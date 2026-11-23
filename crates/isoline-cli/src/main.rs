@@ -71,6 +71,8 @@ enum Command {
     /// Work alongside the user in the running editor: see what they see,
     /// point things out, drive the view (graph … --live edits)
     Session(cmd::session::SessionArgs),
+    /// Run the language server on stdin/stdout (for VS Code, Neovim, Zed, …)
+    Lsp,
     /// Write an isoline.toml and an example graph
     Init {
         /// Directory to initialise
@@ -104,6 +106,18 @@ fn edit(file: Option<PathBuf>) -> u8 {
     }
 }
 
+/// `isoline lsp`: the language server (#102) on stdin/stdout, reading
+/// `image()` inputs like every other command.
+fn lsp() -> u8 {
+    match isoline_lsp::stdio(Some(isoline_cli::image_loader())) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: isoline lsp: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
@@ -130,6 +144,7 @@ fn main() -> ExitCode {
         Command::Nodes(args) => cmd::nodes::run(&args),
         Command::Graph(args) => cmd::graph::run(&args),
         Command::Session(args) => cmd::session::run(&args),
+        Command::Lsp => lsp(),
         Command::Init { dir } => cmd::init::run(&dir),
         Command::Edit { file } => edit(file),
     };

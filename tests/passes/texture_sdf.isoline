@@ -1,0 +1,13 @@
+// Texture to SDF (#77): a mask image becomes a signed distance field through
+// the exact distance transform, then works like any sdf: fills, outlines and
+// a bevelled height. The image tiles, and so does its distance field.
+let mask = image("../images/mask.png").r
+let d = distance_transform(mask)
+
+let glow = exp(-max(d, 0.0) * 40.0)
+let bg = mix(#1a1c2c, #3b5dc9, glow)
+let fg = mix(bg, #ffcd75, d |> fill(soft=0.002))
+
+out sdf = d
+out albedo = mix(fg, #f4f4f4, d |> outline(0.006, soft=0.002))
+out height = smoothstep(0.02, -0.02, d)

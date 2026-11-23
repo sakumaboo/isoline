@@ -369,13 +369,13 @@ fn non_structural_param_changes_reuse_the_pipeline() {
     }
 }
 
-/// The pass graph (`tests/passes/blur.isoline`, docs/DESIGN.md §19): a pass at
+/// The pass graph (`examples/blur.isoline`, docs/DESIGN.md §19): a pass at
 /// a fixed 256² grid, two `auto` passes that sample it, and outputs that load
 /// and sample them, at sizes where the `auto` passes differ.
 #[test]
 fn pass_example_agrees() {
     let Some(g) = gpu() else { return };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let src = std::fs::read_to_string(dir.join("blur.isoline")).unwrap();
     for (w, h) in [(96, 80), (128, 128), (37, 53)] {
         let c = compiled(&src, w, h, Vec::new());
@@ -459,6 +459,73 @@ fn image_reads_agree_with_either_addressing_and_any_coordinate() {
             // rounded (§19.7): within the extreme-coordinate bound.
             let tol = if name == "far" { 1e-3 } else { 1e-4 };
             assert!(d <= tol, "{w}×{h}: output `{name}` differs by {d}");
+        }
+    }
+}
+
+// ---- multi-pass operators (#77, docs/DESIGN.md §19.5) ----------------------
+
+/// `blur` and `distance_transform` on both backends, wrapped and clamped, on
+/// square and non-square grids, as implicit calls and as `pass` items.
+#[test]
+fn operators_agree() {
+    let Some(g) = gpu() else { return };
+    for tile in [true, false] {
+        let src = format!(
+            "set tile = {tile}
+            let f = fbm(uv, freq=4, octaves=4)
+            pass coarse = blur(f, 0.05, kind=box) with res=48
+            out g = blur(f, 0.03)
+            out c = blur(vec3(f, f * f, perlin(uv, freq=3)), 0.06, kind=box)
+            out d = distance_transform(f)
+            out w = distance_transform(worley(uv, freq=5), threshold=0.25).at(uv * 1.7)
+            out k = coarse.at(uv + vec2(0.13, 0.4))
+            out n = normal_from_height(blur(f, 0.01), strength=3.0)"
+        );
+        for (w, h) in [(64, 64), (96, 80), (37, 53)] {
+            let c = compiled(&src, w, h, Vec::new());
+            for (name, d) in compare_compiled(g, &c, w, h) {
+                assert!(d <= 1e-3, "tile={tile} {w}×{h}: `{name}` differs by {d}");
+            }
+        }
+    }
+}
+
+/// Dragging a blur radius or a threshold re-runs the kernels on the same
+/// pipelines, and both backends still agree.
+#[test]
+fn operator_params_reuse_their_pipelines() {
+    let Some(_) = gpu() else { return };
+    let src = "param r = 0.02 in 0.0..0.1
+        param t = 0.5 in 0.0..1.0
+        let f = fbm(uv, freq=3, octaves=3)
+        out b = blur(f, r)
+        out d = distance_transform(f, threshold=t)";
+    let fresh = Gpu::new().unwrap();
+    let mut created = None;
+    for (r, t) in [(0.02, 0.5), (0.07, 0.3), (0.0, 0.62)] {
+        let params = vec![("r".to_string(), vec![r]), ("t".to_string(), vec![t])];
+        let c = compiled(src, 64, 64, params);
+        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+            assert!(d <= 1e-3, "r={r} t={t}: `{name}` differs by {d}");
+        }
+        let n = fresh.pipelines_created();
+        assert_eq!(*created.get_or_insert(n), n, "r={r} t={t}");
+    }
+}
+
+/// The pass examples of #77: a blurred mask, and texture to SDF.
+#[test]
+fn operator_examples_agree() {
+    let Some(g) = gpu() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
+    for name in ["blur_mask", "texture_sdf"] {
+        let src = std::fs::read_to_string(dir.join(format!("{name}.isoline"))).unwrap();
+        for (w, h) in [(128, 128), (96, 80), (37, 53)] {
+            let c = compiled_images(&src, w, h, "tests/passes");
+            for (out, d) in compare_compiled(g, &c, w, h) {
+                assert!(d <= 1e-3, "{name} {w}×{h}: `{out}` differs by {d}");
+            }
         }
     }
 }
