@@ -120,11 +120,22 @@ fn compare_compiled(gpu: &Gpu, c: &isoline_lang::Compiled, w: u32, h: u32) -> Ve
     diff(&a, &b)
 }
 
+/// Whether a graph runs a long simulation, which is held to the looser bound
+/// of `erosion_examples_agree` (§19.12, item 12) instead of `examples_agree`'s.
+fn simulates(src: &str) -> bool {
+    ["erode_hydraulic", "erosion_flow", "erosion_deposit"]
+        .iter()
+        .any(|b| src.contains(b))
+}
+
 #[test]
 fn examples_agree() {
     let Some(g) = gpu() else { return };
     for path in example_paths() {
         let src = std::fs::read_to_string(&path).unwrap();
+        if simulates(&src) {
+            continue;
+        }
         let c = compiled(&src, 96, 80, Vec::new());
         for (name, d) in compare_compiled(g, &c, 96, 80) {
             // SDF outputs are distances in uv units, not normalised; same bound applies.
@@ -625,20 +636,31 @@ fn erosion_params_reuse_their_pipelines() {
     }
 }
 
-/// The erosion example: a full simulation on both backends, within mean
-/// `|Δ| ≤ 1e-3` and max `|Δ| ≤ 1e-2` (§19.12, item 12).
+/// The erosion examples (`tests/passes/erosion.isoline` and every example that
+/// simulates, such as `examples/terrain.isoline`): a full simulation on both
+/// backends, within mean `|Δ| ≤ 1e-3` and max `|Δ| ≤ 1e-2` (§19.12, item 12).
 #[test]
-fn erosion_example_agrees() {
+fn erosion_examples_agree() {
     let Some(g) = gpu() else { return };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/passes");
-    let src = std::fs::read_to_string(dir.join("erosion.isoline")).unwrap();
-    for (w, h) in [(128, 128), (96, 80)] {
-        let c = compiled(&src, w, h, Vec::new());
-        for (out, mean, max) in compare_mean_max(g, &c, w, h) {
-            assert!(
-                mean <= 1e-3 && max <= 1e-2,
-                "erosion {w}×{h}: `{out}` differs by {max} (mean {mean})"
-            );
+    let mut paths = vec![dir.join("erosion.isoline")];
+    paths.extend(
+        example_paths()
+            .into_iter()
+            .filter(|p| simulates(&std::fs::read_to_string(p).unwrap())),
+    );
+    assert!(paths.len() >= 2, "{paths:?}");
+    for path in paths {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_stem().unwrap().to_string_lossy();
+        for (w, h) in [(128, 128), (96, 80)] {
+            let c = compiled(&src, w, h, Vec::new());
+            for (out, mean, max) in compare_mean_max(g, &c, w, h) {
+                assert!(
+                    mean <= 1e-3 && max <= 1e-2,
+                    "{name} {w}×{h}: `{out}` differs by {max} (mean {mean})"
+                );
+            }
         }
     }
 }

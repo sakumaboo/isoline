@@ -1255,15 +1255,16 @@ All noises return values in **[0, 1]** (approximately for gradient noises)
 - 3D: `perlin3`, `worley3`, `simplex3`, tileable 3D noise (all axes wrapped), `field3d`
   slices and volume outputs (v2).
 - Text glyph SDFs (`glyph(p, "A", size)`); the design is in §11.3.
-- Flood fill / cell-id lookups (need multi-pass). `distance_transform` of masks:
-  built (§19.5, #77).
+- Flood fill / cell-id lookups (need multi-pass; a follow-up in §19.13).
+  `distance_transform` of masks: built (§11.5, §19.5, #77).
 - Image inputs: built (`image("x.png")`, §11.4, #70), in the catalogue's own
   **image** category (#97), where later image tools go too. **Texture-to-SDF** (a
   signed distance field from a mask image): **built** (#77), as
   `distance_transform(image("mask.png").a)` (`.r` for a greyscale mask), the exact
   EDT over the image read as a field, with no builtin of its own
   (`tests/passes/texture_sdf.isoline`).
-- Erosion (iterative, multi-pass — needs a pass graph, see open questions).
+- Erosion: built (§11.5, §19.5, #78): thermal and hydraulic, with the flow and
+  deposition maps.
 - User functions: built (§5.8, #68).
 
 ### 11.3 Shapes and scatter **[decided, #67]**
@@ -1410,6 +1411,22 @@ for any field). `image("h.exr").r` is a float field; alpha is `.a`.
   input pass samples it at the operator's grid (the bake size, or the `res` of the
   `pass` item). Tested against brute force over `tests/images/mask.png`
   (`isoline-cpu/tests/kernels.rs`) and on the GPU (`operator_examples_agree`).
+
+### 11.5 Multi-pass **[built, #77, #78]**
+
+The catalogue's **multi-pass** category: builtins that store a field on a grid and
+read it back (§19). Each runs as one or more passes, and the language gains the
+`pass` item that materialises any field (§19.3).
+
+| Builtin | Spec | Example |
+|---|---|---|
+| `blur(f, radius, kind=gaussian\|box)` | §19.5, #77 | `examples/terrain.isoline`, `tests/passes/blur_mask.isoline` |
+| `distance_transform(mask, threshold=0.5)` | §19.5, #77 | `examples/outline.isoline`, `tests/passes/texture_sdf.isoline` |
+| `erode_thermal(h, steps, talus, rate, scale)` | §19.5, #78 | `examples/terrain.isoline`, `tests/passes/erosion.isoline` |
+| `erode_hydraulic(h, steps, rain, …, seed)` | §19.5, #78 | `examples/terrain.isoline`, `tests/passes/erosion.isoline` |
+| `erosion_flow`, `erosion_deposit` (same arguments) | §19.5, #78 | `examples/terrain.isoline`, `tests/passes/erosion.isoline` |
+
+`examples/blur.isoline` builds a blur by hand from `pass` items and `at()`.
 
 ## 12. Outputs, formats and channel packing
 
@@ -2808,9 +2825,9 @@ Decisions the owner should confirm; the default in **bold** is what is implement
 
 ## 19. Multi-pass operators and `pass` (v2 spec, #69)
 
-Status: **specified, being implemented** (the staged IR and the CPU runner landed in
-#74, the `pass` item in #75, GPU stages in #76, `blur` and `distance_transform` in
-#77, erosion in #78). The owner accepted every default
+Status: **implemented** (the staged IR and the CPU runner landed in #74, the `pass`
+item in #75, GPU stages in #76, `blur` and `distance_transform` in #77, erosion in
+#78, the editor in #79, and examples, goldens and docs in #80). The owner accepted every default
 proposed in this spec (2026-11-21); they are marked **[decided]** and listed in
 §19.12. Implementation issues follow §19.11. This section answers open question 9.
 
@@ -3183,8 +3200,9 @@ Notes:
   (`erosion_steps_are_passes_in_submissions_and_the_budget`);
   `isoline-gpu/tests/crosscheck.rs`: `erosion_steps_agree` (8 steps, wrap and
   clamp, square and not, `pass` items and the 512² default) within `max |Δ| ≤
-  1e-3`, `erosion_example_agrees` within mean `1e-3` and max `1e-2` (§19.12, item
-  12), and `erosion_params_reuse_their_pipelines`. On an RTX 4060 (Vulkan) the
+  1e-3`, `erosion_examples_agree` (the erosion example and
+  `examples/terrain.isoline`) within mean `1e-3` and max `1e-2` (§19.12, item 12),
+  and `erosion_params_reuse_their_pipelines`. On an RTX 4060 (Vulkan) the
   8-step graphs differ by at most `1.7e-4` and the example by `4.3e-4` (mean
   `3.5e-7`). The example is `tests/passes/erosion.isoline`, with goldens.
 - **Cost.** The GPU time of a long simulation is mostly per-pass overhead (a bind
@@ -3457,6 +3475,13 @@ Implementation issues to file, in this order:
    toggle.
 7. Examples, goldens, cross-check graphs, and docs (`docs/nodes.md`, §11).
 
+All seven are done (#74–#80). The examples are `examples/blur.isoline` (a blur by
+hand), `examples/terrain.isoline` (blurred and eroded) and
+`examples/outline.isoline` (distance-transform outlines); graphs that read test
+images are in `tests/passes/`. Every operator has a cross-check graph in
+`isoline-gpu/tests/crosscheck.rs`: `operators_agree` (blur, distance transform),
+`erosion_steps_agree` (the four erosion builtins), and the examples themselves.
+
 ### 19.12 Decisions
 
 The owner accepted every recommended default (2026-11-21). Each item is **[decided]**;
@@ -3524,3 +3549,20 @@ the alternatives are kept as notes (see also §19.10).
     do not reach. Splitting an oversized grid needs tiled textures and a tile lookup
     in every read. Alternative: the compiler's split, as first specified, if real
     graphs hit the limits.
+
+### 19.13 Follow-ups
+
+Every item of §19.12 is decided and built; none is left open. What the decisions
+deferred is listed here, to be filed as issues when a graph needs it:
+
+- **Bicubic sampling** (`filter=cubic`) for passes (item 5, §19.4).
+- **`f16` storage** (`format=f16`) to halve pass memory (item 6, §19.4).
+- **Blur by downsampling** (blur at `R/2ᵏ`, then upsample), lifting the 512-texel
+  cap on `r_px` (item 11, §19.5).
+- **A row stage on the CPU** for separable kernels, with per-line scratch memory
+  (§19.5).
+- **Batching more erosion steps per GPU submission** than 16 (item 14, §19.5).
+- **An on-disk pass cache** keyed by the pass hash (item 13, §19.9).
+- **Splitting oversized stages** in the compiler (item 17).
+- **Flood fill and cell-id lookups**, the iterative operators of §19.1 that are not
+  built yet (§11.2).

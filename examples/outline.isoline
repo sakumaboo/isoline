@@ -1,0 +1,19 @@
+// examples/outline.isoline — islands outlined through the distance transform
+// (docs/DESIGN.md §19.5): `distance_transform` turns the fbm mask into an exact
+// signed distance field, so the coastline has an even width everywhere and the
+// depth lines offshore are evenly spaced, which `fbm - level` would not give.
+param level = 0.5 in 0.3..0.7
+param width = 0.004 in 0.001..0.02
+
+let land = fbm(uv, freq=3, octaves=5)
+
+let coast = distance_transform(land, threshold=level)
+
+let depth = saturate(coast * 8.0)
+let lines = smoothstep(cos(max(coast, 0.0) * 160.0), 0.85, 1.0) * (1.0 - depth)
+let sea = mix(mix(#73bed3, #1e3a5f, depth), #a4dddb, lines * 0.6)
+let ground = gradient_map(saturate(-coast * 12.0), [0.0: #e8d8a0, 0.3: #74a35a, 1.0: #3b5d3a])
+
+out sdf = coast
+out mask = coast |> fill(soft=0.002)
+out albedo = mix(mix(sea, ground, coast |> fill(soft=0.001)), #f4f4f4, coast |> outline(width, soft=0.001))
