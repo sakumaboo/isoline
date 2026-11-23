@@ -1,0 +1,21 @@
+// tests/passes/erosion.isoline — erosion (#78): ridged terrain weathered by
+// thermal erosion on the default 512² grid, then carved by hydraulic erosion
+// on a 128² grid. The flow and deposition maps come from the same
+// simulation (computed once) and colour the result.
+param strength = 1.0 in 0.0..1.0
+
+let h = ridged(uv, freq=3, octaves=5)
+let weathered = erode_thermal(h, steps=8, talus=0.4)
+
+#[preview]
+pass eroded = erode_hydraulic(weathered, steps=60, seed=7) with res=128
+pass flow = erosion_flow(weathered, steps=60, seed=7) with res=128
+pass deposit = erosion_deposit(weathered, steps=60, seed=7) with res=128
+
+let wet = saturate(log(1 + flow) / 4)
+let rock = gradient_map(eroded, [0.0: #2b2a33, 0.6: #8a7f72, 1.0: #e8e2d6])
+let ground = mix(rock, #c9b38a, saturate(deposit * 40))
+
+out height = mix(h, eroded, strength)
+out normal = normal_from_height(eroded, strength=2.0)
+out albedo = mix(ground, #3d6f8f, wet)

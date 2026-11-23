@@ -32,20 +32,22 @@
 //! samples a pass at `q`. The result is a [`Staged`] program; a graph
 //! without passes is one stage, exactly the [`Program`] it always was.
 //!
-//! **Multi-pass builtins** (§19.5, [`Lowerer::multipass`]). `blur` and
-//! `distance_transform` lower their field argument as a pass on the
-//! operator's grid (the bake size, or the `res` of the `pass` item whose
-//! whole value the call is), add the operator's kernel passes over it, and
-//! read the result at the current coordinate like any pass. Their scalar
+//! **Multi-pass builtins** (§19.5, [`Lowerer::multipass`]). `blur`,
+//! `distance_transform` and the erosion builtins lower their field argument
+//! as a pass on the operator's grid (the bake size, 512² for erosion, or the
+//! `res` of the `pass` item whose whole value the call is), add the
+//! operator's kernel passes over it (one or more per erosion step), and read
+//! the result at the current coordinate like any pass. Their scalar
 //! arguments are constants or uniform slots ([`Kernel`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use isoline_core::erosion::MAX_STEPS;
 use isoline_core::kernel::{EDT_FAR, MAX_BLUR_PX};
 use isoline_core::{
-    Addr, Axis, BinOp, BlurKind, Builder, Kernel, Op, Output, PassId, Reg, Res, Staged, TernOp,
-    Type, UnOp,
+    Addr, Axis, BinOp, BlurKind, Builder, HydraulicStage, Kernel, Op, Output, PassId, Reg, Res,
+    Staged, TernOp, ThermalStage, Type, UnOp,
 };
 
 use crate::ast::BinaryOp;
@@ -728,7 +730,15 @@ impl<'a> Lowerer<'a> {
     /// `texel` bound to it. A constant input gives a constant.
     fn operator(&mut self, call: &TCall, grid: Option<(Res, Addr, &str)>) -> PassRef {
         let default_addr = if self.tile { Addr::Wrap } else { Addr::Clamp };
-        let (res, addr, name) = grid.unwrap_or((Res::Auto, default_addr, call.builtin.name));
+        let erosion = is_erosion(call.builtin.name);
+        // Erosion depends on its grid, so it does not follow the bake size
+        // (§19.12, item 3).
+        let default_res = if erosion {
+            Res::Fixed(EROSION_RES)
+        } else {
+            Res::Auto
+        };
+        let (res, addr, name) = grid.unwrap_or((default_res, default_addr, call.builtin.name));
         let n = operator_channels(call);
         let saved = (self.coord, self.stage, self.texel);
         self.coord = (self.b.coord_u(), self.b.coord_v());
@@ -737,6 +747,9 @@ impl<'a> Lowerer<'a> {
         let input = self.arg(call, 0);
         let input = self.convert(input, n);
         (self.coord, self.stage, self.texel) = saved;
+        if erosion {
+            return self.erosion(call, input, (res, addr, name), grid.is_some());
+        }
         let edt = call.builtin.name == "distance_transform";
         if !self.varies(input.regs()) {
             if !edt {
@@ -780,6 +793,225 @@ impl<'a> Lowerer<'a> {
             .kernel_pass(&format!("{name}.x"), ty, blur(src, Axis::X));
         let y = self.b.kernel_pass(name, ty, blur(x, Axis::Y));
         PassRef::Pass(y, n as u8)
+    }
+
+    /// The passes of an erosion builtin (§19.5) over `input`, already lowered
+    /// on `grid`: one pass per thermal half-step, three per hydraulic step.
+    /// As the whole value of a `pass` item (`item`), the result is a
+    /// one-channel pass named after the item; otherwise it is the value read
+    /// at the current coordinate. `erode_hydraulic`, `erosion_flow` and
+    /// `erosion_deposit` with the same arguments build the same passes, so
+    /// hash-consing shares one simulation between them.
+    fn erosion(&mut self, call: &TCall, input: V, grid: (Res, Addr, &str), item: bool) -> PassRef {
+        let (res, addr, name) = grid;
+        let which = call.builtin.name;
+        if !self.varies(input.regs()) {
+            // A flat height stays flat: nothing slides, water stands still.
+            return PassRef::Value(match which {
+                "erode_thermal" | "erode_hydraulic" => input,
+                _ => V::scalar(self.c(0.0)),
+            });
+        }
+        let steps = self.erosion_steps(call, name);
+        self.check_erosion_args(call, name);
+        if which == "erode_thermal" {
+            let args = [self.argf(call, 2), self.argf(call, 3), self.argf(call, 4)];
+            let mut h = self.input_pass(&format!("{name}.in"), input, res, addr);
+            for i in 0..steps {
+                let o = self.b.kernel_pass(
+                    &format!("{name}.{i}.outflow"),
+                    Type::Vec2,
+                    Kernel::Thermal {
+                        src: h,
+                        stage: ThermalStage::Outflow,
+                        args,
+                    },
+                );
+                let n = if i + 1 == steps {
+                    name.to_string()
+                } else {
+                    format!("{name}.{i}")
+                };
+                h = self.b.kernel_pass(
+                    &n,
+                    Type::Float,
+                    Kernel::Thermal {
+                        src: o,
+                        stage: ThermalStage::Apply,
+                        args,
+                    },
+                );
+            }
+            return PassRef::Pass(h, 1);
+        }
+        // One name for the three siblings' shared passes.
+        let base = if item { name } else { "erode_hydraulic" };
+        let seed = self.konst(call, 8).unwrap_or(0.0) as i64;
+        let args = [
+            self.argf(call, 2),
+            self.argf(call, 3),
+            self.argf(call, 4),
+            self.argf(call, 5),
+            self.argf(call, 6),
+            self.argf(call, 7),
+            self.seed(seed),
+        ];
+        // The state (terrain, water, sediment, accumulated outflow).
+        let zero = self.c(0.0);
+        let start = self.b.eval_pass(
+            &format!("{base}.in"),
+            Type::Vec4,
+            vec![input.x(), zero, zero, zero],
+            res,
+            addr,
+        );
+        let mut state = start;
+        let mut flux = None;
+        for i in 0..steps {
+            let kernel = |stage, state, flux| Kernel::Hydraulic {
+                stage,
+                state,
+                flux,
+                step: i,
+                args,
+            };
+            let f = self.b.kernel_pass(
+                &format!("{base}.{i}.flux"),
+                Type::Vec4,
+                kernel(HydraulicStage::Flux, state, flux),
+            );
+            let e = self.b.kernel_pass(
+                &format!("{base}.{i}.erode"),
+                Type::Vec4,
+                kernel(HydraulicStage::Erode, state, Some(f)),
+            );
+            let n = if i + 1 == steps {
+                format!("{base}.state")
+            } else {
+                format!("{base}.{i}")
+            };
+            state = self
+                .b
+                .kernel_pass(&n, Type::Vec4, kernel(HydraulicStage::Advect, e, Some(f)));
+            flux = Some(f);
+        }
+        let value = |lw: &mut Self, u: Reg, v: Reg, stage: Res| match which {
+            "erosion_flow" => {
+                // Net flux accumulated over the steps, over the rain that
+                // fell on one texel: about the texels draining through it.
+                let acc = lw.b.read(state, 3, u, v, stage);
+                let total = lw.mulc(args[0], steps as f32);
+                let tiny = lw.c(1e-12);
+                let total = lw.max(total, tiny);
+                lw.div(acc, total)
+            }
+            "erosion_deposit" => {
+                let end = lw.b.read(state, 0, u, v, stage);
+                let start = lw.b.read(start, 0, u, v, stage);
+                lw.sub(end, start)
+            }
+            _ => lw.b.read(state, 0, u, v, stage),
+        };
+        if item {
+            // The item's own one-channel pass, read aligned from the state.
+            let (u, v) = (self.b.coord_u(), self.b.coord_v());
+            let r = value(self, u, v, res);
+            let p = self.b.eval_pass(name, Type::Float, vec![r], res, addr);
+            return PassRef::Pass(p, 1);
+        }
+        let (u, v) = self.coord;
+        let stage = self.stage;
+        PassRef::Value(V::scalar(value(self, u, v, stage)))
+    }
+
+    /// The `steps` of an erosion builtin, in `1..=MAX_STEPS` (E0313 outside,
+    /// then clamped so lowering can go on).
+    fn erosion_steps(&mut self, call: &TCall, name: &str) -> u32 {
+        let steps = self.konst(call, 1).unwrap_or(1.0);
+        let max = MAX_STEPS as f64;
+        if !(1.0..=max).contains(&steps) {
+            let span = self.arg_expr(call, 1).span;
+            self.range_error(
+                span,
+                call,
+                name,
+                "steps",
+                steps,
+                format!("not in 1..={MAX_STEPS}"),
+                "a step moves material about one texel; for a stronger effect on the same \
+                 grid use more steps or a larger rate",
+            );
+        }
+        steps.clamp(1.0, max) as u32
+    }
+
+    /// E0313 for an erosion argument out of its range (a uniform one at its
+    /// current value; the kernels clamp it at bake time).
+    fn check_erosion_args(&mut self, call: &TCall, name: &str) {
+        // (argument, lowest, highest, whether the lowest is excluded)
+        let ranges: &[(&str, f64, f64, bool)] = &[
+            ("talus", 0.0, f64::INFINITY, false),
+            ("rate", 0.0, 1.0, false),
+            ("rain", 0.0, f64::INFINITY, false),
+            ("capacity", 0.0, f64::INFINITY, false),
+            ("dissolve", 0.0, 1.0, false),
+            ("deposit", 0.0, 1.0, false),
+            ("evaporate", 0.0, 1.0, false),
+            ("scale", 0.0, f64::INFINITY, true),
+        ];
+        for (i, param) in call.builtin.params.iter().enumerate() {
+            let Some(&(arg, lo, hi, open)) = ranges.iter().find(|r| r.0 == param.name) else {
+                continue;
+            };
+            let e = self.arg_expr(call, i);
+            let Some(x) = e.konst else {
+                continue;
+            };
+            let ok = if open { x > lo } else { x >= lo } && x <= hi;
+            if ok {
+                continue;
+            }
+            let range = match (hi.is_finite(), open) {
+                (true, _) => format!("not in {lo}..={hi}"),
+                (false, true) => format!("must be more than {lo}"),
+                (false, false) => format!("must be at least {lo}"),
+            };
+            let note = if arg == "scale" {
+                "`scale` is the height in uv that 1.0 stands for, such as 0.1"
+            } else {
+                "out-of-range values would make the simulation unstable"
+            };
+            self.range_error(e.span, call, name, arg, x, range, note);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_error(
+        &mut self,
+        span: Span,
+        call: &TCall,
+        name: &str,
+        arg: &str,
+        value: f64,
+        label: String,
+        note: &str,
+    ) {
+        if !self.seen.insert(("E0313", span)) {
+            return;
+        }
+        let of = if name == call.builtin.name {
+            format!("`{name}`")
+        } else {
+            format!("`{}` (pass `{name}`)", call.builtin.name)
+        };
+        self.diags.push(
+            Diagnostic::error(
+                "E0313",
+                format!("`{arg}` = {value} is out of range for {of}"),
+            )
+            .at(span, label)
+            .note(note),
+        );
     }
 
     /// The pass holding `input` on the grid `res` with `addr`: an existing
@@ -1042,8 +1274,20 @@ impl<'a> Lowerer<'a> {
 
 /// Is `name` a multi-pass builtin, lowered by [`Lowerer::multipass`]?
 fn is_multipass(name: &str) -> bool {
-    matches!(name, "blur" | "distance_transform")
+    matches!(name, "blur" | "distance_transform") || is_erosion(name)
 }
+
+/// Is `name` an erosion builtin (§19.5)?
+fn is_erosion(name: &str) -> bool {
+    matches!(
+        name,
+        "erode_thermal" | "erode_hydraulic" | "erosion_flow" | "erosion_deposit"
+    )
+}
+
+/// The grid of an erosion builtin outside a `pass` item: 512² (§19.12,
+/// item 3).
+pub const EROSION_RES: u32 = 512;
 
 /// The channels of a multi-pass builtin's input and result.
 fn operator_channels(call: &TCall) -> usize {
