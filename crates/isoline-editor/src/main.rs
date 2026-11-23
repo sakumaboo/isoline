@@ -7,6 +7,7 @@ mod colorpick;
 mod commands;
 mod complete;
 mod doc;
+mod droppos;
 mod export;
 mod files;
 mod highlight;

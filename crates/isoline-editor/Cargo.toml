@@ -26,8 +26,18 @@ toml_edit = "0.25"
 serde_json = "1"
 png = "0.18"
 
+# The cursor at the moment of a file drop (#119): the version winit uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
 
-[lints]
-workspace = true
+# The workspace lints, but `unsafe_code` is `deny`, not `forbid`, so the one
+# Win32 call in `droppos.rs` can allow it (#119).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+too_many_arguments = "allow"
+result_large_err = "allow"

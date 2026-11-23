@@ -309,6 +309,33 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// The path row (node, input) of `widgets` (node, input, screen rectangle)
+/// under `at`, if any: `is_path` says which rows take a path (#99, #119).
+fn path_row_at(
+    widgets: &[(usize, usize, Rect)],
+    at: Pos2,
+    is_path: impl Fn(usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    widgets
+        .iter()
+        .find(|&&(i, k, r)| r.contains(at) && is_path(i, k))
+        .map(|&(i, k, _)| (i, k))
+}
+
+/// `text` cut to `max` characters, starting with `…` when cut, so its end
+/// shows (#119).
+fn cut_start(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        text.to_string()
+    } else {
+        let keep = max.saturating_sub(1);
+        std::iter::once('…')
+            .chain(text.chars().skip(n - keep))
+            .collect()
+    }
+}
+
 /// `text` cut to `max` characters, ending in `…` when cut.
 fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -2298,11 +2325,13 @@ impl Canvas {
         }
         // On a path row (#99) the row's own hint (the whole path) shows
         // instead of the node's help.
-        let on_path = pointer.is_some_and(|p| {
-            lit_widgets.iter().any(|&(i, k, r)| {
-                r.contains(p) && nodes[i].inputs.get(k).is_some_and(|q| q.path.is_some())
+        let on_path = pointer
+            .and_then(|p| {
+                path_row_at(&lit_widgets, p, |i, k| {
+                    nodes[i].inputs.get(k).is_some_and(|q| q.path.is_some())
+                })
             })
-        });
+            .is_some();
         // A node's help (#40): after the usual hover delay, with the
         // pointer at rest on its body, never while dragging or pressing.
         if let (Some(Hit::Body(i)), Some(p), None) = (hover, pointer, &self.drag)
@@ -2338,16 +2367,14 @@ impl Canvas {
                 .collect()
         });
         if !dropped.is_empty() {
-            let at = ui
-                .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+            // Read at the drop itself (#119): egui's pointer is stale after
+            // an OS drag.
+            let at = crate::droppos::drop_pos(ui.ctx())
                 .filter(|p| rect.contains(*p))
                 .unwrap_or(rect.center());
-            let onto = lit_widgets
-                .iter()
-                .find(|(i, k, r)| {
-                    r.contains(at) && nodes[*i].inputs.get(*k).is_some_and(|p| p.path.is_some())
-                })
-                .map(|&(i, k, _)| (i, k));
+            let onto = path_row_at(&lit_widgets, at, |i, k| {
+                nodes[i].inputs.get(k).is_some_and(|p| p.path.is_some())
+            });
             let c = self.view.to_canvas(origin, at);
             out.drop_files = Some(DropFiles {
                 files: dropped,
@@ -3368,7 +3395,17 @@ impl Canvas {
                     .path_type
                     .as_ref()
                     .is_some_and(|t| t.key == nk && t.input == k);
-                if typing {
+                // Edited only while the window has focus (#119): away (say,
+                // dragging a file from Explorer) it shows as at rest, with
+                // no caret, and takes focus back on return.
+                let window_focused = ui.input(|i| i.focused);
+                if typing && !window_focused {
+                    path_seen = true;
+                    if let Some(ty) = self.path_type.as_mut() {
+                        ty.fresh = true;
+                    }
+                }
+                if typing && window_focused {
                     path_seen = true;
                     let ty = self.path_type.as_mut().expect("typing");
                     let field_id = Id::unique(("isoline-path-field", &nk.name, nk.kind, k));
@@ -3435,11 +3472,16 @@ impl Canvas {
                     border(bresp.hovered()),
                     StrokeKind::Inside,
                 );
+                // The end of the path, the file name, cut at its start.
+                let shown = match self.path_type.as_ref().filter(|_| typing) {
+                    Some(ty) => ty.buf.clone(),
+                    None => cur.clone(),
+                };
                 let fits = (name_r.width() / ch).floor() as usize;
                 painter.text(
                     name_r.left_center() + vec2(4.0, 0.0),
                     Align2::LEFT_CENTER,
-                    cut(file_name(&cur), fits.saturating_sub(1).max(1)),
+                    cut_start(file_name(&shown), fits.saturating_sub(1).max(1)),
                     font.clone(),
                     if p.missing { ERROR } else { TEXT },
                 );
@@ -3555,7 +3597,20 @@ impl Canvas {
                 text,
             };
             // Typing a value (#86): after a click, or reached with Tab.
-            if let Some(ty) = self.lit_type.as_mut().filter(|s| mine(&s.key, s.input)) {
+            // Only while the window has focus (#119); away, the value shows
+            // as at rest and the field takes focus back on return.
+            let window_focused = ui.input(|i| i.focused);
+            if !window_focused
+                && let Some(ty) = self.lit_type.as_mut().filter(|s| mine(&s.key, s.input))
+            {
+                typing_seen = true;
+                ty.fresh = true;
+            }
+            if let Some(ty) = self
+                .lit_type
+                .as_mut()
+                .filter(|s| window_focused && mine(&s.key, s.input))
+            {
                 typing_seen = true;
                 let field_id = Id::unique(("isoline-lit-field", &nk.name, nk.kind, k));
                 // Tab moves on and ↑ / ↓ nudge: the field must not see them.
@@ -4877,5 +4932,42 @@ out o = mix2
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_drop_finds_the_path_row_under_it() {
+        let rows = [
+            (
+                0,
+                0,
+                Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 16.0)),
+            ),
+            (
+                0,
+                1,
+                Rect::from_min_size(pos2(10.0, 30.0), vec2(100.0, 16.0)),
+            ),
+            (
+                2,
+                0,
+                Rect::from_min_size(pos2(300.0, 10.0), vec2(100.0, 16.0)),
+            ),
+        ];
+        // Rows (0, 0) and (2, 0) take paths; (0, 1) is a number.
+        let is_path = |i: usize, k: usize| k == 0 && i != 1;
+        assert_eq!(path_row_at(&rows, pos2(50.0, 18.0), is_path), Some((0, 0)));
+        assert_eq!(path_row_at(&rows, pos2(350.0, 20.0), is_path), Some((2, 0)));
+        assert_eq!(path_row_at(&rows, pos2(50.0, 38.0), is_path), None);
+        assert_eq!(path_row_at(&rows, pos2(200.0, 18.0), is_path), None);
+    }
+
+    #[test]
+    fn a_path_shows_its_end() {
+        assert_eq!(cut_start("Frame 83.png", 20), "Frame 83.png");
+        assert_eq!(cut_start("Frame 83.png", 12), "Frame 83.png");
+        assert_eq!(cut_start("Frame 83.png", 8), "… 83.png");
+        assert_eq!(cut_start("abc", 1), "…");
+        let name = file_name("C:/Users/x/Downloads/Frame 83.png");
+        assert_eq!(cut_start(name, 10), "…me 83.png");
     }
 }

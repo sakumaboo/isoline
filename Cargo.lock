@@ -1918,6 +1918,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "toml_edit",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
