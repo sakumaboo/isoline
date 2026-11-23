@@ -1127,6 +1127,22 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
   `bricks_blocks` at 512², dragging `gap`): compile + bake per step went from a median
   of 210 ms (a new pipeline per value) to 7 ms (none); the language compile is 0.2 ms
   of that.
+- **Bake timing and device health (#125, part 1).** `Gpu::bake_timed` and
+  `Gpu::bake_staged_timed` return a `BakeTiming` with the bake split into pipeline
+  lookup (cache hits and misses, compile time of the misses), upload (uniforms,
+  weights, image textures), GPU (submit to done, per submission: each group of passes
+  and each band of the main stage) and readback; the parts are disjoint wall-clock
+  stretches, so they never sum to more than the total. To measure per submission,
+  each submission is waited for before the next is recorded (the CPU-side recording
+  between them is cheap). `Gpu::info` names the adapter, backend (Vulkan, DX12,
+  Metal, GL) and whether it is a software adapter; `Gpu::cached_pipelines` counts
+  the cache. wgpu's device-lost callback and uncaptured-error handler feed
+  `Gpu::health` (ok, degraded with the last uncaptured error, or lost with a reason).
+  A bake on a lost device fails at once with an error that says so. A lost device
+  never recovers: callers drop the `Gpu` and create a new one, or call `Gpu::reset`,
+  which does that in place (new adapter request, device and empty pipeline cache)
+  and keeps the `with_*` settings. The editor's status, `session state` and a
+  reset-GPU command use these in part 2.
 
 ### 8.2 CPU (isoline-cpu)
 
