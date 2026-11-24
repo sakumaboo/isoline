@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use isoline_gpu::{BakeTiming, GpuHealth};
+#[cfg(doc)]
+use isoline_gpu::BakeTiming;
+use isoline_gpu::GpuHealth;
 use serde_json::{Value, json};
 
 use crate::commands::PreviewBackend;
@@ -104,7 +106,116 @@ pub fn adapter_line(d: &Device) -> String {
     s
 }
 
-/// The status line's bake-time tooltip.
+/// What [`Part::Other`] holds: the rest of the bake, so that the parts
+/// always add up to its total.
+pub const OTHER: &str = "buffers and textures, encoding, validation, the pass cache";
+
+/// One part of a bake's time ([`parts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Opening the GPU device (the first GPU bake, and after a reset).
+    Open(Duration),
+    /// Looking up every stage's pipeline, `compile` of it compiling the
+    /// `misses`.
+    Pipelines {
+        time: Duration,
+        hits: u32,
+        misses: u32,
+        compile: Duration,
+    },
+    Upload(Duration),
+    /// GPU execution, in `submissions`.
+    Gpu {
+        time: Duration,
+        submissions: usize,
+    },
+    Readback(Duration),
+    /// The whole bake on the CPU (or a GPU bake that failed or stopped),
+    /// besides opening the device.
+    Bake(Duration),
+    /// The rest ([`OTHER`]).
+    Other(Duration),
+}
+
+impl Part {
+    pub fn time(&self) -> Duration {
+        match *self {
+            Part::Open(t)
+            | Part::Upload(t)
+            | Part::Readback(t)
+            | Part::Bake(t)
+            | Part::Other(t)
+            | Part::Pipelines { time: t, .. }
+            | Part::Gpu { time: t, .. } => t,
+        }
+    }
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Part::Open(t) => write!(f, "opening the GPU device {}", fmt(*t)),
+            Part::Pipelines {
+                time,
+                hits,
+                misses,
+                compile,
+            } => write!(
+                f,
+                "pipelines {} ({hits} cached, {misses} compiled in {})",
+                fmt(*time),
+                fmt(*compile)
+            ),
+            Part::Upload(t) => write!(f, "upload {}", fmt(*t)),
+            Part::Gpu { time, submissions } => write!(
+                f,
+                "GPU {} in {submissions} submission{}",
+                fmt(*time),
+                if *submissions == 1 { "" } else { "s" }
+            ),
+            Part::Readback(t) => write!(f, "readback {}", fmt(*t)),
+            Part::Bake(t) => write!(f, "bake {}", fmt(*t)),
+            Part::Other(t) => write!(f, "other {} ({OTHER})", fmt(*t)),
+        }
+    }
+}
+
+/// Where a bake's [`Timing::elapsed`] went, part by part; the parts add up
+/// to it exactly. `None` when there is nothing to break down (a CPU bake
+/// that opened no device). [`Part::Other`] is the remainder: inside the GPU
+/// bake its buffers and textures, command encoding, validation and the
+/// pass cache's lookups; outside it the worker's pass-cache bookkeeping.
+pub fn parts(t: &Timing) -> Option<Vec<Part>> {
+    let mut v: Vec<Part> = t.open.map(Part::Open).into_iter().collect();
+    match &t.gpu {
+        Some(g) => {
+            v.push(Part::Pipelines {
+                time: g.pipeline,
+                hits: g.cache_hits,
+                misses: g.cache_misses,
+                compile: g.compile,
+            });
+            v.push(Part::Upload(g.upload));
+            v.push(Part::Gpu {
+                time: g.gpu,
+                submissions: g.submissions.len(),
+            });
+            v.push(Part::Readback(g.readback));
+        }
+        None if v.is_empty() => return None,
+        None => {}
+    }
+    let sum: Duration = v.iter().map(Part::time).sum();
+    let rest = t.elapsed.saturating_sub(sum);
+    v.push(if t.gpu.is_some() {
+        Part::Other(rest)
+    } else {
+        Part::Bake(rest)
+    });
+    Some(v)
+}
+
+/// The status line's bake-time tooltip: one part per line, so none wraps.
 pub fn tooltip(
     backend: PreviewBackend,
     generation: u64,
@@ -120,23 +231,8 @@ pub fn tooltip(
         },
         fmt(t.elapsed)
     )];
-    if let Some(g) = &t.gpu {
-        lines.push(format!(
-            "  pipelines {} ({} cached, {} compiled in {})",
-            fmt(g.pipeline),
-            g.cache_hits,
-            g.cache_misses,
-            fmt(g.compile)
-        ));
-        lines.push(format!(
-            "  upload {} · GPU {} in {} submission{} · readback {} · other {}",
-            fmt(g.upload),
-            fmt(g.gpu),
-            g.submissions.len(),
-            if g.submissions.len() == 1 { "" } else { "s" },
-            fmt(g.readback),
-            fmt(g.other())
-        ));
+    for p in parts(t).into_iter().flatten() {
+        lines.push(format!("  {p}"));
     }
     let p = t.passes;
     if p.run + p.reused > 0 {
@@ -146,7 +242,7 @@ pub fn tooltip(
         ));
     }
     if let Some(th) = thumbs {
-        lines.push(format!("thumbnails: {}", fmt(th)));
+        lines.push(format!("thumbnails: {} (after the bake)", fmt(th)));
     }
     if let Some(d) = device {
         lines.push(format!("adapter: {}", adapter_line(d)));
@@ -159,22 +255,39 @@ pub fn tooltip(
         ));
     }
     lines.push("slow or stuck? :gpu-reset opens a new GPU device".into());
-    lines.join("\n")
+    lines.join(
+        "
+",
+    )
 }
 
-fn timing_json(g: &BakeTiming) -> Value {
-    json!({
-        "total_ms": ms(g.total),
-        "pipeline_ms": ms(g.pipeline),
-        "compile_ms": ms(g.compile),
-        "cache_hits": g.cache_hits,
-        "cache_misses": g.cache_misses,
-        "upload_ms": ms(g.upload),
-        "gpu_ms": ms(g.gpu),
-        "readback_ms": ms(g.readback),
-        "other_ms": ms(g.other()),
-        "submissions": g.submissions.len(),
-    })
+/// `timing` in `state`: the GPU bake's parts, plus `open_ms` and `other_ms`
+/// as in [`parts`], so `open_ms + pipeline_ms + upload_ms + gpu_ms +
+/// readback_ms + other_ms` is the bake's `ms`. `total_ms` is the GPU bake
+/// alone ([`BakeTiming::total`]).
+fn timing_json(t: &Timing) -> Value {
+    let rest = parts(t)
+        .and_then(|v| v.last().map(Part::time))
+        .unwrap_or_default();
+    match &t.gpu {
+        Some(g) => json!({
+            "total_ms": ms(g.total),
+            "open_ms": t.open.map(ms),
+            "pipeline_ms": ms(g.pipeline),
+            "compile_ms": ms(g.compile),
+            "cache_hits": g.cache_hits,
+            "cache_misses": g.cache_misses,
+            "upload_ms": ms(g.upload),
+            "gpu_ms": ms(g.gpu),
+            "readback_ms": ms(g.readback),
+            "other_ms": ms(rest),
+            "submissions": g.submissions.len(),
+        }),
+        None => match t.open {
+            Some(o) => json!({"open_ms": ms(o), "bake_ms": ms(rest)}),
+            None => Value::Null,
+        },
+    }
 }
 
 /// The device as `state` reports it.
@@ -215,7 +328,7 @@ pub fn bake_json(r: &Report) -> Value {
         "backend": r.backend.name(),
         "generation": r.generation,
         "ms": ms(t.elapsed),
-        "timing": t.gpu.as_ref().map(timing_json),
+        "timing": timing_json(t),
         "passes": {"run": t.passes.run, "cached": t.passes.reused},
         "thumbs_ms": r.thumbs.map(ms),
         "gpu": r.device.map(device_json),
@@ -236,8 +349,8 @@ pub fn profile_line(d: &preview::Done) -> String {
     if t.passes.run + t.passes.reused > 0 {
         s += &format!(" · passes {} run {} cached", t.passes.run, t.passes.reused);
     }
-    if let Some(g) = &t.gpu {
-        s += &format!(" · {g}");
+    for p in parts(t).into_iter().flatten() {
+        s += &format!(" · {p}");
     }
     if let Some(dev) = &d.device {
         s += &format!(
@@ -259,7 +372,7 @@ pub fn profile_line(d: &preview::Done) -> String {
 mod tests {
     use super::*;
     use crate::passcache::PassCounts;
-    use isoline_gpu::{GpuInfo, Submission};
+    use isoline_gpu::{BakeTiming, GpuInfo, Submission};
 
     const GPU: PreviewBackend = PreviewBackend::Gpu;
 
@@ -338,6 +451,7 @@ mod tests {
         });
         Timing {
             elapsed: Duration::from_millis(21),
+            open: None,
             passes: PassCounts { run: 2, reused: 3 },
             gpu: Some(g),
             same_structure: true,
@@ -352,7 +466,14 @@ mod tests {
         for want in [
             "preview bake (generation 12) on the GPU: 21.0 ms",
             "pipelines 3.0 ms (2 cached, 1 compiled in 2.0 ms)",
-            "upload 1.0 ms · GPU 10.0 ms in 1 submission · readback 2.0 ms · other 4.0 ms",
+            "
+  upload 1.0 ms
+  GPU 10.0 ms in 1 submission
+  readback 2.0 ms
+",
+            // The rest of the 21 ms, inside the GPU bake (4 ms) and out (1 ms).
+            "
+  other 5.0 ms (buffers and textures",
             "passes: 2 run, 3 from the pass cache",
             "thumbnails: 5.0 ms",
             "adapter: Test GPU · Vulkan · discrete",
@@ -381,6 +502,79 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_always_add_up_to_the_bake() {
+        let total = |t: &Timing| parts(t).unwrap().iter().map(Part::time).sum::<Duration>();
+        // The first bake after a reset also opens the device.
+        let t = Timing {
+            elapsed: Duration::from_millis(102),
+            open: Some(Duration::from_millis(54)),
+            ..timing()
+        };
+        let p = parts(&t).unwrap();
+        assert_eq!(p[0], Part::Open(Duration::from_millis(54)));
+        assert_eq!(p.last(), Some(&Part::Other(Duration::from_millis(32))));
+        assert_eq!(total(&t), t.elapsed);
+        let tip = tooltip(GPU, 0, &t, None, None);
+        assert!(
+            tip.contains(
+                "
+  opening the GPU device 54.0 ms
+"
+            ),
+            "{tip}"
+        );
+        let v = bake_json(&Report {
+            backend: GPU,
+            generation: 0,
+            timing: &t,
+            thumbs: None,
+            device: None,
+            slow: None,
+            error: None,
+        });
+        let sum: f64 = [
+            "open_ms",
+            "pipeline_ms",
+            "upload_ms",
+            "gpu_ms",
+            "readback_ms",
+            "other_ms",
+        ]
+        .iter()
+        .map(|k| v["timing"][k].as_f64().unwrap())
+        .sum();
+        assert_eq!(sum, 102.0);
+        assert_eq!(total(&timing()), timing().elapsed);
+        // No device: a CPU bake has nothing to break down...
+        let cpu = Timing {
+            gpu: None,
+            ..timing()
+        };
+        assert_eq!(parts(&cpu), None);
+        // ...unless it tried to open one first.
+        let cpu = Timing {
+            open: Some(Duration::from_millis(8)),
+            ..cpu
+        };
+        assert_eq!(
+            parts(&cpu).unwrap(),
+            vec![
+                Part::Open(Duration::from_millis(8)),
+                Part::Bake(Duration::from_millis(13))
+            ]
+        );
+        // A clock that disagrees never makes a part negative.
+        let odd = Timing {
+            elapsed: Duration::from_millis(10),
+            ..timing()
+        };
+        assert_eq!(
+            parts(&odd).unwrap().last(),
+            Some(&Part::Other(Duration::ZERO))
+        );
+    }
+
+    #[test]
     fn state_reports_the_same_fields() {
         let t = timing();
         let d = device(
@@ -405,7 +599,9 @@ mod tests {
         assert_eq!(v["timing"]["cache_hits"], 2);
         assert_eq!(v["timing"]["cache_misses"], 1);
         assert_eq!(v["timing"]["gpu_ms"], 10.0);
-        assert_eq!(v["timing"]["other_ms"], 4.0);
+        assert_eq!(v["timing"]["other_ms"], 5.0);
+        assert_eq!(v["timing"]["total_ms"], 20.0);
+        assert_eq!(v["timing"]["open_ms"], Value::Null);
         assert_eq!(v["timing"]["submissions"], 1);
         assert_eq!(v["passes"], json!({"run": 2, "cached": 3}));
         assert_eq!(v["thumbs_ms"], 5.2);
@@ -447,7 +643,8 @@ mod tests {
         for want in [
             "isoline bake: generation 4 on gpu in 21.0 ms",
             "passes 2 run 3 cached",
-            "total 20.0 ms: pipeline 3.0 ms",
+            "pipelines 3.0 ms (2 cached, 1 compiled in 2.0 ms) · upload 1.0 ms",
+            "other 5.0 ms",
             "Test GPU · Vulkan · discrete · 7 pipelines cached · health lost",
             "failed: boom",
         ] {

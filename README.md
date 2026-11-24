@@ -181,9 +181,11 @@ $ isoline session gpu-reset                           # new GPU device for the p
 ```
 
 `state`'s `bake` object describes the last preview bake, so an agent can report where
-its time went: `backend`, `generation`, `ms`, `timing` (on the GPU: `pipeline_ms`,
-`compile_ms`, `cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`,
-`other_ms`, `submissions`), `passes` `{run, cached}`, `thumbs_ms`, `gpu` (`adapter`,
+its time went: `backend`, `generation`, `ms`, `timing` (on the GPU: `open_ms`, opening
+the device on the first bake or after a reset, `pipeline_ms`, `compile_ms`,
+`cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`, `other_ms` (the rest:
+buffers, encoding, validation, the pass cache), `submissions`, `total_ms` (the GPU bake
+alone); the `_ms` parts other than `compile_ms` and `total_ms` add up to `ms`), `passes` `{run, cached}`, `thumbs_ms`, `gpu` (`adapter`,
 `backend`, `device_type`, `driver`, `software`, `cached_pipelines`, `health`: `ok`,
 `degraded` or `lost`, `health_detail`, `resets`), `slow` (the slow-bake hint's run) and
 `error`. The status bar's bake time shows the same on hover.

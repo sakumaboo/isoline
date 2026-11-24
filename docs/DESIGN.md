@@ -2632,8 +2632,12 @@ read the buffer (`text`); `--dry-run --live` prints the diff against it.
 **Bake timing and the GPU (#125).** `state`'s `bake` object is the last preview bake,
 as the status bar's bake-time tooltip shows it: `backend` (`cpu`/`gpu`), `generation`,
 `ms`; `timing`, on the GPU, `isoline_gpu::BakeTiming` (`pipeline_ms`, `compile_ms`,
-`cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`, `other_ms`,
-`submissions`); `passes` `{run, cached}` (the pass cache, §19.9); `thumbs_ms`; `gpu`
+`cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`, `submissions`,
+`total_ms`) plus `open_ms` (`Gpu::new()`, on the first GPU bake and the first after a
+reset: a few hundred ms) and `other_ms`, the remainder (`bakeinfo::parts`: buffers and
+textures, encoding, validation, the pass cache), so `open_ms + pipeline_ms + upload_ms +
+gpu_ms + readback_ms + other_ms = ms` and the tooltip's lines, one part each, add up to
+its total; `passes` `{run, cached}` (the pass cache, §19.9); `thumbs_ms`; `gpu`
 `{adapter, backend, device_type, driver, software, cached_pipelines, health, health_detail?,
 resets}`; `slow`; `error`. `ISOLINE_PROFILE=1` logs one line per bake to stderr with the
 same fields. After each GPU bake the preview worker reads `Gpu::health()`: `degraded`

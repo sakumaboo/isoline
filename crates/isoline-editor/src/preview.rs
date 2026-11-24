@@ -72,6 +72,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
     pub elapsed: Duration,
+    /// Opening the GPU device, when this bake did (the first GPU bake, and
+    /// the first after a reset): part of [`Self::elapsed`], outside
+    /// [`Self::gpu`].
+    pub open: Option<Duration>,
     /// Passes computed and passes read from the cache (zero for a graph
     /// without passes).
     pub passes: PassCounts,
@@ -301,6 +305,7 @@ fn bake(
 ) -> Done {
     let t = Instant::now();
     let mut note = None;
+    let mut open = None;
     let use_gpu = match backend {
         PreviewBackend::Cpu => false,
         PreviewBackend::Gpu | PreviewBackend::Auto => {
@@ -308,7 +313,9 @@ fn bake(
             // (until a reset).
             let why = &mut state.reset_why;
             let g = state.gpu.get_or_insert_with(|| {
+                let o = Instant::now();
                 let r = isoline_gpu::Gpu::new().map_err(|e| e.to_string());
+                open = Some(o.elapsed());
                 let now = match &r {
                     Ok(g) => format!("gpu: {}", g.adapter_name()),
                     Err(e) => format!("no GPU ({e}); previewing on the CPU"),
@@ -371,6 +378,7 @@ fn bake(
     }
     let timing = Timing {
         elapsed: t.elapsed(),
+        open,
         passes,
         gpu,
         same_structure: false,
@@ -627,6 +635,12 @@ mod tests {
         };
         assert_eq!((dev.health, dev.resets), (GpuHealth::Ok, 0));
         assert!(dev.cached_pipelines >= 1 && d.timing.gpu.is_some());
+        // The first bake opened the device, and says how long that took.
+        assert!(d.timing.open.is_some());
+        eprintln!(
+            "first bake: {:?}",
+            crate::bakeinfo::parts(&d.timing).unwrap()
+        );
         let Some(Ok(g)) = &state.gpu else {
             unreachable!()
         };
@@ -641,6 +655,8 @@ mod tests {
         );
         assert!(matches!(d.outcome, Outcome::Failed(_)), "{:?}", d.outcome);
         assert!(d.device.unwrap().health.is_lost());
+        // The same device: nothing opened.
+        assert_eq!(d.timing.open, None);
         state.prepare(false);
         assert!(state.gpu.is_none() && state.resets == 1);
         let d = bake(
@@ -656,6 +672,11 @@ mod tests {
         assert!(note.starts_with("GPU reset (the device was lost"), "{note}");
         let dev = d.device.unwrap();
         assert_eq!((dev.health, dev.resets), (GpuHealth::Ok, 1));
+        assert!(d.timing.open.is_some());
+        eprintln!(
+            "after the reset: {:?}",
+            crate::bakeinfo::parts(&d.timing).unwrap()
+        );
     }
 
     #[test]

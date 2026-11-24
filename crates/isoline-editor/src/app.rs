@@ -4059,13 +4059,19 @@ Ctrl+Shift+O (NORMAL): choose a file
                             fmt_ms(l.timing.elapsed)
                         ),
                     )
-                    .on_hover_text(bakeinfo::tooltip(
-                        l.backend,
-                        l.generation,
-                        &l.timing,
-                        self.thumbs.elapsed,
-                        device,
-                    ))
+                    .on_hover_ui(|ui| {
+                        // One part per line; a line never wraps mid-value.
+                        ui.add(
+                            egui::Label::new(bakeinfo::tooltip(
+                                l.backend,
+                                l.generation,
+                                &l.timing,
+                                self.thumbs.elapsed,
+                                device,
+                            ))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    })
                 }
                 None => ui.colored_label(DIM, self.backend.name()),
             };
