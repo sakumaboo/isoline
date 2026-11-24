@@ -58,15 +58,23 @@ A wire is `{from, output, to, input, secondary}`. Diagnostics are the objects th
 `removed` are statement names (`out:NAME` for an `out`). With `--dry-run` the result
 also has `diff`.
 
-Errors are `{"schema": 1, "ok": false, "type": "error", "message", …}`, with `edit` (0-based)
-and `op` for a refused edit, and `diagnostics` for a result that would not compile.
+Errors are `{"schema": 1, "ok": false, "type": "error", "message", …}`, with `edit` (0-based),
+`op` and `code` for a refused edit, and `diagnostics` for a result that would not compile.
+`code` is `not_found` when a node, input, output or palette entry the edit names does
+not exist, else `refused`. The live `edit` command uses the same codes.
 
 ### Edit lists
 
-`graph apply FILE EDITS.json` reads a JSON list of edits, or `{"edits": […]}`; `-`
-reads stdin. Each edit is an object with `op` and the command's arguments by name,
-applied to the result of the one before. If any edit fails, or the result would not
-compile, nothing is written and the error names the edit.
+`graph apply FILE EDITS` reads a JSON list of edits, or `{"edits": […]}`: EDITS is the
+JSON itself (text starting with `[` or `{`), a file holding it, or `-` for stdin.
+Each edit is an object with `op` and the command's arguments by name, applied to the
+result of the one before. If any edit fails, or the result would not compile,
+nothing is written and the error names the edit.
+
+A field the op does not take is an error that lists the ones it does. The names the
+`graph` commands used to give their arguments are accepted as well: `dst` for `to`,
+`src` for `from`, `name` for `node`, `new` for `rename`'s `to`, and `names` for
+`rm`'s `nodes`. `set_code` and `code` are other names for `set-code`.
 
 ```json
 [{"op": "add", "entry": "fbm", "name": "detail", "at": [880, 400], "from": "mask"},
@@ -74,6 +82,8 @@ compile, nothing is written and the error names the edit.
  {"op": "wire", "from": "gap", "to": "cutout.soft"},
  {"op": "unwire", "to": "cutout.soft", "from": "gap"},
  {"op": "set", "to": "detail.octaves", "value": "6"},
+ {"op": "set", "to": "detail.freq", "value": "k * 2"},
+ {"op": "set-code", "node": "height", "code": "mask * (0.8 + 0.2 * detail)"},
  {"op": "mv", "node": "detail", "at": [880, 520]},
  {"op": "rm", "nodes": ["detail"]},
  {"op": "dup", "node": "shape"}, {"op": "promote", "node": "height"},
@@ -147,6 +157,7 @@ can't reach an editor, and 1 otherwise.
 | `gpu-reset` | | `reset: "requested"`, `generation`: drops the preview's GPU device and bakes again on a new one |
 | `snapshot` | `what`: `preview`, `canvas` or `node`; `node`; `out` (an absolute path) | `path`, `width`, `height` |
 | `edit` | `edits` (an [edit list](#edit-lists)), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics` |
+| `save` | | `file`, `saved`: writes the buffer to its file as the user's save does; `no_file` when it has none, `conflict` when the file changed on disk |
 
 Nodes are named as in `isoline graph`. `open`, `cursor` and `mode normal` are refused
 while the user is typing, since they would take the keyboard. With read-only
@@ -196,17 +207,24 @@ fields.
 
 - **Arguments.** Each argument becomes a property of the input schema: an option by
   its flag (`--dry-run` → `dry_run`, `--as` → `as`, `--param` → `param`), a
-  positional by its name (`file`, `names`), unless a positional already has that
+  positional by its name (`file`, `nodes`), unless a positional already has that
   name (`fmt --paths` → `path_mode`). A switch is a boolean, a repeatable or
   multi-value argument an array, a choice a string `enum`, a number `integer` or
-  `number`. The help text is the description. The JSON switch (`--json`,
-  `--message-format json`) is always on and not exposed, nor is `nodes --markdown`.
-  `graph apply` does not accept `-` (stdin).
+  `number`. The help text is the description; every argument has one. The JSON
+  switch (`--json`, `--message-format json`) is always on and not exposed, nor is
+  `nodes --markdown`.
+- **Edit lists.** `graph_apply`'s `edits` is an array of edit objects (or a string,
+  as on the command line); `-` (stdin) is not available.
+- **Aliases.** A property the tool does not have is renamed when it is a known alias
+  of one it does: `dst` → `to`, `src` → `from`, `new` → `to`, `name` ↔ `node`,
+  `names` ↔ `nodes`. Anything else is a `usage` error that lists the tool's
+  properties.
 - **Results.** Success returns the command's stdout as text, and as structured
   content: its JSON object, or `{"messages": […]}` when it printed several lines (as
   `build` and `check` of several files do). A non-zero exit is a tool error with
   `{"ok": false, "code", "message", "exit_code", "output"}`. `code` is the editor's
-  error code, else the first error diagnostic's code (`E0201`), else `diagnostics`,
+  or a refused edit's error code (`not_found`, `refused`, `conflict`, …), else the
+  first error diagnostic's code (`E0201`), else `diagnostics`,
   `usage` or `io` for exit 1, 2 or 3. Bad arguments are `usage` errors with the
   parser's message; an unknown tool is a JSON-RPC `invalid_params` error.
   `session_snapshot` adds the PNG as image content. `session_events` waits at most

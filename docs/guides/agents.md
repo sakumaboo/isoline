@@ -31,8 +31,11 @@ $ isoline graph doc bricks.isoline worley            # what the editor's hover s
 $ isoline graph add bricks.isoline fbm --from mask --name detail --dry-run
 $ isoline graph add bricks.isoline fbm --from mask --name detail
 $ isoline graph set bricks.isoline detail.octaves 6
+$ isoline graph set bricks.isoline detail.freq 'k * 2'   # or an expression
+$ isoline graph set-code bricks.isoline height 'mask * (0.8 + 0.2 * detail)'
 $ isoline graph wire bricks.isoline detail out:height
 $ isoline graph apply bricks.isoline edits.json      # several edits, all or nothing
+$ isoline graph apply bricks.isoline '[{"op": "set", "to": "mask.soft", "value": 0.01}]'
 
 # 3. check
 $ isoline check bricks.isoline --message-format json
@@ -57,34 +60,41 @@ $ open out/bricks_detail.png
 | Command | Prints |
 |---|---|
 | `graph show FILE` | every node, wire, `fn` and diagnostic |
-| `graph node FILE NAME` | one node, with its code, span, help, dependencies and users |
-| `graph deps FILE NAME [--depth N]` | the nodes upstream, breadth first |
-| `graph users FILE NAME [--depth N]` | the nodes downstream |
+| `graph text FILE` | the source text (with `--live`, the editor's buffer and its `revision`) |
+| `graph node FILE NODE` | one node, with its code, span, help, dependencies and users |
+| `graph deps FILE NODE [--depth N]` | the nodes upstream, breadth first |
+| `graph users FILE NODE [--depth N]` | the nodes downstream |
 | `graph doc FILE NAME` | the editor's hover help for a node, `fn`, builtin or implicit value |
+| `nodes [--search TEXT] [--category C]` | the builtins, or those whose name or doc contains TEXT |
 
 ### Edits
 
-Each edit is one canvas action:
+Each edit is one canvas action. The arguments are named as the fields of an
+[edit list](../reference/session-protocol.md#edit-lists) entry: `to` is the input
+being set or wired into, `from` the source, `node` the node acted on.
 
 | Command | Canvas action |
 |---|---|
 | `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | add from the palette: an entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`) or a quick expression (`'(_ + 7) / 4'`). Without `--at` it goes in free space right of `--from`, or right of the graph. |
-| `rm FILE NAME…` | delete; readers get a literal or default. `uv@C` deletes a `uv` node. |
-| `rename FILE NAME NEW` | rename, updating every reference |
-| `mv FILE NAME X,Y` | move, snapped to the grid |
-| `wire FILE SRC[.OUT] DST[.INPUT]` | drop a wire on an input row, or on a plain node's body. `uv` or `texel` as SRC gives DST its own node. |
-| `unwire FILE DST[.INPUT] [--from SRC]` | remove a wire; the input reverts as on the canvas |
-| `set FILE DST.INPUT VALUE` | set an inline value: a number, `x, y` or `vec2(x, y)`, or a colour, checked as the widget checks it |
-| `dup FILE NAME` | duplicate |
-| `promote FILE NAME` / `inline FILE NAME` | promote a `let` to a block / inline a block |
-| `materialise FILE NAME` / `dematerialise FILE NAME` | turn a `let` into a `pass` / a `pass` into a plain `let` |
-| `collapse FILE NAME [--off]` | set or clear `#[collapsed]` |
-| `preview FILE NAME [--output O] [--off]` | set or clear `#[preview]` |
-| `apply FILE EDITS.json` | several edits in order, all or nothing (`-` reads stdin) |
+| `rm FILE NODE…` | delete; readers get a literal or default. `uv@C` deletes a `uv` node. |
+| `rename FILE NODE TO` | rename, updating every reference |
+| `mv FILE NODE X,Y` | move, snapped to the grid |
+| `wire FILE FROM[.OUT] TO[.INPUT]` | drop a wire on an input row, or on a plain node's body. `uv` or `texel` as FROM gives TO its own node. |
+| `unwire FILE TO[.INPUT] [--from FROM]` | remove a wire; the input reverts as on the canvas |
+| `set FILE TO.INPUT VALUE` | set an inline value: a number, `x, y` or `vec2(x, y)`, or a colour, checked as the widget checks it; or an expression (`k * 2`, `fbm(uv)`), which wires what it names |
+| `set-code FILE NODE CODE` | edit a node's code, as its node editor does: CODE is a whole statement (`let a = …`, `block b(…) { … }`), or for a `let`, `out`, `param` or `pass` just the expression after `=` |
+| `dup FILE NODE` | duplicate |
+| `promote FILE NODE` / `inline FILE NODE` | promote a `let` to a block / inline a block |
+| `materialise FILE NODE` / `dematerialise FILE NODE` | turn a `let` into a `pass` / a `pass` into a plain `let` |
+| `collapse FILE NODE [--off]` | set or clear `#[collapsed]` |
+| `preview FILE NODE [--output O] [--off]` | set or clear `#[preview]` |
+| `apply FILE EDITS` | several edits in order, all or nothing: EDITS is the JSON list itself, a file holding it, or `-` for stdin |
 
 - `--dry-run` prints a unified diff instead of writing.
 - `--json` prints one JSON object per command: the result, or
-  `{"ok": false, "type": "error", "message", …}`.
+  `{"ok": false, "type": "error", "message", …}`. A refused edit has `code`:
+  `not_found` when a node, input, output or palette entry does not exist (the
+  message suggests close names: `voronoi` → `worley`), else `refused`.
 - Exit codes: 1 when an edit is refused, 2 for a usage error (such as an unknown
   node in a query), 3 when the file can't be read or written.
 - The editor remembers, for one session, the literal a wire replaced, and puts it
@@ -107,6 +117,9 @@ $ isoline session focus mask                          # select and frame a node
 $ isoline session mark mask --label "this blurs the edge" --ttl 60
 $ isoline session mark --code 12:5-12:30 --label "typo"
 $ isoline graph set bricks.isoline mask.soft 0.02 --live   # edit the buffer, not the file
+$ isoline graph text bricks.isoline --live            # the buffer's text
+$ isoline check --live --seams                        # check the buffer, tiling too
+$ isoline session save --as claude                    # save the buffer to its file
 $ isoline session snapshot preview --out preview.png
 $ isoline session toast "softened the mask" --as claude   # shows "claude: softened the mask"
 $ isoline session gpu-reset                           # a new GPU device for the preview
@@ -125,8 +138,14 @@ $ isoline session gpu-reset                           # a new GPU device for the
 the file. A live edit is checked like any `graph` edit (it must compile) and becomes
 one undo step labelled `external: …`. While the user is typing, an edit that touches
 the lines they are on is refused with `conflict`; edits elsewhere go through, and the
-user's cursor stays on their text. `graph` queries with `--live` read the buffer, and
-`--dry-run --live` prints the diff against it.
+user's cursor stays on their text. `graph` queries with `--live` read the buffer,
+`--dry-run --live` prints the diff against it, and `check --live` checks it (with
+`--seams`, its tiling) without saving.
+
+`session save` saves the buffer to its file as the user's save does (formatted when
+it parses). It is refused when external access is read-only or off, when the buffer
+has no file yet (`no_file`), and when the file changed on disk since the editor read
+it (`conflict`): the user decides which to keep.
 
 ### Saying who you are: `--as`
 
@@ -141,7 +160,8 @@ access check.
 The status bar shows `external: edits` (with a dot while a program has spoken in the
 last 30 seconds). Clicking it cycles **allow edits** → **read-only** → **off**, for
 every caller. Read-only lets programs look (`state`, `events`, `text`, `snapshot`)
-but not change anything; off closes the endpoint and removes the session file.
+but not change anything, save included; off closes the endpoint and removes the
+session file.
 Marks are drawn on the canvas and in the code pane with the caller's name; toasts
 show at the bottom right for 5 seconds.
 
@@ -153,19 +173,31 @@ command's arguments, and it returns the command's JSON output (as text and as
 structured content). Relative paths are relative to the folder the client starts it
 in (for Claude Code, the project). There is no network transport.
 
-- **Tools:** `check`, `build`, `fmt`, `nodes`; `graph_show`, `graph_node`,
+- **Tools:** `check` (with `live` for the editor's buffer), `build`, `fmt`, `nodes`
+  (with `search` and `category`); `graph_show`, `graph_text`, `graph_node`,
   `graph_deps`, `graph_users`, `graph_doc` and every edit (`graph_add`, `graph_set`,
-  `graph_wire`, …, `graph_apply`), with `dry_run` and `live`; and the session
-  commands `session_ls`, `session_state`, `session_events`, `session_select`,
-  `session_focus`, `session_frame`, `session_open`, `session_preview`,
-  `session_cursor`, `session_mode`, `session_mark`, `session_unmark`,
-  `session_toast`, `session_snapshot` and `session_gpu_reset`. Arguments are named
-  after the flags (`dry_run`, `param`, `as`) and positionals (`file`, `name`).
+  `graph_set_code`, `graph_wire`, …, `graph_apply`), with `dry_run` and `live`; and
+  the session commands `session_ls`, `session_state`, `session_events`,
+  `session_select`, `session_focus`, `session_frame`, `session_open`,
+  `session_preview`, `session_cursor`, `session_mode`, `session_mark`,
+  `session_unmark`, `session_toast`, `session_save`, `session_snapshot` and
+  `session_gpu_reset`.
+- **Arguments** are named after the flags (`dry_run`, `param`, `as`) and
+  positionals, and every one is described in the schema. The `graph` tools use the
+  edit-list names (`graph_set` takes `to` and `value`, `graph_wire` `from` and `to`,
+  `graph_rename` `node` and `to`); the older names `dst`, `src`, `new`, `name` and
+  `names` are accepted too. An unknown argument is a `usage` error that lists the
+  tool's arguments.
+- **Edit and read code:** `graph_set_code` replaces a node's code or expression and
+  `graph_set` takes an expression; `graph_text` (with `live`) reads the source.
+  `graph_apply` takes `edits` as an inline array of edit objects:
+  `{"file": "g.isoline", "edits": [{"op": "set", "to": "n.freq", "value": 8}]}`.
 - **Who is asking:** marks, toasts and live edits carry the client's name from the
   MCP handshake (made into a valid `--as` name), so the editor shows, for example,
   `claude-code: set mask.soft`. An `as` argument overrides it.
 - **Results:** a failed command is a tool error whose structured content is
-  `{"ok": false, "code", "message", "exit_code", "output"}`. `session_snapshot` also
+  `{"ok": false, "code", "message", "exit_code", "output"}`; `code` is `not_found`
+  for a node, input or palette entry that does not exist. `session_snapshot` also
   returns the PNG as an image. `session_events` waits at most 30 s.
 
 Register it with Claude Code:

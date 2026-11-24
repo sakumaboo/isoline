@@ -27,11 +27,20 @@ pub enum Command {
     Build(cmd::build::BuildArgs),
     /// Parse and type-check graphs, print diagnostics (no bake)
     Check {
-        /// Graph files or directories (default: the manifest's targets)
+        /// Graph files or directories (default: the manifest's targets); with
+        /// --live, at most one FILE: the editor that has it open
         paths: Vec<PathBuf>,
         /// Also measure tiling seams numerically (exit 1 if an output does not tile)
         #[arg(long)]
         seams: bool,
+        /// Check the running editor's buffer (unsaved edits included)
+        /// instead of files
+        #[arg(long)]
+        live: bool,
+        /// With --live: the editor, by pid or file (default: the one with
+        /// FILE open, else the only one)
+        #[arg(long, value_name = "PID|FILE", requires = "live")]
+        session: Option<String>,
         #[command(flatten)]
         compile: CompileArgs,
         #[arg(long, value_enum, default_value_t)]
@@ -186,9 +195,17 @@ pub fn run(cli: Cli) -> u8 {
         Command::Check {
             paths,
             seams,
+            live,
+            session,
             compile,
             message_format,
-        } => cmd::check::run(&paths, &compile, seams, message_format),
+        } => cmd::check::run(
+            &paths,
+            &compile,
+            seams,
+            &cmd::graph::Live { live, session },
+            message_format,
+        ),
         Command::Fmt {
             paths,
             check,

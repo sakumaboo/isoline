@@ -19,6 +19,12 @@ pub struct NodesArgs {
     target: Option<String>,
     /// With a graph file: the block or `fn` to show
     name: Option<String>,
+    /// List only the builtins whose name or doc contains TEXT (any case)
+    #[arg(long, value_name = "TEXT")]
+    search: Option<String>,
+    /// List only the builtins of this category
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(category_names()))]
+    category: Option<String>,
     /// Print the builtin catalogue as Markdown (for docs)
     #[arg(long)]
     markdown: bool,
@@ -53,8 +59,62 @@ pub fn run(args: &NodesArgs) -> u8 {
             out!("{}", markdown_catalogue());
             0
         }
-        (None, None) => builtins(&term, args.target.as_deref(), args.json),
+        (None, None) => builtins(&term, args),
     }
+}
+
+fn category_names() -> Vec<&'static str> {
+    Category::ALL.iter().map(|c| c.name()).collect()
+}
+
+/// Synonyms from other tools for builtins (`voronoi` is `worley` here).
+const SYNONYMS: &[(&str, &[&str])] = &[
+    ("voronoi", &["worley", "worley_edge"]),
+    ("cellular", &["worley", "worley_edge"]),
+    ("cells", &["worley", "worley_edge"]),
+    ("noise", &["perlin", "simplex", "fbm"]),
+    ("turbulence", &["billow", "ridged"]),
+    ("gaussian", &["blur"]),
+    ("lerp", &["mix"]),
+    ("threshold", &["step", "smoothstep"]),
+    ("ramp", &["gradient_map"]),
+    ("colorize", &["gradient_map"]),
+    ("tile", &["repeat"]),
+    ("erosion", &["erode_hydraulic", "erode_thermal"]),
+    ("normal", &["normal_from_height"]),
+    ("normalmap", &["normal_from_height"]),
+    ("ao", &["ao_from_height"]),
+    ("random", &["rand"]),
+];
+
+/// Up to three of `names` that `query` may have meant: a synonym from
+/// other tools (`voronoi` → `worley`), the closest by spelling, then the
+/// names that contain it.
+pub fn similar<'a>(query: &str, names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let names: Vec<&str> = names.into_iter().collect();
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |n: &str| {
+        if names.contains(&n) && !out.iter().any(|o| o == n) && out.len() < 3 {
+            out.push(n.to_string());
+        }
+    };
+    for (word, to) in SYNONYMS {
+        if q == *word {
+            to.iter().for_each(|n| push(n));
+        }
+    }
+    if let Some(s) = suggest(&q, names.iter().copied()) {
+        push(s);
+    }
+    if q.len() >= 3 {
+        for n in &names {
+            if n.contains(q.as_str()) {
+                push(n);
+            }
+        }
+    }
+    out
 }
 
 fn builtin_json(b: &Builtin) -> Value {
@@ -275,18 +335,45 @@ fn graph(term: &Term, path: &Path, name: Option<&str>, as_json: bool) -> u8 {
     0
 }
 
-/// `isoline nodes [NAME]`: the builtin catalogue, or one builtin.
-fn builtins(term: &Term, name: Option<&str>, as_json: bool) -> u8 {
-    match name {
+/// `isoline nodes [NAME] [--search TEXT] [--category C]`: the builtin
+/// catalogue (or the part the filters keep), or one builtin.
+fn builtins(term: &Term, args: &NodesArgs) -> u8 {
+    let as_json = args.json;
+    let filtered = args.search.is_some() || args.category.is_some();
+    if filtered && args.target.is_some() {
+        term.verb(
+            "error",
+            "--search and --category filter the whole catalogue; give no NAME",
+        );
+        return EXIT_USAGE;
+    }
+    let needle = args.search.as_deref().map(str::to_lowercase);
+    let keep = |b: &&Builtin| {
+        args.category
+            .as_deref()
+            .is_none_or(|c| b.category.name() == c)
+            && needle.as_deref().is_none_or(|t| {
+                b.name.to_lowercase().contains(t) || b.doc.to_lowercase().contains(t)
+            })
+    };
+    match args.target.as_deref() {
         None if as_json => {
-            let all: Vec<Value> = CATALOGUE.iter().map(builtin_json).collect();
+            let all: Vec<Value> = CATALOGUE.iter().filter(keep).map(builtin_json).collect();
             outln!("{}", Value::Array(all));
             0
         }
         None => {
             for cat in Category::ALL {
+                let of: Vec<&Builtin> = CATALOGUE
+                    .iter()
+                    .filter(|b| b.category == cat)
+                    .filter(keep)
+                    .collect();
+                if of.is_empty() && filtered {
+                    continue;
+                }
                 outln!("{}", term.dim(&format!("── {} ", cat.name())));
-                for b in CATALOGUE.iter().filter(|b| b.category == cat) {
+                for b in of {
                     outln!("  {}", b.signature());
                 }
             }
@@ -296,8 +383,12 @@ fn builtins(term: &Term, name: Option<&str>, as_json: bool) -> u8 {
             let found = lookup(n);
             if found.is_empty() {
                 let mut msg = format!("no builtin named `{n}`");
-                if let Some(s) = suggest(n, names()) {
-                    msg.push_str(&format!("; did you mean `{s}`?"));
+                let close = similar(n, names());
+                if !close.is_empty() {
+                    msg.push_str(&format!(
+                        "; did you mean {}?",
+                        crate::cmd::graph::edit::or_list(&close)
+                    ));
                 }
                 term.verb("error", msg);
                 return EXIT_USAGE;

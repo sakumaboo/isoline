@@ -63,12 +63,28 @@ fn xy(s: &str) -> Result<(i64, i64), String> {
     edit::parse_xy(s)
 }
 
+// Positional arguments are named as the fields of `graph apply` entries
+// (`to`, `from`, `node`, `nodes`, …; #140), and each has a help string: the
+// MCP tools' schemas are made from them.
 #[derive(clap::Subcommand)]
 pub enum GraphCmd {
     /// Every node (kind, subtitle, #[pos], flags, input rows and outputs),
     /// wire and diagnostic
     Show {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        live: Live,
+    },
+    /// The graph's source text: the file's, or with --live the editor's
+    /// buffer (unsaved edits included)
+    Text {
+        /// The graph file (.isoline); with --live, the editor that has it open
+        file: PathBuf,
+        /// Print one JSON object: the text, and with --live the buffer's
+        /// revision
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -76,18 +92,21 @@ pub enum GraphCmd {
     },
     /// One node in full: its rows, code, span, help, deps and users
     Node {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        /// NAME, KIND:NAME (`out:height`) or uv@CONSUMER
-        name: String,
+        /// The node: NAME, KIND:NAME (`out:height`) or uv@CONSUMER
+        node: String,
         #[arg(long)]
         json: bool,
         #[command(flatten)]
         live: Live,
     },
-    /// The nodes upstream of NAME (what it reads), breadth first
+    /// The nodes upstream of NODE (what it reads), breadth first
     Deps {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node: NAME, KIND:NAME (`out:height`) or uv@CONSUMER
+        node: String,
         /// At most this many wires away (default: all)
         #[arg(long)]
         depth: Option<usize>,
@@ -96,10 +115,12 @@ pub enum GraphCmd {
         #[command(flatten)]
         live: Live,
     },
-    /// The nodes downstream of NAME (what reads it), breadth first
+    /// The nodes downstream of NODE (what reads it), breadth first
     Users {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node: NAME, KIND:NAME (`out:height`) or uv@CONSUMER
+        node: String,
         /// At most this many wires away (default: all)
         #[arg(long)]
         depth: Option<usize>,
@@ -110,7 +131,9 @@ pub enum GraphCmd {
     },
     /// The editor's help for a node of FILE, a fn of it, a builtin or uv / texel
     Doc {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
+        /// A node or fn of FILE, a builtin (`fbm`), `uv` or `texel`
         name: String,
         #[arg(long)]
         json: bool,
@@ -120,7 +143,11 @@ pub enum GraphCmd {
     /// Add a palette entry (`fbm`, `empty block`, `param float`, `out`,
     /// `multiply`, a fn of the file) or a quick expression (`(_ + 7) / 4`)
     Add {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
+        /// A palette entry (`fbm`, `worley`, `empty block`, `param float`,
+        /// `out`, `multiply`, a fn of the file) or an expression, `_` for
+        /// the --from input (`_ * 0.5`, `uv.x * 4`)
         entry: String,
         /// Name the new node (default: one derived from the entry)
         #[arg(long)]
@@ -137,96 +164,144 @@ pub enum GraphCmd {
     /// Delete nodes by the editor's rules: their readers get a literal
     /// default; uv@CONSUMER deletes an implicit value's node
     Rm {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
+        /// The nodes to delete: NAME, KIND:NAME or uv@CONSUMER
         #[arg(required = true)]
-        names: Vec<String>,
+        nodes: Vec<String>,
         #[command(flatten)]
         out: EditOut,
     },
     /// Rename a node and every reference to it, scope-aware
     Rename {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
-        new: String,
+        /// The node to rename
+        node: String,
+        /// Its new name
+        to: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Move a node to canvas position X,Y (snapped to the grid)
     Mv {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node to move: NAME, KIND:NAME or uv@CONSUMER
+        node: String,
+        /// The canvas position X,Y, in grid units (`120,-40`)
         #[arg(value_parser = xy, allow_hyphen_values = true)]
         at: (i64, i64),
         #[command(flatten)]
         out: EditOut,
     },
-    /// Wire SRC[.OUTPUT] into DST.INPUT (or onto a plain node: DST); SRC may be uv or texel
+    /// Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv or texel
     Wire {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        src: String,
-        dst: String,
+        /// The source: NODE or NODE.OUTPUT (its first output by default),
+        /// or `uv` / `texel` for the target's own implicit value
+        from: String,
+        /// The target: NODE.INPUT for a node with input rows, else the
+        /// plain node NODE (an `out`, a plain `let`)
+        to: String,
         #[command(flatten)]
         out: EditOut,
     },
-    /// Remove the wire into DST.INPUT (or onto DST): the input reverts as in the editor
+    /// Remove the wire into TO.INPUT (or onto TO): the input reverts as in the editor
     Unwire {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        dst: String,
+        /// The wired input: NODE.INPUT, or a plain NODE
+        to: String,
         /// Which source, when several are wired there
         #[arg(long)]
         from: Option<String>,
         #[command(flatten)]
         out: EditOut,
     },
-    /// Set DST.INPUT to a literal, checked like the editor's widgets
-    /// (`0.25`, `4`, `#ff8800`, `rgb8(255, 136, 0)`, `0.5, 0.5`)
+    /// Set TO (NODE.INPUT) to a literal, checked like the editor's widgets
+    /// (`0.25`, `4`, `#ff8800`, `rgb8(255, 136, 0)`, `0.5, 0.5`), or to an
+    /// expression (`k * 2`, `fbm(uv) * 0.5`)
     Set {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        dst: String,
+        /// The input: NODE.INPUT (`noise.freq`, `mask.soft`)
+        to: String,
+        /// The value: a literal of the input's type, an enum choice, or an
+        /// expression (names other nodes, so it wires them)
         #[arg(allow_hyphen_values = true)]
         value: String,
         #[command(flatten)]
         out: EditOut,
     },
+    /// Replace a node's code: its whole statement (`let a = …`, `block b(…)
+    /// { … }`), or for a let, out, param or pass just the expression after
+    /// `=`. Checked like every edit: the result must compile
+    SetCode {
+        /// The graph file (.isoline); with --live, the editor that has it open
+        file: PathBuf,
+        /// The node: NAME or KIND:NAME (`out:height`)
+        node: String,
+        /// The new code: a whole statement starting with its keyword, or an
+        /// expression (`uv.y * k + 0.5`) for the value after `=`
+        #[arg(allow_hyphen_values = true)]
+        code: String,
+        #[command(flatten)]
+        out: EditOut,
+    },
     /// Duplicate a node (and its own uv node), under a fresh name
     Dup {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node to duplicate
+        node: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Turn a let into a block
     Promote {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The let to promote
+        node: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Turn a block back into lets
     Inline {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The block to inline
+        node: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Turn a let into a pass: computed once on a grid, then sampled
     Materialise {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The let to materialise
+        node: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Turn a pass back into a plain let (drops its `with` settings)
     Dematerialise {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The pass to turn back into a let
+        node: String,
         #[command(flatten)]
         out: EditOut,
     },
     /// Collapse a node to its header (#[collapsed]); --off expands it
     Collapse {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node to collapse
+        node: String,
+        /// Expand it instead
         #[arg(long)]
         off: bool,
         #[command(flatten)]
@@ -234,19 +309,31 @@ pub enum GraphCmd {
     },
     /// Show a node's thumbnail (#[preview]), of --output for a block; --off hides it
     Preview {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        name: String,
+        /// The node
+        node: String,
+        /// The block output to show (default: its first)
         #[arg(long)]
         output: Option<String>,
+        /// Hide the thumbnail instead
         #[arg(long)]
         off: bool,
         #[command(flatten)]
         out: EditOut,
     },
-    /// Apply the edits listed in a JSON file (`-` for stdin), all or nothing
+    /// Apply a list of edits, all or nothing: inline JSON, a JSON file, or
+    /// `-` for stdin
     Apply {
+        /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,
-        edits: PathBuf,
+        /// The edits: a JSON list (or {"edits": [...]}) written inline, the
+        /// path of a file holding one, or `-` for stdin. Each edit is an
+        /// object with "op" and the subcommand's arguments by name:
+        /// {"op": "set", "to": "n.freq", "value": 8}, {"op": "wire", "from":
+        /// "a", "to": "b.x"}, {"op": "set-code", "node": "a", "code": "…"}
+        #[arg(allow_hyphen_values = true)]
+        edits: String,
         #[command(flatten)]
         out: EditOut,
     },
@@ -254,27 +341,29 @@ pub enum GraphCmd {
 
 pub fn run(args: &GraphArgs) -> u8 {
     use GraphCmd as G;
+    let one = |file: &Path, out: &EditOut, e: Edit| edits(file, out, Ok(vec![e]));
     match &args.cmd {
         G::Show { file, json, live } => query(file, *json, live, |m, path| {
             Ok((query::show_json(m, path), query::show_text(m)))
         }),
+        G::Text { file, json, live } => text(file, *json, live),
         G::Node {
             file,
-            name,
+            node,
             json,
             live,
         } => query(file, *json, live, |m, path| {
-            let i = m.find(name)?;
+            let i = m.find(node)?;
             Ok((query::node_full_json(m, i, path), query::node_text(m, i)))
         }),
         G::Deps {
             file,
-            name,
+            node,
             depth,
             json,
             live,
         } => query(file, *json, live, |m, path| {
-            let i = m.find(name)?;
+            let i = m.find(node)?;
             Ok((
                 query::traverse_json(m, i, true, *depth, path),
                 query::traverse_text(m, i, true, *depth),
@@ -282,12 +371,12 @@ pub fn run(args: &GraphArgs) -> u8 {
         }),
         G::Users {
             file,
-            name,
+            node,
             depth,
             json,
             live,
         } => query(file, *json, live, |m, path| {
-            let i = m.find(name)?;
+            let i = m.find(node)?;
             Ok((
                 query::traverse_json(m, i, false, *depth, path),
                 query::traverse_text(m, i, false, *depth),
@@ -316,118 +405,127 @@ pub fn run(args: &GraphArgs) -> u8 {
             at,
             from,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Add {
+            Edit::Add {
                 entry: entry.clone(),
                 name: name.clone(),
                 at: *at,
                 from: from.clone(),
-            }]),
+            },
         ),
-        G::Rm { file, names, out } => edits(file, out, Ok(vec![Edit::Rm(names.clone())])),
+        G::Rm { file, nodes, out } => one(file, out, Edit::Rm(nodes.clone())),
         G::Rename {
             file,
-            name,
-            new,
+            node,
+            to,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Rename {
-                node: name.clone(),
-                to: new.clone(),
-            }]),
+            Edit::Rename {
+                node: node.clone(),
+                to: to.clone(),
+            },
         ),
         G::Mv {
             file,
-            name,
+            node,
             at,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Mv {
-                node: name.clone(),
+            Edit::Mv {
+                node: node.clone(),
                 at: *at,
-            }]),
+            },
         ),
         G::Wire {
             file,
-            src,
-            dst,
+            from,
+            to,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Wire {
-                from: src.clone(),
-                to: dst.clone(),
-            }]),
+            Edit::Wire {
+                from: from.clone(),
+                to: to.clone(),
+            },
         ),
         G::Unwire {
             file,
-            dst,
+            to,
             from,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Unwire {
-                to: dst.clone(),
+            Edit::Unwire {
+                to: to.clone(),
                 from: from.clone(),
-            }]),
+            },
         ),
         G::Set {
             file,
-            dst,
+            to,
             value,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Set {
-                to: dst.clone(),
+            Edit::Set {
+                to: to.clone(),
                 value: value.clone(),
-            }]),
+            },
         ),
-        G::Dup { file, name, out } => edits(file, out, Ok(vec![Edit::Dup(name.clone())])),
-        G::Promote { file, name, out } => edits(file, out, Ok(vec![Edit::Promote(name.clone())])),
-        G::Inline { file, name, out } => edits(file, out, Ok(vec![Edit::Inline(name.clone())])),
-        G::Materialise { file, name, out } => {
-            edits(file, out, Ok(vec![Edit::Materialise(name.clone())]))
-        }
-        G::Dematerialise { file, name, out } => {
-            edits(file, out, Ok(vec![Edit::Dematerialise(name.clone())]))
-        }
+        G::SetCode {
+            file,
+            node,
+            code,
+            out,
+        } => one(
+            file,
+            out,
+            Edit::SetCode {
+                node: node.clone(),
+                code: code.clone(),
+            },
+        ),
+        G::Dup { file, node, out } => one(file, out, Edit::Dup(node.clone())),
+        G::Promote { file, node, out } => one(file, out, Edit::Promote(node.clone())),
+        G::Inline { file, node, out } => one(file, out, Edit::Inline(node.clone())),
+        G::Materialise { file, node, out } => one(file, out, Edit::Materialise(node.clone())),
+        G::Dematerialise { file, node, out } => one(file, out, Edit::Dematerialise(node.clone())),
         G::Collapse {
             file,
-            name,
+            node,
             off,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Collapse {
-                node: name.clone(),
+            Edit::Collapse {
+                node: node.clone(),
                 on: !off,
-            }]),
+            },
         ),
         G::Preview {
             file,
-            name,
+            node,
             output,
             off,
             out,
-        } => edits(
+        } => one(
             file,
             out,
-            Ok(vec![Edit::Preview {
-                node: name.clone(),
+            Edit::Preview {
+                node: node.clone(),
                 output: output.clone(),
                 on: !off,
-            }]),
+            },
         ),
         G::Apply {
             file,
@@ -437,23 +535,63 @@ pub fn run(args: &GraphArgs) -> u8 {
     }
 }
 
-/// The edits of a `graph apply` file: a JSON list of edits, or an object
-/// with one under `"edits"`. `Err` is a message and an exit code.
-fn read_edits(path: &Path) -> Result<Vec<Edit>, (String, u8)> {
-    if path.as_os_str() == "-" && crate::out::capturing() {
-        return Err((
-            "`-` (stdin) is not available here: give the edits in a file".into(),
-            EXIT_USAGE,
-        ));
-    }
-    let text = if path.as_os_str() == "-" {
-        std::io::read_to_string(std::io::stdin())
+/// `graph text`: the file's text, or the editor's buffer with `--live`.
+fn text(file: &Path, json: bool, live: &Live) -> u8 {
+    let path = crate::cmd::display_path(file);
+    let (text, revision) = if live.live {
+        use crate::cmd::session::{call, connect};
+        let r =
+            connect(live.session.as_deref(), Some(file)).and_then(|s| call(&s, "text", json!({})));
+        match r {
+            Ok(r) => (
+                r["text"].as_str().unwrap_or_default().to_string(),
+                r.get("revision").cloned(),
+            ),
+            Err(f) => return f.report(json),
+        }
     } else {
-        std::fs::read_to_string(path)
+        match read(file, json) {
+            Ok(t) => (t, None),
+            Err(code) => return code,
+        }
+    };
+    if json {
+        let mut v = json!({
+            "schema": query::SCHEMA, "file": path, "live": live.live, "text": text,
+        });
+        if let Some(r) = revision {
+            v["revision"] = r;
+        }
+        outln!("{v}");
+    } else {
+        out!("{text}");
     }
-    .map_err(|e| (format!("{}: {e}", path.display()), EXIT_IO))?;
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| (format!("{}: not JSON: {e}", path.display()), EXIT_USAGE))?;
+    0
+}
+
+/// The edits of `graph apply`: a JSON list of edits, or an object with one
+/// under `"edits"`, written inline (text starting with `[` or `{`), in a
+/// file, or on stdin (`-`). `Err` is a message and an exit code.
+fn read_edits(arg: &str) -> Result<Vec<Edit>, (String, u8)> {
+    let t = arg.trim_start();
+    let (text, what) = if t.starts_with('[') || t.starts_with('{') {
+        (arg.to_string(), "the edits".to_string())
+    } else if arg == "-" {
+        if crate::out::capturing() {
+            return Err((
+                "`-` (stdin) is not available here: give the edits inline, as a JSON list".into(),
+                EXIT_USAGE,
+            ));
+        }
+        let t = std::io::read_to_string(std::io::stdin())
+            .map_err(|e| (format!("stdin: {e}"), EXIT_IO))?;
+        (t, "stdin".to_string())
+    } else {
+        let t = std::fs::read_to_string(arg).map_err(|e| (format!("{arg}: {e}"), EXIT_IO))?;
+        (t, arg.to_string())
+    };
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| (format!("{what}: not JSON: {e}"), EXIT_USAGE))?;
     let list = match &v {
         Value::Array(a) => a,
         Value::Object(o) => match o.get("edits") {
@@ -610,7 +748,7 @@ fn edits(file: &Path, out: &EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u
                 out.json,
                 &msg,
                 EXIT_DIAGNOSTICS,
-                Some(json!({ "edit": index, "op": op })),
+                Some(json!({ "edit": index, "op": op, "code": edit::refusal_code(&message) })),
             )
         }
         Err(Refused::Errors { text: bad }) => {

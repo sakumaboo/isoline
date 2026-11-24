@@ -1,27 +1,102 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::json;
 
+use super::graph::Live;
 use super::load;
+use super::session::Failed;
 use crate::term::{MessageFormat, Term, fmt_ms};
-use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO};
+use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
 /// Border discontinuity above which `--seams` reports a seam.
 const SEAM_TOLERANCE: f32 = 2e-3;
 const SEAM_SIZE: u32 = 256;
 
-pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFormat) -> u8 {
+/// A graph to check: a file, or the running editor's buffer (`--live`).
+struct Source {
+    path: Option<PathBuf>,
+    /// The buffer's text and its display name, for `--live`.
+    live: Option<(String, String)>,
+}
+
+/// The running editor's buffer, and the file it belongs to.
+fn live_source(file: Option<&Path>, live: &Live) -> Result<Source, Failed> {
+    use super::session::{call, connect};
+    let s = connect(live.session.as_deref(), file)?;
+    let r = call(&s, "text", json!({}))?;
+    let path = r["file"].as_str().map(PathBuf::from);
+    let display = path
+        .as_deref()
+        .map_or("untitled.isoline".to_string(), super::display_path);
+    let text = r["text"].as_str().unwrap_or_default().to_string();
+    Ok(Source {
+        path,
+        live: Some((text, display)),
+    })
+}
+
+pub fn run(
+    paths: &[PathBuf],
+    args: &CompileArgs,
+    seams: bool,
+    live: &Live,
+    format: MessageFormat,
+) -> u8 {
     let term = Term::new(format);
-    let files = match super::graphs_or_manifest(&term, paths, "check") {
-        Ok(f) => f,
-        Err(code) => return code,
+    let sources: Vec<Source> = if live.live {
+        if paths.len() > 1 {
+            term.verb(
+                "error",
+                "--live checks one editor's buffer: give at most one FILE",
+            );
+            return EXIT_USAGE;
+        }
+        match live_source(paths.first().map(PathBuf::as_path), live) {
+            Ok(s) => vec![s],
+            Err(f) => {
+                if term.json {
+                    term.emit(json!({
+                        "type": "error", "message": f.message, "error": f.response["error"],
+                    }));
+                } else {
+                    term.verb("error", &f.message);
+                }
+                return f.code;
+            }
+        }
+    } else {
+        match super::graphs_or_manifest(&term, paths, "check") {
+            Ok(f) => f
+                .into_iter()
+                .map(|p| Source {
+                    path: Some(p),
+                    live: None,
+                })
+                .collect(),
+            Err(code) => return code,
+        }
     };
     let (mut errors, mut warnings, mut seam_count, mut io) = (0, 0, 0, false);
-    for f in &files {
+    for src in &sources {
         let t = Instant::now();
         let size = (SEAM_SIZE, SEAM_SIZE);
-        match load(&term, f, args, size, &[]) {
+        let loaded = match (&src.live, &src.path) {
+            (Some((text, display)), path) => Ok(super::compile_src(
+                &term,
+                display.clone(),
+                path.as_deref(),
+                text,
+                args,
+                size,
+                &[],
+                |_, _| Vec::new(),
+            )
+            .0),
+            (None, Some(path)) => load(&term, path, args, size, &[]),
+            (None, None) => unreachable!("a file or a buffer"),
+        };
+        match loaded {
             Ok(l) => {
                 let c = &l.compiled;
                 errors += c.error_count();
@@ -64,7 +139,7 @@ pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFo
                     }
                 }
                 term.emit(json!({
-                    "type": "checked", "file": l.display,
+                    "type": "checked", "file": l.display, "live": src.live.is_some(),
                     "errors": c.error_count(), "warnings": c.warning_count(),
                     "outputs": c.outputs.iter().map(|(n, t)| json!({"name": n, "type": t.name()})).collect::<Vec<_>>(),
                     "seams": seam_json,
@@ -76,10 +151,10 @@ pub fn run(paths: &[PathBuf], args: &CompileArgs, seams: bool, format: MessageFo
             }
         }
     }
-    if files.len() > 1 || errors > 0 || warnings > 0 || seam_count > 0 {
+    if sources.len() > 1 || errors > 0 || warnings > 0 || seam_count > 0 {
         let mut summary = format!(
             "{} file(s) · {errors} error(s) · {warnings} warning(s)",
-            files.len()
+            sources.len()
         );
         if seams {
             summary.push_str(&format!(" · {seam_count} seam(s)"));

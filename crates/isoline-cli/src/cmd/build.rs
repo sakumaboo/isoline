@@ -59,10 +59,18 @@ pub struct BuildArgs {
     /// Output directory (default: the manifest's out_dir, or ./out)
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Which backend bakes: auto (the GPU when there is one, else the CPU),
+    /// cpu or gpu
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,
-    /// Image format
-    #[arg(long, value_parser = parse_format)]
+    /// Image format (default: the manifest's, else png)
+    #[arg(
+        long,
+        value_parser = clap::builder::TypedValueParser::map(
+            clap::builder::PossibleValuesParser::new(["png", "exr"]),
+            |s: String| parse_format(&s).expect("a listed format"),
+        ),
+    )]
     pub format: Option<Format>,
     /// Bits per channel: 8|16 for PNG, 16|32 for EXR (default depends on output type)
     #[arg(long)]
