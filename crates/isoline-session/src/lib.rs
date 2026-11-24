@@ -72,6 +72,28 @@ pub fn check_actor(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Make an `"as"` name out of any string (an MCP client's name, #123):
+/// control and invisible characters become spaces, runs of spaces one
+/// space, the ends are trimmed and the rest cut to [`MAX_ACTOR`]
+/// characters. `None` when nothing that [`check_actor`] accepts is left
+/// (an empty name, `user`): the request then goes as [`DEFAULT_ACTOR`].
+pub fn sanitize_actor(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = joined.chars().take(MAX_ACTOR).collect();
+    let cut = cut.trim_end().to_string();
+    check_actor(&cut).is_ok().then_some(cut)
+}
+
 /// Characters that print as nothing or reorder the text around them.
 fn invisible(c: char) -> bool {
     matches!(c,
@@ -579,6 +601,22 @@ mod tests {
             "characters, not bytes"
         );
         assert!(check_actor(&"é".repeat(33)).is_err());
+        // Any client name becomes a valid one, or none.
+        assert_eq!(
+            sanitize_actor("claude-code").as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            sanitize_actor("  my\tagent\u{200B}\n x ").as_deref(),
+            Some("my agent x")
+        );
+        assert_eq!(sanitize_actor(&"a".repeat(40)), Some("a".repeat(32)));
+        assert_eq!(
+            sanitize_actor(&format!("{} b", "a".repeat(31))).as_deref(),
+            Some(&*"a".repeat(31))
+        );
+        assert_eq!(sanitize_actor(" \u{202E} "), None);
+        assert_eq!(sanitize_actor("user"), None);
         // The line carries "as" only when it is set.
         let plain: Value =
             serde_json::from_str(&Request::new("toast", json!({})).line("t")).unwrap();

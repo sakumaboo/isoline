@@ -440,6 +440,12 @@ pub fn run(args: &GraphArgs) -> u8 {
 /// The edits of a `graph apply` file: a JSON list of edits, or an object
 /// with one under `"edits"`. `Err` is a message and an exit code.
 fn read_edits(path: &Path) -> Result<Vec<Edit>, (String, u8)> {
+    if path.as_os_str() == "-" && crate::out::capturing() {
+        return Err((
+            "`-` (stdin) is not available here: give the edits in a file".into(),
+            EXIT_USAGE,
+        ));
+    }
     let text = if path.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin())
     } else {
@@ -484,7 +490,7 @@ fn fail(json: bool, msg: &str, code: u8, extra: Option<Value>) -> u8 {
                 v[k] = x;
             }
         }
-        println!("{v}");
+        outln!("{v}");
     } else {
         Term::new(MessageFormat::Human).verb("error", msg);
     }
@@ -525,9 +531,9 @@ fn query(
     match f(&m, &path) {
         Ok((v, t)) => {
             if json {
-                println!("{v}");
+                outln!("{v}");
             } else {
-                print!("{t}");
+                out!("{t}");
             }
             0
         }
@@ -578,10 +584,10 @@ fn edits(file: &Path, out: &EditOut, list: Result<Vec<Edit>, (String, u8)>) -> u
                 let mut v = edit::applied_json(&a, &path, written, out.dry_run.then_some(&*diff));
                 let m = Model::new(a.text.clone(), Some(file));
                 v["diagnostics"] = json!(query::diagnostics_json(&m, &path));
-                println!("{v}");
+                outln!("{v}");
             } else {
                 if out.dry_run {
-                    print!("{diff}");
+                    out!("{diff}");
                 }
                 for s in &a.steps {
                     term.verb("edited", format!("{}{}", s.label, s.note));
@@ -644,7 +650,7 @@ fn live_edits(file: &Path, out: &EditOut, list: &[Edit]) -> u8 {
     match r {
         Ok(v) => {
             if out.json {
-                println!("{v}");
+                outln!("{v}");
             } else {
                 let term = Term::new(MessageFormat::Human);
                 for e in v["edits"].as_array().into_iter().flatten() {
@@ -677,7 +683,7 @@ fn live_edits(file: &Path, out: &EditOut, list: &[Edit]) -> u8 {
                     .into_iter()
                     .flatten()
                 {
-                    eprintln!(
+                    errln!(
                         "  {} {}:{}: {}",
                         d["code"].as_str().unwrap_or(""),
                         d["line"],

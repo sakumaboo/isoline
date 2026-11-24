@@ -104,6 +104,7 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 | `isoline graph show\|node\|deps\|users\|doc FILE …` | inspect a graph as the editor's canvas shows it (`--json`) |
 | `isoline graph add\|rm\|rename\|mv\|wire\|unwire\|set\|dup\|promote\|inline\|materialise\|dematerialise\|collapse\|preview FILE …` | edit it as the canvas does (`--dry-run`, `--json`, `--live`); `graph apply FILE edits.json` runs several, all or nothing |
 | `isoline session ls\|state\|events\|select\|focus\|mark\|snapshot\|…` | drive the open editor from outside, alongside its user ([below](#driving-the-open-editor-from-outside)) |
+| `isoline mcp` | the commands above as an MCP server on stdin/stdout, for MCP clients ([below](#mcp-clients)) |
 
 Params are `int`, `float`, `vec2`, `vec3`, `vec4` or `color`
 (`param tint: color = #ffcd75`, `param offset = vec2(0.1, 0.0) in -1.0..1.0`), and
@@ -198,6 +199,51 @@ the mark, the toast and the event log; a name is 1 to 32 printable characters. T
 status bar shows `external: edits`; clicking it switches between allow edits,
 read-only (look, don't touch) and off, for every caller. [DESIGN §14.6](docs/DESIGN.md)
 documents the JSON protocol.
+
+### MCP clients
+
+`isoline mcp` serves the same commands to an MCP client (Claude Code, Claude Desktop,
+…) over stdin/stdout. It has no logic of its own: each tool is one command, with an
+input schema derived from that command's arguments, and returns the command's `--json`
+output (as text and as structured content). Relative paths are relative to the
+directory the client starts it in (Claude Code: the project).
+
+- **Tools:** `check`, `build`, `fmt`, `nodes`; `graph_show`, `graph_node`,
+  `graph_deps`, `graph_users`, `graph_doc` and every edit (`graph_add`, `graph_set`,
+  `graph_wire`, …, `graph_apply`), with `dry_run` and `live`; `session_ls`,
+  `session_state`, `session_events`, `session_select`, `session_focus`,
+  `session_frame`, `session_open`, `session_preview`, `session_cursor`, `session_mode`,
+  `session_mark`, `session_unmark`, `session_toast`, `session_snapshot` and
+  `session_gpu_reset`. Arguments are named after the flags (`dry_run`, `param`, `as`)
+  and positionals (`file`, `name`).
+- **Who is asking:** marks, toasts and live edits carry the client's name from
+  `initialize` (made into a valid `--as` name), so the editor shows e.g.
+  `claude-code: set mask.soft`; an `as` argument overrides it.
+- **Results:** a non-zero exit is a tool error whose structured content is
+  `{"ok": false, "code", "message", "exit_code", "output"}`. `code` is the editor's
+  error code (`not_found`, `conflict`, …), else the first error diagnostic's
+  (`E0201`, …), else `diagnostics`, `usage` or `io`. `session_snapshot` also returns
+  the PNG as an image. `session_events` waits at most 30 s.
+
+Register it with Claude Code:
+
+```console
+$ claude mcp add isoline -- isoline mcp
+```
+
+or with Claude Desktop, in `claude_desktop_config.json` (Settings → Developer → Edit
+Config), giving the full path to `isoline` if it is not on `PATH`:
+
+```json
+{
+  "mcpServers": {
+    "isoline": { "command": "isoline", "args": ["mcp"] }
+  }
+}
+```
+
+Claude Desktop does not start it in a project folder, so give it absolute paths.
+There is no network transport.
 
 ## Editor
 
