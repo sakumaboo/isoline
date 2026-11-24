@@ -96,6 +96,11 @@ impl History {
         !self.undo.is_empty()
     }
 
+    /// The newest undo step's label: what the last change did.
+    pub fn label(&self) -> Option<&str> {
+        self.undo.last()?.label.as_deref()
+    }
+
     #[cfg(test)]
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
