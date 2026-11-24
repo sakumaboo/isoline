@@ -1143,6 +1143,35 @@ undefined for `e0 ≥ e1`), `mod(x, y) = x - y*floor(x/y)`, `fract(x) = x - floo
   which does that in place (new adapter request, device and empty pipeline cache)
   and keeps the `with_*` settings. The editor's status, `session state` and a
   reset-GPU command use these in part 2.
+- **One device per process [decided, #131].** A process opens one wgpu `Instance`
+  and `Device`: `Gpu::shared()` returns a handle on it, opened lazily by the first
+  call, and every caller uses it: the editor's preview worker, `:bake` and File →
+  Export (`build::Baker`), `isoline watch` and `isoline mcp` across their builds, and
+  the GPU tests. The pipeline cache is the device's, so it is shared too. A handle is
+  cheap to clone; its `with_*` settings (memory budget, passes per submission) are
+  its own, so two handles on one device can differ in them. `Gpu::new()` still opens
+  a device of its own, for a caller that must not share one (the editor test that
+  simulates a device loss, so the other tests' bakes keep theirs).
+  - *Threads.* Bakes from several threads run concurrently on the shared device; they
+    are not serialised. wgpu's device and queue are thread-safe and its error scopes
+    are per thread, so each bake checks only its own errors, and the queue
+    interleaves the submissions.
+  - *Reset.* `Gpu::reset` on a shared handle (and `Gpu::reset_shared`) replaces the
+    shared device for every handle in the process, with a new instance, device and
+    empty pipeline cache. A handle looks the device up on each call, so the next bake
+    anywhere uses the new one. A bake already running keeps the old device until it
+    ends: it finishes on it, or, if that device is lost, fails cleanly with the
+    lost-device error; the old device is dropped after it. The editor's automatic
+    reset of a lost device and `:gpu-reset` / `isoline session gpu-reset` go through
+    the preview worker's handle, so `:bake` and export get the new device as well.
+  - *Counting pipelines.* `Gpu::pipelines_created` and `Gpu::cached_pipelines` count
+    the shared device's, from every handle. A bake's own compiles are its
+    `BakeTiming::cache_misses`; `isoline build` reports those for `gpu_pipelines`,
+    and the tests count them instead of using a device of their own.
+  - *Why.* Several devices in one process are what the stalls of #131 had in
+    common: the editor held one for the preview and another per `:bake` / export, and
+    each GPU test opened its own in parallel. The stalls never reproduced on demand;
+    the before/after loop counts are in the #131 pull request.
 
 ### 8.2 CPU (isoline-cpu)
 

@@ -10,12 +10,16 @@ use isoline_core::{Progress, StageHooks, Staged};
 use isoline_gpu::Gpu;
 use isoline_lang::{Options, compile};
 
+/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::new() {
-        Ok(g) => Some(g.with_passes_per_submission(1)),
+    GPU.get_or_init(|| match Gpu::shared() {
+        Ok(g) => {
+            eprintln!("hooks: using {}", g.adapter_name());
+            Some(g.with_passes_per_submission(1))
+        }
         Err(e) => {
-            eprintln!("gpu hooks: SKIPPED, no GPU adapter: {e}");
+            eprintln!("hooks: SKIPPED, no GPU adapter: {e}");
             None
         }
     })

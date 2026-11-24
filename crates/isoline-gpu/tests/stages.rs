@@ -9,9 +9,10 @@ use isoline_core::{
 };
 use isoline_gpu::Gpu;
 
+/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::new() {
+    GPU.get_or_init(|| match Gpu::shared() {
         Ok(g) => {
             eprintln!("stages: using {}", g.adapter_name());
             Some(g)
@@ -253,7 +254,7 @@ fn banded_main_stage_matches_single_band() {
     let whole = g.bake_staged(&staged, w, h).unwrap();
     // 6 channels * 50 px * 4 bytes * 7 rows: forces bands of up to 7 rows,
     // while the passes are whole textures.
-    let small = Gpu::new().unwrap().with_max_binding(6 * 50 * 4 * 7);
+    let small = gpu().unwrap().clone().with_max_binding(6 * 50 * 4 * 7);
     let banded = small.bake_staged(&staged, w, h).unwrap();
     assert_eq!(bits(&whole), bits(&banded));
 }
@@ -272,17 +273,18 @@ fn a_param_change_reuses_every_stage_pipeline() {
     if gpu().is_none() {
         return;
     }
-    // A fresh device, so the count is this test's alone.
-    let g = Gpu::new().unwrap();
+    // The shared device's cache is the whole binary's, so this counts each
+    // bake's own compiles (its cache misses), not the device's.
+    let g = gpu().unwrap();
     let staged = three_stage(0.4);
-    g.bake_staged(&staged, 40, 30).unwrap();
-    let stages = staged.passes.len() + 1;
-    assert_eq!(g.pipelines_created(), stages);
+    let (_, t) = g.bake_staged_timed(&staged, 40, 30).unwrap();
+    let stages = staged.passes.len() as u32 + 1;
+    assert_eq!(t.cache_hits + t.cache_misses, stages, "{t}");
     for k in [0.1, 0.7, -2.0] {
         let mut s = staged.clone();
         s.set_uniforms(&[k]);
-        let gb = g.bake_staged(&s, 40, 30).unwrap();
-        assert_eq!(g.pipelines_created(), stages, "k = {k}");
+        let (gb, t) = g.bake_staged_timed(&s, 40, 30).unwrap();
+        assert_eq!((t.cache_hits, t.cache_misses), (stages, 0), "k = {k}: {t}");
         // And the new value is used, by the passes and by main.
         let cpu = isoline_cpu::bake_staged(&s, 40, 30);
         for (name, d) in max_diff(&cpu, &gb) {
@@ -419,14 +421,15 @@ fn split_submissions_are_bit_identical_to_one() {
     let (w, h) = (45, 31);
     // The default: submissions of at most 16 passes.
     let split = g.bake_staged(&staged, w, h).unwrap();
-    let one = Gpu::new()
+    let one = gpu()
         .unwrap()
+        .clone()
         .with_passes_per_submission(usize::MAX)
         .bake_staged(&staged, w, h)
         .unwrap();
     assert_eq!(bits(&split), bits(&one), "16 per submission");
     for n in [1, 3, 7] {
-        let small = Gpu::new().unwrap().with_passes_per_submission(n);
+        let small = gpu().unwrap().clone().with_passes_per_submission(n);
         let b = small.bake_staged(&staged, w, h).unwrap();
         assert_eq!(bits(&b), bits(&one), "{n} per submission");
     }
@@ -436,18 +439,18 @@ fn split_submissions_are_bit_identical_to_one() {
 
 #[test]
 fn a_bake_over_the_memory_budget_fails_before_it_starts() {
-    if gpu().is_none() {
-        return;
-    }
+    let Some(shared) = gpu() else { return };
     let staged = three_stage(0.4);
     // At 512² the `auto` pass is 1 MiB and the output buffers 12 MiB.
-    let g = Gpu::new().unwrap().with_memory_budget(2 << 20);
+    let g = shared.clone().with_memory_budget(2 << 20);
+    // The budget is the handle's: the shared device's others keep theirs.
+    assert_ne!(shared.memory_budget(), g.memory_budget());
+    // The message is `budget::check`'s, which runs before anything is
+    // compiled or allocated.
     let e = g.bake_staged(&staged, 512, 512).unwrap_err().to_string();
     assert!(e.contains("over the 2 MiB budget"), "{e}");
     assert!(e.contains("`n0` 512×512 r32float (1 MiB)"), "{e}");
     assert!(e.contains("ISOLINE_GPU_MEMORY_MIB"), "{e}");
-    // Nothing was compiled: the check comes first.
-    assert_eq!(g.pipelines_created(), 0);
     // Smaller, it fits.
     g.bake_staged(&staged, 64, 64).unwrap();
     assert!(g.memory_budget() == 2 << 20);
@@ -459,10 +462,10 @@ fn bake_timing_is_filled_and_consistent() {
     if gpu().is_none() {
         return;
     }
-    // A fresh device, so the first bake compiles every stage; banded, so the
-    // main stage takes several submissions.
-    let g = Gpu::new()
+    // Banded, so the main stage takes several submissions.
+    let g = gpu()
         .unwrap()
+        .clone()
         .with_passes_per_submission(2)
         .with_max_binding(6 * 40 * 4 * 8);
     let staged = three_stage(0.4);
@@ -489,11 +492,15 @@ fn bake_timing_is_filled_and_consistent() {
         assert!(t.total > std::time::Duration::ZERO);
         assert!(t.readback > std::time::Duration::ZERO, "{t}");
     };
+    // The first bake compiles what the shared cache lacks (other tests may
+    // have baked this program).
     let (first, t1) = g.bake_staged_timed(&staged, w, h).unwrap();
     check(&t1);
-    assert_eq!((t1.cache_hits, t1.cache_misses), (0, stages), "{t1}");
-    assert!(t1.compile > std::time::Duration::ZERO, "{t1}");
-    assert_eq!(g.cached_pipelines(), stages as usize);
+    assert!(
+        t1.cache_misses == 0 || t1.compile > std::time::Duration::ZERO,
+        "{t1}"
+    );
+    assert!(g.cached_pipelines() >= stages as usize);
 
     // The same program again, with another param: every stage is a hit.
     let mut s = staged.clone();
@@ -502,7 +509,6 @@ fn bake_timing_is_filled_and_consistent() {
     check(&t2);
     assert_eq!((t2.cache_hits, t2.cache_misses), (stages, 0), "{t2}");
     assert_eq!(t2.compile, std::time::Duration::ZERO);
-    assert_eq!(g.cached_pipelines(), stages as usize);
 
     // Timing does not change the result.
     assert_eq!(bits(&first), bits(&g.bake_staged(&staged, w, h).unwrap()));
@@ -536,4 +542,27 @@ fn info_names_adapter_and_backend() {
     );
     assert_eq!(info.software, info.device_type == "cpu");
     assert_eq!(info.software, g.is_software());
+}
+
+/// Bakes from several threads run at once on the shared device (#131), and
+/// each gets the same bits as the same bake alone.
+#[test]
+fn concurrent_bakes_on_the_shared_device_agree() {
+    let Some(g) = gpu() else { return };
+    let params = [0.1, 0.4, 0.7, -1.0, 2.5, 0.0];
+    let alone: Vec<Vec<u32>> = params
+        .iter()
+        .map(|&k| bits(&g.bake_staged(&three_stage(k), 48, 40).unwrap()))
+        .collect();
+    let together: Vec<Vec<u32>> = std::thread::scope(|s| {
+        let handles: Vec<_> = params
+            .iter()
+            .map(|&k| {
+                let g = Gpu::shared().unwrap();
+                s.spawn(move || bits(&g.bake_staged(&three_stage(k), 48, 40).unwrap()))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(alone, together);
 }

@@ -272,10 +272,15 @@ pub fn run(args: &BuildArgs) -> u8 {
     build_targets(&term, &baker, &targets, &args.compile)
 }
 
-/// Bakes programs, opening the GPU lazily (once) when a target asks for it.
+/// Bakes programs, on the process's shared GPU device ([`Gpu::shared`],
+/// docs/DESIGN.md §8.1), opened lazily when a target first asks for it. A
+/// `watch` or `mcp` process that makes a `Baker` per build still opens the
+/// device once.
 #[derive(Default)]
 pub struct Baker {
     gpu: OnceCell<Result<Gpu, String>>,
+    /// Pipelines this baker's bakes compiled (their cache misses).
+    created: std::cell::Cell<usize>,
     warned: std::cell::Cell<bool>,
     /// The image files each graph read when it was last compiled, for
     /// `watch` (docs/DESIGN.md §11.4).
@@ -299,7 +304,7 @@ impl Baker {
         self.gpu
             .get_or_init(|| {
                 let t = Instant::now();
-                let g = Gpu::new().map_err(|e| e.to_string());
+                let g = Gpu::shared().map_err(|e| e.to_string());
                 if let Ok(g) = &g {
                     term.verb(
                         "gpu",
@@ -316,14 +321,27 @@ impl Baker {
             .map_err(|e| e.as_str())
     }
 
-    /// GPU pipelines created so far (0 when the GPU was never opened).
-    /// Targets whose programs differ only in non-structural params share one
-    /// (docs/DESIGN.md §8.1).
+    /// GPU pipelines this baker's bakes created (0 when none ran on the
+    /// GPU). Targets whose programs differ only in non-structural params
+    /// share one (docs/DESIGN.md §8.1); a pipeline already in the shared
+    /// device's cache (an earlier build in this process) is not created
+    /// again.
     pub fn pipelines_created(&self) -> usize {
-        match self.gpu.get() {
-            Some(Ok(g)) => g.pipelines_created(),
-            _ => 0,
-        }
+        self.created.get()
+    }
+
+    fn bake_gpu(
+        &self,
+        g: &Gpu,
+        gpu_program: &Staged,
+        size: (u32, u32),
+    ) -> Result<(Baked, &'static str), String> {
+        let (b, t) = g
+            .bake_staged_timed(gpu_program, size.0, size.1)
+            .map_err(|e| e.to_string())?;
+        self.created
+            .set(self.created.get() + t.cache_misses as usize);
+        Ok((b, "gpu"))
     }
 
     /// Bake on the requested backend; returns the result and the backend
@@ -344,15 +362,10 @@ impl Baker {
             Backend::Cpu => Ok((cpu(), "cpu")),
             Backend::Gpu => {
                 let g = self.gpu(term).map_err(|e| e.to_string())?;
-                g.bake_staged(gpu_program, size.0, size.1)
-                    .map(|b| (b, "gpu"))
-                    .map_err(|e| e.to_string())
+                self.bake_gpu(g, gpu_program, size)
             }
             Backend::Auto => match self.gpu(term) {
-                Ok(g) => g
-                    .bake_staged(gpu_program, size.0, size.1)
-                    .map(|b| (b, "gpu"))
-                    .map_err(|e| e.to_string()),
+                Ok(g) => self.bake_gpu(g, gpu_program, size),
                 Err(e) => {
                     if !self.warned.replace(true) {
                         term.verb("note", format!("{e}; using the CPU backend"));
