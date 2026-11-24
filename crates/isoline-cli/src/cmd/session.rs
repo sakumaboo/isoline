@@ -43,7 +43,8 @@ pub enum SessionCmd {
         json: bool,
     },
     /// What the user sees: file, mode, focus, selection, cursor, view,
-    /// preview, diagnostics, and the change counter
+    /// preview, diagnostics, the last preview bake (where its time went,
+    /// the GPU and its health), and the change counter
     State {
         #[command(flatten)]
         pick: Pick,
@@ -128,6 +129,12 @@ pub enum SessionCmd {
     Unmark {
         #[arg(default_value = "all")]
         id: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Reset the preview's GPU: drop its device and pipelines and re-bake on
+    /// a new one (bakes turned slow, or the device was lost)
+    GpuReset {
         #[command(flatten)]
         pick: Pick,
     },
@@ -334,6 +341,9 @@ pub fn run(args: &SessionArgs) -> u8 {
             };
             send(pick, "unmark", a, |r| format!("removed {}\n", r["removed"]))
         }
+        S::GpuReset { pick } => send(pick, "gpu-reset", json!({}), |_| {
+            "GPU reset requested: the next preview bake opens a new device (see `isoline session state`)\n".into()
+        }),
         S::Toast { text, as_, pick } => {
             send_as(pick, as_.as_deref(), "toast", json!({"text": text}), |_| {
                 String::new()
@@ -488,6 +498,32 @@ fn state_text(v: &Value) -> String {
         v["preview"]["output"].as_str().unwrap_or("-"),
         list(&v["canvas"]["on_screen"])
     );
+    let b = &v["bake"];
+    if b.is_object() {
+        s += &format!(
+            "bake: {} {} ms",
+            b["backend"].as_str().unwrap_or("?"),
+            b["ms"]
+        );
+        if let Some(g) = b["gpu"].as_object() {
+            s += &format!(
+                " · {} ({}{}) · {} pipelines cached · health {}",
+                g["adapter"].as_str().unwrap_or("?"),
+                g["backend"].as_str().unwrap_or("?"),
+                if g["software"] == true {
+                    ", software"
+                } else {
+                    ""
+                },
+                g["cached_pipelines"],
+                g["health"].as_str().unwrap_or("?"),
+            );
+        }
+        if let Some(n) = b["slow"].as_u64() {
+            s += &format!(" · slow ({n} in a row): try `isoline session gpu-reset`");
+        }
+        s += "\n";
+    }
     for d in v["diagnostics"].as_array().into_iter().flatten() {
         s += &format!(
             "{} {} {}:{} {}\n",

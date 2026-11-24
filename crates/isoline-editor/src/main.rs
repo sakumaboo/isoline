@@ -2,6 +2,7 @@
 //! Launch directly or via `isoline edit [FILE]`.
 
 mod app;
+mod bakeinfo;
 mod canvas;
 mod colorpick;
 mod commands;

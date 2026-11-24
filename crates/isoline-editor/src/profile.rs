@@ -1,4 +1,5 @@
-//! Frame timing behind `ISOLINE_PROFILE=1` (#41). Once a second while frames
+//! Frame timing behind `ISOLINE_PROFILE=1` (#41; the same switch logs one
+//! line per preview bake, #125, see `crate::bakeinfo`). Once a second while frames
 //! are drawn, one line goes to stderr: the frame count, and the mean and
 //! worst time of `App::ui` and of eframe's whole CPU frame (`ui` plus
 //! tessellation and painting, as `IntegrationInfo::cpu_usage` reports it for
@@ -71,6 +72,12 @@ impl Profile {
             since: Instant::now(),
             stats: Stats::default(),
         }
+    }
+
+    /// Whether `ISOLINE_PROFILE=1` is set (also logs one line per preview
+    /// bake, #125).
+    pub fn on(&self) -> bool {
+        self.on
     }
 
     /// Time `f` as one frame's `ui`; `cpu` is the frame before's CPU time.

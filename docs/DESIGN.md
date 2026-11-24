@@ -1495,7 +1495,7 @@ isoline graph add|rm|rename|mv|wire|unwire|set|dup|promote|inline|collapse|previ
 isoline graph apply FILE EDITS.json             edit it as the canvas does, all or nothing
         --json --dry-run --live
 isoline session ls|state|events|select|focus|frame|open|preview|cursor|mode|
-                mark|unmark|toast|snapshot …    drive the running editor from outside (§14.6)
+                mark|unmark|toast|snapshot|gpu-reset …  drive the running editor from outside (§14.6)
         --session PID|FILE --json      (mark, toast and graph … --live edits: --as NAME)
 ```
 
@@ -2590,7 +2590,7 @@ compile), `conflict` (the user is typing there), `stale` (`revision` moved on),
 | `cmd` | `args` | answers |
 |---|---|---|
 | `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
-| `state` | | `file`, `dirty`, `revision`, `counter`, `permission`, `mode` (`normal`/`insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?/output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks` |
+| `state` | | `file`, `dirty`, `revision`, `counter`, `permission`, `mode` (`normal`/`insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?/output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
 | `events` | `since`, `wait` (s, ≤ 60) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
 | `text` | | `text`, `file`, `revision` (the buffer, unsaved edits included) |
 | `select` | `nodes` | `selection` |
@@ -2603,6 +2603,7 @@ compile), `conflict` (the user is typing there), `stale` (`revision` moved on),
 | `mark` | `nodes`, or `code` `{from: [l, c], to: [l, c]}`; `label`, `ttl` (s) | `mark` `{id, label, actor, …}` |
 | `unmark` | `id` (a number or `"all"`) | `removed` |
 | `toast` | `text` | (shown as `NAME: text`) |
+| `gpu-reset` | | `reset: "requested"`, `generation`: drops the preview's GPU device and re-bakes on a new one (below) |
 | `snapshot` | `what`: `preview` \| `canvas` \| `node`; `node`, `out` (absolute path) | `path`, `width`, `height` |
 | `edit` | `edits` (the `graph apply` list, §14.4), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics` |
 
@@ -2627,6 +2628,27 @@ INSERT, an edit that changes, removes or inserts between the lines of their sele
 their text (`reload::map_offset`). `open`, `cursor` and `mode normal` are refused while
 the user is in INSERT too: they would take the keyboard. `graph` queries with `--live`
 read the buffer (`text`); `--dry-run --live` prints the diff against it.
+
+**Bake timing and the GPU (#125).** `state`'s `bake` object is the last preview bake,
+as the status bar's bake-time tooltip shows it: `backend` (`cpu`/`gpu`), `generation`,
+`ms`; `timing`, on the GPU, `isoline_gpu::BakeTiming` (`pipeline_ms`, `compile_ms`,
+`cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`, `submissions`,
+`total_ms`) plus `open_ms` (`Gpu::new()`, on the first GPU bake and the first after a
+reset: a few hundred ms) and `other_ms`, the remainder (`bakeinfo::parts`: buffers and
+textures, encoding, validation, the pass cache), so `open_ms + pipeline_ms + upload_ms +
+gpu_ms + readback_ms + other_ms = ms` and the tooltip's lines, one part each, add up to
+its total; `passes` `{run, cached}` (the pass cache, §19.9); `thumbs_ms`; `gpu`
+`{adapter, backend, device_type, driver, software, cached_pipelines, health, health_detail?,
+resets}`; `slow`; `error`. `ISOLINE_PROFILE=1` logs one line per bake to stderr with the
+same fields. After each GPU bake the preview worker reads `Gpu::health()`: `degraded`
+(uncaptured wgpu errors) adds a diagnostics line; `lost` shows in the status line, and
+the next bake drops the device and opens a new one by itself, saying so. `gpu-reset`
+(also `:gpu-reset` and the palette) does that on request: it drops the worker's `Gpu`,
+its pipeline cache and the GPU pass cache (textures of the old device; the CPU pass
+cache stays), then re-bakes, as a relaunch would. **Slow-bake hint:** 3 or more GPU bakes
+in a row of one program structure (`preview::same_structure`: the same stages, any
+uniform values), each over 3 s, put "bakes are slow … reset the GPU?" in the status
+line (`bakeinfo::SlowBakes`); a quick bake, a CPU bake or a reset ends the run.
 
 **User control.** The status bar shows `○ external: edits` (`●` while a caller spoke in
 the last 30 s; `external: read-only`, `external: off`). A click cycles **allow edits → read-only → off**, saved per user with

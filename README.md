@@ -169,7 +169,7 @@ network, and every request carries a token from a session file only the user can
 
 ```console
 $ isoline session ls                                  # running editors
-$ isoline session state --json                        # file, mode, focus, selection, cursor, view, diagnostics
+$ isoline session state --json                        # file, mode, focus, selection, cursor, view, diagnostics, bake
 $ isoline session events --since 12 --wait 30         # what changed since counter 12 (long-polls)
 $ isoline session focus mask                          # select and frame a node
 $ isoline session mark mask --label "this blurs the edge" --ttl 60
@@ -177,7 +177,18 @@ $ isoline session mark --code 12:5-12:30 --label "typo"
 $ isoline graph set bricks.isoline mask.soft 0.02 --live   # edit the buffer, not the file
 $ isoline session snapshot preview --out preview.png
 $ isoline session toast "softened the mask" --as claude   # shows "claude: softened the mask"
+$ isoline session gpu-reset                           # new GPU device for the preview (slow or lost GPU)
 ```
+
+`state`'s `bake` object describes the last preview bake, so an agent can report where
+its time went: `backend`, `generation`, `ms`, `timing` (on the GPU: `open_ms`, opening
+the device on the first bake or after a reset, `pipeline_ms`, `compile_ms`,
+`cache_hits`, `cache_misses`, `upload_ms`, `gpu_ms`, `readback_ms`, `other_ms` (the rest:
+buffers, encoding, validation, the pass cache), `submissions`, `total_ms` (the GPU bake
+alone); the `_ms` parts other than `compile_ms` and `total_ms` add up to `ms`), `passes` `{run, cached}`, `thumbs_ms`, `gpu` (`adapter`,
+`backend`, `device_type`, `driver`, `software`, `cached_pipelines`, `health`: `ok`,
+`degraded` or `lost`, `health_detail`, `resets`), `slow` (the slow-bake hint's run) and
+`error`. The status bar's bake time shows the same on hover.
 
 A live edit is checked like any `graph` edit (it must compile) and becomes one undo
 step labelled `external: …`; it is refused if it touches the lines the user is typing
@@ -243,6 +254,7 @@ argument. Any other `let` is an `expression` node with a row per name it reads.
 | drop `png` / `exr` files | on the canvas: new `image` nodes where they fall; on a path row: replace its file |
 | `Ctrl+Shift+O` · `:path` · `:paths` | in the code pane, choose the file of the path string under the cursor · convert that string · convert every path (also File → Make paths relative / absolute) |
 | `Ctrl+Shift+E` · `:export` | File → Export…: pick a folder, size, outputs, PNG / EXR and bit depth per output, and backend; bakes through `isoline build`'s code, so the files are the same bytes. "Remember settings" writes them as a `[[target]]` in `isoline.toml`, so `isoline build` reproduces the export |
+| hover the bake time · `:gpu-reset` | where the preview bake's time went (pipelines and their cache, upload, GPU, readback, passes, thumbnails), the adapter and backend (a software adapter is flagged), cached pipelines and GPU health · drop the preview's GPU device and open a new one, as a relaunch would (also offered when 3 bakes in a row of one structure take over 3 s; a lost device is reset by the next bake) |
 | `Tab` · `Enter` / `Space` in a dialog or menu | focus a button · press the focused one (`Enter` with none focused saves) |
 | drag a pane border | resize the code, preview, params and diagnostics panes (remembered across runs) |
 

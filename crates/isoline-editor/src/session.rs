@@ -114,7 +114,8 @@ pub trait Host {
     /// cursor, node editors, zoom and visible rectangle, nodes on screen,
     /// preview, diagnostics.
     fn view(&self) -> Value;
-    /// `select`, `focus`, `frame`, `open`, `preview`, `cursor`, `mode`.
+    /// `select`, `focus`, `frame`, `open`, `preview`, `cursor`, `mode`,
+    /// `gpu-reset`.
     fn control(&mut self, req: &Request) -> Reply;
     /// `snapshot` to `out`: the answer now, or `None` when the host
     /// answers through `reply` later (a screenshot takes a frame).

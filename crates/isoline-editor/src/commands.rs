@@ -48,6 +48,9 @@ pub enum Command {
     Help,
     /// `:cancel`: stop the running preview bake at its next pass (#79).
     Cancel,
+    /// `:gpu-reset`: drop the preview's GPU device and pipelines and open a
+    /// new one (#125).
+    GpuReset,
     /// `:paths relative|absolute`: every path argument (#99).
     Paths(isoline_lang::paths::Mode),
     /// `:path relative|absolute|browse`: the path string under the cursor
@@ -78,6 +81,10 @@ pub const PALETTE: &[(&str, &str)] = &[
     (
         "cancel",
         "stop a long preview bake between passes (keeps the last image)",
+    ),
+    (
+        "gpu-reset",
+        "reset the GPU: open a new device (slow bakes, a lost device)",
     ),
     ("help", "keys and commands"),
     ("q", "quit"),
@@ -121,6 +128,7 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "fmt" => Command::Fmt,
         "help" | "h" => Command::Help,
         "cancel" => Command::Cancel,
+        "gpu-reset" => Command::GpuReset,
         "paths" => match arg.and_then(isoline_lang::paths::Mode::parse) {
             Some(m) => Command::Paths(m),
             None => return Err("usage: :paths relative|absolute".into()),
@@ -158,6 +166,7 @@ mod tests {
         assert!(parse(":paths sideways").is_err() && parse(":path").is_err());
         assert_eq!(parse(":w").unwrap(), Command::Write(None));
         assert_eq!(parse(":cancel").unwrap(), Command::Cancel);
+        assert_eq!(parse(":gpu-reset").unwrap(), Command::GpuReset);
         assert_eq!(
             parse("w out/x.isoline").unwrap(),
             Command::Write(Some("out/x.isoline".into()))
