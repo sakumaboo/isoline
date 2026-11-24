@@ -99,7 +99,9 @@ pub struct GpuInfo {
     pub software: bool,
 }
 
-/// Settings made with the `with_*` builders, which [`Gpu::reset`] keeps.
+/// Settings made with the `with_*` builders. They belong to a handle, not to
+/// its device, so [`Gpu::reset`] keeps them and two handles on the shared
+/// device can differ in them.
 #[derive(Clone, Copy, Debug, Default)]
 struct Overrides {
     budget: Option<u64>,
@@ -107,16 +109,10 @@ struct Overrides {
     max_binding: Option<u64>,
 }
 
-/// A headless GPU device plus a pipeline cache.
-///
-/// **Device loss.** The device can be lost while the process runs (a driver
-/// reset such as a Windows TDR, an unplugged eGPU, a crashed driver). wgpu's
-/// device-lost callback and uncaptured errors are recorded and reported by
-/// [`Gpu::health`]; a bake on a lost device fails at once with an error that
-/// says so. A lost device never comes back: drop the `Gpu` and create a new
-/// one with [`Gpu::new`], or call [`Gpu::reset`], which does that in place
-/// and keeps the `with_*` settings (the pipeline cache starts empty).
-pub struct Gpu {
+/// One opened wgpu device: the adapter's info and limits, the device and
+/// queue, the pipeline cache and the device's health. Every handle on the
+/// device shares it.
+struct Core {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
@@ -125,14 +121,72 @@ pub struct Gpu {
     cache: Mutex<HashMap<u64, Arc<wgpu::ComputePipeline>>>,
     /// Pipelines created so far (cache misses).
     created: AtomicUsize,
+    /// The device's largest storage binding, in bytes.
     max_binding: u64,
-    /// The memory budget of a staged bake, in bytes ([`budget`]).
+    /// The default memory budget of a staged bake, in bytes ([`budget`]).
     budget: u64,
-    /// Passes recorded into one submission.
-    per_submission: usize,
     /// Written by wgpu's device-lost callback and uncaptured-error handler.
     health: Arc<Mutex<health::State>>,
+}
+
+/// The process's shared device (docs/DESIGN.md §8.1), opened by the first
+/// [`Gpu::shared`] and replaced by [`Gpu::reset`] on a shared handle.
+static SHARED: Mutex<Option<Arc<Core>>> = Mutex::new(None);
+
+#[derive(Clone)]
+enum Source {
+    /// The process's shared device, looked up on every call, so a reset by
+    /// any handle reaches this one too.
+    Shared,
+    /// A device of this handle's own ([`Gpu::new`]).
+    Own(Arc<Core>),
+}
+
+/// A handle on a headless GPU device and its pipeline cache.
+///
+/// **One device per process** (docs/DESIGN.md §8.1). [`Gpu::shared`] is the
+/// handle to use: every caller in the process (the editor's preview, its
+/// `:bake` and export, `watch`, `mcp`, the tests) gets the same wgpu
+/// `Instance`, `Device`, queue and pipeline cache, opened lazily on the
+/// first call. A handle is cheap to clone. [`Gpu::new`] opens a device of
+/// its own, for the rare caller that must not share one.
+///
+/// **Threads.** A `Gpu` is `Send + Sync`, and bakes from several threads run
+/// concurrently on the shared device: they are not serialised. wgpu's
+/// device and queue are thread-safe, and the error scopes a bake checks are
+/// per thread, so each bake sees only its own errors; the queue interleaves
+/// their submissions.
+///
+/// **Device loss.** The device can be lost while the process runs (a driver
+/// reset such as a Windows TDR, an unplugged eGPU, a crashed driver). wgpu's
+/// device-lost callback and uncaptured errors are recorded and reported by
+/// [`Gpu::health`]; a bake on a lost device fails at once with an error that
+/// says so. A lost device never comes back: [`Gpu::reset`] opens a new one
+/// in its place, keeping the handle's `with_*` settings (the pipeline cache
+/// starts empty). On a shared handle that replaces the shared device for
+/// every handle; bakes already running keep the old device until they end,
+/// and finish on it or fail cleanly if it is lost.
+#[derive(Clone)]
+pub struct Gpu {
+    source: Source,
     overrides: Overrides,
+}
+
+/// A handle resolved to its device for one call: the device, and the
+/// handle's settings over the device's defaults. It holds its own reference
+/// to the device, so a reset during a bake leaves the bake on its device.
+struct Dev {
+    core: Arc<Core>,
+    max_binding: u64,
+    budget: u64,
+    per_submission: usize,
+}
+
+impl std::ops::Deref for Dev {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
 }
 
 /// The layout entry of a texture read with `textureLoad` (never through a
@@ -200,19 +254,20 @@ fn target_entry(target: Target) -> wgpu::BindGroupLayoutEntry {
 impl fmt::Debug for Gpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Gpu")
-            .field("adapter", &self.info.name)
+            .field("adapter", &self.dev().info.name)
+            .field("shared", &self.is_shared())
             .finish()
     }
 }
 
-impl Gpu {
+impl Core {
     /// Open the best available adapter headlessly. Respects `WGPU_BACKEND`,
     /// `WGPU_ADAPTER_NAME` and friends.
-    pub fn new() -> Result<Gpu, GpuError> {
-        pollster::block_on(Self::new_async())
+    fn open() -> Result<Arc<Core>, GpuError> {
+        pollster::block_on(Self::open_async()).map(Arc::new)
     }
 
-    async fn new_async() -> Result<Gpu, GpuError> {
+    async fn open_async() -> Result<Core, GpuError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
@@ -259,7 +314,7 @@ impl Gpu {
             }
         };
         let memory = memory.unwrap_or_else(|| budget::default_budget(info.device_type));
-        Ok(Gpu {
+        Ok(Core {
             device,
             queue,
             info,
@@ -269,50 +324,304 @@ impl Gpu {
             created: AtomicUsize::new(0),
             max_binding,
             budget: memory,
-            per_submission: budget::PASSES_PER_SUBMISSION,
             health,
+        })
+    }
+}
+
+/// The shared device's slot. A panic while it was held cannot leave it
+/// half-written (it is only ever replaced whole), so poisoning is ignored.
+fn shared_slot() -> std::sync::MutexGuard<'static, Option<Arc<Core>>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Gpu {
+    /// A handle on the process's shared device (docs/DESIGN.md §8.1): the
+    /// first call opens it, then every caller on any thread gets the same
+    /// wgpu `Instance`, `Device`, queue and pipeline cache. Use this rather
+    /// than [`Self::new`]. When opening fails, the error is returned and the
+    /// next call tries again.
+    pub fn shared() -> Result<Gpu, GpuError> {
+        let mut slot = shared_slot();
+        if slot.is_none() {
+            *slot = Some(Core::open()?);
+        }
+        Ok(Gpu {
+            source: Source::Shared,
             overrides: Overrides::default(),
         })
     }
 
-    /// Replace this device with a newly opened one, as a relaunch would:
-    /// a new adapter request, device and empty pipeline cache. The `with_*`
-    /// settings are kept. Use it once [`Self::health`] reports the device
-    /// lost (or to recover from a device that has become slow); on failure
-    /// `self` is left as it was.
-    pub fn reset(&mut self) -> Result<(), GpuError> {
-        let mut new = Gpu::new()?;
+    /// Open a device of this handle's own instead of the shared one: another
+    /// wgpu `Instance` and `Device` in the process, with its own pipeline
+    /// cache. Respects `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and friends. Most
+    /// callers want [`Self::shared`].
+    pub fn new() -> Result<Gpu, GpuError> {
+        Ok(Gpu {
+            source: Source::Own(Core::open()?),
+            overrides: Overrides::default(),
+        })
+    }
+
+    /// Is this a handle on the process's shared device ([`Self::shared`])?
+    pub fn is_shared(&self) -> bool {
+        matches!(self.source, Source::Shared)
+    }
+
+    /// This handle's device now, with the handle's settings over the
+    /// device's defaults.
+    fn dev(&self) -> Dev {
+        let core = match &self.source {
+            Source::Shared => shared_slot()
+                .clone()
+                .expect("the shared device is opened before any handle on it"),
+            Source::Own(core) => core.clone(),
+        };
         let o = self.overrides;
-        if let Some(b) = o.budget {
-            new = new.with_memory_budget(b);
+        Dev {
+            max_binding: o.max_binding.unwrap_or(core.max_binding),
+            budget: o.budget.unwrap_or(core.budget),
+            per_submission: o.per_submission.unwrap_or(budget::PASSES_PER_SUBMISSION),
+            core,
         }
-        if let Some(n) = o.per_submission {
-            new = new.with_passes_per_submission(n);
+    }
+
+    /// Replace the device with a newly opened one, as a relaunch would: a
+    /// new instance, adapter request, device and empty pipeline cache. The
+    /// `with_*` settings are kept. Use it once [`Self::health`] reports the
+    /// device lost (or to recover from a device that has become slow).
+    ///
+    /// On a shared handle this replaces the shared device for every handle
+    /// in the process. Bakes already running keep the old device until they
+    /// end, and finish on it or fail cleanly if it is lost; it is dropped
+    /// after them. On failure the device is left as it was.
+    pub fn reset(&mut self) -> Result<(), GpuError> {
+        match &mut self.source {
+            Source::Shared => {
+                // Opened under the lock, so resets from several threads run
+                // one at a time and no handle sees a half-replaced device.
+                let mut slot = shared_slot();
+                *slot = Some(Core::open()?);
+            }
+            Source::Own(core) => *core = Core::open()?,
         }
-        if let Some(m) = o.max_binding {
-            new = new.with_max_binding(m);
-        }
-        *self = new;
         Ok(())
+    }
+
+    /// [`Self::reset`] of the shared device, when one is open: every handle
+    /// in the process moves to a newly opened device. Returns whether one
+    /// was open. When none is, nothing is opened; the next [`Self::shared`]
+    /// opens one.
+    pub fn reset_shared() -> Result<bool, GpuError> {
+        let mut slot = shared_slot();
+        if slot.is_none() {
+            return Ok(false);
+        }
+        *slot = Some(Core::open()?);
+        Ok(true)
     }
 
     /// The state of the device: ok, degraded by uncaptured errors, or lost.
     /// Checks the device first, so a loss wgpu has noticed but not yet
-    /// reported is included. Once lost, drop this `Gpu` and create a new one
-    /// ([`Self::reset`]); every bake on it fails.
+    /// reported is included. Once lost, every bake on it fails until
+    /// [`Self::reset`].
     pub fn health(&self) -> GpuHealth {
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        self.health.lock().unwrap().snapshot()
+        let d = self.dev();
+        let _ = d.device.poll(wgpu::PollType::Poll);
+        d.health.lock().unwrap().snapshot()
     }
 
     /// Destroy the device, as a driver reset would lose it (for tests of
-    /// [`Self::health`] and [`Self::reset`]).
+    /// [`Self::health`] and [`Self::reset`]). On a shared handle, every
+    /// handle in the process loses it.
     #[doc(hidden)]
     pub fn simulate_device_loss(&self) {
-        self.device.destroy();
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        let d = self.dev();
+        d.device.destroy();
+        let _ = d.device.poll(wgpu::PollType::Poll);
     }
 
+    /// The adapter and backend this device runs on.
+    pub fn info(&self) -> GpuInfo {
+        let d = self.dev();
+        let i = &d.info;
+        let driver = match (i.driver.is_empty(), i.driver_info.is_empty()) {
+            (false, false) => format!("{} {}", i.driver, i.driver_info),
+            (false, true) => i.driver.clone(),
+            _ => i.driver_info.clone(),
+        };
+        GpuInfo {
+            adapter: i.name.clone(),
+            backend: match i.backend {
+                wgpu::Backend::Vulkan => "Vulkan",
+                wgpu::Backend::Dx12 => "DX12",
+                wgpu::Backend::Metal => "Metal",
+                wgpu::Backend::Gl => "GL",
+                wgpu::Backend::BrowserWebGpu => "WebGPU",
+                wgpu::Backend::Noop => "Noop",
+            },
+            device_type: match i.device_type {
+                wgpu::DeviceType::DiscreteGpu => "discrete",
+                wgpu::DeviceType::IntegratedGpu => "integrated",
+                wgpu::DeviceType::VirtualGpu => "virtual",
+                wgpu::DeviceType::Cpu => "cpu",
+                wgpu::DeviceType::Other => "other",
+            },
+            driver,
+            software: i.device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+
+    /// How many compute pipelines are in the device's cache now: one per
+    /// distinct stage baked on it, by any handle.
+    pub fn cached_pipelines(&self) -> usize {
+        self.dev().cache.lock().unwrap().len()
+    }
+
+    /// e.g. `NVIDIA GeForce RTX 4070 (Vulkan)`
+    pub fn adapter_name(&self) -> String {
+        let d = self.dev();
+        format!("{} ({:?})", d.info.name, d.info.backend)
+    }
+
+    /// Is this a software (CPU) adapter such as lavapipe or WARP?
+    pub fn is_software(&self) -> bool {
+        self.dev().info.device_type == wgpu::DeviceType::Cpu
+    }
+
+    /// The memory budget of a staged bake, in bytes: set by
+    /// [`Self::with_memory_budget`], else by `ISOLINE_GPU_MEMORY_MIB`, else
+    /// by the adapter's type ([`budget::default_budget`]).
+    pub fn memory_budget(&self) -> u64 {
+        self.dev().budget
+    }
+
+    /// This handle with a memory budget of `bytes` for staged bakes.
+    pub fn with_memory_budget(mut self, bytes: u64) -> Gpu {
+        self.overrides.budget = Some(bytes);
+        self
+    }
+
+    /// This handle recording at most `n` passes (at least 1) into one GPU
+    /// submission instead of [`budget::PASSES_PER_SUBMISSION`]. The output
+    /// is the same bit for bit; fewer passes per submission keep each one
+    /// shorter (the OS GPU watchdog) and free textures sooner.
+    pub fn with_passes_per_submission(mut self, n: usize) -> Gpu {
+        self.overrides.per_submission = Some(n.max(1));
+        self
+    }
+
+    /// Bake with a forced maximum band height (for testing the banding path).
+    #[doc(hidden)]
+    pub fn with_max_binding(mut self, bytes: u64) -> Gpu {
+        self.overrides.max_binding = Some(bytes);
+        self
+    }
+
+    /// The limits a staged bake is checked against ([`budget::check`]).
+    pub fn bake_limits(&self) -> budget::Limits {
+        self.dev().bake_limits()
+    }
+
+    /// How many compute pipelines the device has created, by any handle on
+    /// it: one per program structure baked, whatever its uniform values. One
+    /// bake's share is its [`BakeTiming::cache_misses`].
+    pub fn pipelines_created(&self) -> usize {
+        self.dev().created.load(Ordering::Relaxed)
+    }
+
+    /// Bake `program` at `width × height`. The pipeline comes from the cache
+    /// when a program of the same structure was baked before (see
+    /// [`Self::pipelines_created`]). A program that reads passes is part of
+    /// a [`Staged`] one: bake that with [`Self::bake_staged`].
+    ///
+    /// Fails at once when the device is lost ([`Self::health`]).
+    pub fn bake(&self, program: &Program, width: u32, height: u32) -> Result<Baked, GpuError> {
+        self.bake_timed(program, width, height).map(|(b, _)| b)
+    }
+
+    /// [`Self::bake`], also returning where its time went.
+    pub fn bake_timed(
+        &self,
+        program: &Program,
+        width: u32,
+        height: u32,
+    ) -> Result<(Baked, BakeTiming), GpuError> {
+        self.dev().bake_timed(program, width, height)
+    }
+
+    /// Bake a staged program at `width × height` (the size of the main stage
+    /// and of every `auto` pass), §19.7. Each pass is one dispatch into its
+    /// own texture; passes are recorded into submissions of at most
+    /// [`budget::PASSES_PER_SUBMISSION`] (see
+    /// [`Self::with_passes_per_submission`]), and a texture is freed once the
+    /// submission of its last reader is submitted. Then the main stage
+    /// samples them and writes the output in bands. A program without passes
+    /// bakes exactly as [`Self::bake`]. Pipelines are cached per stage, so a
+    /// param change creates none.
+    ///
+    /// Fails before allocating anything ([`budget::check`]), naming the
+    /// pass, when a pass grid exceeds the device's
+    /// `max_texture_dimension_2d` or one stage samples more passes than
+    /// `max_sampled_textures_per_shader_stage`; and, naming the largest
+    /// passes, when the bake's peak memory is over [`Self::memory_budget`];
+    /// and at once when the device is lost ([`Self::health`]).
+    pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
+        self.bake_staged_timed(staged, width, height)
+            .map(|(b, _)| b)
+    }
+
+    /// [`Self::bake_staged`], also returning where its time went, with one
+    /// [`SubmissionTiming`] per pass submission and per band of the main
+    /// stage.
+    pub fn bake_staged_timed(
+        &self,
+        staged: &Staged,
+        width: u32,
+        height: u32,
+    ) -> Result<(Baked, BakeTiming), GpuError> {
+        let baked = self.bake_staged_with_timed(staged, width, height, &mut NoHooks)?;
+        Ok(baked.expect("NoHooks never stops a bake"))
+    }
+
+    /// [`Self::bake_staged`] with the caller in the loop (docs/DESIGN.md
+    /// §19.9): pass textures that `hooks` kept are reused, and the passes
+    /// only they read are not run ([`isoline_core::stages::plan`]); each
+    /// computed pass's texture is handed to `hooks` once its submission has
+    /// finished; and `hooks` can stop the bake before each submission and
+    /// before the output stage, which returns `Ok(None)`. Each submission is
+    /// waited for before the next is recorded, so the progress reported is
+    /// work done, not work queued. A dispatch is never stopped half-way.
+    ///
+    /// The textures `hooks` keeps belong to the device they were made on:
+    /// drop them after a [`Self::reset`].
+    pub fn bake_staged_with(
+        &self,
+        staged: &Staged,
+        width: u32,
+        height: u32,
+        hooks: &mut dyn StageHooks<wgpu::Texture>,
+    ) -> Result<Option<Baked>, GpuError> {
+        self.bake_staged_with_timed(staged, width, height, hooks)
+            .map(|b| b.map(|(b, _)| b))
+    }
+
+    /// [`Self::bake_staged_with`], also returning where its time went (as
+    /// [`Self::bake_staged_timed`]; a [`Submission::Passes`] spans the first
+    /// to the last pass run in it, and may include reused ones in between).
+    pub fn bake_staged_with_timed(
+        &self,
+        staged: &Staged,
+        width: u32,
+        height: u32,
+        hooks: &mut dyn StageHooks<wgpu::Texture>,
+    ) -> Result<Option<(Baked, BakeTiming)>, GpuError> {
+        self.dev()
+            .bake_staged_with_timed(staged, width, height, hooks)
+    }
+}
+
+impl Dev {
     /// Fail when the device is lost (after checking it, so a pending loss
     /// is seen).
     fn check_alive(&self) -> Result<(), GpuError> {
@@ -340,78 +649,7 @@ impl Gpu {
             .map_err(|e| err(format!("waiting for the GPU failed: {e}")))
     }
 
-    /// The adapter and backend this device runs on.
-    pub fn info(&self) -> GpuInfo {
-        let i = &self.info;
-        let driver = match (i.driver.is_empty(), i.driver_info.is_empty()) {
-            (false, false) => format!("{} {}", i.driver, i.driver_info),
-            (false, true) => i.driver.clone(),
-            _ => i.driver_info.clone(),
-        };
-        GpuInfo {
-            adapter: i.name.clone(),
-            backend: match i.backend {
-                wgpu::Backend::Vulkan => "Vulkan",
-                wgpu::Backend::Dx12 => "DX12",
-                wgpu::Backend::Metal => "Metal",
-                wgpu::Backend::Gl => "GL",
-                wgpu::Backend::BrowserWebGpu => "WebGPU",
-                wgpu::Backend::Noop => "Noop",
-            },
-            device_type: match i.device_type {
-                wgpu::DeviceType::DiscreteGpu => "discrete",
-                wgpu::DeviceType::IntegratedGpu => "integrated",
-                wgpu::DeviceType::VirtualGpu => "virtual",
-                wgpu::DeviceType::Cpu => "cpu",
-                wgpu::DeviceType::Other => "other",
-            },
-            driver,
-            software: self.is_software(),
-        }
-    }
-
-    /// How many compute pipelines are in the cache now (one per distinct
-    /// stage baked on this device).
-    pub fn cached_pipelines(&self) -> usize {
-        self.cache.lock().unwrap().len()
-    }
-
-    /// e.g. `NVIDIA GeForce RTX 4070 (Vulkan)`
-    pub fn adapter_name(&self) -> String {
-        format!("{} ({:?})", self.info.name, self.info.backend)
-    }
-
-    /// Is this a software (CPU) adapter such as lavapipe or WARP?
-    pub fn is_software(&self) -> bool {
-        self.info.device_type == wgpu::DeviceType::Cpu
-    }
-
-    /// The memory budget of a staged bake, in bytes: set by
-    /// `ISOLINE_GPU_MEMORY_MIB`, else by the adapter's type
-    /// ([`budget::default_budget`]).
-    pub fn memory_budget(&self) -> u64 {
-        self.budget
-    }
-
-    /// This device with a memory budget of `bytes` for staged bakes.
-    pub fn with_memory_budget(mut self, bytes: u64) -> Gpu {
-        self.budget = bytes;
-        self.overrides.budget = Some(bytes);
-        self
-    }
-
-    /// This device recording at most `n` passes (at least 1) into one GPU
-    /// submission instead of [`budget::PASSES_PER_SUBMISSION`]. The output
-    /// is the same bit for bit; fewer passes per submission keep each one
-    /// shorter (the OS GPU watchdog) and free textures sooner.
-    pub fn with_passes_per_submission(mut self, n: usize) -> Gpu {
-        self.per_submission = n.max(1);
-        self.overrides.per_submission = Some(self.per_submission);
-        self
-    }
-
-    /// The limits a staged bake is checked against ([`budget::check`]).
-    pub fn bake_limits(&self) -> budget::Limits {
+    fn bake_limits(&self) -> budget::Limits {
         budget::Limits {
             max_texture_dimension: self.limits.max_texture_dimension_2d,
             max_sampled_textures: self.limits.max_sampled_textures_per_shader_stage,
@@ -420,13 +658,6 @@ impl Gpu {
             per_submission: self.per_submission,
         }
     }
-
-    /// How many compute pipelines this device has created: one per program
-    /// structure baked, whatever its uniform values.
-    pub fn pipelines_created(&self) -> usize {
-        self.created.load(Ordering::Relaxed)
-    }
-
     fn layout(&self, key: LayoutKey) -> Arc<Layout> {
         let mut layouts = self.layouts.lock().unwrap();
         layouts
@@ -536,18 +767,8 @@ impl Gpu {
         Ok(p)
     }
 
-    /// Bake `program` at `width × height`. The pipeline comes from the cache
-    /// when a program of the same structure was baked before (see
-    /// [`Self::pipelines_created`]). A program that reads passes is part of
-    /// a [`Staged`] one: bake that with [`Self::bake_staged`].
-    ///
-    /// Fails at once when the device is lost ([`Self::health`]).
-    pub fn bake(&self, program: &Program, width: u32, height: u32) -> Result<Baked, GpuError> {
-        self.bake_timed(program, width, height).map(|(b, _)| b)
-    }
-
-    /// [`Self::bake`], also returning where its time went.
-    pub fn bake_timed(
+    /// [`Gpu::bake_timed`] on this device.
+    fn bake_timed(
         &self,
         program: &Program,
         width: u32,
@@ -566,63 +787,8 @@ impl Gpu {
         Ok((out, t))
     }
 
-    /// Bake a staged program at `width × height` (the size of the main stage
-    /// and of every `auto` pass), §19.7. Each pass is one dispatch into its
-    /// own texture; passes are recorded into submissions of at most
-    /// [`budget::PASSES_PER_SUBMISSION`] (see
-    /// [`Self::with_passes_per_submission`]), and a texture is freed once the
-    /// submission of its last reader is submitted. Then the main stage
-    /// samples them and writes the output in bands. A program without passes
-    /// bakes exactly as [`Self::bake`]. Pipelines are cached per stage, so a
-    /// param change creates none.
-    ///
-    /// Fails before allocating anything ([`budget::check`]), naming the
-    /// pass, when a pass grid exceeds the device's
-    /// `max_texture_dimension_2d` or one stage samples more passes than
-    /// `max_sampled_textures_per_shader_stage`; and, naming the largest
-    /// passes, when the bake's peak memory is over [`Self::memory_budget`];
-    /// and at once when the device is lost ([`Self::health`]).
-    pub fn bake_staged(&self, staged: &Staged, width: u32, height: u32) -> Result<Baked, GpuError> {
-        self.bake_staged_timed(staged, width, height)
-            .map(|(b, _)| b)
-    }
-
-    /// [`Self::bake_staged`], also returning where its time went, with one
-    /// [`SubmissionTiming`] per pass submission and per band of the main
-    /// stage.
-    pub fn bake_staged_timed(
-        &self,
-        staged: &Staged,
-        width: u32,
-        height: u32,
-    ) -> Result<(Baked, BakeTiming), GpuError> {
-        let baked = self.bake_staged_with_timed(staged, width, height, &mut NoHooks)?;
-        Ok(baked.expect("NoHooks never stops a bake"))
-    }
-
-    /// [`Self::bake_staged`] with the caller in the loop (docs/DESIGN.md
-    /// §19.9): pass textures that `hooks` kept are reused, and the passes
-    /// only they read are not run ([`isoline_core::stages::plan`]); each
-    /// computed pass's texture is handed to `hooks` once its submission has
-    /// finished; and `hooks` can stop the bake before each submission and
-    /// before the output stage, which returns `Ok(None)`. Each submission is
-    /// waited for before the next is recorded, so the progress reported is
-    /// work done, not work queued. A dispatch is never stopped half-way.
-    pub fn bake_staged_with(
-        &self,
-        staged: &Staged,
-        width: u32,
-        height: u32,
-        hooks: &mut dyn StageHooks<wgpu::Texture>,
-    ) -> Result<Option<Baked>, GpuError> {
-        self.bake_staged_with_timed(staged, width, height, hooks)
-            .map(|b| b.map(|(b, _)| b))
-    }
-
-    /// [`Self::bake_staged_with`], also returning where its time went (as
-    /// [`Self::bake_staged_timed`]; a [`Submission::Passes`] spans the first
-    /// to the last pass run in it, and may include reused ones in between).
-    pub fn bake_staged_with_timed(
+    /// [`Gpu::bake_staged_with_timed`] on this device.
+    fn bake_staged_with_timed(
         &self,
         staged: &Staged,
         width: u32,
@@ -1141,14 +1307,6 @@ impl Gpu {
             y0 += rows;
         }
         Ok(out)
-    }
-
-    /// Bake with a forced maximum band height (for testing the banding path).
-    #[doc(hidden)]
-    pub fn with_max_binding(mut self, bytes: u64) -> Gpu {
-        self.max_binding = bytes;
-        self.overrides.max_binding = Some(bytes);
-        self
     }
 }
 

@@ -2,16 +2,16 @@
 //! within tolerance (docs/DESIGN.md §8.3). Skipped with a notice when no GPU
 //! adapter (hardware or software) is available.
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
 use isoline_core::{Baked, Program};
 use isoline_gpu::Gpu;
 use isoline_lang::{Options, compile};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::new() {
+    GPU.get_or_init(|| match Gpu::shared() {
         Ok(g) => {
             eprintln!("cross-check: using {}", g.adapter_name());
             Some(g)
@@ -22,6 +22,14 @@ fn gpu() -> Option<&'static Gpu> {
         }
     })
     .as_ref()
+}
+
+/// The pipelines one bake of `c` compiled (its cache misses).
+fn misses(g: &Gpu, c: &isoline_lang::Compiled, w: u32, h: u32) -> u32 {
+    let (_, t) = g
+        .bake_staged_timed(c.gpu_staged.as_ref().unwrap(), w, h)
+        .unwrap();
+    t.cache_misses
 }
 
 fn program(src: &str, w: u32, h: u32) -> Program {
@@ -156,7 +164,7 @@ fn banded_bake_matches_single_band() {
     let p = program("out a = fbm(uv, freq=3)\nout b = uv", 50, 45);
     let whole = gpu().unwrap().bake(&p, 50, 45).unwrap();
     // 3 channels * 50 px * 4 bytes * 7 rows: forces 7 bands of up to 7 rows.
-    let small = Gpu::new().unwrap().with_max_binding(3 * 50 * 4 * 7);
+    let small = gpu().unwrap().clone().with_max_binding(3 * 50 * 4 * 7);
     let banded = small.bake(&p, 50, 45).unwrap();
     let bits = |b: &Baked| b.data.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&whole), bits(&banded));
@@ -336,11 +344,9 @@ fn uniform_programs_agree_with_random_params() {
 
 #[test]
 fn non_structural_param_changes_reuse_the_pipeline() {
-    if gpu().is_none() {
-        return;
-    }
-    // A device of its own, so other tests' pipelines don't count.
-    let g = Gpu::new().unwrap();
+    let Some(g) = gpu() else { return };
+    // The shared device's cache is the whole binary's, so this counts each
+    // bake's own compiles (its cache misses), not the device's.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let src = std::fs::read_to_string(dir.join("bricks_blocks.isoline")).unwrap();
     let structural: Vec<String> = compiled(&src, 64, 64, Vec::new())
@@ -351,23 +357,28 @@ fn non_structural_param_changes_reuse_the_pipeline() {
         .collect();
     assert!(!structural.contains(&"gap".to_string()), "{structural:?}");
     let mut last = None;
-    for gap in [0.03, 0.0, 0.05, 0.09] {
+    for (k, gap) in [0.03, 0.0, 0.05, 0.09].into_iter().enumerate() {
         let c = compiled(&src, 64, 64, vec![("gap".into(), vec![gap])]);
         let p = c.gpu_program.unwrap();
-        let baked = g.bake(&p, 64, 64).unwrap();
+        let (baked, t) = g.bake_timed(&p, 64, 64).unwrap();
         // The new value reached the GPU: the image changed.
         assert_ne!(Some(&baked), last.as_ref(), "gap = {gap}");
         last = Some(baked);
-        assert_eq!(g.pipelines_created(), 1, "gap = {gap}");
+        // The first may compile (unless another test did); then none do.
+        let most = if k == 0 { 1 } else { 0 };
+        assert!(t.cache_misses <= most, "gap = {gap}: {t}");
     }
     // Another size is the same structure too.
     let c = compiled(&src, 64, 64, vec![("gap".into(), vec![0.02])]);
-    g.bake(c.gpu_program.as_ref().unwrap(), 40, 30).unwrap();
-    assert_eq!(g.pipelines_created(), 1);
+    let (_, t) = g
+        .bake_timed(c.gpu_program.as_ref().unwrap(), 40, 30)
+        .unwrap();
+    assert_eq!(t.cache_misses, 0, "{t}");
 
-    // A structural param (`octaves`) builds a new pipeline per value.
+    // A structural param (`octaves`) builds a new pipeline per value. These
+    // structures are this test's own, so their first bakes compile.
     let s = "param o: int = 3 in 1..8\nparam k = 0.5\nout n = fbm(uv, freq=4, octaves=o) * k";
-    for (o, k, want) in [(3.0, 0.5, 2), (3.0, 0.9, 2), (5.0, 0.9, 3), (3.0, 0.1, 3)] {
+    for (o, k, want) in [(3.0, 0.5, 1), (3.0, 0.9, 0), (5.0, 0.9, 1), (3.0, 0.1, 0)] {
         let c = compiled(
             s,
             32,
@@ -375,8 +386,10 @@ fn non_structural_param_changes_reuse_the_pipeline() {
             vec![("o".into(), vec![o]), ("k".into(), vec![k])],
         );
         assert!(c.params[0].structural && !c.params[1].structural);
-        g.bake(c.gpu_program.as_ref().unwrap(), 32, 32).unwrap();
-        assert_eq!(g.pipelines_created(), want, "o = {o}, k = {k}");
+        let (_, t) = g
+            .bake_timed(c.gpu_program.as_ref().unwrap(), 32, 32)
+            .unwrap();
+        assert_eq!(t.cache_misses, want, "o = {o}, k = {k}: {t}");
     }
 }
 
@@ -396,14 +409,13 @@ fn pass_example_agrees() {
         }
     }
     // A param change re-runs every stage on the same pipelines.
-    let fresh = Gpu::new().unwrap();
     for radius in [0.012, 0.03, 0.0] {
         let params = vec![("radius".to_string(), vec![radius])];
         let c = compiled(&src, 64, 64, params);
-        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+        for (name, d) in compare_compiled(g, &c, 64, 64) {
             assert!(d <= 1e-3, "blur radius={radius}: `{name}` differs by {d}");
         }
-        assert_eq!(fresh.pipelines_created(), 4, "radius = {radius}");
+        assert_eq!(misses(g, &c, 64, 64), 0, "radius = {radius}");
     }
 }
 
@@ -506,22 +518,20 @@ fn operators_agree() {
 /// pipelines, and both backends still agree.
 #[test]
 fn operator_params_reuse_their_pipelines() {
-    let Some(_) = gpu() else { return };
+    let Some(g) = gpu() else { return };
     let src = "param r = 0.02 in 0.0..0.1
         param t = 0.5 in 0.0..1.0
         let f = fbm(uv, freq=3, octaves=3)
         out b = blur(f, r)
         out d = distance_transform(f, threshold=t)";
-    let fresh = Gpu::new().unwrap();
-    let mut created = None;
     for (r, t) in [(0.02, 0.5), (0.07, 0.3), (0.0, 0.62)] {
         let params = vec![("r".to_string(), vec![r]), ("t".to_string(), vec![t])];
         let c = compiled(src, 64, 64, params);
-        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+        for (name, d) in compare_compiled(g, &c, 64, 64) {
             assert!(d <= 1e-3, "r={r} t={t}: `{name}` differs by {d}");
         }
-        let n = fresh.pipelines_created();
-        assert_eq!(*created.get_or_insert(n), n, "r={r} t={t}");
+        // Compiled by the bake above, if not before: none now.
+        assert_eq!(misses(g, &c, 64, 64), 0, "r={r} t={t}");
     }
 }
 
@@ -612,7 +622,7 @@ fn erosion_steps_agree() {
 /// and both backends still agree.
 #[test]
 fn erosion_params_reuse_their_pipelines() {
-    let Some(_) = gpu() else { return };
+    let Some(g) = gpu() else { return };
     let src = "param talus = 0.4 in 0.0..2.0
         param rain = 0.01 in 0.0..0.05
         let f = ridged(uv, freq=3, octaves=3)
@@ -620,19 +630,17 @@ fn erosion_params_reuse_their_pipelines() {
         pass e = erode_hydraulic(f, steps=4, rain=rain) with res=64
         out t = t
         out e = e";
-    let fresh = Gpu::new().unwrap();
-    let mut created = None;
     for (t, r) in [(0.4, 0.01), (0.1, 0.03), (1.5, 0.0)] {
         let params = vec![
             ("talus".to_string(), vec![t]),
             ("rain".to_string(), vec![r]),
         ];
         let c = compiled(src, 64, 64, params);
-        for (name, d) in compare_compiled(&fresh, &c, 64, 64) {
+        for (name, d) in compare_compiled(g, &c, 64, 64) {
             assert!(d <= 1e-3, "talus={t} rain={r}: `{name}` differs by {d}");
         }
-        let n = fresh.pipelines_created();
-        assert_eq!(*created.get_or_insert(n), n, "talus={t} rain={r}");
+        // Compiled by the bake above, if not before: none now.
+        assert_eq!(misses(g, &c, 64, 64), 0, "talus={t} rain={r}");
     }
 }
 

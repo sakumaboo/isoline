@@ -25,13 +25,16 @@
 //! reports where its time went ([`isoline_gpu::BakeTiming`]) and the device
 //! it ran on ([`Device`]).
 //!
+//! **The GPU** is the process's shared device ([`isoline_gpu::Gpu::shared`],
+//! docs/DESIGN.md §8.1), which `:bake` and File → Export use too.
+//!
 //! **GPU health and reset** (#125). After each GPU bake the worker reads the
-//! device's [`GpuHealth`]. A lost device is dropped before the next main
-//! bake, which opens a new one (an automatic reset, reported in
-//! [`Done::note`]); [`Preview::reset_gpu`] asks for the same thing
-//! (`:gpu-reset`, `isoline session gpu-reset`). A reset drops the device, its
-//! pipeline cache and the GPU pass cache (its textures belong to the old
-//! device); the CPU pass cache stays.
+//! device's [`GpuHealth`]. A lost device is replaced before the next main
+//! bake (an automatic reset, reported in [`Done::note`]);
+//! [`Preview::reset_gpu`] asks for the same thing (`:gpu-reset`, `isoline
+//! session gpu-reset`). A reset replaces the shared device and its pipeline
+//! cache for everything in the editor, and drops the GPU pass cache (its
+//! textures belong to the old device); the CPU pass cache stays.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -218,7 +221,11 @@ type GpuSlot = Option<Result<isoline_gpu::Gpu, String>>;
 
 /// What the worker keeps between bakes: the GPU and the pass caches.
 struct State {
+    /// `None` = not opened yet; `Some(Err)` = unavailable, not tried again
+    /// until a reset.
     gpu: GpuSlot,
+    /// Reset the device before the next bake ([`State::prepare`]).
+    reset_pending: bool,
     cpu_passes: PassCache<Texture>,
     gpu_passes: PassCache<wgpu::Texture>,
     /// GPU resets so far ([`Device::resets`]).
@@ -231,6 +238,7 @@ impl State {
     fn new() -> State {
         State {
             gpu: None,
+            reset_pending: false,
             cpu_passes: PassCache::new(passcache::CAP),
             gpu_passes: PassCache::new(passcache::CAP),
             resets: 0,
@@ -238,9 +246,10 @@ impl State {
         }
     }
 
-    /// Before a main bake: drop the GPU device when `asked` to or when it
-    /// is lost, with the pass textures made on it; the next GPU bake opens a
-    /// new one. A GPU that failed to open is tried again after a reset.
+    /// Before a main bake: when `asked` to or when the device is lost, drop
+    /// the pass textures made on it and have the next bake replace it (for
+    /// every user of the shared device). A GPU that failed to open is tried
+    /// again after a reset; one never opened is left to the next GPU bake.
     fn prepare(&mut self, asked: bool) {
         let lost = match &self.gpu {
             Some(Ok(g)) => match g.health() {
@@ -256,7 +265,10 @@ impl State {
         };
         // The textures first: they belong to the old device.
         self.gpu_passes = PassCache::new(passcache::CAP);
-        self.gpu = None;
+        match self.gpu {
+            Some(Ok(_)) => self.reset_pending = true,
+            _ => self.gpu = None,
+        }
         self.resets += 1;
         self.reset_why = Some(why);
     }
@@ -306,29 +318,47 @@ fn bake(
     let t = Instant::now();
     let mut note = None;
     let mut open = None;
+    // A reset replaces the device whatever the backend, so `:bake` and
+    // export get the new one too.
+    if std::mem::take(&mut state.reset_pending)
+        && let Some(Ok(g)) = &mut state.gpu
+    {
+        let o = Instant::now();
+        let r = g.reset();
+        open = Some(o.elapsed());
+        if let Err(e) = r {
+            state.gpu = Some(Err(e.to_string()));
+        }
+    }
     let use_gpu = match backend {
         PreviewBackend::Cpu => false,
         PreviewBackend::Gpu | PreviewBackend::Auto => {
-            // `None` = not tried yet; `Some(Err)` = unavailable, don't retry
-            // (until a reset).
-            let why = &mut state.reset_why;
             let g = state.gpu.get_or_insert_with(|| {
                 let o = Instant::now();
-                let r = isoline_gpu::Gpu::new().map_err(|e| e.to_string());
+                let r = isoline_gpu::Gpu::shared().map_err(|e| e.to_string());
                 open = Some(o.elapsed());
-                let now = match &r {
-                    Ok(g) => format!("gpu: {}", g.adapter_name()),
-                    Err(e) => format!("no GPU ({e}); previewing on the CPU"),
-                };
-                note = Some(match why.take() {
-                    Some(w) => format!("GPU reset ({w}) · {now}"),
-                    None => now,
-                });
                 r
             });
             g.is_ok()
         }
     };
+    // Say which device the preview is on when it changes: on the first GPU
+    // bake, and after a reset.
+    if open.is_some() || state.reset_why.is_some() {
+        let now = match &state.gpu {
+            Some(Ok(g)) => Some(format!("gpu: {}", g.adapter_name())),
+            Some(Err(e)) => Some(format!("no GPU ({e}); previewing on the CPU")),
+            None => None,
+        };
+        note = match (state.reset_why.take(), now) {
+            (Some(w), Some(now)) => Some(format!("GPU reset ({w}) · {now}")),
+            // Reset while previewing on the CPU, before any GPU bake.
+            (Some(w), None) => Some(format!(
+                "GPU reset ({w}); the next GPU preview opens a device"
+            )),
+            (None, now) => now,
+        };
+    }
     let (outcome, used, passes, gpu) = if let (true, Some(Ok(g))) = (use_gpu, &state.gpu) {
         let mut hooks = passcache::Hooks::new(
             &mut state.gpu_passes,
@@ -368,14 +398,6 @@ fn bake(
         }),
         _ => None,
     };
-    if note.is_none()
-        && let Some(why) = state.reset_why.take()
-    {
-        // Reset while previewing on the CPU: a GPU bake opens a new device.
-        note = Some(format!(
-            "GPU reset ({why}); the next GPU preview opens a new device"
-        ));
-    }
     let timing = Timing {
         elapsed: t.elapsed(),
         open,
@@ -620,7 +642,19 @@ mod tests {
     #[test]
     fn a_lost_gpu_is_reset_before_the_next_bake() {
         let (a, b) = pair();
-        let mut state = State::new();
+        // A device of its own: losing the shared one would fail the other
+        // tests' bakes.
+        let g = match isoline_gpu::Gpu::new() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("a_lost_gpu_is_reset: SKIPPED, no GPU: {e}");
+                return;
+            }
+        };
+        let mut state = State {
+            gpu: Some(Ok(g)),
+            ..State::new()
+        };
         let d = bake(
             &mut state,
             PreviewBackend::Auto,
@@ -629,14 +663,11 @@ mod tests {
             8,
             &mut go,
         );
-        let Some(dev) = d.device else {
-            eprintln!("a_lost_gpu_is_reset: SKIPPED, no GPU");
-            return;
-        };
+        let dev = d.device.unwrap();
         assert_eq!((dev.health, dev.resets), (GpuHealth::Ok, 0));
         assert!(dev.cached_pipelines >= 1 && d.timing.gpu.is_some());
-        // The first bake opened the device, and says how long that took.
-        assert!(d.timing.open.is_some());
+        // Nothing was opened: the device was there.
+        assert_eq!(d.timing.open, None);
         eprintln!(
             "first bake: {:?}",
             crate::bakeinfo::parts(&d.timing).unwrap()
@@ -658,7 +689,7 @@ mod tests {
         // The same device: nothing opened.
         assert_eq!(d.timing.open, None);
         state.prepare(false);
-        assert!(state.gpu.is_none() && state.resets == 1);
+        assert!(state.reset_pending && state.resets == 1);
         let d = bake(
             &mut state,
             PreviewBackend::Auto,
@@ -790,7 +821,7 @@ out o = p.at(uv * 2)",
         for gap in [0.02, 0.06, 0.09] {
             let c = compiled(&src(gap));
             let (p, g) = (c.program.unwrap(), c.gpu_program.unwrap());
-            let (o, used, _, _) = run(
+            let (o, used, timing, _) = run(
                 &mut state,
                 PreviewBackend::Auto,
                 &st(&p),
@@ -805,10 +836,12 @@ out o = p.at(uv * 2)",
             let b = baked(o);
             assert_ne!(images.last(), Some(&b), "gap = {gap}");
             images.push(b);
-            let Some(Ok(dev)) = &state.gpu else {
-                unreachable!()
-            };
-            assert_eq!(dev.pipelines_created(), 1, "gap = {gap}");
+            // The shared device's cache may hold it from another test:
+            // after the first bake, at least, nothing is compiled.
+            if images.len() > 1 {
+                let t = timing.gpu.unwrap();
+                assert_eq!(t.cache_misses, 0, "gap = {gap}");
+            }
         }
     }
     /// Generations start at 0: the first job is not taken for cancelled, and

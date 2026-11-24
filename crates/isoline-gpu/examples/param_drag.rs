@@ -26,7 +26,7 @@ fn main() {
         "/../../examples/bricks_blocks.isoline"
     );
     let src = std::fs::read_to_string(path).expect("read bricks_blocks");
-    let g = Gpu::new().expect("a GPU adapter");
+    let g = Gpu::shared().expect("a GPU adapter");
     println!("adapter: {}", g.adapter_name());
     println!("graph: bricks_blocks · {size}² · drag `{param}` over {steps} values");
 
