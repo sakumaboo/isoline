@@ -52,7 +52,7 @@ and `mcp`. Every command exits with 0 (success), 1 (diagnostics), 2 (usage) or
   - [`isoline session unmark`](#isoline-session-unmark): Remove a mark by id, or all of them
   - [`isoline session gpu-reset`](#isoline-session-gpu-reset): Reset the preview's GPU: drop its device and pipelines and re-bake on a new one (bakes turned slow, or the device was lost)
   - [`isoline session toast`](#isoline-session-toast): Show a short message in the editor, as `NAME: text`
-  - [`isoline session snapshot`](#isoline-session-snapshot): Save a PNG of the preview, the canvas pane, or a node's thumbnail
+  - [`isoline session snapshot`](#isoline-session-snapshot): Save a PNG of the preview, the canvas pane, or a node's thumbnail. It first waits (up to --wait) for the preview bake of the latest edit; the answer's `stale` says whether the image is older than the buffer
 - [`isoline lsp`](#isoline-lsp): Run the language server on stdin/stdout (for VS Code, Neovim, Zed, …)
 - [`isoline init`](#isoline-init): Write an isoline.toml and an example graph
 - [`isoline mcp`](#isoline-mcp): Serve the commands above to an MCP client (Claude Code, Claude Desktop, …) over stdin/stdout, and the running editor through them
@@ -1061,7 +1061,7 @@ Commands:
   unmark     Remove a mark by id, or all of them
   gpu-reset  Reset the preview's GPU: drop its device and pipelines and re-bake on a new one (bakes turned slow, or the device was lost)
   toast      Show a short message in the editor, as `NAME: text`
-  snapshot   Save a PNG of the preview, the canvas pane, or a node's thumbnail
+  snapshot   Save a PNG of the preview, the canvas pane, or a node's thumbnail. It first waits (up to --wait) for the preview bake of the latest edit; the answer's `stale` says whether the image is older than the buffer
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1098,6 +1098,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1116,13 +1119,16 @@ Options:
           [default: 0]
 
       --wait <SECS>
-          Wait up to SECS for an event when there is none yet (max 60)
+          Wait up to SECS for an event when there is none yet (max 60; over MCP, 30)
 
       --session <PID|FILE>
           The editor: its pid, or the file it has open (default: the only one)
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1146,6 +1152,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1167,6 +1176,9 @@ Options:
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1191,6 +1203,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1212,6 +1227,9 @@ Options:
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1235,6 +1253,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1257,6 +1278,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1278,6 +1302,9 @@ Options:
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1304,14 +1331,14 @@ Options:
       --ttl <SECS>
           Remove the mark after SECS
 
-      --as <NAME>
-          Who the mark is from (1-32 printable characters; default: external)
-
       --session <PID|FILE>
           The editor: its pid, or the file it has open (default: the only one)
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1335,6 +1362,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1353,6 +1383,9 @@ Options:
       --json
           Print the editor's response as one JSON object
 
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
+
   -h, --help
           Print help
 ```
@@ -1369,14 +1402,14 @@ Arguments:
 
 
 Options:
-      --as <NAME>
-          Who the message is from (1-32 printable characters; default: external)
-
       --session <PID|FILE>
           The editor: its pid, or the file it has open (default: the only one)
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help
@@ -1385,7 +1418,7 @@ Options:
 ## isoline session snapshot
 
 ```text
-Save a PNG of the preview, the canvas pane, or a node's thumbnail
+Save a PNG of the preview, the canvas pane, or a node's thumbnail. It first waits (up to --wait) for the preview bake of the latest edit; the answer's `stale` says whether the image is older than the buffer
 
 Usage: isoline session snapshot [OPTIONS] <WHAT> [NAME]
 
@@ -1400,11 +1433,19 @@ Options:
       --out <OUT>
           Where to write it (default: a temp file, printed)
 
+      --wait <SECS>
+          Wait up to SECS for the bake of the latest edit (0: take what is shown now; max 60)
+
+          [default: 30]
+
       --session <PID|FILE>
           The editor: its pid, or the file it has open (default: the only one)
 
       --json
           Print the editor's response as one JSON object
+
+      --as <NAME>
+          Who the request is from, in the editor's events, marks and toasts (1-32 printable characters; default: external)
 
   -h, --help
           Print help

@@ -182,6 +182,9 @@ pub struct App {
     /// Text changed at this instant; recompile once it is `DEBOUNCE` old.
     pending: Option<Instant>,
     submitted: u64,
+    /// The generation of the last preview bake that ended, however it
+    /// ended (baked, failed, cancelled); `None` before the first (#139).
+    finished: Option<u64>,
     overlay: Overlay,
     insert: bool,
     output: usize,
@@ -333,6 +336,7 @@ impl App {
             cancel_asked: 0,
             pending: None,
             submitted: u64::MAX,
+            finished: None,
             overlay: Overlay::None,
             insert: false,
             output: 0,
@@ -544,6 +548,7 @@ impl App {
                 note,
                 device,
             } = done;
+            self.finished = Some(generation);
             if let Some(n) = note {
                 let reset = n.starts_with("GPU reset");
                 self.log.push(n.clone());
@@ -5314,6 +5319,25 @@ fn code_layout(
 }
 
 impl eframe::App for App {
+    /// Before every frame, and while the window is minimized or covered
+    /// (when eframe runs no frame at all, #139): take in finished bakes and
+    /// answer the live session, so an external program is answered whether
+    /// or not anyone looks.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive();
+        if let Some(t) = self.pending
+            && t.elapsed() >= DEBOUNCE
+        {
+            self.flush();
+        } else if let Some(t) = self.pending {
+            ctx.request_repaint_after(DEBOUNCE.saturating_sub(t.elapsed()));
+        }
+        self.serve_agent();
+        if let Some(until) = self.agent.waiting() {
+            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let mut profile = std::mem::replace(&mut self.profile, Profile::off());
         profile.frame(frame.info().cpu_usage, || self.frame(ui));
@@ -5340,15 +5364,6 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.doc.dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.ask(&ctx, Op::Exit);
-        }
-        self.receive();
-        self.serve_agent();
-        if let Some(t) = self.pending
-            && t.elapsed() >= DEBOUNCE
-        {
-            self.flush();
-        } else if let Some(t) = self.pending {
-            ctx.request_repaint_after(DEBOUNCE.saturating_sub(t.elapsed()));
         }
         // An image file the graph reads changed on disk (#70): recompile,
         // which reloads it, so the preview and the thumbnails follow.

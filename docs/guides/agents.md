@@ -118,6 +118,11 @@ $ isoline session gpu-reset                           # a new GPU device for the
 - `state`'s `bake` object describes the last preview bake (backend, time, where the
   time went, passes run and cached, the GPU adapter and its health), so an agent can
   report why a bake is slow. The status bar's bake time shows the same on hover.
+- The editor answers while it is minimized or hidden behind another window (a
+  full-screen game, say). Only `snapshot canvas` needs the window on screen; it
+  fails with a clear message while the editor is minimized.
+- With external access off, every command says so ("external access is off in the
+  editor; turn it on in the status bar") rather than that no editor runs.
 
 ### Live edits
 
@@ -128,13 +133,31 @@ the lines they are on is refused with `conflict`; edits elsewhere go through, an
 user's cursor stays on their text. `graph` queries with `--live` read the buffer, and
 `--dry-run --live` prints the diff against it.
 
+### Is the preview up to date?
+
+Each change of the buffer makes a new **generation**, and the preview bakes it in the
+background. On a large graph a shader compile can take 20 s or more, so the preview
+can lag behind the last edit.
+
+- A live edit answers with the `revision` and the `generation` it makes.
+- `session snapshot` waits (up to `--wait`, 30 s by default, at most 60) for the bake
+  of the current generation, then answers with `generation` (the image's),
+  `current_generation`, `stale` and `baking`. `stale: true` means the image is older
+  than the buffer: the bake is still running, or `why` says why none is coming (the
+  graph does not compile, the bake failed or was cancelled). `--wait 0` takes the
+  image shown now.
+- `state` has `generation`, `stale` and `baking` too, so you can poll it instead.
+
 ### Saying who you are: `--as`
 
-`--as NAME` on a `graph … --live` edit, `session mark` or `session toast` puts a name
-in place of `external`: `--as claude` labels the undo step `claude: set mask.soft`,
-and shows in the mark, the toast and the event log. A name is 1 to 32 printable
-characters, not all spaces, and not `user`. It is only a label: the token is the only
-access check.
+Every `session` command, and `graph … --live` edits, take `--as NAME`, which puts a
+name in place of `external`: `--as claude` labels the undo step `claude: set
+mask.soft`, and shows in the mark, the toast and the event log. The selection, mode
+and focus events a command causes carry it too, so `session select k --as claude`
+logs a `selection` by `claude`; what the person does is logged as `user`, and their
+own edits carry their undo label (`moved mask`, `typing`). A name is 1 to 32
+printable characters, not all spaces, and not `user`. It is only a label: the token
+is the only access check.
 
 ### The user stays in control
 
@@ -161,12 +184,15 @@ in (for Claude Code, the project). There is no network transport.
   `session_cursor`, `session_mode`, `session_mark`, `session_unmark`,
   `session_toast`, `session_snapshot` and `session_gpu_reset`. Arguments are named
   after the flags (`dry_run`, `param`, `as`) and positionals (`file`, `name`).
-- **Who is asking:** marks, toasts and live edits carry the client's name from the
-  MCP handshake (made into a valid `--as` name), so the editor shows, for example,
-  `claude-code: set mask.soft`. An `as` argument overrides it.
+- **Who is asking:** every `session_*` tool and live edit carries the client's name
+  from the MCP handshake (made into a valid `--as` name), so the editor shows, for
+  example, `claude-code: set mask.soft`, and the event log says who selected what.
+  An `as` argument overrides it.
 - **Results:** a failed command is a tool error whose structured content is
   `{"ok": false, "code", "message", "exit_code", "output"}`. `session_snapshot` also
-  returns the PNG as an image. `session_events` waits at most 30 s.
+  returns the PNG as an image, after waiting for the bake of the latest edit (`wait`,
+  30 s by default); check its `stale`. `session_events` waits at most 30 s over MCP
+  (60 s from the CLI).
 
 Register it with Claude Code:
 

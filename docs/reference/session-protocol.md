@@ -100,6 +100,16 @@ The token is 128 random bits from the operating system, and every request carrie
 it (compared in constant time). Closing the editor, or turning external access off,
 removes the file; `isoline session ls` removes the files of editors that died.
 
+While external access is off, the editor leaves `<pid>.off`, `{"pid", "file"}`, and
+holds the lock file `<pid>.off.lock` locked. They have no endpoint and no token;
+they only let the CLI answer "external access is off in the editor; turn it on in
+the status bar" (error code `access_off`) instead of "no running editor", and list
+the editor in `session ls` as `off`. A marker whose lock is free belonged to an
+editor that died, and is removed.
+
+The editor serves requests between frames, and also while its window is minimized
+or covered, when it draws nothing.
+
 ### Requests and responses
 
 One request per connection, one line of JSON each way:
@@ -110,9 +120,10 @@ One request per connection, one line of JSON each way:
 ← {"v": 1, "ok": false, "error": {"code": "…", "message": "…", …}}
 ```
 
-- `"as"` is optional: who the request is from. It names the undo step of an `edit`
-  (`claude: set mask.soft`), a `mark`'s `actor`, a `toast`, and their events'
-  `actor`; without it they say `external`. A name is 1 to 32 printable characters:
+- `"as"` is optional: who the request is from, on any command. It names the undo
+  step of an `edit` (`claude: set mask.soft`), a `mark`'s `actor`, a `toast`, and the
+  `actor` of the events the request causes (`edit`, `mark`, `toast`, `selection`,
+  `mode`, `focus`); without it they say `external`. A name is 1 to 32 printable characters:
   no control characters, no invisible formatting characters, not all spaces, and not
   `user`. A bad name is refused with `usage`. It is a label only; the token is the
   only access check.
@@ -122,8 +133,9 @@ One request per connection, one line of JSON each way:
 Error codes: `version` (another `"v"`), `token`, `bad_request`, `unknown_command`,
 `usage` (bad arguments), `not_found` (no such node, output or mark), `permission`,
 `refused` (an edit that fails or would not compile), `conflict` (the user is typing
-there), `stale` (`revision` moved on), `busy` (the editor did not answer in 15 s),
-`failed`. The CLI exits 2 for `usage`, `not_found` and `unknown_command`, 3 when it
+there), `stale` (`revision` moved on), `busy` (the editor did not answer in 15 s, plus a
+`snapshot`'s `wait`), `failed`. The CLI adds `no_session` and `access_off` when it
+finds no editor to ask. The CLI exits 2 for `usage`, `not_found` and `unknown_command`, 3 when it
 can't reach an editor, and 1 otherwise.
 
 ### Commands
@@ -131,8 +143,8 @@ can't reach an editor, and 1 otherwise.
 | `cmd` | `args` | Answer |
 |---|---|---|
 | `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
-| `state` | | `file`, `dirty`, `revision`, `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
-| `events` | `since`, `wait` (seconds, at most 60) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
+| `state` | | `file`, `dirty`, `revision`, `generation`, `stale`, `baking` ([freshness](#freshness)), `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
+| `events` | `since`, `wait` (seconds, at most 60; the MCP tool caps it at 30) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
 | `text` | | `text`, `file`, `revision`: the buffer, unsaved edits included |
 | `select` | `nodes` | `selection` |
 | `focus` | `node` | selects the node and frames it |
@@ -145,8 +157,8 @@ can't reach an editor, and 1 otherwise.
 | `unmark` | `id` (a number or `"all"`) | `removed` |
 | `toast` | `text` | (shown as `NAME: text`) |
 | `gpu-reset` | | `reset: "requested"`, `generation`: drops the preview's GPU device and bakes again on a new one |
-| `snapshot` | `what`: `preview`, `canvas` or `node`; `node`; `out` (an absolute path) | `path`, `width`, `height` |
-| `edit` | `edits` (an [edit list](#edit-lists)), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics` |
+| `snapshot` | `what`: `preview`, `canvas` or `node`; `node`; `out` (an absolute path); `wait` (seconds, at most 60; default 0, the CLI sends 30) | `path`, `width`, `height`, and the [freshness](#freshness) fields `revision`, `generation`, `current_generation`, `stale`, `baking`, `why`?, `waited` |
+| `edit` | `edits` (an [edit list](#edit-lists)), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics`, `revision`, `generation` (the one this edit makes: wait for it) |
 
 Nodes are named as in `isoline graph`. `open`, `cursor` and `mode normal` are refused
 while the user is typing, since they would take the keyboard. With read-only
@@ -158,10 +170,33 @@ everything else is `permission`.
 Kinds: `selection`, `mode`, `focus`, `edit` (`actor` is `user`, the caller's `"as"`
 name, or `external`; with `revision` and the undo `label`), `saved`, `reloaded` (the
 file changed on disk; not an `edit`), `opened`, `mark` (`actor` as for `edit`),
-`toast` (`actor`, `text`) and `permission`. The counter numbers them. The log keeps
+`toast` (`actor`, `text`) and `permission`. The user's own edits carry their undo
+step's label (`moved albedo_col`, `set detail.octaves`, `typing`); an undo or redo
+says `undone · …` or `redone · …`. `selection`, `mode` and `focus` events say who
+changed them: `user`, or the caller's name for a change its request made. The
+counter numbers them. The log keeps
 the last 1000; an older `since` gets `"truncated": true` on its first event. `hello`
 and `events` are answered at once, so a long poll never waits for the editor's next
 frame.
+
+### Freshness
+
+Every change of the buffer (text or size) makes a new **generation**, and the
+preview bakes it in the background; a bake can take seconds on a large graph.
+
+- `generation`: the generation of the preview image; `null` before the first bake.
+- `current_generation` (in `state`, `generation`): the buffer's, now. An `edit`
+  answers with the one it makes.
+- `stale`: the image is older than the buffer.
+- `baking`: a newer bake is on its way.
+- `why`, when stale: the bake was still running when the wait ran out, or none is
+  coming (the graph does not compile, the bake failed, or it was cancelled).
+- `waited`: how long the snapshot waited, in seconds.
+
+`snapshot` with `wait` holds its answer until the preview shows the current
+generation, no bake is coming, or the wait runs out. It never fails for being stale:
+it answers with the image it has and `stale: true`. The freshness is that of the
+main preview bake; node thumbnails bake right after it.
 
 ### The `bake` object
 
@@ -210,8 +245,10 @@ fields.
   `usage` or `io` for exit 1, 2 or 3. Bad arguments are `usage` errors with the
   parser's message; an unknown tool is a JSON-RPC `invalid_params` error.
   `session_snapshot` adds the PNG as image content. `session_events` waits at most
-  30 s.
-- **`as`.** Commands that take `--as` default it to the client's name
+  30 s (the protocol allows 60), so a call answers within MCP clients' request
+  timeouts.
+- **`as`.** Commands that take `--as` (every `session` command but `ls`, and the
+  `graph` edits) default it to the client's name
   (`clientInfo.name` from `initialize`, or the request's `_meta` client info), made
   valid: control and invisible characters become spaces, spaces collapse, the ends
   are trimmed and the name is cut to 32 characters. A name that is still invalid is

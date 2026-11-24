@@ -2,8 +2,8 @@
 //! user (#104, #122, docs/reference/session-protocol.md), for any external program (a
 //! script, an agent, …). Each command finds an editor through its session
 //! file, sends one request over the editor's local endpoint and prints the
-//! answer: text, or the response object with `--json`. `mark`, `toast` and
-//! `graph … --live` edits take `--as NAME`: who they are from.
+//! answer: text, or the response object with `--json`. Every command, and
+//! `graph … --live` edits, take `--as NAME`: who they are from (#139).
 //!
 //! `isoline graph … --live` goes through the same client ([`connect`],
 //! [`call`]).
@@ -32,6 +32,10 @@ pub struct Pick {
     /// Print the editor's response as one JSON object
     #[arg(long)]
     pub json: bool,
+    /// Who the request is from, in the editor's events, marks and toasts
+    /// (1-32 printable characters; default: external)
+    #[arg(long = "as", value_name = "NAME")]
+    pub as_: Option<String>,
 }
 
 #[derive(clap::Subcommand)]
@@ -55,7 +59,8 @@ pub enum SessionCmd {
         /// Events after this counter (`state` and every answer give it)
         #[arg(long, default_value_t = 0)]
         since: u64,
-        /// Wait up to SECS for an event when there is none yet (max 60)
+        /// Wait up to SECS for an event when there is none yet (max 60; over
+        /// MCP, 30)
         #[arg(long, value_name = "SECS")]
         wait: Option<f64>,
         #[command(flatten)]
@@ -119,9 +124,6 @@ pub enum SessionCmd {
         /// Remove the mark after SECS
         #[arg(long, value_name = "SECS")]
         ttl: Option<f64>,
-        /// Who the mark is from (1-32 printable characters; default: external)
-        #[arg(long = "as", value_name = "NAME")]
-        as_: Option<String>,
         #[command(flatten)]
         pick: Pick,
     },
@@ -141,13 +143,13 @@ pub enum SessionCmd {
     /// Show a short message in the editor, as `NAME: text`
     Toast {
         text: String,
-        /// Who the message is from (1-32 printable characters; default: external)
-        #[arg(long = "as", value_name = "NAME")]
-        as_: Option<String>,
         #[command(flatten)]
         pick: Pick,
     },
-    /// Save a PNG of the preview, the canvas pane, or a node's thumbnail
+    /// Save a PNG of the preview, the canvas pane, or a node's thumbnail.
+    /// It first waits (up to --wait) for the preview bake of the latest
+    /// edit; the answer's `stale` says whether the image is older than the
+    /// buffer
     Snapshot {
         #[arg(value_enum)]
         what: SnapWhat,
@@ -156,10 +158,19 @@ pub enum SessionCmd {
         /// Where to write it (default: a temp file, printed)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Wait up to SECS for the bake of the latest edit (0: take what is
+        /// shown now; max 60)
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_SNAPSHOT_WAIT)]
+        wait: f64,
         #[command(flatten)]
         pick: Pick,
     },
 }
+
+/// How long `snapshot` waits for the bake of the latest edit by default, in
+/// seconds: long enough for a slow shader compile, short of MCP clients'
+/// request timeouts.
+pub const DEFAULT_SNAPSHOT_WAIT: f64 = 30.0;
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameWhat {
@@ -221,7 +232,22 @@ pub fn connect(spec: Option<&str>, file: Option<&Path>) -> Result<Session, Faile
     let spec = spec.or(file_spec.as_deref());
     isoline_session::dir::pick(&all, spec)
         .cloned()
-        .map_err(|e| Failed::local(e, EXIT_IO, "no_session"))
+        .map_err(|e| {
+            // None matched: say so, or that one runs with access off.
+            if e.starts_with("no running editor") {
+                let off = isoline_session::dir::off(&d);
+                if !off.is_empty() {
+                    let m = isoline_session::dir::none_error(&off, spec);
+                    let kind = if m.contains("is off") {
+                        "access_off"
+                    } else {
+                        "no_session"
+                    };
+                    return Failed::local(m, EXIT_IO, kind);
+                }
+            }
+            Failed::local(e, EXIT_IO, "no_session")
+        })
 }
 
 /// Send `cmd` to `s`; the response, or why it failed.
@@ -306,7 +332,6 @@ pub fn run(args: &SessionArgs) -> u8 {
             code,
             label,
             ttl,
-            as_,
             pick,
         } => {
             let mut a = json!({"label": label});
@@ -330,9 +355,7 @@ pub fn run(args: &SessionArgs) -> u8 {
             if let Some(t) = ttl {
                 a["ttl"] = json!(t);
             }
-            send_as(pick, as_.as_deref(), "mark", a, |r| {
-                format!("mark {}\n", r["mark"]["id"])
-            })
+            send(pick, "mark", a, |r| format!("mark {}\n", r["mark"]["id"]))
         }
         S::Unmark { id, pick } => {
             let a = match id.parse::<u64>() {
@@ -344,15 +367,12 @@ pub fn run(args: &SessionArgs) -> u8 {
         S::GpuReset { pick } => send(pick, "gpu-reset", json!({}), |_| {
             "GPU reset requested: the next preview bake opens a new device (see `isoline session state`)\n".into()
         }),
-        S::Toast { text, as_, pick } => {
-            send_as(pick, as_.as_deref(), "toast", json!({"text": text}), |_| {
-                String::new()
-            })
-        }
+        S::Toast { text, pick } => send(pick, "toast", json!({"text": text}), |_| String::new()),
         S::Snapshot {
             what,
             name,
             out,
+            wait,
             pick,
         } => {
             let w = match what {
@@ -365,8 +385,12 @@ pub fn run(args: &SessionArgs) -> u8 {
                 match name {
                     Some(n) => a["node"] = json!(n),
                     None => {
-                        return Failed::local("snapshot node NAME".into(), EXIT_USAGE, "usage")
-                            .report(pick.json);
+                        return Failed::local(
+                            "name the node: `isoline session snapshot node NAME`".into(),
+                            EXIT_USAGE,
+                            "usage",
+                        )
+                        .report(pick.json);
                     }
                 }
             }
@@ -378,28 +402,25 @@ pub fn run(args: &SessionArgs) -> u8 {
                         .to_string_lossy()
                 );
             }
-            send(pick, "snapshot", a, |r| {
-                format!("{}\n", r["path"].as_str().unwrap_or(""))
-            })
+            if !wait.is_finite() || *wait < 0.0 {
+                return Failed::local(
+                    format!("--wait is a number of seconds, 0 or more, got {wait}"),
+                    EXIT_USAGE,
+                    "usage",
+                )
+                .report(pick.json);
+            }
+            a["wait"] = json!(wait.min(isoline_session::MAX_WAIT.as_secs_f64()));
+            send(pick, "snapshot", a, snapshot_text)
         }
     }
 }
 
-/// Send one command to the editor `pick` names; print `text(response)`, or
-/// the response with `--json`.
+/// Send one command to the editor `pick` names, from its `--as` (checked
+/// here first, so a bad name fails the same way with or without an
+/// editor); print `text(response)`, or the response with `--json`.
 fn send(pick: &Pick, cmd: &str, args: Value, text: impl FnOnce(&Value) -> String) -> u8 {
-    send_as(pick, None, cmd, args, text)
-}
-
-/// [`send`] from `actor` (`--as`), checked here first so a bad name fails
-/// the same way with or without an editor.
-fn send_as(
-    pick: &Pick,
-    actor: Option<&str>,
-    cmd: &str,
-    args: Value,
-    text: impl FnOnce(&Value) -> String,
-) -> u8 {
+    let actor = pick.as_.as_deref();
     if let Some(a) = actor
         && let Err(m) = isoline_session::check_actor(a)
     {
@@ -424,7 +445,7 @@ fn ls(json: bool) -> u8 {
         Ok(d) => d,
         Err(e) => return Failed::local(e, EXIT_IO, "no_session").report(json),
     };
-    let rows: Vec<Value> = client::live(&d)
+    let mut rows: Vec<Value> = client::live(&d)
         .iter()
         .map(|s| {
             let hello = call(s, "hello", json!({})).ok();
@@ -438,6 +459,17 @@ fn ls(json: bool) -> u8 {
             })
         })
         .collect();
+    // Editors with external access off: listed, though nothing reaches them.
+    for (pid, file) in isoline_session::dir::off(&d) {
+        rows.push(json!({
+            "pid": pid,
+            "file": file.map(|f| f.to_string_lossy().into_owned()),
+            "dirty": null,
+            "permission": "off",
+            "protocol": null,
+        }));
+    }
+    rows.sort_by_key(|r| r["pid"].as_u64());
     if json {
         outln!(
             "{}",
@@ -535,6 +567,23 @@ fn state_text(v: &Value) -> String {
             d["line"],
             d["col"],
             d["message"].as_str().unwrap_or("")
+        );
+    }
+    s
+}
+
+/// The snapshot's path, and a warning when it is older than the buffer.
+fn snapshot_text(v: &Value) -> String {
+    let mut s = format!("{}\n", v["path"].as_str().unwrap_or(""));
+    if v["stale"] == true {
+        s += &format!(
+            "warning: the image is of generation {}, older than the buffer's {}{}\n",
+            v["generation"],
+            v["current_generation"],
+            match v["why"].as_str() {
+                Some(w) => format!(" ({w})"),
+                None => String::new(),
+            }
         );
     }
     s
