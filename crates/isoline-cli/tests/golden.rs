@@ -12,7 +12,8 @@
 //! rewrites them from the block form.
 //!
 //! Graphs with passes (docs/DESIGN.md §19) are examples like any other
-//! (`examples/blur.isoline` → `blur_*.png`), baked by the CPU stage runner;
+//! (`examples/blur.isoline` → `blur_*.png`, also `terrain` and `outline`),
+//! baked by the CPU stage runner;
 //! one without passes is a single stage, baked exactly as before. Graphs
 //! that need test-only inputs live in `tests/passes/`: image inputs
 //! (`image()`, #70), as `tests/passes/image.isoline` reads the tiny textures
@@ -137,6 +138,11 @@ fn block_form_examples_share_their_flat_goldens() {
 fn pass_examples_have_passes() {
     let blur = program(&root().join("examples/blur.isoline"));
     assert_eq!(blur.passes.len(), 3, "{blur}");
+    // The multi-pass examples of #80: blur and erosion, and a distance transform.
+    for name in ["terrain", "outline"] {
+        let p = program(&root().join(format!("examples/{name}.isoline")));
+        assert!(!p.is_single(), "{name}: {p}");
+    }
     // Everything in `tests/passes/` is there for its passes.
     for path in examples() {
         if path.parent().is_some_and(|d| d.ends_with("passes")) {
