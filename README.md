@@ -5,6 +5,7 @@ A node-based, math-first SDF & procedural texture generator.
 - Graphs are text (diffable, reviewable, scriptable); the node editor is a view of that text
 - 100% headless CLI baking for CI and game build pipelines
 - Tileable noise (value, Perlin, simplex, Worley, fBm) and 2D SDF patterns
+- Multi-pass operators: blur, distance transform, thermal and hydraulic erosion
 - PNG / EXR output with channel packing; CPU backend bit-identical everywhere, GPU via wgpu
 - Rust + wgpu + egui; MIT OR Apache-2.0
 
@@ -55,6 +56,29 @@ let height = mask * (0.85 + 0.15 * perlin(uv, freq=24))
 ```
 
 The language, blocks included, is specified in [`docs/DESIGN.md`](docs/DESIGN.md) §5.
+
+### Passes
+
+Most nodes are pure functions of `uv`, compiled into one shader. Some operators need
+a field's values stored on a grid and read back: a blur, a distance transform, an
+erosion simulation. These **multi-pass** builtins run as passes, and a `pass` item
+stores any field on its own grid (`with res=256`). The CPU and GPU backends bake them
+the same way, and the editor caches each pass between edits.
+
+```text
+// from examples/outline.isoline
+let land = fbm(uv, freq=3, octaves=5)
+let coast = distance_transform(land, threshold=level) // exact signed distance
+
+out sdf = coast
+out albedo = mix(mix(sea, ground, coast |> fill(soft=0.001)), #f4f4f4, coast |> outline(width, soft=0.001))
+```
+
+![outline.isoline and terrain.isoline: islands outlined from their distance field, and a blurred, eroded terrain](docs/img/passes.png)
+
+`examples/terrain.isoline` blurs ridged noise, then weathers and carves it with
+`erode_thermal` and `erode_hydraulic`. Passes are specified in
+[`docs/DESIGN.md`](docs/DESIGN.md) §19.
 
 ## CLI
 

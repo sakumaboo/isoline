@@ -1,0 +1,23 @@
+// examples/terrain.isoline — a blurred and eroded terrain (docs/DESIGN.md §19):
+// fbm with ridged noise is softened by a blur, weathered by thermal erosion,
+// then carved by hydraulic erosion. The same simulation's water flow, blurred
+// again, tints the wet ground. Every pass is on a 128² grid, so it bakes
+// quickly at any output size; raise `res` for finer detail.
+param soften = 0.01 in 0.0..0.04
+param strength = 1.0 in 0.0..1.0
+
+let rough = mix(fbm(uv, freq=3, octaves=6), ridged(uv, freq=2, octaves=4), 0.4)
+
+pass hills = blur(rough, soften) with res=128
+pass weathered = erode_thermal(hills, steps=6, talus=0.5) with res=128
+
+pass eroded = erode_hydraulic(weathered, steps=60, seed=5) with res=128
+pass flow = erosion_flow(weathered, steps=60, seed=5) with res=128
+
+let height = mix(hills, eroded, strength)
+let wet = blur(saturate(log(1 + flow) / 3), 0.015)
+let rock = gradient_map(height, [0.0: #2e2b29, 0.45: #6f6457, 0.8: #a89a86, 1.0: #eeeae2])
+
+out height = height
+out normal = normal_from_height(height, strength=6.0)
+out albedo = mix(rock, #46603a, wet * 0.7)
