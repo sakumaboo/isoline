@@ -112,6 +112,31 @@ pub fn load_with_extra(
 ) -> Result<(Loaded, Option<Extra>), String> {
     let display = display_path(path);
     let src = std::fs::read_to_string(path).map_err(|e| format!("{display}: {e}"))?;
+    Ok(compile_src(
+        term,
+        display,
+        Some(path),
+        &src,
+        args,
+        size,
+        extra_params,
+        select,
+    ))
+}
+
+/// [`load_with_extra`] for source text already in hand (the editor's
+/// buffer, for `check --live`): `path` is where image paths are relative to.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_src(
+    term: &Term,
+    display: String,
+    path: Option<&Path>,
+    src: &str,
+    args: &CompileArgs,
+    size: (u32, u32),
+    extra_params: &[(String, Vec<f64>)],
+    select: impl FnOnce(&str, &[BlockInfo]) -> Vec<ExtraOutput>,
+) -> (Loaded, Option<Extra>) {
     let mut params = extra_params.to_vec();
     params.extend(args.params.iter().cloned());
     let opts = Options {
@@ -119,11 +144,11 @@ pub fn load_with_extra(
         height: size.1,
         params,
         seed: args.seed.unwrap_or(0),
-        images: crate::images_for(Some(path)),
+        images: crate::images_for(path),
     };
-    let (compiled, extra) = compile_with_extra_outputs(&src, &opts, size, |b| select(&src, b));
+    let (compiled, extra) = compile_with_extra_outputs(src, &opts, size, |b| select(src, b));
     for d in &compiled.diagnostics {
-        term.diagnostic(d, &display, &src);
+        term.diagnostic(d, &display, src);
     }
-    Ok((Loaded { display, compiled }, extra))
+    (Loaded { display, compiled }, extra)
 }

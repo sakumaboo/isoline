@@ -1264,6 +1264,12 @@ impl App {
 
     /// Save without looking at the disk first.
     fn write_now(&mut self, path: Option<PathBuf>) {
+        self.write_by(path, "user");
+    }
+
+    /// [`Self::write_now`], the `saved` event from `actor` (`session save`
+    /// gives the external program's name).
+    pub(crate) fn write_by(&mut self, path: Option<PathBuf>, actor: &str) {
         let fmt_note = match self.format() {
             Ok(true) => " (formatted)",
             Ok(false) => "",
@@ -1299,7 +1305,7 @@ impl App {
                 self.disk.saw(&p, &self.doc.text);
                 self.agent.events.push(
                     "saved",
-                    Some("user"),
+                    Some(actor),
                     serde_json::json!({"file": p.to_string_lossy()}),
                 );
                 (format!("wrote {}{fmt_note}{rebased}", p.display()), OK)

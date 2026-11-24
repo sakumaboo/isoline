@@ -563,7 +563,8 @@ impl Agent {
                 } else {
                     format!("{message}; nothing changed")
                 };
-                return Err(Error::new("refused", msg).with(json!({"edit": index, "op": op})));
+                let code = edit::refusal_code(&message);
+                return Err(Error::new(code, msg).with(json!({"edit": index, "op": op})));
             }
             Err(Refused::Errors { text: bad }) => {
                 let m = Model::new(bad, path.as_deref());
@@ -921,6 +922,13 @@ pub mod headless {
                     }
                     Ok(json!({}))
                 }
+                "save" => {
+                    let p = self
+                        .doc
+                        .save()
+                        .map_err(|e| Error::new("no_file", e.to_string()))?;
+                    Ok(json!({"file": p.to_string_lossy(), "saved": true}))
+                }
                 _ => Err(Error::new("unsupported", "not in the headless editor")),
             }
         }
@@ -1090,7 +1098,7 @@ mod tests {
         let mut r = Rig::new(SRC);
         // An unknown node: refused, nothing changes.
         let e = r.ask("edit", json!({"edits": [{"op": "rm", "nodes": ["zz"]}]}));
-        assert_eq!(e["error"]["code"], "refused", "{e}");
+        assert_eq!(e["error"]["code"], "not_found", "{e}");
         assert_eq!(r.host.doc.text, SRC);
         // A result that would not compile: refused with its diagnostics.
         let e = r.ask(
@@ -1163,6 +1171,7 @@ mod tests {
             ("mark", json!({"nodes": ["a"]})),
             ("toast", json!({"text": "hi"})),
             ("mode", json!({"mode": "insert"})),
+            ("save", json!({})),
         ] {
             let e = r.ask(cmd, args);
             assert_eq!(e["error"]["code"], "permission", "{cmd}: {e}");
@@ -1172,6 +1181,27 @@ mod tests {
         assert_eq!(r.ask("state", json!({}))["permission"], "read-only");
         assert_eq!(r.ask("text", json!({}))["text"], SRC);
         assert_eq!(r.ask("events", json!({"since": 0}))["ok"], true);
+    }
+
+    #[test]
+    fn set_code_then_save() {
+        let mut r = Rig::new(SRC);
+        let e = r.ask(
+            "edit",
+            json!({"edits": [{"op": "set-code", "node": "a", "code": "k * 3 + 1"}]}),
+        );
+        assert_eq!(e["ok"], true, "{e}");
+        assert!(
+            r.host.doc.text.contains("let a = k * 3 + 1"),
+            "{}",
+            r.host.doc.text
+        );
+        let path = r.host.doc.path.clone().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SRC);
+        let s = r.ask("save", json!({}));
+        assert_eq!(s["ok"], true, "{s}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r.host.doc.text);
+        assert!(!r.host.doc.dirty());
     }
 
     #[test]

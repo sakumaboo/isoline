@@ -193,6 +193,7 @@ pub const COMMANDS: &[(&str, Class)] = &[
     ("toast", Class::Control),
     ("gpu-reset", Class::Control),
     ("edit", Class::Edit),
+    ("save", Class::Edit),
 ];
 
 pub fn class(cmd: &str) -> Option<Class> {

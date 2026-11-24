@@ -68,6 +68,7 @@ pub enum SessionCmd {
     },
     /// Select nodes on the canvas
     Select {
+        /// The nodes: NAME, KIND:NAME (`out:height`) or uv@CONSUMER
         #[arg(required = true)]
         names: Vec<String>,
         #[command(flatten)]
@@ -75,12 +76,14 @@ pub enum SessionCmd {
     },
     /// Select a node and frame it
     Focus {
+        /// The node: NAME, KIND:NAME (`out:height`) or uv@CONSUMER
         name: String,
         #[command(flatten)]
         pick: Pick,
     },
     /// Frame every node, or the selection
     Frame {
+        /// What to frame: every node, or the selected ones
         #[arg(value_enum, default_value_t = FrameWhat::All)]
         what: FrameWhat,
         #[command(flatten)]
@@ -88,18 +91,21 @@ pub enum SessionCmd {
     },
     /// Open a node's code editor
     Open {
+        /// The node whose code to open
         name: String,
         #[command(flatten)]
         pick: Pick,
     },
     /// Show an output in the preview pane
     Preview {
+        /// The output's name (an `out` of the graph)
         output: String,
         #[command(flatten)]
         pick: Pick,
     },
     /// Move the code cursor to LINE[:COL] (1-based)
     Cursor {
+        /// Where: LINE or LINE:COL, 1-based (`12`, `12:5`)
         #[arg(value_name = "LINE[:COL]")]
         at: String,
         #[command(flatten)]
@@ -107,6 +113,7 @@ pub enum SessionCmd {
     },
     /// Switch the editor to NORMAL or INSERT
     Mode {
+        /// The mode to switch to
         #[arg(value_enum)]
         mode: ModeArg,
         #[command(flatten)]
@@ -115,10 +122,12 @@ pub enum SessionCmd {
     /// Point something out: outline nodes, or underline code
     /// (`--code L1:C1-L2:C2`), in the session colour with `NAME: label`
     Mark {
+        /// The nodes to outline (or give --code instead)
         names: Vec<String>,
         /// A code range instead of nodes: L1:C1-L2:C2 (1-based, end exclusive)
         #[arg(long, value_name = "L1:C1-L2:C2")]
         code: Option<String>,
+        /// The text shown with the mark, after `NAME: `
         #[arg(long, default_value = "")]
         label: String,
         /// Remove the mark after SECS
@@ -129,6 +138,7 @@ pub enum SessionCmd {
     },
     /// Remove a mark by id, or all of them
     Unmark {
+        /// The mark's id (as `mark` returned it), or `all`
         #[arg(default_value = "all")]
         id: String,
         #[command(flatten)]
@@ -142,7 +152,16 @@ pub enum SessionCmd {
     },
     /// Show a short message in the editor, as `NAME: text`
     Toast {
+        /// The message
         text: String,
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Save the editor's buffer to its file, as the user's save does
+    /// (formatted when it parses). Refused when external access is
+    /// read-only or off, when the buffer has no file, or when the file
+    /// changed on disk
+    Save {
         #[command(flatten)]
         pick: Pick,
     },
@@ -151,6 +170,8 @@ pub enum SessionCmd {
     /// edit; the answer's `stale` says whether the image is older than the
     /// buffer
     Snapshot {
+        /// What to capture: the preview pane, the canvas pane, or one
+        /// node's thumbnail (give its NAME)
         #[arg(value_enum)]
         what: SnapWhat,
         /// The node, for `node`
@@ -368,6 +389,9 @@ pub fn run(args: &SessionArgs) -> u8 {
             "GPU reset requested: the next preview bake opens a new device (see `isoline session state`)\n".into()
         }),
         S::Toast { text, pick } => send(pick, "toast", json!({"text": text}), |_| String::new()),
+        S::Save { pick } => send(pick, "save", json!({}), |r| {
+            format!("saved {}\n", r["file"].as_str().unwrap_or(""))
+        }),
         S::Snapshot {
             what,
             name,

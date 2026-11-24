@@ -65,7 +65,12 @@ pub struct ArgSpec {
     shape: Shape,
     required: bool,
     schema: Value,
+    /// Takes inline JSON (an array or object) as well as a string.
+    json: bool,
 }
+
+/// The arguments that take inline JSON, by tool: `graph_apply`'s edits.
+const JSON_ARGS: &[(&str, &str)] = &[("graph_apply", "edits")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
@@ -132,6 +137,19 @@ fn collect(c: &clap::Command, path: &mut Vec<String>, out: &mut Vec<ToolSpec>) {
         .unwrap_or_default()
         .replace('\n', " ");
     let name = path.join("_").replace('-', "_");
+    for a in &mut args {
+        if JSON_ARGS.contains(&(name.as_str(), a.prop.as_str())) {
+            a.json = true;
+            let description = a.schema["description"].clone();
+            a.schema = json!({
+                "anyOf": [
+                    {"type": "array", "items": {"type": "object"}},
+                    {"type": "string"},
+                ],
+                "description": description,
+            });
+        }
+    }
     let description = format!("`isoline {}`: {about}", path.join(" "));
     out.push(ToolSpec {
         name,
@@ -157,11 +175,7 @@ fn arg_spec(a: &clap::Arg) -> ArgSpec {
         .filter(|p| !p.is_hide_set())
         .map(|p| p.get_name().to_string())
         .collect();
-    let mut item = if !possible.is_empty() {
-        json!({"type": "string", "enum": possible})
-    } else if vp == TypeId::of::<f64>() || vp == TypeId::of::<f32>() {
-        json!({"type": "number"})
-    } else if [
+    let integer = [
         TypeId::of::<u8>(),
         TypeId::of::<u32>(),
         TypeId::of::<u64>(),
@@ -169,8 +183,12 @@ fn arg_spec(a: &clap::Arg) -> ArgSpec {
         TypeId::of::<i64>(),
     ]
     .iter()
-    .any(|t| vp == *t)
-    {
+    .any(|t| vp == *t);
+    let mut item = if !possible.is_empty() {
+        json!({"type": "string", "enum": possible})
+    } else if vp == TypeId::of::<f64>() || vp == TypeId::of::<f32>() {
+        json!({"type": "number"})
+    } else if integer {
         json!({"type": "integer"})
     } else {
         json!({"type": "string"})
@@ -187,7 +205,11 @@ fn arg_spec(a: &clap::Arg) -> ArgSpec {
     }
     if let Some(d) = a.get_default_values().first() {
         item["default"] = match item["type"].as_str() {
-            Some("integer") | Some("number") => d
+            Some("integer") => d
+                .to_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .map_or(Value::Null, |i| json!(i)),
+            Some("number") => d
                 .to_str()
                 .and_then(|s| s.parse::<f64>().ok())
                 .map_or(Value::Null, |f| json!(f)),
@@ -222,6 +244,7 @@ fn arg_spec(a: &clap::Arg) -> ArgSpec {
         shape,
         required: a.is_required_set(),
         schema,
+        json: false,
     }
 }
 
@@ -253,11 +276,7 @@ impl ToolSpec {
     /// The command line for a call with `input`; `actor` is the default
     /// `--as` (the client's name). `Err` is a usage message.
     pub fn argv(&self, input: &JsonObject, actor: Option<&str>) -> Result<Vec<String>, String> {
-        for k in input.keys() {
-            if !self.args.iter().any(|a| &a.prop == k) {
-                return Err(format!("`{}` takes no argument `{k}`", self.name));
-            }
-        }
+        let input = &self.normalize(input)?;
         let mut argv = vec!["isoline".to_string()];
         argv.extend(self.path.iter().cloned());
         argv.extend(self.forced.iter().cloned());
@@ -265,6 +284,9 @@ impl ToolSpec {
         for a in &self.args {
             let given = input.get(&a.prop).filter(|v| !v.is_null());
             let mut values = match given {
+                // An inline JSON argument (`graph_apply.edits`): the command
+                // reads text starting with `[` or `{` as the JSON itself.
+                Some(v @ (Value::Array(_) | Value::Object(_))) if a.json => vec![v.to_string()],
                 None => Vec::new(),
                 Some(v) => values(&a.prop, v, a.shape)?,
             };
@@ -321,7 +343,50 @@ impl ToolSpec {
         }
         Ok(argv)
     }
+
+    /// `input` with every property under its own name: an alias (`dst` for
+    /// `to`, …) renamed, an unknown one refused with the tool's arguments
+    /// listed.
+    fn normalize(&self, input: &JsonObject) -> Result<JsonObject, String> {
+        let has = |p: &str| self.args.iter().any(|a| a.prop == p);
+        let mut out = JsonObject::new();
+        for (k, v) in input {
+            let prop = if has(k) {
+                k.as_str()
+            } else if let Some((_, to)) = ALIASES.iter().find(|(a, to)| a == k && has(to)) {
+                to
+            } else {
+                let props: Vec<&str> = self.args.iter().map(|a| a.prop.as_str()).collect();
+                let mut msg = format!("`{}` takes no argument `{k}`", self.name);
+                if let Some(s) = isoline_lang::diag::suggest(k, props.iter().copied()) {
+                    msg.push_str(&format!("; did you mean `{s}`?"));
+                }
+                msg.push_str(&format!(" (it takes: {})", props.join(", ")));
+                return Err(msg);
+            };
+            if out.insert(prop.to_string(), v.clone()).is_some() {
+                return Err(format!(
+                    "`{}`: `{prop}` is given twice (`{k}` is another name for it)",
+                    self.name
+                ));
+            }
+        }
+        Ok(out)
+    }
 }
+
+/// Other names a tool takes an argument under, `(alias, argument)`: the
+/// names the `graph` tools had before they took the edit-list format's
+/// (#140), and `node` / `name` for one another.
+const ALIASES: &[(&str, &str)] = &[
+    ("dst", "to"),
+    ("src", "from"),
+    ("new", "to"),
+    ("name", "node"),
+    ("names", "nodes"),
+    ("node", "name"),
+    ("nodes", "names"),
+];
 
 /// A property's value(s) as command-line strings.
 fn values(prop: &str, v: &Value, shape: Shape) -> Result<Vec<String>, String> {
@@ -395,12 +460,19 @@ fn usage(message: String) -> Outcome {
 }
 
 impl Outcome {
-    /// The isoline error code of a failed call: the editor's (`not_found`,
-    /// `conflict`, …), else the first error diagnostic's (`E0201`, …),
+    /// The isoline error code of a failed call: the editor's or a refused
+    /// edit's (`not_found`, `refused`, `conflict`, …), else the first error
+    /// diagnostic's (`E0201`, …),
     /// else one for the exit code (`diagnostics`, `usage`, `io`).
     pub fn error_code(&self) -> String {
         for m in &self.messages {
             if let Some(c) = m["error"]["code"].as_str() {
+                return c.to_string();
+            }
+            // A refused `graph` edit: `not_found` or `refused`.
+            if m["type"] == "error"
+                && let Some(c) = m["code"].as_str()
+            {
                 return c.to_string();
             }
         }
@@ -749,7 +821,84 @@ mod tests {
         let frame = &tool("session_frame").input_schema()["properties"]["what"];
         assert_eq!(frame["enum"], json!(["all", "selection"]));
         let rm = tool("graph_rm").input_schema();
-        assert_eq!(rm["required"], json!(["file", "names"]));
-        assert_eq!(rm["properties"]["names"]["type"], "array");
+        assert_eq!(rm["required"], json!(["file", "nodes"]));
+        assert_eq!(rm["properties"]["nodes"]["type"], "array");
+        // Integers default to integers; formats are an enum.
+        let since = &tool("session_events").input_schema()["properties"]["since"];
+        assert_eq!(since["default"], json!(0), "{since}");
+        assert!(since["default"].is_u64(), "{since}");
+        let format = &tool("build").input_schema()["properties"]["format"];
+        assert_eq!(format["enum"], json!(["png", "exr"]), "{format}");
+        // The tools take the edit-list format's names (#140).
+        let props = |t: &str| -> Vec<String> {
+            let s = tool(t).input_schema();
+            s["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        for (t, want) in [
+            ("graph_set", ["to", "value"].as_slice()),
+            ("graph_wire", &["from", "to"]),
+            ("graph_rename", &["node", "to"]),
+            ("graph_set_code", &["node", "code"]),
+        ] {
+            let p = props(t);
+            for w in want {
+                assert!(p.iter().any(|x| x == w), "{t}: {w} missing from {p:?}");
+            }
+        }
+    }
+
+    /// Every property of every tool says what it is: the schemas are
+    /// enough without the docs (#140).
+    #[test]
+    fn every_property_has_a_description() {
+        let mut missing = Vec::new();
+        for t in tools() {
+            let s = t.input_schema();
+            for (k, p) in s["properties"].as_object().unwrap() {
+                let d = p["description"].as_str().unwrap_or("");
+                // More than the bare value name clap would give, `(FILE)`.
+                let bare = d.starts_with('(') && d.ends_with(')') && !d.contains(' ');
+                if d.is_empty() || bare {
+                    missing.push(format!("{}.{k}", t.name));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no description: {missing:?}");
+    }
+
+    #[test]
+    fn aliases_inline_edits_and_unknown_arguments() {
+        let set = tool("graph_set");
+        let a = set
+            .argv(
+                &obj(json!({"file": "g", "dst": "m.soft", "value": "1"})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(a[a.len() - 2..], ["m.soft", "1"], "{a:?}");
+        let e = set
+            .argv(&obj(json!({"file": "g", "node": "m", "value": "1"})), None)
+            .unwrap_err();
+        assert!(e.contains("it takes: file, to, value"), "{e}");
+        let e = set
+            .argv(
+                &obj(json!({"file": "g", "dst": "m.a", "to": "m.a", "value": "1"})),
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+        let apply = tool("graph_apply");
+        let edits = json!([{"op": "set", "to": "m.soft", "value": 1}]);
+        let a = apply
+            .argv(&obj(json!({"file": "g", "edits": edits})), None)
+            .unwrap();
+        assert_eq!(a.last().unwrap(), &edits.to_string());
+        let s = apply.input_schema();
+        assert!(s["properties"]["edits"]["anyOf"].is_array(), "{s:?}");
     }
 }

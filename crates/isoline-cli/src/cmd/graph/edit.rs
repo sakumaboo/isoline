@@ -63,6 +63,69 @@ pub enum Edit {
         output: Option<String>,
         on: bool,
     },
+    /// Replace a node's code (#140): a whole statement (`let a = …`,
+    /// `block b(…) { … }`), or for a `let`, `out`, `param`, `pass` or `set`
+    /// just the expression after `=`.
+    SetCode {
+        node: String,
+        code: String,
+    },
+}
+
+/// The fields each op takes in a `graph apply` entry, besides `"op"`.
+pub const OP_FIELDS: &[(&str, &[&str])] = &[
+    ("add", &["entry", "name", "at", "from"]),
+    ("rm", &["nodes"]),
+    ("rename", &["node", "to"]),
+    ("mv", &["node", "at"]),
+    ("wire", &["from", "to"]),
+    ("unwire", &["to", "from"]),
+    ("set", &["to", "value"]),
+    ("set-code", &["node", "code"]),
+    ("dup", &["node"]),
+    ("promote", &["node"]),
+    ("inline", &["node"]),
+    ("materialise", &["node"]),
+    ("dematerialise", &["node"]),
+    ("collapse", &["node", "on"]),
+    ("preview", &["node", "output", "on"]),
+];
+
+/// Other names a field is accepted under, as the `graph` subcommands used
+/// to call their arguments (`dst`, `src`, `new`, …): `(op, alias, field)`.
+const FIELD_ALIASES: &[(&str, &str, &str)] = &[
+    ("set", "dst", "to"),
+    ("wire", "src", "from"),
+    ("wire", "dst", "to"),
+    ("unwire", "dst", "to"),
+    ("unwire", "src", "from"),
+    ("rename", "name", "node"),
+    ("rename", "new", "to"),
+    ("mv", "name", "node"),
+    ("rm", "node", "nodes"),
+    ("rm", "names", "nodes"),
+    ("set-code", "name", "node"),
+    ("dup", "name", "node"),
+    ("promote", "name", "node"),
+    ("inline", "name", "node"),
+    ("materialise", "name", "node"),
+    ("dematerialise", "name", "node"),
+    ("collapse", "name", "node"),
+    ("preview", "name", "node"),
+];
+
+/// The error code of a refusal `message`: `not_found` when something it
+/// names does not exist (a node, an input or output, a palette entry),
+/// else `refused`.
+pub fn refusal_code(message: &str) -> &'static str {
+    let m = message;
+    let not_found = m.starts_with("no node named")
+        || m.starts_with("no palette entry")
+        || (m.starts_with("no `") && m.contains("` node of `"))
+        || m.contains("` has no input `")
+        || m.contains("` has no output `")
+        || m.starts_with("nothing is wired into");
+    if not_found { "not_found" } else { "refused" }
 }
 
 impl Edit {
@@ -83,6 +146,7 @@ impl Edit {
             Edit::Dematerialise(_) => "dematerialise",
             Edit::Collapse { .. } => "collapse",
             Edit::Preview { .. } => "preview",
+            Edit::SetCode { .. } => "set-code",
         }
     }
 
@@ -93,6 +157,43 @@ impl Edit {
             .get("op")
             .and_then(Value::as_str)
             .ok_or("every edit needs an \"op\"")?;
+        let op = match op {
+            "set_code" | "code" => "set-code",
+            o => o,
+        };
+        let Some((_, fields)) = OP_FIELDS.iter().find(|(o, _)| *o == op) else {
+            let ops: Vec<&str> = OP_FIELDS.iter().map(|(o, _)| *o).collect();
+            let mut msg = format!("unknown op `{op}`");
+            if let Some(s) = isoline_lang::diag::suggest(op, ops.iter().copied()) {
+                msg.push_str(&format!("; did you mean `{s}`?"));
+            }
+            msg.push_str(&format!(" (ops: {})", ops.join(", ")));
+            return Err(msg);
+        };
+        // Take the aliases, and refuse a field the op does not take, listing
+        // the ones it does.
+        let mut norm = serde_json::Map::new();
+        for (k, x) in v.as_object().into_iter().flatten() {
+            if k == "op" {
+                continue;
+            }
+            let field = FIELD_ALIASES
+                .iter()
+                .find(|(o, a, _)| *o == op && a == k)
+                .map_or(k.as_str(), |(_, _, f)| f);
+            if !fields.contains(&field) {
+                return Err(format!(
+                    "`{op}` takes no field \"{k}\" (it takes: {})",
+                    fields.join(", ")
+                ));
+            }
+            if norm.insert(field.to_string(), x.clone()).is_some() {
+                return Err(format!(
+                    "`{op}`: \"{field}\" is given twice (\"{k}\" is another name for it)"
+                ));
+            }
+        }
+        let v = &Value::Object(norm);
         let s = |k: &str| -> Result<String, String> {
             v.get(k)
                 .and_then(Value::as_str)
@@ -170,6 +271,10 @@ impl Edit {
                 output: opt("output"),
                 on: on(),
             },
+            "set-code" => Edit::SetCode {
+                node: s("node")?,
+                code: s("code")?,
+            },
             other => return Err(format!("unknown op `{other}`")),
         })
     }
@@ -201,6 +306,7 @@ impl Edit {
             Edit::Preview { node, output, on } => {
                 json!({"node": node, "output": output, "on": on})
             }
+            Edit::SetCode { node, code } => json!({"node": node, "code": code}),
         };
         if let Value::Object(o) = &mut v {
             o.retain(|_, x| !x.is_null());
@@ -401,7 +507,70 @@ pub fn apply_one(text: &str, path: Option<&Path>, e: &Edit) -> Result<(String, S
             };
             done(placement::set_preview(text, m.file(), s, &want), label)
         }
+        Edit::SetCode { node, code } => {
+            let t = set_code(&m, node, code)?;
+            done(t, format!("edited the code of {node}"))
+        }
     }
+}
+
+/// The statement keywords: code that starts with one is a whole statement.
+const KEYWORDS: &[&str] = &["let", "param", "out", "set", "block", "fn", "pass"];
+
+/// `set-code`: replace node `spec`'s whole statement (its attributes kept),
+/// or, given an expression, the value after its `=`. The new code must be
+/// one statement; [`apply`] then checks that the file compiles.
+fn set_code(m: &Model, spec: &str, code: &str) -> Result<String, String> {
+    let i = m.find(spec)?;
+    let n = &m.graph.nodes[i];
+    if n.stmt.is_none() && n.broken.is_none() {
+        return Err(format!(
+            "`{spec}` is an input node: it has no code (wire into its consumer instead)"
+        ));
+    }
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("the code is empty (delete the node with `rm` instead)".into());
+    }
+    let first = code
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    let whole = KEYWORDS.contains(&first);
+    let stmt = match (n.broken.is_none(), n.stmt) {
+        (true, Some(s)) => m.file().stmts.get(s),
+        _ => None,
+    };
+    let range = match (whole, stmt) {
+        (true, _) => n.span.range(),
+        (false, None) => {
+            return Err(format!(
+                "`{spec}` does not parse: give its whole statement, from its keyword"
+            ));
+        }
+        (false, Some(st)) => match st.kind {
+            StmtKind::Block | StmtKind::Fn => {
+                let kw = st.kind.keyword();
+                return Err(format!(
+                    "`{spec}` is a {kw}: give its whole item, from `{kw}` to its end"
+                ));
+            }
+            _ => st.value.span.range(),
+        },
+    };
+    let mut t = String::with_capacity(m.text.len() + code.len());
+    t.push_str(&m.text[..range.start]);
+    t.push_str(code);
+    t.push_str(&m.text[range.end..]);
+    let items = |f: &isoline_lang::ast::File| f.stmts.len() + f.errors.len();
+    if items(&isoline_lang::parser::parse(&t).file) != items(m.file()) {
+        return Err(if whole {
+            format!("the new code of `{spec}` is not one statement")
+        } else {
+            format!("the new value of `{spec}` is not one expression")
+        });
+    }
+    Ok(t)
 }
 
 /// `add`: a palette entry, or a quick expression (#87), with its own `uv`
@@ -450,16 +619,24 @@ fn add(
         }
         None => {
             let mut msg = format!("no palette entry `{entry}`");
-            if let Some(s) =
-                isoline_lang::diag::suggest(entry, items.iter().map(|it| it.name.as_str()))
-            {
-                msg.push_str(&format!("; did you mean `{s}`?"));
+            let close = crate::cmd::nodes::similar(entry, items.iter().map(|it| it.name.as_str()));
+            if !close.is_empty() {
+                msg.push_str(&format!("; did you mean {}?", or_list(&close)));
             }
             return Err(msg);
         }
     };
     let text = instances::with_own(&text, &name);
     Ok((text, name.clone(), format!("added {name}{note}")))
+}
+
+/// `` `a`, `b` or `c` ``.
+pub fn or_list(names: &[String]) -> String {
+    let q: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    match q.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => q.join(""),
+    }
 }
 
 /// Where `add` puts a node with no `--at`: right of its source, else right
@@ -597,9 +774,56 @@ fn typed_value(p: &isoline_edit::graph::Port, value: &str) -> Result<String, Str
         _ => None,
     });
     match like {
-        Some(l) => literal::checked(value, l),
+        Some(l) => literal::checked(value, l).or_else(|e| as_expression(value).ok_or(e)),
         None => Ok(value.trim().to_string()),
     }
+}
+
+/// `value` as an expression for an input (#140): not a literal but a name,
+/// a call or arithmetic (`k`, `fbm(uv)`, `uv.x * 4`), parenthesised unless
+/// it is one term. `None` for text meant as a literal (a number, a colour,
+/// `x, y`), so the literal's own error stands. The compile check after the
+/// edit decides whether the expression is valid.
+fn as_expression(value: &str) -> Option<String> {
+    let t = value.trim();
+    let c0 = t.chars().next()?;
+    if !(c0.is_alphabetic() || c0 == '_' || c0 == '(' || c0 == '-')
+        || t.parse::<f64>().is_ok()
+        || t.starts_with('#')
+    {
+        return None;
+    }
+    // A comma at the top level is a loose `x, y`, not one expression; and
+    // note whether the text is one call `f(…)` (its first `(` closing at
+    // the very end).
+    let mut depth = 0i32;
+    let mut first_close = None;
+    for (k, c) in t.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 && first_close.is_none() {
+                    first_close = Some(k);
+                }
+            }
+            ',' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    let name = |s: &str| {
+        s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    };
+    let call = c0 != '(' && first_close == Some(t.len() - 1) && {
+        let open = t.find('(').unwrap_or(0);
+        name(&t[..open])
+    };
+    Some(if name(t) || call {
+        t.to_string()
+    } else {
+        format!("({t})")
+    })
 }
 
 /// The result of [`apply`].
@@ -787,6 +1011,10 @@ mod tests {
                 output: Some("m".into()),
                 on: true,
             },
+            Edit::SetCode {
+                node: "a".into(),
+                code: "uv.x * 2".into(),
+            },
         ];
         for e in all {
             assert_eq!(
@@ -796,5 +1024,107 @@ mod tests {
                 e.to_json()
             );
         }
+    }
+
+    #[test]
+    fn edits_take_aliases_and_list_their_fields() {
+        let e = Edit::from_json(&json!({"op": "wire", "src": "a", "dst": "b.x"})).unwrap();
+        assert_eq!(
+            e,
+            Edit::Wire {
+                from: "a".into(),
+                to: "b.x".into()
+            }
+        );
+        let e = Edit::from_json(&json!({"op": "rename", "name": "a", "new": "b"})).unwrap();
+        assert_eq!(
+            e,
+            Edit::Rename {
+                node: "a".into(),
+                to: "b".into()
+            }
+        );
+        let e = Edit::from_json(&json!({"op": "set_code", "node": "a", "code": "1"})).unwrap();
+        assert_eq!(e.op(), "set-code");
+        let err = Edit::from_json(&json!({"op": "set", "node": "a", "value": 1})).unwrap_err();
+        assert!(err.contains("takes no field \"node\""), "{err}");
+        assert!(err.contains("to, value"), "{err}");
+        let err = Edit::from_json(&json!({"op": "wyre"})).unwrap_err();
+        assert!(err.contains("did you mean `wire`"), "{err}");
+        let err = Edit::from_json(&json!({"op": "set", "dst": "a.x", "to": "a.x", "value": 1}))
+            .unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn values_can_be_expressions() {
+        assert_eq!(as_expression("k").as_deref(), Some("k"));
+        assert_eq!(as_expression("uv.x * 4").as_deref(), Some("(uv.x * 4)"));
+        assert_eq!(as_expression("fbm(uv)").as_deref(), Some("fbm(uv)"));
+        assert_eq!(
+            as_expression("fbm(uv) * f(2)").as_deref(),
+            Some("(fbm(uv) * f(2))")
+        );
+        assert_eq!(as_expression("(a) * (b)").as_deref(), Some("((a) * (b))"));
+        assert_eq!(as_expression("0.5"), None);
+        assert_eq!(as_expression("-2"), None);
+        assert_eq!(as_expression("#ff0000"), None);
+        assert_eq!(as_expression("0.5, 0.5"), None);
+        assert_eq!(as_expression("a, b"), None);
+    }
+
+    const SRC: &str = "param k = 2\nlet a = uv.x * k\nout h = a\n";
+
+    fn refused_code(r: Result<Applied, Refused>) -> &'static str {
+        match r {
+            Err(Refused::Edit { message, .. }) => refusal_code(&message),
+            Err(Refused::Errors { .. }) => "errors",
+            Ok(a) => panic!("applied: {}", a.text),
+        }
+    }
+
+    #[test]
+    fn set_code_replaces_an_expression_or_a_statement() {
+        let one = |node: &str, code: &str| {
+            apply(
+                SRC,
+                None,
+                &[Edit::SetCode {
+                    node: node.into(),
+                    code: code.into(),
+                }],
+            )
+        };
+        let a = one("a", "uv.y * k + 0.5").unwrap();
+        assert!(a.text.contains("let a = uv.y * k + 0.5"), "{}", a.text);
+        assert_eq!(a.changed, ["a"]);
+        let a = one("a", "let a = fbm(uv, freq=k)").unwrap();
+        assert!(a.text.contains("let a = fbm(uv, freq=k)"), "{}", a.text);
+        let a = one("out:h", "a * 0.5").unwrap();
+        assert!(a.text.contains("out h = a * 0.5"), "{}", a.text);
+        // Checked: it compiles, is one statement, names a real node.
+        assert_eq!(refused_code(one("a", "nothing_here * 2")), "errors");
+        assert_eq!(refused_code(one("a", "let a = 1\nlet b = 2")), "refused");
+        assert_eq!(refused_code(one("zz", "1")), "not_found");
+    }
+
+    #[test]
+    fn set_takes_an_expression() {
+        let src = "param k = 2\nlet n = fbm(uv, freq=4)\nout h = n\n";
+        let set = |to: &str, value: &str| {
+            apply(
+                src,
+                None,
+                &[Edit::Set {
+                    to: to.into(),
+                    value: value.into(),
+                }],
+            )
+        };
+        let a = set("n.freq", "k * 8").unwrap();
+        assert!(a.text.contains("k * 8"), "{}", a.text);
+        assert_eq!(refused_code(set("n.freq", "nothing_here")), "errors");
+        assert_eq!(refused_code(set("n.nope", "1")), "not_found");
+        assert_eq!(refused_code(set("zz.freq", "1")), "not_found");
     }
 }

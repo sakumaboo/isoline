@@ -107,8 +107,21 @@ async fn tools_are_the_commands() {
     let set = tool("graph_set").unwrap();
     assert_eq!(
         set["inputSchema"]["required"],
-        json!(["file", "dst", "value"])
+        json!(["file", "to", "value"])
     );
+    // Every property of every tool is described (#140).
+    for t in tools {
+        for (k, p) in t["inputSchema"]["properties"].as_object().unwrap() {
+            let d = p["description"].as_str().unwrap_or("");
+            assert!(d.len() > 8, "{}.{k}: {p}", t["name"]);
+        }
+    }
+    let apply = tool("graph_apply").unwrap();
+    assert!(
+        apply["inputSchema"]["properties"]["edits"]["anyOf"].is_array(),
+        "{apply}"
+    );
+    assert!(tool("graph_set_code").is_some() && tool("graph_text").is_some());
     assert_eq!(
         set["inputSchema"]["properties"]["dry_run"]["type"],
         "boolean"
@@ -171,6 +184,7 @@ async fn tools_are_the_commands() {
     let res = &r5["result"];
     assert_eq!(res["isError"], true, "{r5}");
     assert_eq!(res["structuredContent"]["exit_code"], 1, "{r5}");
+    assert_eq!(res["structuredContent"]["code"], "not_found", "{r5}");
     assert!(
         res["structuredContent"]["message"]
             .as_str()
@@ -227,6 +241,110 @@ async fn tools_are_the_commands() {
         .await
         .unwrap();
     assert_eq!(r11["result"]["isError"], false, "{r11}");
+    let r12 = rpc(
+        &mut w,
+        &mut r,
+        call(
+            12,
+            "nodes",
+            json!({"search": "cellular", "category": "noise"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let found = r12["result"]["structuredContent"]["messages"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(found.contains(&"worley".to_string()), "{r12}");
+    assert!(!found.contains(&"fbm".to_string()), "{r12}");
+
+    // Inline edits for graph_apply (#140): set-code, then set an
+    // expression, one call, written.
+    let r13 = rpc(
+        &mut w,
+        &mut r,
+        call(
+            13,
+            "graph_apply",
+            json!({"file": file, "edits": [
+                {"op": "set-code", "node": "height", "code": "mask * 0.9"},
+            ]}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r13["result"]["isError"], false, "{r13}");
+    assert_eq!(r13["result"]["structuredContent"]["written"], true, "{r13}");
+    let now = std::fs::read_to_string(&f).unwrap();
+    assert!(now.contains("let height = mask * 0.9"), "{now}");
+    // graph_set_code with the old argument name for the node.
+    let r14 = rpc(
+        &mut w,
+        &mut r,
+        call(
+            14,
+            "graph_set_code",
+            json!({"file": file, "name": "height", "code": "nothing_here * 2"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r14["result"]["isError"], true, "{r14}");
+    assert!(
+        r14["result"]["structuredContent"]["code"]
+            .as_str()
+            .unwrap()
+            .starts_with('E'),
+        "{r14}"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), now);
+    // Errors that suggest: an unknown palette entry, an unknown argument.
+    let r15 = rpc(
+        &mut w,
+        &mut r,
+        call(15, "graph_add", json!({"file": file, "entry": "voronoi"})),
+    )
+    .await
+    .unwrap();
+    let res = &r15["result"]["structuredContent"];
+    assert_eq!(res["code"], "not_found", "{r15}");
+    assert!(
+        res["message"].as_str().unwrap().contains("`worley`"),
+        "{r15}"
+    );
+    let r16 = rpc(
+        &mut w,
+        &mut r,
+        call(
+            16,
+            "graph_wire",
+            json!({"file": file, "source": "a", "to": "b"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let res = &r16["result"]["structuredContent"];
+    assert_eq!(res["code"], "usage", "{r16}");
+    assert!(
+        res["message"].as_str().unwrap().contains("file, from, to"),
+        "{r16}"
+    );
+    // graph_text reads the source.
+    let r17 = rpc(
+        &mut w,
+        &mut r,
+        call(17, "graph_text", json!({"file": file})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r17["result"]["structuredContent"]["text"],
+        now.as_str(),
+        "{r17}"
+    );
 }
 
 /// The stand-in editor of `tests/session.rs`, answering what MCP asks.
@@ -254,6 +372,8 @@ fn editor(test: &str) -> Editor {
             a2.lock().unwrap().push(r.clone());
             match r.cmd.as_str() {
                 "state" => Ok(json!({"file": "g.isoline", "dirty": false, "counter": 7})),
+                "text" => Ok(json!({"text": "param k = 2\nout k = k\n", "revision": 3})),
+                "save" => Ok(json!({"file": "g.isoline", "saved": true})),
                 "edit" => Ok(
                     json!({"edits": [{"op": "set", "label": format!("{}: set k", r.actor()), "note": ""}],
                     "changed_text": true}),
@@ -348,6 +468,20 @@ fn session_tools_reach_the_editor_as_the_client() {
     assert_eq!(content[1]["type"], "image", "{sn}");
     assert_eq!(content[1]["mimeType"], "image/png", "{sn}");
     assert_eq!(content[1]["data"], "iVBORw0KGgpmYWtl", "{sn}");
+    // check, on the live buffer; save.
+    let c = ask(call(10, "check", json!({"live": true, "seams": true}))).unwrap();
+    assert_eq!(c["result"]["isError"], false, "{c}");
+    assert_eq!(c["result"]["structuredContent"]["live"], true, "{c}");
+    assert_eq!(c["result"]["structuredContent"]["errors"], 0, "{c}");
+    let s = ask(call(11, "session_save", json!({}))).unwrap();
+    assert_eq!(s["result"]["structuredContent"]["saved"], true, "{s}");
+    let t = ask(call(
+        12,
+        "graph_text",
+        json!({"file": "g.isoline", "live": true}),
+    ))
+    .unwrap();
+    assert_eq!(t["result"]["structuredContent"]["revision"], 3, "{t}");
     // An error from the editor carries its code.
     let f = ask(call(9, "session_focus", json!({"name": "nope"}))).unwrap();
     assert_eq!(f["result"]["isError"], true, "{f}");
@@ -362,4 +496,10 @@ fn session_tools_reach_the_editor_as_the_client() {
         .map(|q| q.actor().to_string())
         .collect();
     assert_eq!(marks, ["claude code", "reviewer"]);
+    let saves: Vec<_> = asked
+        .iter()
+        .filter(|q| q.cmd == "save")
+        .map(|q| q.actor().to_string())
+        .collect();
+    assert_eq!(saves, ["claude code"]);
 }

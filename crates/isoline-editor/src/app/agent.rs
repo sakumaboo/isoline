@@ -670,6 +670,35 @@ impl Host for App {
                 }
                 _ => Err(Error::usage("mode is normal or insert")),
             },
+            "save" => {
+                let Some(path) = self.doc.path.clone() else {
+                    return Err(Error::new(
+                        "no_file",
+                        "the buffer has no file yet: the user must save it once (Save As)",
+                    ));
+                };
+                if let Some(theirs) = self.disk.newer(&path)
+                    && theirs != self.doc.text
+                {
+                    return Err(Error::new(
+                        "conflict",
+                        format!(
+                            "{} changed on disk since the editor read it; nothing was saved (the user decides which to keep)",
+                            path.display()
+                        ),
+                    ));
+                }
+                self.write_by(None, req.actor());
+                if self.doc.dirty() {
+                    let why = self.message.as_ref().map_or("", |m| m.0.as_str());
+                    return Err(Error::new("io", format!("the save failed: {why}")));
+                }
+                Ok(json!({
+                    "file": path.to_string_lossy(),
+                    "saved": true,
+                    "message": self.message.as_ref().map(|m| m.0.clone()),
+                }))
+            }
             other => Err(Error::new(
                 "unknown_command",
                 format!("unknown command `{other}`"),
