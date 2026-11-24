@@ -519,6 +519,9 @@ fn state_text(v: &Value) -> String {
                 g["health"].as_str().unwrap_or("?"),
             );
         }
+        if let Some(c) = b["compile"].as_str() {
+            s += &format!(" · {c}");
+        }
         if let Some(n) = b["slow"].as_u64() {
             s += &format!(" · slow ({n} in a row): try `isoline session gpu-reset`");
         }

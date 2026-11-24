@@ -294,9 +294,16 @@ preview reloads it.
 - Hover the bake time in the status line to see where the time went: pipelines and
   their cache, upload, GPU work, readback, passes and thumbnails, and the GPU adapter
   (a software adapter is flagged) and its health.
-- If bakes turn slow (three in a row over 3 s), the status line offers to reset the
-  GPU. `:gpu-reset` does it on request: it opens a new GPU device, as a relaunch
-  would. A lost device is reset by the next bake.
+- A bake that spent its time compiling shaders (at least 1 s, and four times its GPU
+  time) says so in the status line and the tooltip: `shader compile took 19.2 s`. A
+  new program compiles once, and a GPU reset does not help. A heavy input read at
+  many offsets makes a large shader: `normal_from_height`, `curvature` and
+  `ao_from_height` make such an input a pass themselves
+  ([Passes](passes.md#multi-tap-builtins)), and warning W0010 points out where they
+  cannot.
+- If bakes turn slow (three in a row over 3 s, not counting shader compiles), the
+  status line offers to reset the GPU. `:gpu-reset` does it on request: it opens a new
+  GPU device, as a relaunch would. A lost device is reset by the next bake.
 
 ### Passes in the editor
 

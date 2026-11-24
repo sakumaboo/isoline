@@ -24,6 +24,8 @@ pub const SLOW_RUN: u32 = 3;
 /// each over [`SLOW`], suggest a GPU reset. A device that has turned slow
 /// (#125: 40–50 s bakes cured by a relaunch) shows this way; a graph that is
 /// slow from its first bake shows it too, which is harmless: it is a hint.
+/// The caller leaves shader compile time out of `elapsed`: a reset does not
+/// make compiling faster (#137, [`compile_bound`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlowBakes {
     /// Slow bakes in a row of the current structure.
@@ -55,6 +57,25 @@ impl SlowBakes {
     pub fn clear(&mut self) {
         self.run = 0;
     }
+}
+
+/// A GPU bake that spent at least this long compiling pipelines, and at
+/// least [`COMPILE_RATIO`] times its GPU time, is compile-bound.
+pub const COMPILE_BOUND: Duration = Duration::from_secs(1);
+pub const COMPILE_RATIO: u32 = 4;
+
+/// The compile time of a compile-bound bake ([`COMPILE_BOUND`]), or `None`.
+/// Its time went into compiling a new program's shaders, once, which a GPU
+/// reset does not help (#137); the status line and the tooltip say so
+/// instead of suggesting one.
+pub fn compile_bound(t: &Timing) -> Option<Duration> {
+    let g = t.gpu.as_ref()?;
+    (g.compile >= COMPILE_BOUND && g.compile >= g.gpu * COMPILE_RATIO).then_some(g.compile)
+}
+
+/// What the status line and tooltip say about a compile-bound bake.
+pub fn compile_note(compile: Duration) -> String {
+    format!("shader compile took {:.1} s", compile.as_secs_f64())
 }
 
 /// The status message of the slow-bake hint.
@@ -254,7 +275,19 @@ pub fn tooltip(
             d.cached_pipelines, d.health, d.resets
         ));
     }
-    lines.push("slow or stuck? :gpu-reset opens a new GPU device".into());
+    match compile_bound(t) {
+        Some(c) => {
+            lines.push(format!(
+                "{}: a new program's shaders compile once, and a GPU reset does not help",
+                compile_note(c)
+            ));
+            lines.push(
+                "a heavy input read at many offsets makes a large shader (warning W0010): make it a `pass`"
+                    .into(),
+            );
+        }
+        None => lines.push("slow or stuck? :gpu-reset opens a new GPU device".into()),
+    }
     lines.join(
         "
 ",
@@ -333,6 +366,7 @@ pub fn bake_json(r: &Report) -> Value {
         "thumbs_ms": r.thumbs.map(ms),
         "gpu": r.device.map(device_json),
         "slow": r.slow,
+        "compile": compile_bound(t).map(compile_note),
         "error": r.error,
     })
 }
@@ -416,6 +450,44 @@ mod tests {
             slow_hint(3, secs(42.4)),
             "bakes are slow (42 s, 3 in a row) · reset the GPU? (:gpu-reset)"
         );
+    }
+
+    #[test]
+    fn a_compile_bound_bake_says_so_instead_of_suggesting_a_reset() {
+        let mut t = timing();
+        assert_eq!(compile_bound(&t), None);
+        let tip = tooltip(GPU, 1, &t, None, None);
+        assert!(tip.ends_with(":gpu-reset opens a new GPU device"), "{tip}");
+        // #137: 19 s compiling, 0.3 s on the GPU.
+        let g = t.gpu.as_mut().unwrap();
+        g.compile = secs(19.2);
+        g.pipeline = secs(19.3);
+        g.gpu = secs(0.3);
+        t.elapsed = secs(20.0);
+        assert_eq!(compile_bound(&t), Some(secs(19.2)));
+        let tip = tooltip(GPU, 1, &t, None, None);
+        assert!(tip.contains("shader compile took 19.2 s"), "{tip}");
+        assert!(!tip.contains(":gpu-reset"), "{tip}");
+        let json = bake_json(&Report {
+            backend: GPU,
+            generation: 1,
+            timing: &t,
+            thumbs: None,
+            device: None,
+            slow: None,
+            error: None,
+        });
+        assert_eq!(json["compile"], "shader compile took 19.2 s");
+        // Under a second, or not well above the GPU time: not compile-bound.
+        t.gpu.as_mut().unwrap().compile = secs(0.9);
+        assert_eq!(compile_bound(&t), None);
+        let g = t.gpu.as_mut().unwrap();
+        g.compile = secs(2.0);
+        g.gpu = secs(1.0);
+        assert_eq!(compile_bound(&t), None);
+        // CPU bakes never are.
+        t.gpu = None;
+        assert_eq!(compile_bound(&t), None);
     }
 
     fn device(software: bool, health: GpuHealth) -> Device {

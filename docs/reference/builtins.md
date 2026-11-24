@@ -453,7 +453,7 @@ Clamp to [0, 1].
 normal_from_height(h: field float, strength: float = 1, flip_y: int = 0) -> vec3
 ```
 
-Tangent-space normal map from a height field by central differences of the function (seamless). OpenGL convention (Y+) unless `flip_y=true`. Encoded to [0, 1].
+Tangent-space normal map from a height field by central differences of the function (seamless). OpenGL convention (Y+) unless `flip_y=true`. Encoded to [0, 1]. A heavy `h` is evaluated once, as a pass, and sampled.
 
 ### `curvature`
 
@@ -461,7 +461,7 @@ Tangent-space normal map from a height field by central differences of the funct
 curvature(h: field float, scale: float = 1) -> float
 ```
 
-Curvature from a height field (negative Laplacian): 0.5 is flat, brighter is convex.
+Curvature from a height field (negative Laplacian): 0.5 is flat, brighter is convex. A heavy `h` is evaluated once, as a pass, and sampled.
 
 ### `ao_from_height`
 
@@ -469,7 +469,7 @@ Curvature from a height field (negative Laplacian): 0.5 is flat, brighter is con
 ao_from_height(h: field float, radius: float = 0.02, strength: float = 1) -> float
 ```
 
-Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are.
+Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are, from 17 samples. A heavy `h` is evaluated once, as a pass, and sampled.
 
 
 ## multi-pass

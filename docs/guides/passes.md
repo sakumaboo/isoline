@@ -44,6 +44,35 @@ tints the wet ground with `erosion_flow`.
 A signed distance field from a mask image is `distance_transform(image("mask.png").a)`
 (`.r` for a greyscale mask).
 
+## Multi-tap builtins
+
+`normal_from_height`, `curvature` and `ao_from_height` read their input at several
+offsets around each pixel: 4, 5 and 17 of them. A cheap input is simply evaluated
+again at each one. A heavy one, such as a height built from many octaves of noise,
+would make a GPU shader so large that it takes seconds to compile. So these builtins
+evaluate a heavy input once, as a pass at the bake size, and sample it. In this
+graph, `height` mixes about thirty octaves of noise, and both builtins read one pass
+of it:
+
+```isoline
+// from tests/multitap/mossy.isoline
+let albedo_col = mix(stone_col, moss_col, moss) * (0.55 + 0.45 * ao_from_height(height, radius=0.015, strength=1.5))
+
+#[pos(1160, 120)]
+let normal_map = normal_from_height(height, strength=4.0)
+```
+
+- **When.** When the input's estimated cost times the number of taps is over a
+  budget: roughly a hundred noise octaves' worth. A few octaves read by a normal stay
+  inline, while the same height read by `ao_from_height` (17 taps) usually becomes a
+  pass. `isoline ir` shows the pass, named after the input's `let`.
+- **What changes.** Normals are the same. Ambient occlusion moves by about 1% at most,
+  because its taps interpolate between stored values. With `set tile = false`, the
+  outermost pixels' taps clamp to the edge.
+- **Where it cannot.** Under `at`, `warp`, `scatter` or `wrap`, the taps can land
+  anywhere, so the input stays inline. If it is heavy, warning W0010 says so; make it
+  a `pass` item to sample it instead.
+
 ## The `pass` item
 
 A `pass` item stores any field on a grid you choose:

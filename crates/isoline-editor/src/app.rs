@@ -576,8 +576,13 @@ impl App {
                     self.slow.clear();
                     None
                 } else {
-                    self.slow
-                        .record(backend, timing.elapsed, timing.same_structure)
+                    // Compiling a new program is not what a reset helps.
+                    let compile = timing.gpu.as_ref().map_or(Duration::ZERO, |g| g.compile);
+                    self.slow.record(
+                        backend,
+                        timing.elapsed.saturating_sub(compile),
+                        timing.same_structure,
+                    )
                 };
                 if let Some(n) = run {
                     self.message = Some((bakeinfo::slow_hint(n, timing.elapsed), WARNING));
@@ -4045,16 +4050,23 @@ Ctrl+Shift+O (NORMAL): choose a file
                     } else {
                         ""
                     };
+                    // A compile-bound bake says so (#137).
+                    let compile = bakeinfo::compile_bound(&l.timing);
                     let color = match device.map(|d| &d.health) {
                         Some(h) if h.is_lost() => ERROR,
                         Some(h) if !h.is_ok() => WARNING,
-                        _ if self.slow_run.is_some() || !soft.is_empty() => WARNING,
+                        _ if self.slow_run.is_some() || !soft.is_empty() || compile.is_some() => {
+                            WARNING
+                        }
                         _ => TEXT,
                     };
+                    let compile = compile
+                        .map(|c| format!(" · {}", bakeinfo::compile_note(c)))
+                        .unwrap_or_default();
                     ui.colored_label(
                         color,
                         format!(
-                            "{}{soft} {}{passes}{thumbs}",
+                            "{}{soft} {}{compile}{passes}{thumbs}",
                             l.backend.name(),
                             fmt_ms(l.timing.elapsed)
                         ),
