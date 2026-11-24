@@ -189,7 +189,7 @@ Options:
           Don't write; exit 1 if any file is not formatted
 
       --paths <PATH_MODE>
-          Also rewrite every path argument (`image("…")`) relative to the graph's folder or absolute (#99). A file on another drive stays absolute
+          Also rewrite every path argument (`image("…")`) relative to the graph's folder or absolute. A file on another drive stays absolute
 
           [possible values: relative, absolute]
 

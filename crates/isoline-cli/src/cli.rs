@@ -45,7 +45,7 @@ pub enum Command {
         #[arg(long)]
         check: bool,
         /// Also rewrite every path argument (`image("…")`) relative to the
-        /// graph's folder or absolute (#99). A file on another drive stays
+        /// graph's folder or absolute. A file on another drive stays
         /// absolute.
         #[arg(long = "paths", value_enum)]
         path_mode: Option<cmd::fmt::PathMode>,
