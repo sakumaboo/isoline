@@ -204,7 +204,7 @@ impl Failed {
     /// its exit code.
     pub fn report(&self, json: bool) -> u8 {
         if json {
-            println!("{}", self.response);
+            outln!("{}", self.response);
         } else {
             Term::new(MessageFormat::Human).verb("error", &self.message);
         }
@@ -409,9 +409,9 @@ fn send_as(
     match r {
         Ok(v) => {
             if pick.json {
-                println!("{v}");
+                outln!("{v}");
             } else {
-                print!("{}", text(&v));
+                out!("{}", text(&v));
             }
             0
         }
@@ -439,15 +439,15 @@ fn ls(json: bool) -> u8 {
         })
         .collect();
     if json {
-        println!(
+        outln!(
             "{}",
             json!({"v": isoline_session::PROTOCOL, "ok": true, "sessions": rows})
         );
     } else if rows.is_empty() {
-        println!("no running editor");
+        outln!("no running editor");
     } else {
         for r in &rows {
-            println!(
+            outln!(
                 "{:>7}  {}{}  {}",
                 r["pid"],
                 r["file"].as_str().unwrap_or("(untitled)"),

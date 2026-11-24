@@ -1,7 +1,27 @@
 //! The `isoline` command-line tool as a library, so the editor can reuse the
 //! exact build path (`cmd::build`) behind its `:bake` command.
 
+/// `print!` through [`out::stdout`], so `isoline mcp` can capture it.
+macro_rules! out {
+    ($($t:tt)*) => { $crate::out::stdout(&format!($($t)*)) };
+}
+/// `println!` through [`out::stdout`].
+macro_rules! outln {
+    () => { $crate::out::stdout("
+") };
+    ($($t:tt)*) => { $crate::out::stdout(&format!("{}
+", format_args!($($t)*))) };
+}
+/// `eprintln!` through [`out::stderr`].
+macro_rules! errln {
+    ($($t:tt)*) => { $crate::out::stderr(&format!("{}
+", format_args!($($t)*))) };
+}
+
+pub mod cli;
 pub mod cmd;
+pub mod mcp;
+pub mod out;
 pub mod term;
 
 /// Exit codes (see docs/DESIGN.md §13).

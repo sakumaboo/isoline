@@ -50,7 +50,7 @@ pub fn run(args: &NodesArgs) -> u8 {
             EXIT_USAGE
         }
         (None, None) if args.markdown => {
-            print!("{}", markdown_catalogue());
+            out!("{}", markdown_catalogue());
             0
         }
         (None, None) => builtins(&term, args.target.as_deref(), args.json),
@@ -223,7 +223,7 @@ fn graph(term: &Term, path: &Path, name: Option<&str>, as_json: bool) -> u8 {
     let Some(name) = name else {
         if as_json {
             let v: Vec<Value> = all.iter().map(|i| item_json(i, &shown)).collect();
-            println!("{}", json!({"file": shown, "nodes": v}));
+            outln!("{}", json!({"file": shown, "nodes": v}));
             return 0;
         }
         for (kind, title) in [(StmtKind::Block, "blocks"), (StmtKind::Fn, "fns")] {
@@ -231,16 +231,16 @@ fn graph(term: &Term, path: &Path, name: Option<&str>, as_json: bool) -> u8 {
             if of.is_empty() {
                 continue;
             }
-            println!("{}", term.dim(&format!("── {title} ")));
+            outln!("{}", term.dim(&format!("── {title} ")));
             for it in of {
-                println!("  {}", it.signature);
+                outln!("  {}", it.signature);
                 if let Some(d) = &it.doc {
-                    println!("      {}", term.dim(d));
+                    outln!("      {}", term.dim(d));
                 }
             }
         }
         if all.is_empty() {
-            println!("{}", term.dim(&format!("{shown} has no blocks or fns")));
+            outln!("{}", term.dim(&format!("{shown} has no blocks or fns")));
         }
         return 0;
     };
@@ -258,19 +258,19 @@ fn graph(term: &Term, path: &Path, name: Option<&str>, as_json: bool) -> u8 {
     }
     if as_json {
         let v: Vec<Value> = found.iter().map(|i| item_json(i, &shown)).collect();
-        println!("{}", Value::Array(v));
+        outln!("{}", Value::Array(v));
         return 0;
     }
     for it in found {
-        println!("{}", it.signature);
-        println!(
+        outln!("{}", it.signature);
+        outln!(
             "  {}",
             term.dim(&format!("{} · {shown}:{}", it.kind.keyword(), it.line))
         );
         if let Some(d) = &it.doc {
-            println!("  {d}");
+            outln!("  {d}");
         }
-        println!();
+        outln!();
     }
     0
 }
@@ -280,14 +280,14 @@ fn builtins(term: &Term, name: Option<&str>, as_json: bool) -> u8 {
     match name {
         None if as_json => {
             let all: Vec<Value> = CATALOGUE.iter().map(builtin_json).collect();
-            println!("{}", Value::Array(all));
+            outln!("{}", Value::Array(all));
             0
         }
         None => {
             for cat in Category::ALL {
-                println!("{}", term.dim(&format!("── {} ", cat.name())));
+                outln!("{}", term.dim(&format!("── {} ", cat.name())));
                 for b in CATALOGUE.iter().filter(|b| b.category == cat) {
-                    println!("  {}", b.signature());
+                    outln!("  {}", b.signature());
                 }
             }
             0
@@ -304,14 +304,14 @@ fn builtins(term: &Term, name: Option<&str>, as_json: bool) -> u8 {
             }
             if as_json {
                 let all: Vec<Value> = found.into_iter().map(builtin_json).collect();
-                println!("{}", Value::Array(all));
+                outln!("{}", Value::Array(all));
                 return 0;
             }
             for b in found {
-                println!("{}", b.signature());
-                println!("  {}", term.dim(b.category.name()));
-                println!("  {}", b.doc);
-                println!();
+                outln!("{}", b.signature());
+                outln!("  {}", term.dim(b.category.name()));
+                outln!("  {}", b.doc);
+                outln!();
             }
             0
         }

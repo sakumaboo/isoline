@@ -2665,6 +2665,64 @@ code pane, each with `NAME: label`); toasts show at the bottom right for 5 s, as
 `Host` trait; its tests drive a headless host over a real `Document` and `History`),
 and `app/agent.rs` is `App` as a `Host`.
 
+### 14.7 MCP (`isoline mcp`, #123)
+
+`isoline mcp` is an MCP server over stdin/stdout, so that clients that speak MCP
+rather than run commands can use the CLI and, through it, the live session (§14.6). It
+is a thin adapter: the CLI comes first, and a capability exists in MCP only because a
+command has it. There is no network transport.
+
+**Tools are commands.** The tool list is derived from the clap command tree
+(`isoline_cli::cli::Cli`), one tool per leaf of `check`, `build`, `fmt`, `nodes`,
+`graph` and `session`, named by its path (`graph set` → `graph_set`, `session
+gpu-reset` → `session_gpu_reset`); `watch` (never returns), `ir` (no JSON), `lsp`,
+`mcp`, `init` and `edit` are left out. Each argument becomes a property of the input
+schema: an option by its flag (`--dry-run` → `dry_run`, `--as` → `as`, `--param` →
+`param`), a positional by its name (`file`, `names`), unless a positional already has
+that name (`fmt --paths` → `path_mode`). A switch is a boolean, a repeatable or
+multi-value argument an array, a `ValueEnum` a string `enum`, numbers `integer` or
+`number` by their parser; the help text is the description. The JSON switch
+(`--json`, `--message-format json`) is always passed and not exposed, nor is
+`nodes --markdown`.
+
+**Same code path.** A call is turned back into the command's argument list (options,
+then `--` and the positionals in order), parsed by clap, and run in-process by
+`cli::run`, the function `main` calls, on a blocking thread, with its output captured:
+every command prints through `isoline_cli::out` (`out!`/`outln!`/`errln!` and `Term`),
+which writes to a thread-local buffer inside `out::capture` and to stdout/stderr
+otherwise. So nothing a command prints reaches the protocol's stdout, and there is no
+second implementation to drift. `graph apply` refuses `-` (stdin) here.
+
+**Results.** Success: the command's stdout as text, and as `structuredContent` (its one
+JSON object, or `{"messages": [...]}` when it printed several lines, as `build` and
+`check` of several files do). A non-zero exit: `isError` with `structuredContent`
+`{"ok": false, "code", "message", "exit_code", "output"}`; `code` is the editor's
+`error.code` (§14.6), else the first error diagnostic's code, else `diagnostics`,
+`usage` or `io` for exit 1, 2, 3. Bad arguments (an unknown property, a missing
+positional, a value clap rejects) are `usage` tool errors with clap's message; an
+unknown tool is a JSON-RPC `invalid_params` error. `session_snapshot` adds the PNG at
+`path` as image content. `session_events` clamps `wait` to 30 s
+(`mcp::MAX_EVENTS_WAIT`), under the editor's 60 s and the request timeouts of MCP
+clients.
+
+**`--as`.** Commands that take `--as` default it to the client's name
+(`clientInfo.name` from `initialize`, or the request's `_meta` client info in protocol
+versions without `initialize`), made valid by `isoline_session::sanitize_actor`:
+control and invisible characters become spaces, spaces collapse, the ends are trimmed
+and the name cut to 32 characters; a name that is still invalid (empty, `user`) is
+dropped, and the caller is `external`. On `graph` edits it is passed only with
+`live`, as the CLI requires. An `as` argument overrides it.
+
+**SDK.** The protocol is the official Rust SDK, `rmcp` (server + stdio transport; the
+handler implements `list_tools` and `call_tool` by hand over the derived table) on a
+tokio runtime that exists only inside `isoline mcp`.
+
+**Tests.** `crates/isoline-cli/tests/mcp.rs`: an MCP client speaking raw JSON-RPC to an
+in-process server over an in-memory pipe (`initialize`, `tools/list`, `check`, a
+`graph_set` with `dry_run`, refused edits, diagnostics and usage errors); and to the
+`isoline mcp` binary next to the stand-in editor of `tests/session.rs`, for the session
+tools, the client name as `--as`, the snapshot image and editor error codes.
+
 ## 15. Workspace layout
 
 ```text
@@ -2681,7 +2739,7 @@ isoline/
 │  │                          the editor and `isoline graph`
 │  ├─ isoline-lsp/            the language server (`isoline lsp`, §14.5)
 │  ├─ isoline-session/        the live session: protocol, endpoint, client (§14.6)
-│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp
+│  ├─ isoline-cli/            `isoline` binary: build/check/watch/ir/nodes/init/lsp/mcp
 │  └─ isoline-editor/         `isoline-editor` binary: egui TUI-styled editor
 ├─ editors/vscode/            minimal VS Code extension: TextMate grammar + LSP client
 ├─ examples/                  sample graphs (also used by tests)

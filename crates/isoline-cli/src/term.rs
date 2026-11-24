@@ -1,7 +1,7 @@
 //! Terminal output: an aligned, coloured verb column on stderr (cargo-style),
 //! diagnostics with source snippets, or one JSON object per line on stdout.
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 
 use isoline_lang::{Diagnostic, Severity, diag::LineIndex};
 use serde_json::{Value, json};
@@ -29,7 +29,8 @@ pub const RESET: &str = "\x1b[0m";
 impl Term {
     pub fn new(format: MessageFormat) -> Term {
         let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
-            && std::io::stderr().is_terminal();
+            && std::io::stderr().is_terminal()
+            && !crate::out::capturing();
         Term {
             color,
             json: format == MessageFormat::Json,
@@ -82,7 +83,11 @@ impl Term {
             return;
         }
         let v = self.paint(style, &format!("{verb:>10}"));
-        let _ = writeln!(std::io::stderr(), "{v}  {}", msg.as_ref());
+        crate::out::stderr(&format!(
+            "{v}  {}
+",
+            msg.as_ref()
+        ));
     }
 
     pub fn dim(&self, s: &str) -> String {
@@ -92,8 +97,10 @@ impl Term {
     /// Emit one JSON message on stdout (only in JSON mode).
     pub fn emit(&self, v: Value) {
         if self.json {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{v}");
+            crate::out::stdout(&format!(
+                "{v}
+"
+            ));
         }
     }
 
@@ -104,9 +111,7 @@ impl Term {
             let r = isoline_lang::render(d, path, src, self.color);
             match &self.sink {
                 Some(sink) => sink.borrow_mut().extend(r.lines().map(str::to_string)),
-                None => {
-                    let _ = write!(std::io::stderr(), "{r}");
-                }
+                None => crate::out::stderr(&r),
             }
         }
     }
