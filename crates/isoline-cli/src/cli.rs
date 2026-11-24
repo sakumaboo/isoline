@@ -124,6 +124,61 @@ fn lsp() -> u8 {
     }
 }
 
+/// The command reference as Markdown, `docs/reference/cli.md`: every
+/// command's `--help`, in tree order. A test fails when the committed copy
+/// is stale.
+pub fn markdown_reference() -> String {
+    use clap::CommandFactory;
+
+    /// Every visible command under `cmd`, depth first, with `cmd` itself.
+    fn walk(cmd: &clap::Command, out: &mut Vec<clap::Command>) {
+        out.push(cmd.clone());
+        for sub in cmd.get_subcommands() {
+            if !sub.is_hide_set() && sub.get_name() != "help" {
+                walk(sub, out);
+            }
+        }
+    }
+
+    let mut root = Cli::command().term_width(100);
+    root.build();
+    let mut cmds = Vec::new();
+    walk(&root, &mut cmds);
+
+    let mut s = String::from(
+        "# CLI commands\n\n\
+         <!-- Generated from the `isoline` command tree; do not edit by hand. A test fails\n     \
+         when this file is out of date: regenerate it with\n     \
+         `ISOLINE_BLESS=1 cargo test -p isoline-cli cli_doc`. -->\n\n\
+         Every `isoline` command with its arguments and flags, as `isoline COMMAND --help`\n\
+         prints them. [Baking from the command line](../guides/cli.md) explains how to use\n\
+         them, and [Scripts and agents](../guides/agents.md) covers `graph`, `session`\n\
+         and `mcp`. Every command exits with 0 (success), 1 (diagnostics), 2 (usage) or\n\
+         3 (I/O or GPU failure).\n\n",
+    );
+    for c in &cmds[1..] {
+        let name = c.get_bin_name().unwrap_or(c.get_name());
+        let depth = name.split(' ').count() - 2;
+        let about = c.get_about().map(|a| a.to_string()).unwrap_or_default();
+        let about = about.lines().next().unwrap_or_default();
+        s.push_str(&format!(
+            "{}- [`{name}`](#{}): {about}\n",
+            "  ".repeat(depth),
+            name.replace(' ', "-")
+        ));
+    }
+    for mut c in cmds {
+        let name = c.get_bin_name().unwrap_or(c.get_name()).to_string();
+        let help = c.render_long_help().to_string();
+        let help: Vec<&str> = help.lines().map(str::trim_end).collect();
+        s.push_str(&format!(
+            "\n## {name}\n\n```text\n{}\n```\n",
+            help.join("\n").trim_matches('\n')
+        ));
+    }
+    s
+}
+
 /// Run a parsed command line; the exit code.
 pub fn run(cli: Cli) -> u8 {
     match cli.command {
@@ -154,5 +209,27 @@ pub fn run(cli: Cli) -> u8 {
         Command::Init { dir } => cmd::init::run(&dir),
         Command::Mcp => crate::mcp::stdio(),
         Command::Edit { file } => edit(file),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// docs/reference/cli.md is generated from the command tree; keep them
+    /// in sync. Regenerate with `ISOLINE_BLESS=1 cargo test -p isoline-cli cli_doc`.
+    #[test]
+    fn cli_doc_is_up_to_date() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md");
+        let want = super::markdown_reference();
+        if std::env::var_os("ISOLINE_BLESS").is_some() {
+            std::fs::write(&path, &want).unwrap();
+        }
+        let have = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert!(
+            have == want,
+            "docs/reference/cli.md is stale: run `ISOLINE_BLESS=1 cargo test -p isoline-cli cli_doc`"
+        );
     }
 }

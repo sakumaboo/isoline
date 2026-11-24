@@ -16,9 +16,9 @@ pub enum Tok {
     Out,
     Set,
     Block,
-    /// `fn` (docs/DESIGN.md §5.8).
+    /// `fn` (docs/reference/language.md).
     Fn,
-    /// `pass` (docs/DESIGN.md §19.3).
+    /// `pass` (docs/design/passes.md).
     Pass,
     In,
     /// `with`, before a `pass` item's settings.

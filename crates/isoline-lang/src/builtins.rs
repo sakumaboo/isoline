@@ -20,7 +20,7 @@ pub enum Category {
     SdfMask,
     Adjust,
     Derived,
-    /// Multi-pass operators (docs/DESIGN.md §19.5): `blur`,
+    /// Multi-pass operators (docs/design/passes.md): `blur`,
     /// `distance_transform` and the erosion builtins. Each call
     /// materialises its input as a pass.
     Pass,
@@ -207,7 +207,7 @@ const SPACES: &[&str] = &["auto", "srgb", "linear"];
 const BLUR_KINDS: &[&str] = &["gaussian", "box"];
 
 /// The parameters of `erode_hydraulic`, `erosion_flow` and
-/// `erosion_deposit` (one simulation, docs/DESIGN.md §19.5).
+/// `erosion_deposit` (one simulation, docs/design/passes.md).
 fn hydraulic_params() -> Vec<Param> {
     use Kind as K;
     vec![

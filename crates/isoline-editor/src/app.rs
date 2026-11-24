@@ -1,7 +1,7 @@
 //! The editor window: a File menu bar, a node canvas filling the left of
 //! the window, a collapsible code pane under it, preview, params and
 //! diagnostics as box-drawn panes on the right, and a status line
-//! (docs/DESIGN.md §14.2). The pane borders can be dragged (#48).
+//! (docs/guides/editor.md). The pane borders can be dragged (#48).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2426,7 +2426,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         let subtitles: Vec<String> = self.graph.nodes.iter().map(graph::subtitle).collect();
         // Whether a wire may go into an input row (a block input, a call
         // argument or an expression's name, #85): the edit is made on a
-        // scratch copy and checked (docs/DESIGN.md §14.3).
+        // scratch copy and checked (docs/guides/editor.md).
         let (doc, g) = (&self.doc, &self.graph);
         let mut check = |from: usize, out: usize, to: usize, input: usize| {
             if g.stale || g.recovered {
@@ -5614,6 +5614,66 @@ mod help_tests {
                 "palette command `{p}` is not in the help"
             );
         }
+    }
+
+    /// `HELP` as Markdown, `docs/reference/editor-keys.md`: one table per
+    /// group, keys as code and mouse actions as words.
+    fn markdown() -> String {
+        let code = |t: &str| {
+            if t.contains('`') {
+                format!("`` {t} ``")
+            } else {
+                format!("`{t}`")
+            }
+        };
+        let cell = |t: &str| t.replace('|', "\\|");
+        let mut s = String::from(
+            "# Editor keys\n\n\
+             <!-- Generated from the editor's `?` help (`HELP` in crates/isoline-editor/src/app.rs);\n     \
+             do not edit by hand. A test fails when this file is out of date: regenerate it with\n     \
+             `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`. -->\n\n\
+             Every key and mouse action in the editor, as `?` shows them inside it.\n\
+             [Using the editor](../guides/editor.md) explains them in context. NORMAL and\n\
+             INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.\n",
+        );
+        for (group, rows) in HELP {
+            s.push_str(&format!("\n## {group}\n\n| Keys | Action |\n|---|---|\n"));
+            for (k, d) in *rows {
+                let keys: Vec<String> = k
+                    .split(" / ")
+                    .map(|t| {
+                        if MOUSE.iter().any(|m| t.contains(m)) {
+                            t.to_string()
+                        } else {
+                            code(t)
+                        }
+                    })
+                    .collect();
+                s.push_str(&format!("| {} | {} |\n", cell(&keys.join(" / ")), cell(d)));
+            }
+        }
+        s
+    }
+
+    /// docs/reference/editor-keys.md is generated from `HELP`; keep them in
+    /// sync. Regenerate with
+    /// `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`.
+    #[test]
+    fn editor_keys_doc_is_up_to_date() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/editor-keys.md");
+        let want = markdown();
+        if std::env::var_os("ISOLINE_BLESS").is_some() {
+            std::fs::write(&path, &want).unwrap();
+        }
+        let have = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert!(
+            have == want,
+            "docs/reference/editor-keys.md is stale: run \
+             `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`"
+        );
     }
 }
 

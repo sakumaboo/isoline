@@ -7,11 +7,11 @@
 //! (the others are still compared).
 //!
 //! A block-form example `X_blocks.isoline` must render exactly like its flat
-//! sibling `X.isoline` (blocks are inlined, docs/DESIGN.md §5.7.6), so it has
+//! sibling `X.isoline` (blocks are inlined, docs/design/compiler.md), so it has
 //! no goldens of its own: it is compared with `X`'s, and blessing never
 //! rewrites them from the block form.
 //!
-//! Graphs with passes (docs/DESIGN.md §19) are examples like any other
+//! Graphs with passes (docs/design/passes.md) are examples like any other
 //! (`examples/blur.isoline` → `blur_*.png`, also `terrain` and `outline`),
 //! baked by the CPU stage runner;
 //! one without passes is a single stage, baked exactly as before. Graphs

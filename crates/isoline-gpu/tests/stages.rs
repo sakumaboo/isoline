@@ -1,4 +1,4 @@
-//! GPU stages (docs/DESIGN.md §19.7): staged programs built by hand in the
+//! GPU stages (docs/design/passes.md): staged programs built by hand in the
 //! IR, baked on the GPU and compared against the CPU stage runner. Skipped
 //! with a notice when no GPU adapter (hardware or software) is available.
 
@@ -9,7 +9,7 @@ use isoline_core::{
 };
 use isoline_gpu::Gpu;
 
-/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
+/// The process's shared device (docs/design/backends.md), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| match Gpu::shared() {

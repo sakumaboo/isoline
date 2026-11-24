@@ -1,4 +1,4 @@
-//! Inline widgets for literal block inputs (#12, docs/DESIGN.md §14.3).
+//! Inline widgets for literal block inputs (#12, docs/guides/editor.md).
 //!
 //! A block input bound to a literal is edited in place on its node, as in
 //! ComfyUI:

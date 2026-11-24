@@ -1,4 +1,4 @@
-//! `isoline-editor`: the terminal-styled editor (docs/DESIGN.md §14).
+//! `isoline-editor`: the terminal-styled editor (docs/design/editor.md).
 //! Launch directly or via `isoline edit [FILE]`.
 
 mod app;

@@ -38,7 +38,7 @@ pub struct Options {
     pub params: Vec<(String, Vec<f64>)>,
     /// Global seed (`--seed`).
     pub seed: i64,
-    /// Where `image()` reads files from (docs/DESIGN.md §11.4).
+    /// Where `image()` reads files from (docs/design/compiler.md).
     pub images: Images,
 }
 
@@ -155,20 +155,20 @@ pub fn parse_param_value(text: &str) -> Result<Vec<f64>, String> {
 #[derive(Debug)]
 pub struct Compiled {
     /// The AST. After a parse error: every statement that parsed, plus an
-    /// error item per broken one (`file.errors`, docs/DESIGN.md §5.3).
+    /// error item per broken one (`file.errors`, docs/reference/language.md).
     pub file: ast::File,
     /// `None` if there were errors. For a graph with passes this is the
     /// final stage, which reads the passes of [`Compiled::staged`]: bake
     /// that instead.
     pub program: Option<Program>,
     /// `program` with every non-structural param loaded from a uniform slot
-    /// instead of folded (docs/DESIGN.md §5.2): what the GPU bakes, so a
+    /// instead of folded (docs/design/compiler.md): what the GPU bakes, so a
     /// change to such a param keeps the pipeline. It computes the same
     /// values; `program` stays the canonical, bit-identical reference.
     /// `None` if there were errors. For a graph with passes, the final stage
     /// of [`Compiled::gpu_staged`].
     pub gpu_program: Option<Program>,
-    /// The whole graph as a stage DAG (docs/DESIGN.md §19.6): its passes,
+    /// The whole graph as a stage DAG (docs/design/passes.md): its passes,
     /// then `program` as `main`. A graph without passes has none, and
     /// `main` is exactly `program`. `None` if there were errors.
     pub staged: Option<Staged>,
@@ -187,7 +187,7 @@ pub struct Compiled {
     /// source order, so the editor can type a plain `let` node. A `let` whose
     /// value has an error is left out.
     pub let_types: Vec<(usize, Type)>,
-    /// Every image input the graph reads (docs/DESIGN.md §11.4), also when
+    /// Every image input the graph reads (docs/design/compiler.md), also when
     /// one could not be read: the files to watch for changes (`isoline
     /// watch`, the editor's preview). Empty after a parse error.
     pub images: Vec<CheckedImage>,

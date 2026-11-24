@@ -1,4 +1,4 @@
-//! Image inputs (`image()`, docs/DESIGN.md §11.4) baked by the CPU: texels
+//! Image inputs (`image()`, docs/design/compiler.md) baked by the CPU: texels
 //! come back exactly, a wrapped image is exactly periodic (seams), a clamped
 //! one holds its edge, and bakes do not depend on the thread count.
 
@@ -96,7 +96,7 @@ fn a_bake_at_the_image_size_reads_every_texel_exactly() {
 fn a_wrapped_image_has_no_seam() {
     // Not square and not a power of two: periodic, because texel indices
     // wrap as integers. The only difference is the f32 rounding of `u + 1`
-    // (and of `(u + 1)·3` when scaled), as for any field (§10).
+    // (and of `(u + 1)·3` when scaled), as for any field (docs/guides/tiling-and-outputs.md).
     for (src, tol) in [
         ("out o = image(\"rock.png\")", 2e-6),
         (

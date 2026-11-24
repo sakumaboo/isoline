@@ -1,4 +1,4 @@
-//! The graph view model, derived from a compile (docs/DESIGN.md §5.7, §14.3).
+//! The graph view model, derived from a compile (docs/reference/language.md).
 //!
 //! Node kinds:
 //!
@@ -174,7 +174,7 @@ pub struct Node {
     /// its consumer's own instance once wired. The id keeps it apart from
     /// other transient nodes.
     pub transient: Option<u32>,
-    /// A `pass` item's subtitle, `pass 512² wrap` (docs/DESIGN.md §19.9).
+    /// A `pass` item's subtitle, `pass 512² wrap` (docs/design/passes.md).
     pub pass: Option<String>,
     /// The multi-pass builtins the statement calls (`blur`, …): the node's
     /// `▦` mark (#79, [`crate::passes::multipass_calls`]).
@@ -308,7 +308,7 @@ pub struct Edge {
     pub input: usize,
 }
 
-/// Whether wire `e` is *secondary* (#42, docs/DESIGN.md §14.1): it does not
+/// Whether wire `e` is *secondary* (#42, docs/guides/editor.md): it does not
 /// carry an image-varying field, because its source is a param (a constant)
 /// or an implicit value (`uv`, `texel`). Secondary wires are drawn dashed
 /// and dimmer; every other wire, `.at()` lookups included, is solid.
@@ -860,7 +860,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
         let Some(s) = file.stmts.get(i) else {
             break;
         };
-        // A `fn` is a template, not a node (docs/DESIGN.md §5.8.7).
+        // A `fn` is a template, not a node (docs/reference/language.md).
         if matches!(s.kind, StmtKind::Set | StmtKind::Fn) {
             continue;
         }
@@ -1235,9 +1235,9 @@ out o = a
         (i, &g.nodes[i])
     }
 
-    /// A graph with passes (docs/DESIGN.md §19) builds; a `pass` item is a
+    /// A graph with passes (docs/design/passes.md) builds; a `pass` item is a
     /// node with its grid as subtitle, and a node calling a multi-pass
-    /// builtin lists it (§19.9, #79).
+    /// builtin lists it (docs/design/passes.md, #79).
     #[test]
     fn pass_items_are_nodes() {
         let src = include_str!("../../../examples/blur.isoline");

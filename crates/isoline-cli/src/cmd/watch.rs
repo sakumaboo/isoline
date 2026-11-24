@@ -1,7 +1,7 @@
 //! `isoline watch`: rebuild on change (debounced), keep going on errors.
 //!
 //! A graph is rebuilt when its file changes, and when an image file it reads
-//! (`image("x.png")`, docs/DESIGN.md §11.4) changes, appears or disappears:
+//! (`image("x.png")`, docs/design/compiler.md) changes, appears or disappears:
 //! the folder of every image is watched too.
 
 use std::collections::{BTreeMap, BTreeSet};

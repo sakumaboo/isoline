@@ -1,4 +1,4 @@
-//! Multi-pass builtins (docs/DESIGN.md §19.5, #77): how `blur` and
+//! Multi-pass builtins (docs/design/passes.md, #77): how `blur` and
 //! `distance_transform` lower to stages, their grids, sharing, params and
 //! diagnostics. Their results are tested in `isoline-cpu/tests/kernels.rs`
 //! and `isoline-gpu/tests/crosscheck.rs`.

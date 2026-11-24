@@ -1,4 +1,4 @@
-//! The `pass` item (docs/DESIGN.md §19.3): parsing, checking (one test per
+//! The `pass` item (docs/design/passes.md): parsing, checking (one test per
 //! diagnostic), lowering to the staged IR, and formatting. Baking passes is
 //! tested in `isoline-cpu/tests/passes.rs`.
 

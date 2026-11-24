@@ -1,4 +1,4 @@
-//! Autocompletion and signature hints (#57, docs/DESIGN.md §14.3): the pure
+//! Autocompletion and signature hints (#57, docs/guides/editor.md): the pure
 //! part, shared by the editor's code pane and node editor (whose popup is
 //! drawn in `isoline-editor`) and by `isoline lsp` (#102).
 //!
@@ -442,7 +442,7 @@ pub const KEYWORDS: [(&str, &str); 7] = [
     ),
 ];
 
-/// The attributes (docs/DESIGN.md §5.7.1): name, what it inserts, help.
+/// The attributes (docs/reference/language.md): name, what it inserts, help.
 pub const ATTRS: [(&str, &str, &str); 5] = [
     (
         "pos",
@@ -540,7 +540,7 @@ fn top_level(text: &str, file: &File, compiled: &Compiled, before: usize) -> Vec
         let name = s.name.name.as_str();
         let cands = match s.kind {
             StmtKind::Param => vec![Cand::new(name, Kind::Param, param_ty(name))],
-            // A pass reads like a `let` (docs/DESIGN.md §19.2).
+            // A pass reads like a `let` (docs/design/passes.md).
             StmtKind::Let | StmtKind::Pass => vec![Cand::new(name, Kind::Let, let_ty(name))],
             StmtKind::Block => {
                 let info = compiled.blocks.iter().find(|b| b.name == name);

@@ -1,4 +1,4 @@
-//! Reload when the open file changes on disk (#103, docs/DESIGN.md §14).
+//! Reload when the open file changes on disk (#103, docs/design/editor.md).
 //!
 //! The pure parts, which `App` runs:
 //!

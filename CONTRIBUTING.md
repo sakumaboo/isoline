@@ -1,7 +1,8 @@
 # Contributing to isoline
 
-Thanks for your interest! isoline is early (0.1 MVP); the design lives in
-[`docs/DESIGN.md`](docs/DESIGN.md). Please read it before proposing larger changes.
+Thanks for your interest! isoline is early (0.1, pre-release). The design, with the
+architecture and the reasons behind it, lives in [`docs/design/`](docs/design/overview.md).
+Please read it before proposing larger changes.
 
 ## Ground rules
 
@@ -37,10 +38,37 @@ updated PNGs in your PR so reviewers can see the visual diff.
 2. Add an example or unit graph exercising it, and a periodicity test if it is a
    pattern or noise.
 3. Run `isoline nodes <name>` to check the generated docs read well, then regenerate
-   [`docs/nodes.md`](docs/nodes.md) with
+   [`docs/reference/builtins.md`](docs/reference/builtins.md) with
    `ISOLINE_BLESS=1 cargo test -p isoline-cli nodes_doc` (a test fails if it is stale).
 
 Graphs in `examples/` must be formatted (`isoline fmt examples`); a test checks this.
+
+## Documentation
+
+The docs are Markdown in [`docs/`](docs/README.md), built into a site with
+[mdBook](https://rust-lang.github.io/mdBook/): `mdbook serve docs` previews it.
+They have four parts: a tutorial (`getting-started.md`), task guides (`guides/`),
+reference pages (`reference/`) and the design (`design/`). Add a new page to
+`docs/SUMMARY.md`.
+
+- **Generated pages** are never edited by hand. A test fails when one is stale;
+  regenerate them with:
+  - `reference/builtins.md`: `ISOLINE_BLESS=1 cargo test -p isoline-cli nodes_doc`
+    (from the builtin catalogue);
+  - `reference/cli.md`: `ISOLINE_BLESS=1 cargo test -p isoline-cli cli_doc` (from the
+    clap command tree, so a new flag's help text is its documentation);
+  - `reference/editor-keys.md`: `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`
+    (from the editor's `HELP` table).
+- **Snippets are checked** (`crates/isoline-cli/tests/docs.rs`). An ```` ```isoline ````
+  block whose first line is `// examples/X.isoline …` must be that example word for
+  word; one that starts `// from examples/X.isoline` must be a run of lines from it;
+  any other must compile. Write anything else (grammar, diagnostics, partial code)
+  as ```` ```text ````.
+- **Links are checked**: relative links and their `#anchors` must resolve, and a link
+  from `docs/` must stay inside `docs/` (link to the rest of the repository with a
+  GitHub URL). CI also builds the book and checks its links.
+- **Style**: plain, direct sentences, one term per concept, and examples that
+  actually run.
 
 ## Blocks and the editor: where the tests are
 

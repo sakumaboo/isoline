@@ -1,4 +1,4 @@
-//! Passes on the canvas (docs/DESIGN.md §19.9, #79): what a node shows about
+//! Passes on the canvas (docs/design/passes.md, #79): what a node shows about
 //! passes, and the "materialise as pass" / "make plain let" toggle.
 //!
 //! - [`multipass_calls`]: the multi-pass builtins a statement calls (the
@@ -55,7 +55,7 @@ pub fn multipass_calls(s: &Stmt) -> Vec<String> {
 
 /// The subtitle of `pass` item `s`: `pass RES ADDR`, with `RES` as written
 /// (`512²`, `auto`, or a param's name) and `ADDR` the setting or, without
-/// one, the default (`wrap` when the graph tiles, §19.3).
+/// one, the default (`wrap` when the graph tiles, docs/design/passes.md).
 pub fn subtitle(text: &str, s: &Stmt, tile: bool) -> String {
     let settings = s.pass.as_deref();
     let setting = |name: &str| {
@@ -117,7 +117,7 @@ fn swap(
 
 /// Turn the top-level `let` at statement `stmt` into a `pass` item with the
 /// default settings (`res=auto`, the graph's addressing): its value is
-/// computed once on a grid and sampled (docs/DESIGN.md §19.2).
+/// computed once on a grid and sampled (docs/design/passes.md).
 pub fn materialise(text: &str, compiled: &Compiled, stmt: usize) -> Result<String, String> {
     let s = compiled.file.stmts.get(stmt).ok_or("no such statement")?;
     let name = &s.name.name;

@@ -1,4 +1,4 @@
-//! The CPU stage runner with the caller in the loop (docs/DESIGN.md §19.9,
+//! The CPU stage runner with the caller in the loop (docs/design/passes.md,
 //! #79): kept passes are reused bit for bit, progress is reported per pass,
 //! and a bake can stop between passes.
 

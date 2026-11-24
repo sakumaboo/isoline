@@ -19,10 +19,10 @@ pub enum StmtKind {
     /// `block NAME(inputs) -> outputs { body }`; the item is in [`Stmt::block`].
     Block,
     /// `fn NAME(params) -> TYPE = expr` or `{ body }`; the definition is in
-    /// [`Stmt::func`] (docs/DESIGN.md §5.8).
+    /// [`Stmt::func`] (docs/reference/language.md).
     Fn,
     /// `pass NAME [: TYPE] = expr [with settings]`: a materialised field
-    /// (docs/DESIGN.md §19.3); the settings are in [`Stmt::pass`].
+    /// (docs/design/passes.md); the settings are in [`Stmt::pass`].
     Pass,
 }
 
@@ -103,7 +103,7 @@ impl Stmt {
     }
 }
 
-/// A `block` item (docs/DESIGN.md §5.7). Every piece keeps its exact span, so
+/// A `block` item (docs/reference/language.md). Every piece keeps its exact span, so
 /// the editor can rewrite a header, a binding, the body or a single `let` by span.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
@@ -179,7 +179,7 @@ pub struct TailEntry {
     pub span: Span,
 }
 
-/// A `fn` item (docs/DESIGN.md §5.8): a reusable function, inlined at each call.
+/// A `fn` item (docs/reference/language.md): a reusable function, inlined at each call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDef {
     pub params: Vec<FnParam>,
@@ -240,7 +240,7 @@ pub struct FnParam {
     pub span: Span,
 }
 
-/// The settings of a `pass` item (docs/DESIGN.md §19.3):
+/// The settings of a `pass` item (docs/design/passes.md):
 /// `with res=512, addr=clamp`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassSettings {
@@ -298,7 +298,7 @@ pub struct File {
     /// Spans of `// comments`, in source order.
     pub comments: Vec<Span>,
     /// One entry per top-level piece of text the parser could not read as a
-    /// statement, in source order (docs/DESIGN.md §5.3). Empty when the file
+    /// statement, in source order (docs/reference/language.md). Empty when the file
     /// has no parse error. Together with `stmts` these cover every token.
     pub errors: Vec<ErrorItem>,
     /// Recovery may have read the wrong pieces as statements: a block body
@@ -387,7 +387,7 @@ pub enum ExprKind {
     /// Colour literal, already converted to linear RGBA.
     Color([f32; 4]),
     /// String literal (unescaped), only as a whole call argument: the path
-    /// of `image("rock.png")` (docs/DESIGN.md §11.4).
+    /// of `image("rock.png")` (docs/design/compiler.md).
     Str(String),
     Name(Ident),
     Call {

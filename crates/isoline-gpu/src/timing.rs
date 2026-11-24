@@ -13,7 +13,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Submission {
     /// The passes with these indices (into `Staged::passes`), recorded into
-    /// one submission (§19.7).
+    /// one submission (docs/design/passes.md).
     Passes(Range<usize>),
     /// A band of the main stage: `rows` rows from row `y0`.
     Band { y0: u32, rows: u32 },

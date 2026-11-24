@@ -1,13 +1,13 @@
 //! Textures: `f32` planes on a grid, read back by texel loads and bilinear
-//! sampling (docs/DESIGN.md §19.4).
+//! sampling (docs/design/passes.md).
 //!
 //! This is the reference for every backend. The CPU evaluates
 //! [`Op::Sample`](crate::Op::Sample) and [`Op::Load`](crate::Op::Load) with
 //! these functions; the GPU mirrors them in WGSL with `textureLoad` and the
-//! same arithmetic, never with a hardware sampler (§19.10, item 5). Passes use
+//! same arithmetic, never with a hardware sampler (docs/design/passes.md). Passes use
 //! them, and so can any other grid of values read as a field (image inputs).
 //!
-//! Grid conventions are those of output pixels (§9): texel `(i, j)` of a
+//! Grid conventions are those of output pixels (docs/design/backends.md): texel `(i, j)` of a
 //! `W×H` texture sits at `uv = ((i + 0.5)/W, (j + 0.5)/H)`.
 //!
 //! **Texel indices.** A coordinate is turned into texel space with
@@ -126,7 +126,7 @@ impl Texture {
     /// At the centre of pixel `(x, y)` of a `W×H` image, with the texture
     /// also `W×H`, this is exactly texel `(x, y)`: `floor(((x + 0.5)/W)·W)`
     /// is `x` in `f32` for every `x < 2^22`. This is the aligned read of
-    /// §19.4 ([`crate::Op::Load`]).
+    /// docs/design/passes.md ([`crate::Op::Load`]).
     #[inline(always)]
     pub fn load(&self, c: usize, u: f32, v: f32) -> f32 {
         let i = floor_index(u * self.width as f32);
@@ -167,14 +167,14 @@ impl Texture {
     }
 }
 
-/// A decoded image input (`image("x.png")`, docs/DESIGN.md §11.4): four
+/// A decoded image input (`image("x.png")`, docs/design/compiler.md): four
 /// planes of linear `f32` (R, G, B, A, channel-major like [`Texture`]),
 /// already converted from the file's colour space on the host, so every
 /// backend reads exactly the same values.
 ///
 /// Two images are the same input when their size and [`ImageData::hash`]
 /// agree: the hash covers the file's bytes and the colour space it was
-/// decoded with, and it is what build stamps see (§13.1).
+/// decoded with, and it is what build stamps see (docs/guides/cli.md).
 #[derive(Clone)]
 pub struct ImageData {
     /// The path as written in the graph (for `isoline ir` and messages).
@@ -224,7 +224,7 @@ impl ImageData {
 }
 
 /// How an image file's colour values are turned into linear values
-/// (docs/DESIGN.md §11.4). Alpha is always linear.
+/// (docs/design/compiler.md). Alpha is always linear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorSpace {
     /// Decode RGB with the sRGB transfer function (colour textures).

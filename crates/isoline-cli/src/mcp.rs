@@ -1,5 +1,5 @@
 //! `isoline mcp`: the CLI as an MCP server over stdin/stdout (#123,
-//! docs/DESIGN.md §14.7), for clients that speak MCP rather than run
+//! docs/design/editor.md), for clients that speak MCP rather than run
 //! commands.
 //!
 //! It is a thin adapter with no logic of its own: each tool *is* a command.

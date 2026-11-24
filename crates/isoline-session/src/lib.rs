@@ -1,5 +1,5 @@
-//! The live session of the isoline editor (#104, #122, docs/DESIGN.md
-//! §14.6): how an external program (a script, an agent, a file watcher, a
+//! The live session of the isoline editor (#104, #122, docs/reference/session-protocol.md):
+//! how an external program (a script, an agent, a file watcher, a
 //! test harness, …) drives the open editor.
 //!
 //! Each running `isoline-editor` listens on a **local** endpoint (a named

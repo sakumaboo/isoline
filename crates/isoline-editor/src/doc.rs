@@ -295,7 +295,7 @@ pub use isoline_edit::doc::compile_at;
 pub const STRUCTURAL_MARK: &str = "◆";
 
 /// The hover note for a structural param's slider; `None` for a param whose
-/// change only rewrites the GPU's uniform buffer (docs/DESIGN.md §5.2).
+/// change only rewrites the GPU's uniform buffer (docs/design/compiler.md).
 pub fn structural_note(p: &isoline_lang::ParamInfo) -> Option<&'static str> {
     p.structural.then_some(
         "structural: its value shapes the program (an octave count, a seed, a tiling \

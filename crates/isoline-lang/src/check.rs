@@ -3,7 +3,7 @@
 //! Params and settings are compile-time constants and are folded here; every
 //! `int` expression must constant-fold. A param stays visible in the tree as
 //! [`TKind::Param`] (with its folded value), so lowering can either fold it or
-//! load it from a uniform slot (docs/DESIGN.md §5.2). Builtin calls are bound
+//! load it from a uniform slot (docs/design/compiler.md). Builtin calls are bound
 //! against their signatures (positional + named arguments, defaults filled in).
 
 use std::collections::{BTreeSet, HashMap};
@@ -39,7 +39,7 @@ pub enum TKind {
     Texel,
     Let(usize),
     /// A read of pass `index` (into [`Checked::passes`]) at the current
-    /// coordinate (docs/DESIGN.md §19.2).
+    /// coordinate (docs/design/passes.md).
     Pass(usize),
     /// Re-typed (splat / vec4↔color / sdf→float) inner expression.
     Cast(Box<TExpr>),
@@ -73,7 +73,7 @@ pub enum TArg {
     Hex([f32; 4], Span),
 }
 
-/// An image input read by `image()` (docs/DESIGN.md §11.4).
+/// An image input read by `image()` (docs/design/compiler.md).
 #[derive(Clone, Debug)]
 pub struct CheckedImage {
     /// The path as written.
@@ -138,7 +138,7 @@ pub struct ParamInfo {
     /// Span of the value expression in the source (rewritten by the editor).
     pub value_span: Span,
     pub stmt_span: Span,
-    /// The param's value shapes the program (docs/DESIGN.md §5.2): it reaches
+    /// The param's value shapes the program (docs/design/compiler.md): it reaches
     /// an argument that must be a constant (`octaves`, `freq`, `seed`, …), a
     /// setting, or the value of another structural param. Changing it
     /// rebuilds the GPU pipeline; changing any other param only rewrites the
@@ -172,7 +172,7 @@ pub struct CheckedOutput {
     pub span: Span,
 }
 
-/// A `block` item, for the editor (docs/DESIGN.md §5.7). Spans index the
+/// A `block` item, for the editor (docs/reference/language.md). Spans index the
 /// source, so the editor can rewrite a header, a binding or the body by span.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockInfo {
@@ -232,7 +232,7 @@ pub struct BlockOutputInfo {
     pub ty: Option<Type>,
 }
 
-/// A `pass` item (docs/DESIGN.md §19.3), with its settings resolved.
+/// A `pass` item (docs/design/passes.md), with its settings resolved.
 #[derive(Clone, Debug)]
 pub struct CheckedPass {
     pub name: String,
@@ -331,7 +331,7 @@ struct BlockScope {
     outputs: Vec<(String, Binding)>,
 }
 
-/// Set while checking a block or `fn` body (the closed scope, §5.7.3, §5.8.2).
+/// Set while checking a block or `fn` body (the closed scope, docs/reference/language.md).
 struct BodyCtx {
     block: String,
     /// The body is a `fn`'s (for messages).
@@ -364,7 +364,7 @@ enum Binding {
     Pass { idx: usize, ty: Type },
 }
 
-/// A checked `fn` definition (docs/DESIGN.md §5.8).
+/// A checked `fn` definition (docs/reference/language.md).
 struct FnScope<'a> {
     name: String,
     stmt: usize,
@@ -394,7 +394,7 @@ struct Checker<'a> {
     /// Every `fn` in the file: name → statement index.
     fn_stmts: HashMap<String, usize>,
     /// Non-zero while checking a `fn` definition (not a call): parameters
-    /// are not constant, so constness errors are left to the calls (§5.8.4).
+    /// are not constant, so constness errors are left to the calls (docs/reference/language.md).
     defining: usize,
     scope: HashMap<String, Def>,
     /// Index of the statement being checked (for define-before-use).
@@ -1044,7 +1044,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// A `pass` item (docs/DESIGN.md §19.3): checked like a `let`, plus its
+    /// A `pass` item (docs/design/passes.md): checked like a `let`, plus its
     /// settings. Its value sees the same scope as a `let` there; lowering
     /// binds `uv` and `texel` to the pass's grid.
     fn pass_stmt(&mut self, s: &Stmt, i: usize) {
@@ -1106,7 +1106,7 @@ impl<'a> Checker<'a> {
     }
 
     /// A `pass` item's `with` settings, with the defaults filled in: `res`
-    /// is `auto` and `addr` follows `tile` (§19.3). `None` after an error.
+    /// is `auto` and `addr` follows `tile` (docs/design/passes.md). `None` after an error.
     fn pass_settings(&mut self, s: &Stmt) -> Option<(Res, Addr)> {
         let mut res = Res::Auto;
         let mut addr = None;
@@ -1245,7 +1245,7 @@ impl<'a> Checker<'a> {
         binding
     }
 
-    /// A `block` item (docs/DESIGN.md §5.7). Every input, body `let` and output
+    /// A `block` item (docs/reference/language.md). Every input, body `let` and output
     /// becomes an ordinary let, so lowering inlines the block.
     fn block_stmt(&mut self, s: &Stmt, i: usize) {
         let b = s
@@ -1520,7 +1520,7 @@ impl<'a> Checker<'a> {
         self.diags.iter().filter(|d| d.is_error()).count()
     }
 
-    /// A `fn` item (docs/DESIGN.md §5.8): its header, then its body once, with
+    /// A `fn` item (docs/reference/language.md): its header, then its body once, with
     /// every parameter a non-constant value of its declared type. A `fn` with
     /// errors is poisoned: its calls are silently errors.
     fn fn_stmt(&mut self, s: &'a Stmt, i: usize) {
@@ -1595,7 +1595,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Check `fn` `fi`'s body in its closed scope (§5.8.2) and return its
+    /// Check `fn` `fi`'s body in its closed scope (docs/reference/language.md) and return its
     /// result, coerced to the return type and spanning `span`. `args` has one
     /// entry per parameter for a call (`None` takes the default); `None`
     /// checks the definition instead, with placeholder parameters.
@@ -1686,7 +1686,7 @@ impl<'a> Checker<'a> {
         TExpr { span, ..result }
     }
 
-    /// A call to `fn` `fi` (§5.8.4): bind and type the arguments in the
+    /// A call to `fn` `fi` (docs/reference/language.md): bind and type the arguments in the
     /// caller's scope, then inline the body.
     fn call_fn(&mut self, fi: usize, func: &Ident, args: &[Arg], span: Span) -> TExpr {
         let def = self.fns[fi].def;
@@ -1769,7 +1769,7 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// Is an input's binding a wire (§5.7.2): a top-level name or `block.output`?
+    /// Is an input's binding a wire (docs/reference/language.md): a top-level name or `block.output`?
     fn wire(&self, binding: Option<&Expr>) -> Option<Wire> {
         match &binding?.kind {
             ExprKind::Name(id) if !IMPLICIT.contains(&id.name.as_str()) => Some(Wire {
@@ -1799,7 +1799,7 @@ impl<'a> Checker<'a> {
     }
 
     /// W0005–W0007: attributes are editor metadata, so problems are warnings
-    /// (docs/DESIGN.md §5.7.1).
+    /// (docs/reference/language.md).
     fn attributes(&mut self, s: &Stmt) {
         const KNOWN: [&str; 7] = ["pos", "preview", "collapsed", "color", "doc", "uv", "texel"];
         let number = |e: &Expr| match &e.kind {
@@ -2234,7 +2234,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Resolve and read the image of a `image()` call (docs/DESIGN.md §11.4):
+    /// Resolve and read the image of a `image()` call (docs/design/compiler.md):
     /// its index into [`Checked::images`], or `None` after an error.
     fn image(&mut self, text: &str, span: Span, space: Option<ColorSpace>) -> Option<usize> {
         let env = self.images;
@@ -2878,7 +2878,7 @@ impl<'a> Checker<'a> {
                 }
                 match p.kind {
                     // In a `fn` definition, parameters are not constant yet:
-                    // each call checks constness against its arguments (§5.8.4).
+                    // each call checks constness against its arguments (docs/reference/language.md).
                     Kind::ConstInt | Kind::ConstFloat | Kind::Freq
                         if self.defining > 0 && t.konst.is_none() => {}
                     Kind::ConstInt | Kind::ConstFloat => match t.konst {

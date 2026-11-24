@@ -1,4 +1,4 @@
-//! The terminal look (docs/DESIGN.md §14.1): monospace everywhere, one accent,
+//! The terminal look (docs/guides/editor.md): monospace everywhere, one accent,
 //! square corners, no shadows, box-drawing borders with inset titles. The node
 //! canvas is the exception: rounded node boxes on a dotted field.
 
@@ -36,7 +36,7 @@ pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
 pub const BLOCK: Color32 = Color32::from_rgb(0x5f, 0x87, 0xaf);
 
 /// The stripe on a `pass` node's left edge, and the `▦` mark on nodes that
-/// call a multi-pass builtin (#79, docs/DESIGN.md §19.9): a muted blue,
+/// call a multi-pass builtin (#79, docs/design/passes.md): a muted blue,
 /// greyer and darker than [`BLOCK`] so the two kinds stay apart.
 pub const PASS: Color32 = Color32::from_rgb(0x5a, 0x6e, 0x96);
 

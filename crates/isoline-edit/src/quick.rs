@@ -1,4 +1,4 @@
-//! Quick expressions in the add-node palette (#87, docs/DESIGN.md §14.3):
+//! Quick expressions in the add-node palette (#87, docs/guides/editor.md):
 //! type a formula such as `(_ + 7) / 4` or `fbm(_, 5, 7)` and the palette's
 //! top entry inserts it as a `let`.
 //!

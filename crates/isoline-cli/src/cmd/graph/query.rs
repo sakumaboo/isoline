@@ -1,6 +1,6 @@
 //! `isoline graph show | node | deps | users | doc`: the graph as the
-//! editor's canvas shows it, as text or JSON (`"schema": 1`, docs/DESIGN.md
-//! §14.4).
+//! editor's canvas shows it, as text or JSON (`"schema": 1`,
+//! docs/reference/session-protocol.md).
 
 use std::collections::VecDeque;
 

@@ -1,5 +1,5 @@
 // examples/outline.isoline — islands outlined through the distance transform
-// (docs/DESIGN.md §19.5): `distance_transform` turns the fbm mask into an exact
+// (docs/guides/passes.md): `distance_transform` turns the fbm mask into an exact
 // signed distance field, so the coastline has an even width everywhere and the
 // depth lines offshore are evenly spaced, which `fbm - level` would not give.
 param level = 0.5 in 0.3..0.7

@@ -1,5 +1,5 @@
 
-// ---- pass reads (docs/DESIGN.md §19.4) ----------------------------------------
+// ---- pass reads (docs/design/passes.md) ----------------------------------------
 // Mirrors isoline_core::sample: manual bilinear from textureLoad (never a
 // hardware sampler), weights in f32 in the same order, integer addressing.
 

@@ -1,0 +1,217 @@
+# Session protocol
+
+This page specifies the JSON that `isoline graph`, the live session and `isoline mcp`
+read and write. [Scripts and agents](../guides/agents.md) shows how to use them.
+
+## `isoline graph` output
+
+With `--json`, every `graph` command prints one JSON object on stdout with
+`"schema": 1`. A change that removes or renames a field bumps `schema`; new fields
+may appear without a bump.
+
+### Queries
+
+| Command | Result fields |
+|---|---|
+| `graph show FILE` | `nodes`, `wires`, `fns`, `diagnostics` |
+| `graph node FILE NAME` | one node as in `nodes`, plus `code`, `span`, `help`, `deps`, `users` |
+| `graph deps FILE NAME [--depth N]`, `graph users …` | `nodes`: `[{name, kind, depth}]`, breadth first, upstream or downstream |
+| `graph doc FILE NAME` | `found` (`node`, `fn`, `builtin` or `implicit`) and `text`, the editor's hover help |
+
+A node:
+
+```json
+{"name": "mask", "kind": "block", "subtitle": "", "form": "block",
+ "pos": [600, 80], "collapsed": false, "preview": true, "error": false,
+ "doc": "…", "color": "#rrggbbaa", "op": "worley",
+ "inputs": [{"name": "d", "type": "sdf",
+             "binding": {"kind": "wire", "from": ["shape.s"]}},
+            {"name": "soft", "type": "float",
+             "binding": {"kind": "value", "text": "0.004", "from": []}}],
+ "outputs": [{"name": "m", "type": "float"}],
+ "instance": {"of": "uv", "consumer": "height", "offset": [-160, 0], "written": true},
+ "broken": {"text": "…", "message": "…"}}
+```
+
+- `kind`: the statement keyword (`param`, `let`, `out`, `pass`, `block`), `uv` or
+  `texel` for an implicit value's node, or `error` for a statement that does not
+  parse (with `broken`).
+- `form`: `compact`, `block`, `call` or `expr`.
+- `preview`: `null`, `true`, or the output that `#[preview(o)]` names.
+- `binding.kind`: `wire`, `value` (a literal or expression written there), `default`
+  (an omitted call argument), `expr` (a read-only chip; `from` lists the names it
+  reads) or `none`.
+- `op`, `doc`, `color`, `instance` and `broken` appear only when they apply. `type` is
+  `null` when the checker does not know it.
+
+A wire is `{from, output, to, input, secondary}`. Diagnostics are the objects that
+`isoline check --message-format json` prints.
+
+### Edit results
+
+```text
+{"schema": 1, "ok": true, "file", "written", "edits": [{op, label, note}],
+ "new", "changed", "removed", "diagnostics"}
+```
+
+`label` is the editor's undo label (`connected gap → mask.soft`). `new`, `changed` and
+`removed` are statement names (`out:NAME` for an `out`). With `--dry-run` the result
+also has `diff`.
+
+Errors are `{"schema": 1, "ok": false, "type": "error", "message", …}`, with `edit` (0-based)
+and `op` for a refused edit, and `diagnostics` for a result that would not compile.
+
+### Edit lists
+
+`graph apply FILE EDITS.json` reads a JSON list of edits, or `{"edits": […]}`; `-`
+reads stdin. Each edit is an object with `op` and the command's arguments by name,
+applied to the result of the one before. If any edit fails, or the result would not
+compile, nothing is written and the error names the edit.
+
+```json
+[{"op": "add", "entry": "fbm", "name": "detail", "at": [880, 400], "from": "mask"},
+ {"op": "rename", "node": "mask", "to": "cutout"},
+ {"op": "wire", "from": "gap", "to": "cutout.soft"},
+ {"op": "unwire", "to": "cutout.soft", "from": "gap"},
+ {"op": "set", "to": "detail.octaves", "value": "6"},
+ {"op": "mv", "node": "detail", "at": [880, 520]},
+ {"op": "rm", "nodes": ["detail"]},
+ {"op": "dup", "node": "shape"}, {"op": "promote", "node": "height"},
+ {"op": "inline", "node": "height"},
+ {"op": "collapse", "node": "shape", "on": true},
+ {"op": "preview", "node": "shape", "output": "s", "on": false}]
+```
+
+## The live session
+
+### Transport
+
+Each running `isoline-editor` listens on a local endpoint only: a named pipe on
+Windows, a Unix socket elsewhere. There is no network listener. It writes a session
+file `<pid>.json`, `{"protocol", "pid", "file", "endpoint", "token", "started"}`, into
+a per-user folder:
+
+- Windows: `%LOCALAPPDATA%\isoline\sessions`;
+- elsewhere: `$XDG_RUNTIME_DIR/isoline`, else `~/.local/state/isoline/sessions`
+  (folder mode `0700`, files `0600`);
+- `ISOLINE_SESSION_DIR` overrides both.
+
+The token is 128 random bits from the operating system, and every request carries
+it (compared in constant time). Closing the editor, or turning external access off,
+removes the file; `isoline session ls` removes the files of editors that died.
+
+### Requests and responses
+
+One request per connection, one line of JSON each way:
+
+```text
+→ {"v": 1, "token": "…", "cmd": "state", "args": {…}, "as": "claude"}
+← {"v": 1, "ok": true, …fields}
+← {"v": 1, "ok": false, "error": {"code": "…", "message": "…", …}}
+```
+
+- `"as"` is optional: who the request is from. It names the undo step of an `edit`
+  (`claude: set mask.soft`), a `mark`'s `actor`, a `toast`, and their events'
+  `actor`; without it they say `external`. A name is 1 to 32 printable characters:
+  no control characters, no invisible formatting characters, not all spaces, and not
+  `user`. A bad name is refused with `usage`. It is a label only; the token is the
+  only access check.
+- `"v"` changes only for a change that would break a client or an editor speaking the
+  same number. New optional fields keep it at 1.
+
+Error codes: `version` (another `"v"`), `token`, `bad_request`, `unknown_command`,
+`usage` (bad arguments), `not_found` (no such node, output or mark), `permission`,
+`refused` (an edit that fails or would not compile), `conflict` (the user is typing
+there), `stale` (`revision` moved on), `busy` (the editor did not answer in 15 s),
+`failed`. The CLI exits 2 for `usage`, `not_found` and `unknown_command`, 3 when it
+can't reach an editor, and 1 otherwise.
+
+### Commands
+
+| `cmd` | `args` | Answer |
+|---|---|---|
+| `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
+| `state` | | `file`, `dirty`, `revision`, `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
+| `events` | `since`, `wait` (seconds, at most 60) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
+| `text` | | `text`, `file`, `revision`: the buffer, unsaved edits included |
+| `select` | `nodes` | `selection` |
+| `focus` | `node` | selects the node and frames it |
+| `frame` | `what`: `all` or `selection` | |
+| `open` | `node` | opens the node's editor |
+| `preview` | `output` | shows that output in the preview |
+| `cursor` | `line`, `col` (1-based) | `cursor` |
+| `mode` | `mode`: `normal` or `insert` | |
+| `mark` | `nodes`, or `code` `{from: [l, c], to: [l, c]}`; `label`, `ttl` (seconds) | `mark` `{id, label, actor, …}` |
+| `unmark` | `id` (a number or `"all"`) | `removed` |
+| `toast` | `text` | (shown as `NAME: text`) |
+| `gpu-reset` | | `reset: "requested"`, `generation`: drops the preview's GPU device and bakes again on a new one |
+| `snapshot` | `what`: `preview`, `canvas` or `node`; `node`; `out` (an absolute path) | `path`, `width`, `height` |
+| `edit` | `edits` (an [edit list](#edit-lists)), `revision`? | `edits` `[{op, label, note}]`, `label`, `new`, `changed`, `removed`, `changed_text`, `diagnostics` |
+
+Nodes are named as in `isoline graph`. `open`, `cursor` and `mode normal` are refused
+while the user is typing, since they would take the keyboard. With read-only
+permission, only `hello`, `state`, `events`, `text` and `snapshot` are answered;
+everything else is `permission`.
+
+### Events
+
+Kinds: `selection`, `mode`, `focus`, `edit` (`actor` is `user`, the caller's `"as"`
+name, or `external`; with `revision` and the undo `label`), `saved`, `reloaded` (the
+file changed on disk; not an `edit`), `opened`, `mark` (`actor` as for `edit`),
+`toast` (`actor`, `text`) and `permission`. The counter numbers them. The log keeps
+the last 1000; an older `since` gets `"truncated": true` on its first event. `hello`
+and `events` are answered at once, so a long poll never waits for the editor's next
+frame.
+
+### The `bake` object
+
+`state`'s `bake` describes the last preview bake, as the status bar's bake-time
+tooltip shows it:
+
+- `backend` (`cpu` or `gpu`), `generation`, `ms` (the whole bake);
+- `timing`, on the GPU: `open_ms` (opening the device, on the first bake and the
+  first after a reset), `pipeline_ms`, `compile_ms`, `cache_hits`, `cache_misses`,
+  `upload_ms`, `gpu_ms`, `readback_ms`, `other_ms` (the rest: buffers, encoding,
+  validation, the pass cache), `submissions` and `total_ms` (the GPU bake alone). The
+  `_ms` parts other than `compile_ms` and `total_ms` add up to `ms`;
+- `passes` `{run, cached}`;
+- `thumbs_ms`, the thumbnails' bake;
+- `gpu` `{adapter, backend, device_type, driver, software, cached_pipelines, health,
+  health_detail?, resets}`, where `health` is `ok`, `degraded` (uncaptured GPU
+  errors) or `lost`;
+- `slow`, the slow-bake hint's run;
+- `error`.
+
+`ISOLINE_PROFILE=1` makes the editor log one line per bake to stderr with the same
+fields.
+
+## MCP
+
+`isoline mcp` derives its tools from the CLI's command tree: one tool per leaf of
+`check`, `build`, `fmt`, `nodes`, `graph` and `session`, named by its path
+(`graph set` → `graph_set`, `session gpu-reset` → `session_gpu_reset`). `watch`,
+`ir`, `lsp`, `mcp`, `init` and `edit` are left out.
+
+- **Arguments.** Each argument becomes a property of the input schema: an option by
+  its flag (`--dry-run` → `dry_run`, `--as` → `as`, `--param` → `param`), a
+  positional by its name (`file`, `names`), unless a positional already has that
+  name (`fmt --paths` → `path_mode`). A switch is a boolean, a repeatable or
+  multi-value argument an array, a choice a string `enum`, a number `integer` or
+  `number`. The help text is the description. The JSON switch (`--json`,
+  `--message-format json`) is always on and not exposed, nor is `nodes --markdown`.
+  `graph apply` does not accept `-` (stdin).
+- **Results.** Success returns the command's stdout as text, and as structured
+  content: its JSON object, or `{"messages": […]}` when it printed several lines (as
+  `build` and `check` of several files do). A non-zero exit is a tool error with
+  `{"ok": false, "code", "message", "exit_code", "output"}`. `code` is the editor's
+  error code, else the first error diagnostic's code (`E0201`), else `diagnostics`,
+  `usage` or `io` for exit 1, 2 or 3. Bad arguments are `usage` errors with the
+  parser's message; an unknown tool is a JSON-RPC `invalid_params` error.
+  `session_snapshot` adds the PNG as image content. `session_events` waits at most
+  30 s.
+- **`as`.** Commands that take `--as` default it to the client's name
+  (`clientInfo.name` from `initialize`, or the request's `_meta` client info), made
+  valid: control and invisible characters become spaces, spaces collapse, the ends
+  are trimmed and the name is cut to 32 characters. A name that is still invalid is
+  dropped, and the caller is `external`. On `graph` edits it is passed only with
+  `live`. An `as` argument overrides it.

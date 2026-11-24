@@ -1,4 +1,4 @@
-//! Help tooltips (#40, docs/DESIGN.md §14.3): what an item is and how to use
+//! Help tooltips (#40, docs/guides/editor.md): what an item is and how to use
 //! it, as plain text.
 //!
 //! One pure function per item kind, shared by every place that shows it:

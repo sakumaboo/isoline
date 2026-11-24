@@ -1,4 +1,4 @@
-//! `pass` items baked by the CPU stage runner (docs/DESIGN.md §19): a pass of
+//! `pass` items baked by the CPU stage runner (docs/design/passes.md): a pass of
 //! a field reproduces the field (exactly when the read is aligned, within
 //! bilinear sampling error otherwise), wrapped passes tile, and bakes are
 //! deterministic.

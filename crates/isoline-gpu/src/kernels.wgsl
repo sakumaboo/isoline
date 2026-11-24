@@ -1,4 +1,4 @@
-// ---- operator kernels (docs/DESIGN.md §19.5) ----------------------------------
+// ---- operator kernels (docs/design/passes.md) ----------------------------------
 // Mirrors isoline-cpu's kernels.rs: the same loops in the same order. The host
 // fills `K` and, for the blur, the weights (isoline_core::kernel::blur_weights).
 // `$FORMAT` and the `$…` constants are substituted by wgsl::kernel_source.

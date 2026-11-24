@@ -1,4 +1,4 @@
-//! The checks before a staged bake (docs/DESIGN.md §19.7): pass grids and
+//! The checks before a staged bake (docs/design/passes.md): pass grids and
 //! bindings against the device's limits, and the GPU memory the bake needs
 //! against a budget. All pure arithmetic over the [`Staged`] program, so it
 //! is tested without a GPU.
@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use isoline_core::Staged;
 
-/// The most passes recorded into one GPU submission (§19.12, item 14), so a
+/// The most passes recorded into one GPU submission (docs/design/passes.md), so a
 /// long chain stays under the OS GPU watchdog (2 s on Windows).
 pub const PASSES_PER_SUBMISSION: usize = 16;
 
@@ -548,7 +548,7 @@ mod tests {
         }
     }
 
-    /// Every erosion step is passes of the DAG (§19.5), so a long
+    /// Every erosion step is passes of the DAG (docs/design/passes.md), so a long
     /// simulation is cut into submissions and its textures count against
     /// the budget like any others.
     #[test]

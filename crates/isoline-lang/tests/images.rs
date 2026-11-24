@@ -1,4 +1,4 @@
-//! Image inputs, `image("x.png")` (docs/DESIGN.md §11.4): checking, the
+//! Image inputs, `image("x.png")` (docs/design/compiler.md): checking, the
 //! diagnostics on the path, lowering to image passes, and thumbnails. The
 //! files come from an in-memory loader; decoding real files is tested in
 //! `isoline-io`, and baking them in `isoline-cpu` / `isoline-gpu`.
@@ -236,7 +236,7 @@ fn image_reads_work_in_lets_blocks_fns_and_at() {
 #[test]
 fn derivatives_of_an_image_step_at_least_one_texel() {
     // `normal_from_height` of an image read uses the image's texel (1/6 ×
-    // 1/4 here), not the bake's (1/32), as for a pass (§19.4).
+    // 1/4 here), not the bake's (1/32), as for a pass (docs/design/passes.md).
     let c = clean("out n = normal_from_height(image(\"tex/h.exr\").r)", mem());
     let text = c.staged.unwrap().to_string();
     assert!(text.contains("0.16666667"), "{text}");

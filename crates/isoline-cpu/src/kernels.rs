@@ -1,4 +1,4 @@
-//! The operator kernels on the CPU (docs/DESIGN.md §19.5): the separable
+//! The operator kernels on the CPU (docs/design/passes.md): the separable
 //! blur, the two stages of the exact distance transform, and the passes of
 //! thermal and hydraulic erosion (per texel in [`isoline_core::erosion`]). The shared
 //! definitions (weights, constants, the column algorithm) are in

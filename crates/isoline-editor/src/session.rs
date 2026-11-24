@@ -1,5 +1,5 @@
-//! The editor's side of the live session (#104, #122, docs/DESIGN.md
-//! §14.6): what an external program (a script, an agent, …) reaches with
+//! The editor's side of the live session (#104, #122, docs/reference/session-protocol.md):
+//! what an external program (a script, an agent, …) reaches with
 //! `isoline session …` and `isoline graph … --live`.
 //!
 //! Window-free, so it runs headless in tests:

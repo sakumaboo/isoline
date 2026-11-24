@@ -1,4 +1,4 @@
-//! File paths in graph source (#99, docs/DESIGN.md §11.4): which string
+//! File paths in graph source (#99, docs/design/compiler.md): which string
 //! arguments are paths, and the pure path arithmetic the editor and the CLI
 //! share to write them relative to the graph or absolute.
 //!

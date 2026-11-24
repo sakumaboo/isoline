@@ -1,6 +1,6 @@
 //! Encoding baked outputs to PNG and OpenEXR, deterministically.
 //!
-//! Default encoding by output type (docs/DESIGN.md §12):
+//! Default encoding by output type (docs/guides/tiling-and-outputs.md):
 //!
 //! | type          | PNG                          | EXR             |
 //! |---------------|------------------------------|-----------------|

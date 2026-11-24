@@ -8,7 +8,7 @@ pub enum PreviewBackend {
     Gpu,
     /// The GPU when one is available, else the CPU (the default, as in the
     /// CLI). A param drag on the GPU only rewrites its uniform buffer
-    /// (docs/DESIGN.md §5.2, open question 18).
+    /// (docs/design/compiler.md).
     Auto,
 }
 

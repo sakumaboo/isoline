@@ -6,10 +6,10 @@
 //! baked in row bands so a single storage binding stays within the device
 //! limits. Compiled pipelines are cached by a hash of the WGSL source, which
 //! depends only on a program's structure: its uniform slots (params, docs/
-//! DESIGN.md §5.2) are written to the uniform buffer on every bake, so a
+//! docs/design/compiler.md) are written to the uniform buffer on every bake, so a
 //! program that differs only in them reuses the pipeline.
 //!
-//! **Stages** (docs/DESIGN.md §19.7). [`Gpu::bake_staged`] runs a [`Staged`]
+//! **Stages** (docs/design/passes.md). [`Gpu::bake_staged`] runs a [`Staged`]
 //! program's passes in order, one compute dispatch each, recorded into
 //! submissions of at most [`budget::PASSES_PER_SUBMISSION`] passes, into
 //! intermediate `r32float` / `rgba32float` textures on their own grids; the
@@ -19,13 +19,13 @@
 //! submission of the last stage that reads it is submitted. Before anything
 //! is allocated, the bake is checked against the device's limits and a
 //! memory budget ([`budget`]). A program without passes bakes exactly as
-//! [`Gpu::bake`] does. An image input (`image()`, docs/DESIGN.md §11.4) is a
+//! [`Gpu::bake`] does. An image input (`image()`, docs/design/compiler.md) is a
 //! pass whose texture is uploaded from its decoded `f32` texels instead of
 //! computed.
-//! An operator pass (`blur`, `distance_transform`, §19.5) is a fixed WGSL
+//! An operator pass (`blur`, `distance_transform`, docs/design/passes.md) is a fixed WGSL
 //! kernel over the texture of the pass it reads; the blur's weights are
 //! computed on the host and uploaded, so both backends use the same ones
-//! (§19.8).
+//! (docs/design/passes.md).
 
 pub mod budget;
 mod health;
@@ -129,7 +129,7 @@ struct Core {
     health: Arc<Mutex<health::State>>,
 }
 
-/// The process's shared device (docs/DESIGN.md §8.1), opened by the first
+/// The process's shared device (docs/design/backends.md), opened by the first
 /// [`Gpu::shared`] and replaced by [`Gpu::reset`] on a shared handle.
 static SHARED: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 
@@ -144,7 +144,7 @@ enum Source {
 
 /// A handle on a headless GPU device and its pipeline cache.
 ///
-/// **One device per process** (docs/DESIGN.md §8.1). [`Gpu::shared`] is the
+/// **One device per process** (docs/design/backends.md). [`Gpu::shared`] is the
 /// handle to use: every caller in the process (the editor's preview, its
 /// `:bake` and export, `watch`, `mcp`, the tests) gets the same wgpu
 /// `Instance`, `Device`, queue and pipeline cache, opened lazily on the
@@ -190,7 +190,7 @@ impl std::ops::Deref for Dev {
 }
 
 /// The layout entry of a texture read with `textureLoad` (never through a
-/// sampler, §19.4) at `binding`. Pass textures use it, and so can any other
+/// sampler, docs/design/passes.md) at `binding`. Pass textures use it, and so can any other
 /// grid read as a field (image inputs).
 pub fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -207,7 +207,7 @@ pub fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// The texture format of a grid of `channels` (1–4) `f32` planes: `r32float`
-/// for one, else `rgba32float` (§19.7). Both allow storage writes and
+/// for one, else `rgba32float` (docs/design/passes.md). Both allow storage writes and
 /// unfiltered loads in core WebGPU.
 pub fn texture_format(channels: u8) -> wgpu::TextureFormat {
     if channels == 1 {
@@ -336,7 +336,7 @@ fn shared_slot() -> std::sync::MutexGuard<'static, Option<Arc<Core>>> {
 }
 
 impl Gpu {
-    /// A handle on the process's shared device (docs/DESIGN.md §8.1): the
+    /// A handle on the process's shared device (docs/design/backends.md): the
     /// first call opens it, then every caller on any thread gets the same
     /// wgpu `Instance`, `Device`, queue and pipeline cache. Use this rather
     /// than [`Self::new`]. When opening fails, the error is returned and the
@@ -551,7 +551,7 @@ impl Gpu {
     }
 
     /// Bake a staged program at `width × height` (the size of the main stage
-    /// and of every `auto` pass), §19.7. Each pass is one dispatch into its
+    /// and of every `auto` pass), docs/design/passes.md. Each pass is one dispatch into its
     /// own texture; passes are recorded into submissions of at most
     /// [`budget::PASSES_PER_SUBMISSION`] (see
     /// [`Self::with_passes_per_submission`]), and a texture is freed once the
@@ -584,8 +584,8 @@ impl Gpu {
         Ok(baked.expect("NoHooks never stops a bake"))
     }
 
-    /// [`Self::bake_staged`] with the caller in the loop (docs/DESIGN.md
-    /// §19.9): pass textures that `hooks` kept are reused, and the passes
+    /// [`Self::bake_staged`] with the caller in the loop (docs/design/passes.md):
+    /// pass textures that `hooks` kept are reused, and the passes
     /// only they read are not run ([`isoline_core::stages::plan`]); each
     /// computed pass's texture is handed to `hooks` once its submission has
     /// finished; and `hooks` can stop the bake before each submission and
@@ -1044,7 +1044,7 @@ impl Dev {
         })
     }
 
-    /// Record an operator pass (§19.5) into `enc`: its fixed kernel over the
+    /// Record an operator pass (docs/design/passes.md) into `enc`: its fixed kernel over the
     /// texture of the pass it reads, with its own uniform block and, for the
     /// blur, the host's weights. One dispatch into a new texture.
     #[allow(clippy::too_many_arguments)]
@@ -1147,7 +1147,7 @@ impl Dev {
         Ok(tex)
     }
 
-    /// Upload an image input (docs/DESIGN.md §11.4) as an `rgba32float`
+    /// Upload an image input (docs/design/compiler.md) as an `rgba32float`
     /// texture, its texels exactly the decoded `f32` values, so a stage
     /// reads the same numbers as the CPU (with the same manual bilinear).
     fn upload_image(&self, name: &str, image: &ImageData) -> wgpu::Texture {
