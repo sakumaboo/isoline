@@ -140,6 +140,7 @@ pub struct Lowerer<'a> {
     coord: (Reg, Reg),
     memo: HashMap<(usize, Reg, Reg, StageKey), V>,
     lets: &'a [TExpr],
+    let_names: &'a [String],
     passes: &'a [CheckedPass],
     images: &'a [CheckedImage],
     pass_memo: HashMap<usize, PassRef>,
@@ -324,6 +325,7 @@ impl<'a> Lowerer<'a> {
             coord: (u, v),
             memo: HashMap::new(),
             lets: &checked.lets,
+            let_names: &checked.let_names,
             passes: &checked.passes,
             images: &checked.images,
             pass_memo: HashMap::new(),
@@ -1176,6 +1178,169 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The input `i` of a multi-tap builtin (`normal_from_height`,
+    /// `curvature`, `ao_from_height`) that reads it at `n` offsets of the
+    /// current coordinate (docs/design/passes.md, "Multi-tap builtins").
+    ///
+    /// Inlining evaluates the input once per tap. When its estimated cost
+    /// ([`Self::tap_cost`]) times `n` is over [`TAP_BUDGET`], the input is
+    /// materialised instead: lowered once on the current stage's grid as a
+    /// pass, which every tap samples. Only at the stage's own `uv`: under
+    /// `at`, `warp`, `scatter` or `wrap` the taps may lie anywhere, where a
+    /// pass would clamp, so the input stays inline and W0010 suggests a
+    /// `pass` item (which the user then opts into, clamping included).
+    pub fn taps<'e>(&mut self, call: &'e TCall, i: usize, n: usize) -> Taps<'e> {
+        let e = self.arg_expr(call, i);
+        let cost = self.tap_cost(e) * n as f64;
+        if cost <= TAP_BUDGET {
+            return Taps::Inline(e);
+        }
+        let uv = (self.b.coord_u(), self.b.coord_v());
+        if self.coord != uv {
+            if self.seen.insert(("W0010", call.span)) {
+                let name = call.builtin.name;
+                self.diags.push(
+                    Diagnostic::warning("W0010", format!("`{name}` evaluates its input {n} times"))
+                        .at(
+                            e.span,
+                            format!("inlined {n} times (estimated cost {cost:.0})"),
+                        )
+                        .note(format!(
+                            "`{name}` is evaluated at a moved coordinate (inside `at`, `warp`, \
+                         `scatter` or `wrap`), so its input cannot become a pass automatically \
+                         and the shader may take seconds to compile on the GPU; make the input a \
+                         `pass` item (`pass h = …`), which `{name}` then samples",
+                        )),
+                );
+            }
+            return Taps::Inline(e);
+        }
+        let v = self.expr(e).x();
+        if !self.varies(&[v]) {
+            return Taps::Inline(e);
+        }
+        let name = match &e.kind {
+            TKind::Let(l) => self.let_names.get(*l).cloned(),
+            _ => None,
+        }
+        .unwrap_or_else(|| format!("{}.in", call.builtin.name));
+        let addr = if self.tile { Addr::Wrap } else { Addr::Clamp };
+        let p = self.input_pass(&name, V::scalar(v), self.stage, addr);
+        Taps::Pass(p)
+    }
+
+    /// The input of a multi-tap builtin ([`Self::taps`]) at the current
+    /// coordinate plus `(du, dv)`. A zero offset is the coordinate itself,
+    /// so the centre tap is the value already lowered there (and an aligned
+    /// read of a materialised input).
+    pub fn tap(&mut self, t: &Taps, du: f32, dv: f32) -> Reg {
+        let (u, v) = self.coord;
+        let (u, v) = if du == 0.0 && dv == 0.0 {
+            (u, v)
+        } else {
+            let (du, dv) = (self.c(du), self.c(dv));
+            (self.add(u, du), self.add(v, dv))
+        };
+        match *t {
+            Taps::Inline(e) => self.expr_at(e, u, v).x(),
+            Taps::Pass(p) => self.b.read(p, 0, u, v, self.stage),
+        }
+    }
+
+    /// A rough estimate of what lowering `e` once costs, in IR ops: 1 per
+    /// arithmetic op and component, [`NOISE_COST`] per noise evaluation
+    /// (three for a Worley one, one per octave of a fractal), 8 per other
+    /// builtin call, 2 per pass read, with re-evaluations (`at`, `warp`,
+    /// `scatter`, `wrap`, inlined taps) counted each time. It is computed
+    /// from the typed tree, not the IR, so the CPU's folded program and the
+    /// GPU's uniform one make the same choice in [`Self::taps`], whatever
+    /// the params' values.
+    pub fn tap_cost(&self, e: &TExpr) -> f64 {
+        self.cost_in(e, &mut HashSet::new())
+    }
+
+    fn cost_in(&self, e: &TExpr, seen: &mut HashSet<usize>) -> f64 {
+        if e.konst.is_some() && e.ty.is_scalar() {
+            return 0.0;
+        }
+        let n = e.ty.components() as f64;
+        match &e.kind {
+            TKind::Let(i) => match self.lets.get(*i) {
+                Some(l) if seen.insert(*i) => self.cost_in(l, seen),
+                _ => 0.0,
+            },
+            TKind::Pass(_) => READ_COST * n,
+            TKind::Cast(a) | TKind::Swizzle(a, _) => self.cost_in(a, seen),
+            TKind::Neg(a) => n + self.cost_in(a, seen),
+            TKind::Arith(_, a, b) => n + self.cost_in(a, seen) + self.cost_in(b, seen),
+            TKind::Call(c) => self.call_cost(c, seen),
+            TKind::Number(_)
+            | TKind::Color(_)
+            | TKind::Param { .. }
+            | TKind::Uv
+            | TKind::Texel
+            | TKind::Error => 0.0,
+        }
+    }
+
+    fn call_cost(&self, c: &TCall, seen: &mut HashSet<usize>) -> f64 {
+        use crate::builtins::Category;
+        let expr = |i: usize| match c.args.get(i) {
+            Some(TArg::Expr(e)) => Some(e),
+            _ => None,
+        };
+        // The cost of the arguments from `from` on, evaluated once.
+        let rest = |lw: &Self, from: usize, seen: &mut HashSet<usize>| -> f64 {
+            c.args[from.min(c.args.len())..]
+                .iter()
+                .map(|a| match a {
+                    TArg::Expr(e) => lw.cost_in(e, seen),
+                    TArg::Stops(s) => s
+                        .iter()
+                        .map(|(t, v)| lw.cost_in(t, seen) + lw.cost_in(v, seen))
+                        .sum(),
+                    _ => 0.0,
+                })
+                .sum()
+        };
+        // A field argument evaluated `k` more times at other coordinates.
+        let again = |lw: &Self, i: usize, k: f64| expr(i).map_or(0.0, |e| k * lw.tap_cost(e));
+        let name = c.builtin.name;
+        if let Some(n) = tap_count(name) {
+            let h = expr(0).map_or(0.0, |e| self.tap_cost(e));
+            let taps = if h * n as f64 > TAP_BUDGET {
+                READ_COST * n as f64
+            } else {
+                h * n as f64
+            };
+            return CALL_COST + taps + rest(self, 1, seen);
+        }
+        let own = match name {
+            "at" | "warp" => again(self, 0, 1.0),
+            "wrap" => again(self, 0, 9.0),
+            "scatter" => again(self, 0, 9.0),
+            "value" | "perlin" | "simplex" | "rand" => NOISE_COST,
+            "worley" | "worley_f2" | "worley_edge" => 3.0 * NOISE_COST,
+            "curl" => 4.0 * NOISE_COST,
+            "fbm" | "ridged" | "billow" => {
+                let octaves = expr(2).and_then(|e| e.konst).unwrap_or(5.0).max(1.0);
+                let basis = match c.args.get(5) {
+                    Some(TArg::Enum("worley", _)) => 3.0,
+                    _ => 1.0,
+                };
+                octaves * basis * NOISE_COST
+            }
+            "image" => READ_COST * 4.0,
+            _ => CALL_COST,
+        };
+        // A multi-pass builtin's input goes into a pass of its own.
+        if c.builtin.category == Category::Pass {
+            return READ_COST;
+        }
+        let skip = usize::from(matches!(name, "at" | "warp" | "wrap" | "scatter"));
+        own + rest(self, skip, seen)
+    }
+
     /// Lower `e` with `uv := (u, v)`.
     pub fn expr_at(&mut self, e: &TExpr, u: Reg, v: Reg) -> V {
         let saved = self.coord;
@@ -1259,6 +1424,42 @@ impl<'a> Lowerer<'a> {
             TArg::Enum(s, _) => s,
             _ => panic!("argument {i} of {} is not an enum", call.builtin.name),
         }
+    }
+}
+
+/// How a multi-tap builtin reads its input ([`Lowerer::taps`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Taps<'e> {
+    /// Evaluated again at each tap.
+    Inline(&'e TExpr),
+    /// Materialised as this one-channel pass on the stage's grid, sampled
+    /// at each tap.
+    Pass(PassId),
+}
+
+/// The most a multi-tap builtin may inline: its input's estimated cost
+/// ([`Lowerer::tap_cost`]) times its taps. Above it, the input becomes a
+/// pass (docs/design/passes.md, "Multi-tap builtins"). For scale: the
+/// `marble` example's height costs about 350, so its `normal_from_height` (4
+/// taps) stays inline; the height of the graph in issue #137 costs about
+/// 800, so both its normal and its ambient occlusion (17 taps) sample a
+/// pass. The driver's compile time grows with the inlined code, and faster
+/// than linearly: about 0.8 s for the first, 20 s for the second inlined.
+pub const TAP_BUDGET: f64 = 2048.0;
+
+/// [`Lowerer::tap_cost`] of one noise evaluation.
+pub const NOISE_COST: f64 = 24.0;
+const CALL_COST: f64 = 8.0;
+const READ_COST: f64 = 2.0;
+
+/// The taps of a multi-tap builtin that can materialise its input, or
+/// `None` for another builtin.
+pub fn tap_count(name: &str) -> Option<usize> {
+    match name {
+        "normal_from_height" => Some(4),
+        "curvature" => Some(5),
+        "ao_from_height" => Some(17),
+        _ => None,
     }
 }
 

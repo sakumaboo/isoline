@@ -180,6 +180,8 @@ tooltip shows it:
   health_detail?, resets}`, where `health` is `ok`, `degraded` (uncaptured GPU
   errors) or `lost`;
 - `slow`, the slow-bake hint's run;
+- `compile`, on a compile-bound GPU bake (at least 1 s compiling shaders, and four
+  times the GPU time), what the status line says: `shader compile took 19.2 s`;
 - `error`.
 
 `ISOLINE_PROFILE=1` makes the editor log one line per bake to stderr with the same

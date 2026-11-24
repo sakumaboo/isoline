@@ -1,0 +1,55 @@
+// tests/multitap/mossy.isoline — the graph of issue #137: a heavy height read
+// by ao_from_height (17 taps) and normal_from_height (4 taps). Inlined per tap it
+// took about 20 s to compile on the GPU; its height is now materialised as one pass
+// (docs/design/passes.md, "Multi-tap builtins").
+
+#[pos(0, 0), uv(-160, 0)]
+let brick_sdf = bricks(uv, rows=6, cols=3, offset=0.5, gap=0.012)
+
+#[pos(0, 160), uv(-160, 0)]
+let chip = fbm(uv, freq=10, octaves=5, seed=3)
+
+#[pos(280, 80)]
+let stone_sdf = (brick_sdf + (chip - 0.5) * 0.035) |> round(0.006)
+
+#[pos(560, 160), uv(-160, 0)]
+let moss = smoothstep((1.0 - smoothstep(-stone_sdf, 0.0, 0.05)) * 0.6 + fbm(uv, freq=5, octaves=5, seed=21) * 0.75, 0.4, 0.52)
+
+#[pos(560, 0)]
+let stone_mask = smoothstep(-stone_sdf, -0.004, 0.022)
+
+#[pos(280, 240), uv(-160, 0)]
+let grain = fbm(uv, freq=16, octaves=6, gain=0.55, seed=5) * 0.7 + worley_edge(uv, freq=12, seed=9) * 0.3
+
+#[pos(840, 240), uv(-160, 0)]
+let stone_col = gradient_map(stone_mask * (0.55 * grain + 0.45 * fbm(uv, freq=3, octaves=3, seed=11)), [0.0: #1e1c1a, 0.35: #4f4b45, 0.6: #7a756b, 1.0: #a29c8f])
+
+#[pos(560, 320), uv(-160, 0)]
+let moss_tuft = fbm(uv, freq=48, octaves=4, basis=worley, seed=33)
+
+#[pos(1160, 440)]
+let rough = saturate(mix(0.95 - 0.3 * stone_mask * grain, 0.9 + 0.08 * moss_tuft, moss))
+
+#[pos(840, 400), uv(-160, 0)]
+let moss_col = gradient_map(1.0 - moss_tuft * 0.8 - 0.2 * fbm(uv, freq=7, octaves=3, seed=41), [0.0: #1f2e0e, 0.5: #3f5a17, 0.8: #6b8a24, 1.0: #93ad3c])
+
+#[pos(840, 80)]
+let height = mix(stone_mask * (0.72 + 0.28 * grain), max(stone_mask * 0.8, 0.3) + 0.12 * (1.0 - moss_tuft), moss)
+
+#[pos(1160, 280)]
+let albedo_col = mix(stone_col, moss_col, moss) * (0.55 + 0.45 * ao_from_height(height, radius=0.015, strength=1.5))
+
+#[pos(1160, 120)]
+let normal_map = normal_from_height(height, strength=4.0)
+
+#[pos(1160, 0)]
+out height = height
+
+#[pos(1440, 120)]
+out normal = normal_map
+
+#[pos(1440, 280)]
+out albedo = albedo_col
+
+#[pos(1440, 440)]
+out roughness = rough

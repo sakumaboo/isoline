@@ -26,7 +26,13 @@ The IR runs on two backends: the GPU, for speed, and the CPU, as the reference.
 - **Errors** are captured with error scopes and reported as bake failures, never
   panics.
 - **Cost.** Opening an adapter takes about 0.45 s and compiling a pipeline 0.03–0.9 s,
-  growing with the op count, while the bake itself takes milliseconds. So for
+  growing with the op count, while the bake itself takes milliseconds. Nearly all of
+  the compile is the driver's (naga parses and validates a 118 KB shader in under
+  10 ms), and it grows faster than the code: repeated copies of a heavy expression
+  cost far more than their op count suggests, which is why multi-tap builtins
+  materialise a heavy input ([Passes](passes.md#multi-tap-builtins)). The driver
+  caches compiled shaders on disk, so a program it has seen compiles fast again even
+  in a new process; measure compile time with a program it has not seen. So for
   one-shot CLI bakes at 1024² or less the CPU is often faster end to end; the GPU wins
   at large sizes and in the editor, where the device and pipelines are reused.
 

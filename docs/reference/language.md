@@ -139,7 +139,9 @@ with the origin at the top left and `v` pointing down (the image convention).
 operation gives you:
 
 - domain warping: `fbm(uv, freq=4).at(uv + 0.05 * curl(uv, freq=2))`;
-- finite differences: `normal_from_height(h)` samples `h` at `uv ± ε`;
+- finite differences: `normal_from_height(h)` samples `h` at `uv ± ε` (a heavy `h`
+  is evaluated once, as a pass, and sampled: see
+  [multi-tap builtins](../guides/passes.md#multi-tap-builtins));
 - wrap-aware SDFs: `wrap(s)` takes the minimum of `s` over the 3×3 neighbouring
   copies of the tile;
 - scatter: `scatter(shape, …)` evaluates `shape` at each copy's local coordinate, so
@@ -466,6 +468,12 @@ out detail = sharp
 A pass is read wherever a `let` can be: in `let`s, block inputs, `fn` arguments,
 `at()` and outputs. `at()` moves where a pass is *sampled*, never what is inside it.
 
+`normal_from_height`, `curvature` and `ao_from_height` make a pass of their own from
+a heavy input they would otherwise evaluate once per tap
+([multi-tap builtins](../guides/passes.md#multi-tap-builtins)). Under `at`, `warp`,
+`scatter` or `wrap` they cannot, and a heavy input is warning W0010: make it a
+`pass` item.
+
 ## Image inputs
 
 ```text
@@ -720,3 +728,4 @@ error[E0214]: `gap` is not visible inside block `mask`
 | W0007 | an attribute given twice on one item |
 | W0008 | `addr=clamp` on a pass in a tiled graph |
 | W0009 | a pass whose value does not depend on `uv` |
+| W0010 | a multi-tap builtin (`normal_from_height`, `curvature`, `ao_from_height`) under `at`, `warp`, `scatter` or `wrap` that inlines a heavy input once per tap |

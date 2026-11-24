@@ -27,9 +27,11 @@ A graph without passes has exactly one stage, whose program is exactly the
 single-stage `Program`, so its IR, `isoline ir` text, golden images and build stamps do
 not change.
 
-There are two ways to create a pass: a `pass` item, or a multi-pass builtin, which
+There are three ways to create a pass: a `pass` item; a multi-pass builtin, which
 materialises its `field` input, runs its kernels on that grid, and leaves a pass that
-the call site samples.
+the call site samples; and a multi-tap builtin with a heavy input
+([below](#multi-tap-builtins)), which materialises the input it would otherwise
+evaluate once per tap.
 
 - **Coordinates.** A pass's expression is evaluated with `uv` bound to its own pixel
   centres. `at()` therefore changes where a pass is *sampled*, never what is inside
@@ -50,8 +52,8 @@ the call site samples.
   `f32`, and reading a pass would blur it slightly.
 - **Derivatives.** A bilinear field has piecewise-constant slopes, so the
   finite-difference builtins clamp their step to at least one texel of every pass the
-  field reads. This is the only place where passes change how an existing builtin
-  lowers.
+  field reads. This and the materialised inputs of multi-tap builtins are the only
+  places where passes change how an existing builtin lowers.
 - **Params.** Structural operator arguments (`steps`, `kind`, `res`, `addr`, `seed`)
   shape the stage DAG; the rest are uniforms. A kernel whose loop length depends on a
   uniform (the blur's tap count) reads it from the uniform, so dragging a blur radius
@@ -99,6 +101,57 @@ with no copy). An input that is already an aligned read of a pass on the same gr
 reuses it. A constant input folds: a blur to the constant, a distance transform to
 `±√2`, erosion to the height itself and flow and deposition to 0. Kernel arguments
 are constants or uniform slots.
+
+## Multi-tap builtins
+
+`normal_from_height` (4 taps), `curvature` (5) and `ao_from_height` (17) read their
+input at small offsets of the current coordinate. Inlined, each tap is another copy
+of the whole input in the shader, and a GPU driver's compile time grows faster than
+the code. In issue #137, a height of about 30 noise evaluations, read by both AO and
+the normal, made one 118 KB shader with 22 copies. Its compile took 19 s in the
+NVIDIA Vulkan driver, and naga's share was under 10 ms.
+
+So `Lowerer::taps` **materialises a heavy input**: it lowers the input once, as an
+`Eval` pass on the current stage's grid, with the graph's addressing (`wrap` when it
+tiles). The pass is named after the input's `let`, or `NAME.in`, and each tap samples
+it. The zero-offset tap of `curvature` and AO is an aligned `Load`. Hash-consing
+shares one pass between the builtins that read the same input. Through `Res::Auto`
+the pass follows the bake size, a thumbnail's size, or the `res` of the `pass` item
+being lowered. It also takes part in the pass cache and in `--only` DCE like any
+other pass. With the input materialised, the #137 graph is two shaders of 12 KB and
+24 KB, compiling in 0.6 s in all.
+
+- **When.** The input is materialised when `Lowerer::tap_cost(input) × taps` is over
+  `TAP_BUDGET` (2048). The estimate counts 1 per arithmetic op and component, 24 per
+  noise evaluation (three for Worley, one per fractal octave), 8 per other call and 2
+  per pass read, with every re-evaluation counted (`at`, `warp`, `scatter`, `wrap`,
+  inlined taps). Two points calibrate it. The `marble` example's height costs about
+  350, so its normal, about 1 400 inlined and compiling in 0.8 s, stays inline. The
+  #137 height costs about 800, so even its normal alone (3 200) is materialised:
+  4.3 s to compile inlined, 0.3 s as a pass. No example crosses the budget, so no
+  golden changes.
+- **Why the typed tree.** The estimate reads the checked tree, not the IR, so the
+  CPU's folded program and the GPU's uniform program choose alike, whatever the
+  params' values. A param that folds `x * 1` in one program and not in the other must
+  not move a graph across the budget.
+- **Only at `uv`.** Under `at`, `warp`, `scatter` or `wrap`, the taps can be anywhere,
+  even outside `[0, 1]`, where a pass clamps or wraps instead of evaluating the
+  function. There the input stays inline, and if it is over the budget, warning
+  **W0010** suggests a `pass` item, which samples the same way by the user's choice.
+- **Not `wrap` and `scatter`.** They evaluate their input outside `[0, 1]` by design:
+  `wrap` at the neighbouring tiles, `scatter` at local coordinates around each copy.
+  A pass cannot stand in, so they always inline.
+- **Results.** The normal's taps are one texel apart, at texel centres of the pass,
+  so they read the stored values almost exactly; the #137 normal map is unchanged
+  in 8 bits. AO's taps fall between texels and are bilinear, so AO moves by up to
+  about `1e-2` on high-frequency heights (mean `1e-3` in #137). With
+  `set tile = false`, the edge pixels' outer taps clamp to the edge instead of
+  extending the function. The CPU and GPU sample alike, so the cross-check holds at
+  `1e-3`.
+- **Why not a WGSL function per tap.** We tried emitting the input as one WGSL
+  function called per tap: the #137 shader was 30 KB instead of 118 KB, but took
+  20.8 s to compile instead of 19.3 s, because the driver inlines the calls. Only
+  sharing the *values* helps.
 
 ## Kernels
 

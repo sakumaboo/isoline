@@ -2104,7 +2104,7 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "normal_from_height",
             Derived,
-            "Tangent-space normal map from a height field by central differences of the function (seamless). OpenGL convention (Y+) unless `flip_y=true`. Encoded to [0, 1].",
+            "Tangent-space normal map from a height field by central differences of the function (seamless). OpenGL convention (Y+) unless `flip_y=true`. Encoded to [0, 1]. A heavy `h` is evaluated once, as a pass, and sampled.",
             vec![
                 req("h", K::FloatField),
                 num("strength", K::Float, 1.0),
@@ -2112,14 +2112,14 @@ fn catalogue() -> Vec<Builtin> {
             ],
             Ret::Fixed(Type::Vec3),
             |lw, c| {
-                let h = lw.arg_expr(c, 0);
                 let strength = lw.argf(c, 1);
                 let flip = lw.konst(c, 2).unwrap_or(0.0) != 0.0;
-                let (ex, ey) = lw.fd_step(h);
-                let hl = sample_offset(lw, h, -ex, 0.0);
-                let hr = sample_offset(lw, h, ex, 0.0);
-                let hu = sample_offset(lw, h, 0.0, -ey);
-                let hd = sample_offset(lw, h, 0.0, ey);
+                let (ex, ey) = lw.fd_step(lw.arg_expr(c, 0));
+                let h = lw.taps(c, 0, 4);
+                let hl = lw.tap(&h, -ex, 0.0);
+                let hr = lw.tap(&h, ex, 0.0);
+                let hu = lw.tap(&h, 0.0, -ey);
+                let hd = lw.tap(&h, 0.0, ey);
                 let dx = lw.sub(hr, hl);
                 let dy = lw.sub(hd, hu);
                 // Slopes in uv units, scaled so strength 1 is a moderate bump.
@@ -2144,18 +2144,18 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "curvature",
             Derived,
-            "Curvature from a height field (negative Laplacian): 0.5 is flat, brighter is convex.",
+            "Curvature from a height field (negative Laplacian): 0.5 is flat, brighter is convex. A heavy `h` is evaluated once, as a pass, and sampled.",
             vec![req("h", K::FloatField), num("scale", K::Float, 1.0)],
             float,
             |lw, c| {
-                let h = lw.arg_expr(c, 0);
                 let scale = lw.argf(c, 1);
-                let (ex, ey) = lw.fd_step(h);
-                let h0 = sample_offset(lw, h, 0.0, 0.0);
-                let hl = sample_offset(lw, h, -ex, 0.0);
-                let hr = sample_offset(lw, h, ex, 0.0);
-                let hu = sample_offset(lw, h, 0.0, -ey);
-                let hd = sample_offset(lw, h, 0.0, ey);
+                let (ex, ey) = lw.fd_step(lw.arg_expr(c, 0));
+                let h = lw.taps(c, 0, 5);
+                let h0 = lw.tap(&h, 0.0, 0.0);
+                let hl = lw.tap(&h, -ex, 0.0);
+                let hr = lw.tap(&h, ex, 0.0);
+                let hu = lw.tap(&h, 0.0, -ey);
+                let hd = lw.tap(&h, 0.0, ey);
                 let sx = lw.add(hl, hr);
                 let sy = lw.add(hu, hd);
                 let two_h = lw.mulc(h0, 2.0);
@@ -2173,7 +2173,7 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "ao_from_height",
             Derived,
-            "Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are.",
+            "Approximate ambient occlusion from a height field: how much higher the surroundings within `radius` are, from 17 samples. A heavy `h` is evaluated once, as a pass, and sampled.",
             vec![
                 req("h", K::FloatField),
                 num("radius", K::Float, 0.02),
@@ -2181,17 +2181,17 @@ fn catalogue() -> Vec<Builtin> {
             ],
             float,
             |lw, c| {
-                let h = lw.arg_expr(c, 0);
                 let radius = lw.konst(c, 1).unwrap_or(0.02) as f32;
                 let strength = lw.argf(c, 2);
-                let h0 = sample_offset(lw, h, 0.0, 0.0);
+                let h = lw.taps(c, 0, 17);
+                let h0 = lw.tap(&h, 0.0, 0.0);
                 let z = lw.c(0.0);
                 let mut acc: Option<Reg> = None;
                 for ring in [0.5f32, 1.0] {
                     for k in 0..8 {
                         let a = k as f32 * std::f32::consts::FRAC_PI_4 + ring * std::f32::consts::FRAC_PI_8;
                         let (dx, dy) = (libm::cosf(a) * radius * ring, libm::sinf(a) * radius * ring);
-                        let hs = sample_offset(lw, h, dx, dy);
+                        let hs = lw.tap(&h, dx, dy);
                         let d = lw.sub(hs, h0);
                         let d = lw.max(d, z);
                         acc = Some(match acc {
