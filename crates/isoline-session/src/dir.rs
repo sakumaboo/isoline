@@ -9,6 +9,14 @@
 //! A file is `<pid>.json`: `{"protocol", "pid", "file", "endpoint", "token",
 //! "started"}`. The endpoint is a named pipe's name on Windows and a socket
 //! path elsewhere.
+//!
+//! An editor whose external access is off has no session file. It leaves an
+//! [`OffMarker`] instead, `<pid>.off` (`{"pid", "file"}`) next to a lock file
+//! `<pid>.off.lock` it holds locked, so `isoline session` can say that
+//! access is off rather than that no editor runs (#139). The marker has no
+//! endpoint and no token: nothing can connect to it. The lock goes with the
+//! editor's process, so the marker of an editor that died is found stale and
+//! removed.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -138,6 +146,116 @@ pub fn new_session(d: &Path, file: Option<&Path>) -> Session {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         path: d.join(format!("{pid}.json")),
+    }
+}
+
+/// The marker of an editor whose external access is off: written by
+/// [`OffMarker::write`], removed when dropped.
+pub struct OffMarker {
+    path: PathBuf,
+    lock_path: PathBuf,
+    /// Held locked while the marker stands.
+    _lock: std::fs::File,
+}
+
+impl OffMarker {
+    /// Mark this process's editor of `file` as running with access off.
+    pub fn write(d: &Path, file: Option<&Path>) -> std::io::Result<OffMarker> {
+        create(d)?;
+        let pid = std::process::id();
+        let lock_path = d.join(format!("{pid}.off.lock"));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock.try_lock().map_err(std::io::Error::other)?;
+        let path = d.join(format!("{pid}.off"));
+        let file = file.map(|f| std::path::absolute(f).unwrap_or_else(|_| f.to_path_buf()));
+        let body = json!({
+            "pid": pid,
+            "file": file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+        });
+        std::fs::write(&path, body.to_string())?;
+        Ok(OffMarker {
+            path,
+            lock_path,
+            _lock: lock,
+        })
+    }
+}
+
+impl Drop for OffMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// The editors in `d` running with external access off: `(pid, file)`,
+/// sorted by pid. The markers of editors that died are removed.
+pub fn off(d: &Path) -> Vec<(u32, Option<PathBuf>)> {
+    let Ok(rd) = std::fs::read_dir(d) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, Option<PathBuf>)> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "off"))
+        .filter_map(|p| {
+            let lock_path = p.with_extension("off.lock");
+            // Locked: the editor holds it. Free (or gone): it died.
+            let alive = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .is_ok_and(|f| f.try_lock().is_err());
+            if !alive {
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(&lock_path);
+                return None;
+            }
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+            Some((
+                v.get("pid")?.as_u64()? as u32,
+                v.get("file").and_then(Value::as_str).map(PathBuf::from),
+            ))
+        })
+        .collect();
+    out.sort_by_key(|(pid, _)| *pid);
+    out
+}
+
+/// The error for a request that found no session file: no running editor,
+/// or (when `off` lists one) an editor with external access off.
+pub fn none_error(off: &[(u32, Option<PathBuf>)], spec: Option<&str>) -> String {
+    let matching: Vec<&(u32, Option<PathBuf>)> = off
+        .iter()
+        .filter(|(pid, file)| match spec {
+            None => true,
+            Some(s) => {
+                s.parse::<u32>().is_ok_and(|p| p == *pid)
+                    || same_file(file.as_deref(), std::path::absolute(s).ok().as_deref())
+                    || file
+                        .as_ref()
+                        .and_then(|f| f.file_name())
+                        .is_some_and(|n| n.to_string_lossy() == s)
+            }
+        })
+        .collect();
+    match matching.as_slice() {
+        [] => match spec {
+            None => "no running editor (start one with `isoline edit FILE`)".into(),
+            Some(s) => format!("no running editor has `{s}` open"),
+        },
+        [(pid, file)] => format!(
+            "external access is off in the editor (pid {pid}{}); turn it on in the status bar (click `external: off`)",
+            file.as_ref()
+                .map(|f| format!(", {}", f.display()))
+                .unwrap_or_default()
+        ),
+        more => format!(
+            "external access is off in {} editors; turn it on in the status bar (click `external: off`)",
+            more.len()
+        ),
     }
 }
 
@@ -287,6 +405,36 @@ mod tests {
         );
         assert_eq!(pick(&all[..1], None).unwrap().pid, 10);
         assert!(pick(&[], None).unwrap_err().contains("no running editor"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_editor_with_access_off_leaves_a_marker() {
+        let d = temp("off");
+        assert!(off(&d).is_empty());
+        let m = OffMarker::write(&d, Some(Path::new("a.isoline"))).unwrap();
+        // Not a session: nothing to connect to.
+        assert!(read_all(&d).is_empty());
+        let found = off(&d);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, std::process::id());
+        let e = none_error(&found, None);
+        assert!(e.contains("external access is off"), "{e}");
+        assert!(e.contains("status bar"), "{e}");
+        assert!(none_error(&found, Some("a.isoline")).contains("is off"));
+        assert!(none_error(&found, Some("b.isoline")).contains("no running editor"));
+        assert!(none_error(&[], None).contains("no running editor"));
+        drop(m);
+        assert!(off(&d).is_empty());
+        assert!(
+            std::fs::read_dir(&d).unwrap().next().is_none(),
+            "both files go"
+        );
+        // A marker whose lock nobody holds is an editor that died.
+        std::fs::write(d.join("7.off"), r#"{"pid": 7, "file": null}"#).unwrap();
+        std::fs::write(d.join("7.off.lock"), "").unwrap();
+        assert!(off(&d).is_empty());
+        assert!(!d.join("7.off").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -38,6 +38,75 @@ pub const CONNECTED_FOR: Duration = Duration::from_secs(30);
 /// The storage key of the permission (eframe's per-user storage).
 pub const STORAGE_KEY: &str = "isoline-agent-permission";
 
+/// How long a server thread waits for the UI thread to answer `req`: a
+/// `snapshot` that waits for a bake gets its wait on top.
+pub fn answer_timeout(req: &Request) -> Duration {
+    ANSWER_TIMEOUT + snapshot_wait(req)
+}
+
+/// A `snapshot`'s `wait` (seconds, at most [`isoline_session::MAX_WAIT`]).
+fn snapshot_wait(req: &Request) -> Duration {
+    if req.cmd != "snapshot" {
+        return Duration::ZERO;
+    }
+    req.args
+        .get("wait")
+        .and_then(Value::as_f64)
+        .filter(|w| w.is_finite())
+        .map(|w| Duration::from_secs_f64(w.max(0.0)).min(isoline_session::MAX_WAIT))
+        .unwrap_or_default()
+}
+
+/// How the preview bake stands against the buffer (#139).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Freshness {
+    /// The generation of the buffer as it is now: every change of the text
+    /// (or of the size) makes a new one, and its bake carries it.
+    pub generation: u64,
+    /// The generation of the preview image shown; `None` before the first
+    /// bake.
+    pub shown: Option<u64>,
+    /// A bake newer than `shown` is on its way (or about to be submitted).
+    pub baking: bool,
+    /// Why no bake of `generation` is coming, when none is: the last bake's
+    /// error, a graph that does not compile, a cancelled bake.
+    pub why: Option<String>,
+}
+
+impl Freshness {
+    /// The image shown is older than the buffer.
+    pub fn stale(&self) -> bool {
+        self.shown.is_none_or(|g| g < self.generation)
+    }
+
+    /// The fields `snapshot` and `edit` answer with.
+    pub fn to_json(&self, revision: u64) -> Value {
+        let mut v = json!({
+            "revision": revision,
+            "generation": self.shown,
+            "current_generation": self.generation,
+            "stale": self.stale(),
+            "baking": self.baking,
+        });
+        if self.stale()
+            && !self.baking
+            && let Some(w) = &self.why
+        {
+            v["why"] = json!(w);
+        }
+        v
+    }
+}
+
+/// A `snapshot` waiting for the bake of the latest edit.
+struct Waiting {
+    req: Request,
+    out: PathBuf,
+    reply: Sender<Reply>,
+    since: Instant,
+    until: Instant,
+}
+
 /// A request from a server thread, with where its answer goes.
 pub struct Pending {
     pub req: Request,
@@ -98,6 +167,9 @@ pub struct Observed {
     pub mode: &'static str,
     pub focus: &'static str,
     pub text_hash: u64,
+    /// The newest undo step's label: what the user's last change did
+    /// ("moved albedo_col", "typing").
+    pub label: Option<String>,
 }
 
 /// What a command needs from the editor.
@@ -110,6 +182,10 @@ pub trait Host {
     /// Replace the buffer as one undo step labelled `label`, keeping the
     /// user's cursor on the same text.
     fn agent_edit(&mut self, text: String, label: String);
+    /// What the events diff compares, now.
+    fn observed(&self) -> Observed;
+    /// How the preview bake stands against the buffer.
+    fn freshness(&self) -> Freshness;
     /// `session state`'s view fields: mode, focus, selection, hover, code
     /// cursor, node editors, zoom and visible rectangle, nodes on screen,
     /// preview, diagnostics.
@@ -118,8 +194,15 @@ pub trait Host {
     /// `gpu-reset`.
     fn control(&mut self, req: &Request) -> Reply;
     /// `snapshot` to `out`: the answer now, or `None` when the host
-    /// answers through `reply` later (a screenshot takes a frame).
-    fn snapshot(&mut self, req: &Request, out: PathBuf, reply: &Sender<Reply>) -> Option<Reply>;
+    /// answers through `reply` later (a screenshot takes a frame). `extra`
+    /// (the freshness fields) goes into a successful answer.
+    fn snapshot(
+        &mut self,
+        req: &Request,
+        out: PathBuf,
+        extra: Value,
+        reply: &Sender<Reply>,
+    ) -> Option<Reply>;
     /// Show a short message.
     fn toast(&mut self, text: &str);
 }
@@ -147,6 +230,10 @@ pub struct Agent {
     pub last_request: Option<Instant>,
     pub perm: Permission,
     shots: u64,
+    /// Snapshots waiting for a bake.
+    waiting: Vec<Waiting>,
+    /// The marker left while access is off (#139).
+    off: Option<isoline_session::dir::OffMarker>,
 }
 
 /// Who makes an expected text change.
@@ -157,6 +244,10 @@ enum Expect {
     /// An `edit` event by `actor` (`user`, or the caller's name), with the
     /// undo label.
     Edit { actor: String, label: String },
+}
+
+fn round_ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1000.0).round() / 1000.0
 }
 
 /// The content hash of a text.
@@ -176,6 +267,11 @@ impl Agent {
         self.perm = perm;
         self.stop();
         if perm == Permission::Off {
+            // No endpoint; only a marker, so `isoline session` can say
+            // that access is off rather than that no editor runs.
+            self.off = isoline_session::dir::dir()
+                .ok()
+                .and_then(|d| isoline_session::dir::OffMarker::write(&d, file).ok());
             return;
         }
         match isoline_session::dir::dir() {
@@ -199,12 +295,13 @@ impl Agent {
         let tx = std::sync::Mutex::new(tx);
         let handler: isoline_session::Handler = Arc::new(move |req: Request| {
             let (rtx, rrx) = std::sync::mpsc::channel();
+            let timeout = answer_timeout(&req);
             tx.lock()
                 .unwrap()
                 .send(Pending { req, reply: rtx })
                 .map_err(|_| Error::new("gone", "the editor is closing"))?;
             wake();
-            rrx.recv_timeout(ANSWER_TIMEOUT)
+            rrx.recv_timeout(timeout)
                 .map_err(|_| Error::new("busy", "the editor did not answer in time"))?
         });
         let info = json!({
@@ -221,11 +318,17 @@ impl Agent {
         Ok(())
     }
 
-    /// Stop listening: the session file goes.
+    /// Stop listening: the session file goes (and any off marker).
     pub fn stop(&mut self) {
         self.server = None;
         self.core = None;
         self.rx = None;
+        self.off = None;
+        for w in self.waiting.drain(..) {
+            let _ = w
+                .reply
+                .send(Err(Error::new("gone", "external access was switched off")));
+        }
     }
 
     /// The editor opened another file.
@@ -234,6 +337,12 @@ impl Agent {
             && let Err(e) = s.set_file(file)
         {
             self.error = Some(e.to_string());
+        }
+        if self.off.is_some()
+            && let Ok(d) = isoline_session::dir::dir()
+        {
+            self.off = None;
+            self.off = isoline_session::dir::OffMarker::write(&d, file).ok();
         }
         self.events.push(
             "opened",
@@ -279,6 +388,39 @@ impl Agent {
         }
     }
 
+    /// Whether snapshots wait for a bake (the host keeps ticking).
+    pub fn waiting(&self) -> Option<Instant> {
+        self.waiting.iter().map(|w| w.until).min()
+    }
+
+    /// Answer the waiting snapshots whose bake came, or can't come, or
+    /// whose time ran out.
+    pub fn tick(&mut self, host: &mut dyn Host) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let f = host.freshness();
+        let now = Instant::now();
+        let (ready, still): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| !f.stale() || !f.baking || now >= w.until);
+        self.waiting = still;
+        for w in ready {
+            let mut extra = f.to_json(self.revision);
+            extra["waited"] = json!(round_ms(now - w.since));
+            if f.stale() && f.baking {
+                extra["why"] = json!(format!(
+                    "the bake of generation {} was still running after {:.1} s",
+                    f.generation,
+                    (now - w.since).as_secs_f64()
+                ));
+            }
+            if let Some(r) = host.snapshot(&w.req, w.out, extra, &w.reply) {
+                let _ = w.reply.send(r);
+            }
+        }
+    }
+
     /// Whether an external program spoke recently.
     pub fn connected(&self) -> bool {
         self.last_request
@@ -302,6 +444,15 @@ impl Agent {
     ) -> Option<Reply> {
         self.last_request = Some(Instant::now());
         self.expire();
+        // What changed before this request is the user's.
+        self.observe_as(host.observed(), "user");
+        let reply = self.run(host, req, reply);
+        // What it changed is the caller's: selection, mode, focus (#139).
+        self.observe_as(host.observed(), req.actor());
+        reply
+    }
+
+    fn run(&mut self, host: &mut dyn Host, req: &Request, reply: &Sender<Reply>) -> Option<Reply> {
         Some(match req.cmd.as_str() {
             "state" => Ok(self.state(host)),
             "text" => {
@@ -325,6 +476,7 @@ impl Agent {
                 _ => Err(Error::usage("toast needs \"text\"")),
             },
             "snapshot" => {
+                let wait = snapshot_wait(req);
                 let out = match req.str("out") {
                     Some(p) => PathBuf::from(p),
                     None => {
@@ -336,7 +488,22 @@ impl Agent {
                         ))
                     }
                 };
-                return host.snapshot(req, out, reply);
+                let f = host.freshness();
+                let now = Instant::now();
+                if f.stale() && f.baking && !wait.is_zero() {
+                    // Answered by `tick` once the bake is in.
+                    self.waiting.push(Waiting {
+                        req: req.clone(),
+                        out,
+                        reply: reply.clone(),
+                        since: now,
+                        until: now + wait,
+                    });
+                    return None;
+                }
+                let mut extra = f.to_json(self.revision);
+                extra["waited"] = json!(0.0);
+                return host.snapshot(req, out, extra, reply);
             }
             _ => host.control(req),
         })
@@ -345,8 +512,12 @@ impl Agent {
     fn state(&self, host: &dyn Host) -> Value {
         let (_, path) = host.buffer();
         let mut v = host.view();
+        let f = host.freshness();
         v["file"] = json!(path.map(|p| p.to_string_lossy().into_owned()));
         v["revision"] = json!(self.revision);
+        v["generation"] = json!(f.generation);
+        v["stale"] = json!(f.stale());
+        v["baking"] = json!(f.baking);
         v["counter"] = json!(self.events.counter());
         v["permission"] = json!(self.perm.name());
         v["marks"] = json!(self.marks.iter().map(Mark::to_json).collect::<Vec<_>>());
@@ -430,6 +601,8 @@ impl Agent {
         let label = format!("{}: {summary}", req.actor());
         let changed = applied.text != text;
         if changed {
+            // Anything the user changed since the last frame is theirs.
+            self.observe_as(host.observed(), "user");
             self.expect = Some((
                 hash(&applied.text),
                 Expect::Edit {
@@ -438,6 +611,8 @@ impl Agent {
                 },
             ));
             host.agent_edit(applied.text.clone(), label.clone());
+            // The edit's own revision, now.
+            self.observe_as(host.observed(), req.actor());
         }
         let mut v = edit::applied_json(&applied, &shown, false, None);
         v.as_object_mut().map(|o| o.remove("written"));
@@ -447,6 +622,11 @@ impl Agent {
         v["changed_text"] = json!(changed);
         let m = Model::new(applied.text, path.as_deref());
         v["diagnostics"] = json!(query::diagnostics_json(&m, &shown));
+        // What to wait for: `snapshot` answers `stale: false` once the
+        // preview shows this generation (#139).
+        let f = host.freshness();
+        v["revision"] = json!(self.revision);
+        v["generation"] = json!(f.generation);
         Ok(v)
     }
 
@@ -536,8 +716,15 @@ impl Agent {
         self.expect = Some((hash(text), Expect::Reload));
     }
 
-    /// Compare this frame with the last; push the events that differ.
+    /// Compare this frame with the last; push the events that differ, as
+    /// the user's.
     pub fn observe(&mut self, now: Observed) {
+        self.observe_as(now, "user");
+    }
+
+    /// [`Agent::observe`], with the selection, mode and focus changes made
+    /// by `actor`.
+    fn observe_as(&mut self, now: Observed, actor: &str) {
         let Some(seen) = self.seen.replace(now.clone()) else {
             return;
         };
@@ -553,20 +740,26 @@ impl Agent {
                     );
                 }
                 _ => {
-                    self.events
-                        .push("edit", Some("user"), json!({"revision": self.revision}));
+                    // The user's own: labelled with their undo step (#139).
+                    let mut v = json!({"revision": self.revision});
+                    if let Some(l) = &now.label {
+                        v["label"] = json!(l);
+                    }
+                    self.events.push("edit", Some("user"), v);
                 }
             }
         }
         if now.selection != seen.selection {
             self.events
-                .push("selection", None, json!({"nodes": now.selection}));
+                .push("selection", Some(actor), json!({"nodes": now.selection}));
         }
         if now.mode != seen.mode {
-            self.events.push("mode", None, json!({"mode": now.mode}));
+            self.events
+                .push("mode", Some(actor), json!({"mode": now.mode}));
         }
         if now.focus != seen.focus {
-            self.events.push("focus", None, json!({"pane": now.focus}));
+            self.events
+                .push("focus", Some(actor), json!({"pane": now.focus}));
         }
     }
 }
@@ -589,6 +782,10 @@ pub mod headless {
         pub selection: Vec<String>,
         pub toasts: Vec<String>,
         pub framed: Vec<String>,
+        /// The generation the preview shows (`None`: nothing baked).
+        pub baked: Option<u64>,
+        /// A bake is on its way.
+        pub baking: bool,
     }
 
     impl Headless {
@@ -613,24 +810,15 @@ pub mod headless {
                 selection: Vec::new(),
                 toasts: Vec::new(),
                 framed: Vec::new(),
+                baked: None,
+                baking: false,
             }
         }
 
-        pub fn observed(&self) -> Observed {
-            Observed {
-                selection: self.selection.clone(),
-                mode: if self.insert.is_some() {
-                    "insert"
-                } else {
-                    "normal"
-                },
-                focus: if self.insert.is_some() {
-                    "code"
-                } else {
-                    "canvas"
-                },
-                text_hash: hash(&self.doc.text),
-            }
+        /// The bake of the current generation comes in.
+        pub fn bake(&mut self) {
+            self.baked = Some(self.doc.generation);
+            self.baking = false;
         }
 
         pub fn undo(&mut self) -> Option<String> {
@@ -646,6 +834,33 @@ pub mod headless {
     }
 
     impl Host for Headless {
+        fn observed(&self) -> Observed {
+            Observed {
+                selection: self.selection.clone(),
+                mode: if self.insert.is_some() {
+                    "insert"
+                } else {
+                    "normal"
+                },
+                focus: if self.insert.is_some() {
+                    "code"
+                } else {
+                    "canvas"
+                },
+                text_hash: hash(&self.doc.text),
+                label: self.history.label().map(str::to_string),
+            }
+        }
+
+        fn freshness(&self) -> Freshness {
+            Freshness {
+                generation: self.doc.generation,
+                shown: self.baked,
+                baking: self.baking,
+                why: None,
+            }
+        }
+
         fn buffer(&self) -> (&str, Option<&Path>) {
             (&self.doc.text, self.doc.path.as_deref())
         }
@@ -669,6 +884,7 @@ pub mod headless {
             }
             self.doc.text = text;
             self.doc.changed();
+            self.baking = true;
         }
 
         fn view(&self) -> Value {
@@ -717,8 +933,18 @@ pub mod headless {
             }
         }
 
-        fn snapshot(&mut self, _: &Request, _: PathBuf, _: &Sender<Reply>) -> Option<Reply> {
-            Some(Err(Error::new("unsupported", "no screen")))
+        fn snapshot(
+            &mut self,
+            req: &Request,
+            out: PathBuf,
+            mut extra: Value,
+            _: &Sender<Reply>,
+        ) -> Option<Reply> {
+            if req.str("what") != Some("preview") {
+                return Some(Err(Error::new("unsupported", "no screen")));
+            }
+            extra["path"] = json!(out.to_string_lossy());
+            Some(Ok(extra))
         }
 
         fn toast(&mut self, text: &str) {
@@ -1075,5 +1301,151 @@ mod tests {
         let (ev, _) = r.agent.events.since(c0, Duration::ZERO);
         assert!(ev.iter().all(|e| e.kind != "edit"), "{ev:?}");
         assert_eq!(r.agent.revision, 1);
+    }
+
+    /// The events after `c0` as `(kind, actor)`.
+    fn kinds_by(r: &Rig, c0: u64) -> Vec<(String, String)> {
+        let (ev, _) = r.agent.events.since(c0, Duration::ZERO);
+        ev.iter()
+            .map(|e| {
+                let v = e.to_json();
+                (
+                    v["kind"].as_str().unwrap().to_string(),
+                    v["actor"].as_str().unwrap_or("-").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_users_edits_carry_their_undo_label() {
+        let mut r = Rig::new(SRC);
+        let c0 = r.agent.events.counter();
+        // A labelled step, as a canvas drag makes one.
+        let before = crate::history::Snapshot {
+            text: r.host.doc.text.clone(),
+            cursor: 0,
+        };
+        r.host.history.record(before, Some("moved a".to_string()));
+        r.host.doc.text = SRC.replace("#[pos(280, 0)]", "#[pos(300, 20)]");
+        r.frame();
+        let (ev, _) = r.agent.events.since(c0, Duration::ZERO);
+        let e = ev[0].to_json();
+        assert_eq!(e["kind"], "edit", "{e}");
+        assert_eq!(e["actor"], "user", "{e}");
+        assert_eq!(e["label"], "moved a", "{e}");
+        assert_eq!(e["revision"], 1, "{e}");
+    }
+
+    #[test]
+    fn selection_and_mode_events_name_who_changed_them() {
+        let mut r = Rig::new(SRC);
+        let c0 = r.agent.events.counter();
+        r.ask_as(Some("claude"), "select", json!({"nodes": ["a"]}));
+        r.ask("mode", json!({"mode": "insert"}));
+        r.ask_as(Some("ci"), "focus", json!({"node": "k"}));
+        // The user's own click.
+        r.host.selection = vec!["a".into()];
+        r.frame();
+        let by = kinds_by(&r, c0);
+        let want: Vec<(String, String)> = [
+            ("selection", "claude"),
+            ("mode", "external"),
+            ("focus", "external"),
+            ("selection", "ci"),
+            ("selection", "user"),
+        ]
+        .iter()
+        .map(|(k, a)| (k.to_string(), a.to_string()))
+        .collect();
+        assert_eq!(by, want);
+    }
+
+    #[test]
+    fn a_live_edit_answers_its_revision_and_generation() {
+        let mut r = Rig::new(SRC);
+        let g0 = r.host.doc.generation;
+        let e = r.ask(
+            "edit",
+            json!({"edits": [{"op": "rename", "node": "a", "to": "bump"}]}),
+        );
+        assert_eq!(e["revision"], 1, "{e}");
+        assert_eq!(e["generation"], g0 + 1, "{e}");
+        // Recorded at once, before any frame.
+        assert_eq!(r.agent.revision, 1);
+        let s = r.ask("state", json!({}));
+        assert_eq!(s["generation"], g0 + 1, "{s}");
+        assert_eq!(s["baking"], true, "{s}");
+        assert_eq!(s["stale"], true, "{s}");
+    }
+
+    #[test]
+    fn a_snapshot_says_how_fresh_it_is_and_waits_for_the_bake() {
+        let mut r = Rig::new(SRC);
+        r.host.bake();
+        let shot = r.ask("snapshot", json!({"what": "preview", "out": "/x.png"}));
+        assert_eq!(shot["stale"], false, "{shot}");
+        assert_eq!(shot["revision"], 0, "{shot}");
+        let e = r.ask(
+            "edit",
+            json!({"edits": [{"op": "rename", "node": "a", "to": "bump"}]}),
+        );
+        let g = e["generation"].as_u64().unwrap();
+        // Without waiting: the old image, and it says so.
+        let shot = r.ask(
+            "snapshot",
+            json!({"what": "preview", "out": "/x.png", "wait": 0}),
+        );
+        assert_eq!(shot["stale"], true, "{shot}");
+        assert_eq!(shot["baking"], true, "{shot}");
+        assert_eq!(shot["generation"], g - 1, "{shot}");
+        assert_eq!(shot["current_generation"], g, "{shot}");
+        assert_eq!(shot["revision"], 1, "{shot}");
+        // Waiting: no answer until the bake is in.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = Request::new(
+            "snapshot",
+            json!({"what": "preview", "out": "/x.png", "wait": 5}),
+        );
+        assert!(r.agent.handle(&mut r.host, &req, &tx).is_none());
+        assert!(r.agent.waiting().is_some());
+        r.agent.tick(&mut r.host);
+        assert!(rx.try_recv().is_err(), "still baking");
+        r.host.bake();
+        r.agent.tick(&mut r.host);
+        let v = rx.try_recv().unwrap().unwrap();
+        assert_eq!(v["stale"], false, "{v}");
+        assert_eq!(v["generation"], g, "{v}");
+        assert!(r.agent.waiting().is_none());
+        // A wait that runs out answers with the stale image, and why.
+        let e = r.ask(
+            "edit",
+            json!({"edits": [{"op": "mv", "node": "bump", "at": [300, 40]}]}),
+        );
+        assert_eq!(e["changed_text"], true, "{e}");
+        let req = Request::new(
+            "snapshot",
+            json!({"what": "preview", "out": "/x.png", "wait": 0.01}),
+        );
+        assert!(r.agent.handle(&mut r.host, &req, &tx).is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        r.agent.tick(&mut r.host);
+        let v = rx.try_recv().unwrap().unwrap();
+        assert_eq!(v["stale"], true, "{v}");
+        assert!(v["why"].as_str().unwrap().contains("still running"), "{v}");
+        // The server thread waits long enough for it.
+        assert_eq!(
+            answer_timeout(&req),
+            ANSWER_TIMEOUT + Duration::from_millis(10)
+        );
+        let long = Request::new("snapshot", json!({"wait": 600}));
+        assert_eq!(
+            answer_timeout(&long),
+            ANSWER_TIMEOUT + isoline_session::MAX_WAIT
+        );
+        assert_eq!(
+            answer_timeout(&Request::new("state", json!({"wait": 9}))),
+            ANSWER_TIMEOUT
+        );
     }
 }

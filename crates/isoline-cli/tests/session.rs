@@ -137,6 +137,66 @@ fn session_commands_reach_the_editor() {
     assert_eq!(mark.args["ttl"], 10.0);
     let snap_req = asked.iter().find(|r| r.cmd == "snapshot").unwrap();
     assert!(Path::new(snap_req.args["out"].as_str().unwrap()).is_absolute());
+    // By default a snapshot waits for the bake of the latest edit (#139).
+    assert_eq!(snap_req.args["wait"], 30.0);
+    drop(asked);
+    let (code, _, _) = isoline(&e, &["session", "snapshot", "preview", "--wait", "0"]);
+    assert_eq!(code, 0);
+    let (code, _, err) = isoline(&e, &["session", "snapshot", "preview", "--wait", "-1"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = isoline(&e, &["session", "snapshot", "node"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("snapshot node NAME"), "{err}");
+    let asked = e.asked.lock().unwrap();
+    let waits: Vec<&Value> = asked
+        .iter()
+        .filter(|r| r.cmd == "snapshot")
+        .map(|r| &r.args["wait"])
+        .collect();
+    assert_eq!(waits, [&json!(30.0), &json!(0.0)]);
+}
+
+#[test]
+fn access_off_is_not_no_editor() {
+    let dir = std::env::temp_dir().join(format!("isoline-cli-session-{}-off", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sessions = dir.join("sessions");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_isoline"))
+            .env("NO_COLOR", "1")
+            .env("ISOLINE_SESSION_DIR", &sessions)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (code, _, err) = run(&["session", "state"]);
+    assert_eq!(code, 3);
+    assert!(err.contains("no running editor"), "{err}");
+    // An editor with access off leaves a marker, not a session.
+    let marker =
+        isoline_session::dir::OffMarker::write(&sessions, Some(Path::new("g.isoline"))).unwrap();
+    let (code, _, err) = run(&["session", "state"]);
+    assert_eq!(code, 3);
+    assert!(
+        err.contains("external access is off") && err.contains("status bar"),
+        "{err}"
+    );
+    let (code, out, _) = run(&["session", "select", "k", "--json"]);
+    assert_eq!(code, 3);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], "access_off", "{v}");
+    let (_, out, _) = run(&["session", "ls"]);
+    assert!(out.contains("g.isoline") && out.contains("off"), "{out}");
+    drop(marker);
+    let (_, _, err) = run(&["session", "state"]);
+    assert!(err.contains("no running editor"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -230,6 +290,11 @@ fn as_names_the_caller() {
     assert_eq!(code, 0);
     let (code, _, _) = isoline(&e, &["session", "toast", "plain"]);
     assert_eq!(code, 0);
+    // Every session command takes --as (#139).
+    let (code, _, err) = isoline(&e, &["session", "select", "k", "--as", "claude"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = isoline(&e, &["session", "state", "--as", "claude"]);
+    assert_eq!(code, 0, "{err}");
     {
         let asked = e.asked.lock().unwrap();
         let by = |cmd: &str| -> Vec<Option<String>> {
@@ -242,6 +307,8 @@ fn as_names_the_caller() {
         assert_eq!(by("edit"), [Some("claude".to_string())]);
         assert_eq!(by("mark"), [Some("ci".to_string())]);
         assert_eq!(by("toast"), [Some("my script".to_string()), None]);
+        assert_eq!(by("select"), [Some("claude".to_string())]);
+        assert_eq!(by("state"), [Some("claude".to_string())]);
     }
 
     // A bad name: exit 2 with a clear message, or a JSON error with --json;

@@ -21,7 +21,7 @@ use crate::bakeinfo;
 use crate::canvas::{self, Expand, Hit};
 use crate::doc;
 use crate::reload;
-use crate::session::{self, Host, Observed, Target};
+use crate::session::{self, Freshness, Host, Observed, Target};
 use crate::theme::{self, AGENT, DIM, WARNING};
 
 /// How long a toast stays up.
@@ -43,22 +43,24 @@ impl App {
         Arc::new(move || ctx.request_repaint())
     }
 
-    /// Run the requests that arrived since the last frame.
+    /// Run the requests that arrived since the last frame, and answer the
+    /// snapshots whose bake came in.
     pub(super) fn serve_agent(&mut self) {
         let pending = self.agent.take_pending();
-        if pending.is_empty() {
+        if pending.is_empty() && self.agent.waiting().is_none() {
             return;
         }
         let mut agent = std::mem::take(&mut self.agent);
         for p in pending {
             agent.serve(self, p);
         }
+        agent.tick(self);
         self.agent = agent;
     }
 
     /// End of frame: the events diff, screenshots, toasts and mark timers.
     pub(super) fn agent_frame_end(&mut self, ctx: &egui::Context) {
-        let obs = self.observed();
+        let obs = Host::observed(self);
         self.agent.observe(obs);
         self.agent.expire();
         if self.agent.marks.iter().any(|m| m.until.is_some()) {
@@ -85,16 +87,6 @@ impl App {
                     }
                 });
             ctx.request_repaint_after(Duration::from_millis(500));
-        }
-    }
-
-    /// What the events diff compares.
-    fn observed(&self) -> Observed {
-        Observed {
-            selection: self.selected_names(),
-            mode: if self.insert { "insert" } else { "normal" },
-            focus: self.focus(),
-            text_hash: session::hash(&self.doc.text),
         }
     }
 
@@ -382,6 +374,41 @@ pub(super) fn paint_code_marks(
 impl Host for App {
     fn buffer(&self) -> (&str, Option<&Path>) {
         (&self.doc.text, self.doc.path.as_deref())
+    }
+
+    fn observed(&self) -> Observed {
+        Observed {
+            selection: self.selected_names(),
+            mode: if self.insert { "insert" } else { "normal" },
+            focus: self.focus(),
+            text_hash: session::hash(&self.doc.text),
+            label: self.history.label().map(str::to_string),
+        }
+    }
+
+    fn freshness(&self) -> Freshness {
+        // Typing waits out the debounce before it compiles: its generation
+        // is the next one, on its way.
+        let typing = self.pending.is_some();
+        let generation = self.doc.generation + u64::from(typing);
+        let submitted = (self.submitted != u64::MAX).then_some(self.submitted);
+        let baking = typing
+            || submitted.is_some_and(|s| s >= self.doc.generation && self.finished < Some(s));
+        let why = if self.doc.compiled.staged.is_none() || self.doc.compiled.gpu_staged.is_none() {
+            Some("the graph does not compile; fix its errors".to_string())
+        } else if let Some(e) = &self.bake_error {
+            Some(format!("the bake failed: {e}"))
+        } else if self.finished == Some(self.doc.generation) {
+            Some("the bake was cancelled (:cancel)".to_string())
+        } else {
+            None
+        };
+        Freshness {
+            generation,
+            shown: self.last.as_ref().map(|l| l.generation),
+            baking,
+            why,
+        }
     }
 
     fn typing(&self) -> Option<(usize, usize)> {
@@ -679,9 +706,25 @@ impl Host for App {
         }
     }
 
-    fn snapshot(&mut self, req: &Request, out: PathBuf, reply: &Sender<Reply>) -> Option<Reply> {
+    fn snapshot(
+        &mut self,
+        req: &Request,
+        out: PathBuf,
+        extra: Value,
+        reply: &Sender<Reply>,
+    ) -> Option<Reply> {
+        let with = move |r: Reply| {
+            r.map(|mut v| {
+                if let (Value::Object(o), Value::Object(e)) = (&mut v, &extra) {
+                    for (k, x) in e {
+                        o.insert(k.clone(), x.clone());
+                    }
+                }
+                v
+            })
+        };
         let what = req.str("what").unwrap_or("preview");
-        Some(match what {
+        Some(with(match what {
             "preview" => {
                 let Some(last) = &self.last else {
                     return Some(Err(Error::new("failed", "nothing is baked yet")));
@@ -724,12 +767,22 @@ impl Host for App {
                 }
             }
             "canvas" => {
-                // The window's next frame comes back as an image; the
-                // canvas pane is cut out of it.
+                if self
+                    .egui_ctx
+                    .input(|i| i.viewport().minimized == Some(true))
+                {
+                    return Some(Err(Error::new(
+                        "failed",
+                        "the editor is minimized, so the canvas can't be captured (preview and node snapshots still work)",
+                    )));
+                }
+                // The window's next frame comes back as an image (eframe
+                // paints it even while covered); the canvas pane is cut out
+                // of it.
                 let (rect, ppp) = (self.canvas_rect, self.egui_ctx.pixels_per_point());
                 let reply = reply.clone();
                 let cb = egui::ScreenshotCallback::new(move |img| {
-                    let _ = reply.send(save_crop(&img, rect, ppp, &out));
+                    let _ = reply.send(with(save_crop(&img, rect, ppp, &out)));
                 });
                 self.egui_ctx
                     .send_viewport_cmd(ViewportCommand::Screenshot(cb));
@@ -739,7 +792,7 @@ impl Host for App {
             w => Err(Error::usage(format!(
                 "snapshot preview, canvas or node, not `{w}`"
             ))),
-        })
+        }))
     }
 
     fn toast(&mut self, text: &str) {
