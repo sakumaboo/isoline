@@ -273,7 +273,7 @@ pub fn run(args: &BuildArgs) -> u8 {
 }
 
 /// Bakes programs, on the process's shared GPU device ([`Gpu::shared`],
-/// docs/DESIGN.md §8.1), opened lazily when a target first asks for it. A
+/// docs/design/backends.md), opened lazily when a target first asks for it. A
 /// `watch` or `mcp` process that makes a `Baker` per build still opens the
 /// device once.
 #[derive(Default)]
@@ -283,7 +283,7 @@ pub struct Baker {
     created: std::cell::Cell<usize>,
     warned: std::cell::Cell<bool>,
     /// The image files each graph read when it was last compiled, for
-    /// `watch` (docs/DESIGN.md §11.4).
+    /// `watch` (docs/design/compiler.md).
     images: std::cell::RefCell<BTreeMap<PathBuf, Vec<PathBuf>>>,
 }
 
@@ -323,7 +323,7 @@ impl Baker {
 
     /// GPU pipelines this baker's bakes created (0 when none ran on the
     /// GPU). Targets whose programs differ only in non-structural params
-    /// share one (docs/DESIGN.md §8.1); a pipeline already in the shared
+    /// share one (docs/design/backends.md); a pipeline already in the shared
     /// device's cache (an earlier build in this process) is not created
     /// again.
     pub fn pipelines_created(&self) -> usize {
@@ -347,8 +347,8 @@ impl Baker {
     /// Bake on the requested backend; returns the result and the backend
     /// used. The CPU bakes `program`, the GPU `gpu_program`: the same graph
     /// with its non-structural params as uniforms ([`isoline_lang::Compiled`]).
-    /// A graph with passes runs its stages on either backend (docs/DESIGN.md
-    /// §19.7); one without bakes exactly as a single program.
+    /// A graph with passes runs its stages on either backend (docs/design/passes.md);
+    /// one without bakes exactly as a single program.
     pub fn bake(
         &self,
         term: &Term,

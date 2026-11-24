@@ -1,4 +1,4 @@
-// ---- erosion kernels (docs/DESIGN.md §19.5) -----------------------------------
+// ---- erosion kernels (docs/design/passes.md) -----------------------------------
 // Mirrors isoline_core::erosion: the same per-texel arithmetic in the same
 // order. The host fills `E` with the constants of isoline_core::erosion::Thermal
 // or ::Hydraulic. `$FORMAT` and the `$…` constants are substituted by

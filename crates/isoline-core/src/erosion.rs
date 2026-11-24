@@ -1,4 +1,4 @@
-//! Shared definitions of the erosion kernels (docs/DESIGN.md §19.5): grid
+//! Shared definitions of the erosion kernels (docs/design/passes.md): grid
 //! thermal weathering and virtual-pipe hydraulic erosion, both in gather form.
 //!
 //! Every step of a simulation is one or more passes of the stage DAG, so

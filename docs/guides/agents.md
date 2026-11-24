@@ -1,0 +1,188 @@
+# Scripts and agents
+
+A script or an AI agent can work with isoline graphs in three ways, all built on the
+same commands:
+
+- **`isoline graph`** reads and edits a graph file the way the editor's canvas does,
+  without the GUI and without rewriting text by hand.
+- **`isoline session`** and **`--live`** work alongside a person in the running
+  editor: see what they see, point things out, and edit the open buffer.
+- **`isoline mcp`** serves those commands to an MCP client, such as Claude Code or
+  Claude Desktop.
+
+The JSON formats are specified in [Session protocol](../reference/session-protocol.md).
+
+## Edit a graph file
+
+`isoline graph` runs the editor's own edit code, so a script never has to write
+`.isoline` text itself. Every edit writes formatted text that compiles with no more
+errors than before, or writes nothing and exits 1 with the reason.
+
+A loop for an agent:
+
+```console
+# 1. inspect: nodes, input rows (wired / value / default), wires, diagnostics
+$ isoline graph show bricks.isoline --json
+$ isoline graph node bricks.isoline mask --json      # one node: code, span, help
+$ isoline graph deps bricks.isoline out:albedo --depth 2
+$ isoline graph doc bricks.isoline worley            # what the editor's hover shows
+
+# 2. edit: preview the change as a diff, then make it
+$ isoline graph add bricks.isoline fbm --from mask --name detail --dry-run
+$ isoline graph add bricks.isoline fbm --from mask --name detail
+$ isoline graph set bricks.isoline detail.octaves 6
+$ isoline graph wire bricks.isoline detail out:height
+$ isoline graph apply bricks.isoline edits.json      # several edits, all or nothing
+
+# 3. check
+$ isoline check bricks.isoline --message-format json
+
+# 4. bake any node, not only outputs, and 5. look at the PNG
+$ isoline build bricks.isoline --only detail,mask --size 512 --out out/
+$ open out/bricks_detail.png
+```
+
+### Naming nodes and ports
+
+- A node is named as in the text: `mask`, `height`.
+- When a `let` and an `out` share a name, a bare name means the `let`; `out:height`
+  means the `out`.
+- A node's own `uv` node is `uv@NODE` (`uv@height`).
+- A port is `NODE.PORT`: an input row by the label the canvas shows (a call's
+  parameter, a block input, an expression's name or literal operand `a`, `b`, …), or
+  an output by its name.
+
+### Queries
+
+| Command | Prints |
+|---|---|
+| `graph show FILE` | every node, wire, `fn` and diagnostic |
+| `graph node FILE NAME` | one node, with its code, span, help, dependencies and users |
+| `graph deps FILE NAME [--depth N]` | the nodes upstream, breadth first |
+| `graph users FILE NAME [--depth N]` | the nodes downstream |
+| `graph doc FILE NAME` | the editor's hover help for a node, `fn`, builtin or implicit value |
+
+### Edits
+
+Each edit is one canvas action:
+
+| Command | Canvas action |
+|---|---|
+| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | add from the palette: an entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`) or a quick expression (`'(_ + 7) / 4'`). Without `--at` it goes in free space right of `--from`, or right of the graph. |
+| `rm FILE NAME…` | delete; readers get a literal or default. `uv@C` deletes a `uv` node. |
+| `rename FILE NAME NEW` | rename, updating every reference |
+| `mv FILE NAME X,Y` | move, snapped to the grid |
+| `wire FILE SRC[.OUT] DST[.INPUT]` | drop a wire on an input row, or on a plain node's body. `uv` or `texel` as SRC gives DST its own node. |
+| `unwire FILE DST[.INPUT] [--from SRC]` | remove a wire; the input reverts as on the canvas |
+| `set FILE DST.INPUT VALUE` | set an inline value: a number, `x, y` or `vec2(x, y)`, or a colour, checked as the widget checks it |
+| `dup FILE NAME` | duplicate |
+| `promote FILE NAME` / `inline FILE NAME` | promote a `let` to a block / inline a block |
+| `materialise FILE NAME` / `dematerialise FILE NAME` | turn a `let` into a `pass` / a `pass` into a plain `let` |
+| `collapse FILE NAME [--off]` | set or clear `#[collapsed]` |
+| `preview FILE NAME [--output O] [--off]` | set or clear `#[preview]` |
+| `apply FILE EDITS.json` | several edits in order, all or nothing (`-` reads stdin) |
+
+- `--dry-run` prints a unified diff instead of writing.
+- `--json` prints one JSON object per command: the result, or
+  `{"ok": false, "type": "error", "message", …}`.
+- Exit codes: 1 when an edit is refused, 2 for a usage error (such as an unknown
+  node in a query), 3 when the file can't be read or written.
+- The editor remembers, for one session, the literal a wire replaced, and puts it
+  back when you unwire. Each `graph` command starts fresh, so unwiring reverts to the
+  default.
+
+## Drive the running editor
+
+While a person has the editor open, an external program (a script, an agent, a file
+watcher, a test harness) can see what they see, point things out and edit the open
+buffer live. The editor listens on a local named pipe (a Unix socket on Linux and
+macOS), never on the network, and every request carries a token from a session file
+that only the user can read.
+
+```console
+$ isoline session ls                                  # running editors
+$ isoline session state --json                        # file, mode, focus, selection, cursor, view, diagnostics, bake
+$ isoline session events --since 12 --wait 30         # what changed since event 12 (waits for news)
+$ isoline session focus mask                          # select and frame a node
+$ isoline session mark mask --label "this blurs the edge" --ttl 60
+$ isoline session mark --code 12:5-12:30 --label "typo"
+$ isoline graph set bricks.isoline mask.soft 0.02 --live   # edit the buffer, not the file
+$ isoline session snapshot preview --out preview.png
+$ isoline session toast "softened the mask" --as claude   # shows "claude: softened the mask"
+$ isoline session gpu-reset                           # a new GPU device for the preview
+```
+
+- A command picks its editor with `--session PID|FILE`; else, for `graph … --live`,
+  the editor that has FILE open; else the only one running.
+- Nodes are named as in `isoline graph`.
+- `state`'s `bake` object describes the last preview bake (backend, time, where the
+  time went, passes run and cached, the GPU adapter and its health), so an agent can
+  report why a bake is slow. The status bar's bake time shows the same on hover.
+
+### Live edits
+
+`graph <edit> … --live` and `graph apply … --live` edit the editor's buffer instead of
+the file. A live edit is checked like any `graph` edit (it must compile) and becomes
+one undo step labelled `external: …`. While the user is typing, an edit that touches
+the lines they are on is refused with `conflict`; edits elsewhere go through, and the
+user's cursor stays on their text. `graph` queries with `--live` read the buffer, and
+`--dry-run --live` prints the diff against it.
+
+### Saying who you are: `--as`
+
+`--as NAME` on a `graph … --live` edit, `session mark` or `session toast` puts a name
+in place of `external`: `--as claude` labels the undo step `claude: set mask.soft`,
+and shows in the mark, the toast and the event log. A name is 1 to 32 printable
+characters, not all spaces, and not `user`. It is only a label: the token is the only
+access check.
+
+### The user stays in control
+
+The status bar shows `external: edits` (with a dot while a program has spoken in the
+last 30 seconds). Clicking it cycles **allow edits** → **read-only** → **off**, for
+every caller. Read-only lets programs look (`state`, `events`, `text`, `snapshot`)
+but not change anything; off closes the endpoint and removes the session file.
+Marks are drawn on the canvas and in the code pane with the caller's name; toasts
+show at the bottom right for 5 seconds.
+
+## MCP clients
+
+`isoline mcp` serves the same commands to an MCP client over stdin/stdout. It has no
+logic of its own: each tool is one command, with an input schema derived from that
+command's arguments, and it returns the command's JSON output (as text and as
+structured content). Relative paths are relative to the folder the client starts it
+in (for Claude Code, the project). There is no network transport.
+
+- **Tools:** `check`, `build`, `fmt`, `nodes`; `graph_show`, `graph_node`,
+  `graph_deps`, `graph_users`, `graph_doc` and every edit (`graph_add`, `graph_set`,
+  `graph_wire`, …, `graph_apply`), with `dry_run` and `live`; and the session
+  commands `session_ls`, `session_state`, `session_events`, `session_select`,
+  `session_focus`, `session_frame`, `session_open`, `session_preview`,
+  `session_cursor`, `session_mode`, `session_mark`, `session_unmark`,
+  `session_toast`, `session_snapshot` and `session_gpu_reset`. Arguments are named
+  after the flags (`dry_run`, `param`, `as`) and positionals (`file`, `name`).
+- **Who is asking:** marks, toasts and live edits carry the client's name from the
+  MCP handshake (made into a valid `--as` name), so the editor shows, for example,
+  `claude-code: set mask.soft`. An `as` argument overrides it.
+- **Results:** a failed command is a tool error whose structured content is
+  `{"ok": false, "code", "message", "exit_code", "output"}`. `session_snapshot` also
+  returns the PNG as an image. `session_events` waits at most 30 s.
+
+Register it with Claude Code:
+
+```console
+$ claude mcp add isoline -- isoline mcp
+```
+
+or with Claude Desktop, in `claude_desktop_config.json` (Settings → Developer → Edit
+Config), giving the full path to `isoline` if it is not on `PATH`:
+
+```json
+{
+  "mcpServers": {
+    "isoline": { "command": "isoline", "args": ["mcp"] }
+  }
+}
+```
+
+Claude Desktop does not start it in a project folder, so give it absolute paths.

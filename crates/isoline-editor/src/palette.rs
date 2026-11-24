@@ -1,4 +1,4 @@
-//! The add-node palette (#13, docs/DESIGN.md §14.3): a fuzzy-search popup
+//! The add-node palette (#13, docs/guides/editor.md): a fuzzy-search popup
 //! listing every builtin from the catalogue, grouped by its category, plus
 //! "empty block" and the file's own `fn`s under "functions" (#68).
 //!
@@ -14,7 +14,7 @@
 //! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`;
 //! - a `fn` becomes `let ring2 = ring(uv, 0.5)`: required arguments
 //!   positionally, with a placeholder of their type, after the `fn` itself
-//!   (docs/DESIGN.md §5.8.7);
+//!   (docs/reference/language.md);
 //! - "param int" / "param float" become `param count: int = 4 in 1..16` /
 //!   `param amount: float = 0.5 in 0.0..1.0`; "param vec2" / "vec3" / "vec4" /
 //!   "color" become `param offset: vec2 = vec2(0.0, 0.0) in -1.0..1.0`, …,

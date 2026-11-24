@@ -1,4 +1,4 @@
-//! The multi-pass operators on the CPU (docs/DESIGN.md §19.5, #77): `blur`
+//! The multi-pass operators on the CPU (docs/design/passes.md, #77): `blur`
 //! and `distance_transform` against brute-force references on small grids
 //! (square and not, wrapped and clamped), seams, determinism across thread
 //! counts, and texture-to-SDF over an image input.

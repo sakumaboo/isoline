@@ -1,5 +1,5 @@
 //! `isoline session`: drive the running editor from outside, alongside its
-//! user (#104, #122, docs/DESIGN.md §14.6), for any external program (a
+//! user (#104, #122, docs/reference/session-protocol.md), for any external program (a
 //! script, an agent, …). Each command finds an editor through its session
 //! file, sends one request over the editor's local endpoint and prints the
 //! answer: text, or the response object with `--json`. `mark`, `toast` and

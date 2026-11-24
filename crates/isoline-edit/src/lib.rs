@@ -1,6 +1,6 @@
 //! `isoline-edit`: the graph model and the structural text edits of an
 //! isoline file, shared by the editor and the CLI's `isoline graph`
-//! (docs/DESIGN.md §14).
+//! (docs/design/editor.md).
 //!
 //! Everything here is pure: a function takes the source text (and its
 //! parse or compile) and returns new text, so an edit made from the editor's

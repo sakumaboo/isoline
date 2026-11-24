@@ -1,4 +1,4 @@
-//! Per-port wiring of block inputs (docs/DESIGN.md §14.3, #11), as text edits
+//! Per-port wiring of block inputs (docs/guides/editor.md, #11), as text edits
 //! to the block header.
 //!
 //! - **connect** `src → block.input`: the input's binding is rewritten by span
@@ -7,7 +7,7 @@
 //!   block with several outputs, and as a bare name otherwise. If `src` is
 //!   defined after the block, its statement (with its attribute lines, and
 //!   recursively everything it needs) moves to just above the block, so the
-//!   file stays define-before-use (§5.7.5; [`hoist`]); when the wire would
+//!   file stays define-before-use (docs/reference/language.md; [`hoist`]); when the wire would
 //!   close a cycle, the connection is refused.
 //! - **disconnect** `block.input`: the binding reverts to a literal
 //!   ([`default_for`]).
@@ -19,8 +19,8 @@
 //! step. If the file was `fmt`-clean before the edit it is formatted after
 //! it, so canvas edits never leave a formatted file unformatted.
 //!
-//! Plain `let` and `out` nodes keep the M5 rules in [`crate::wiring`]
-//! (open question 31).
+//! Plain `let` and `out` nodes keep the rules in [`crate::wiring`]
+//! (docs/guides/editor.md, "Wire").
 
 use std::collections::HashMap;
 
@@ -193,7 +193,7 @@ fn block_input(file: &File, to: usize, input: usize) -> Result<(&Stmt, &BlockInp
     Ok((s, inp))
 }
 
-/// A literal widget binding (§5.7.2): a number, a negated number, a colour,
+/// A literal widget binding (docs/reference/language.md): a number, a negated number, a colour,
 /// `true` or `false`.
 pub fn is_literal(e: &isoline_lang::ast::Expr) -> bool {
     match &e.kind {
@@ -282,7 +282,7 @@ pub struct Hoist {
 }
 
 /// Move statement `src` to just above statement `before`, so that `before`
-/// may read it (define-before-use, §5.7.5): `src` goes with its attribute
+/// may read it (define-before-use, docs/reference/language.md): `src` goes with its attribute
 /// lines, and so does, recursively, every statement it reads that is
 /// defined after `before`. The moved statements keep their order. Nothing
 /// moves when `src` is already above `before`.

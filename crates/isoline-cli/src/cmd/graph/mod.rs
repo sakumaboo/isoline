@@ -1,5 +1,5 @@
 //! `isoline graph`: inspect and edit a graph the way the editor does, for
-//! agents and scripts (#101, docs/DESIGN.md §14.4).
+//! agents and scripts (#101, docs/reference/session-protocol.md).
 //!
 //! Queries (`show`, `node`, `deps`, `users`, `doc`) print text, or one JSON
 //! object with `--json`. Edits run the editor's own code

@@ -1,4 +1,4 @@
-//! The editor's pass cache (docs/DESIGN.md §19.9, #79): the results of
+//! The editor's pass cache (docs/design/passes.md, #79): the results of
 //! passes from earlier bakes, so an edit re-runs only the passes it reaches.
 //!
 //! - **Keys** are [`isoline_core::stages::pass_keys`]: a pass's IR, the

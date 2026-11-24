@@ -1,4 +1,4 @@
-//! Live preview thumbnails on `#[preview]` nodes (#14, #86, DESIGN §5.7.1).
+//! Live preview thumbnails on `#[preview]` nodes (#14, #86, docs/reference/language.md).
 //!
 //! The chosen output (`#[preview(name)]`, else the first, #33) of every
 //! block marked `#[preview]`, and the value of every plain `let`, vector or

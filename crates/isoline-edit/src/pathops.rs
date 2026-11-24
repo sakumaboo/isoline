@@ -1,4 +1,4 @@
-//! Path arguments in the editor (#99, docs/DESIGN.md §14): the pure parts
+//! Path arguments in the editor (#99, docs/design/editor.md): the pure parts
 //! of picking, converting and dropping files. The path arithmetic itself is
 //! [`isoline_lang::paths`], shared with `isoline fmt --paths`.
 

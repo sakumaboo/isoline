@@ -3,7 +3,7 @@
 //! that one typo produces one error; each broken span becomes an
 //! [`ErrorItem`] (#49).
 //! Inside a block body it recovers at `let` or at the `}` that closes the body
-//! (docs/DESIGN.md §5.3).
+//! (docs/reference/language.md).
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
@@ -151,7 +151,7 @@ impl<'a> Parser<'a> {
 
     /// Is the next token a `(` that may continue an expression as a call's
     /// argument list? `( IDENT :` never does: it starts a block's named tail
-    /// (docs/DESIGN.md §5.3).
+    /// (docs/reference/language.md).
     fn call_parens_ahead(&self) -> bool {
         self.peek() == Tok::LParen && !self.named_tail_ahead()
     }
@@ -409,7 +409,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `[with name=value ("," name=value)*]` after a `pass` item's value
-    /// (docs/DESIGN.md §19.3). `with` ends the value as `in` ends a param's.
+    /// (docs/design/passes.md). `with` ends the value as `in` ends a param's.
     fn pass_settings(&mut self) -> PResult<PassSettings> {
         let Some(with) = self.eat(Tok::With) else {
             return Ok(PassSettings::default());
@@ -569,7 +569,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `fn NAME(params) -> TYPE = expr` or `fn NAME(params) -> TYPE { body }`
-    /// (docs/DESIGN.md §5.8). A malformed header skips the body that follows
+    /// (docs/reference/language.md). A malformed header skips the body that follows
     /// it, as for a block.
     fn fn_item(&mut self) -> PResult<Stmt> {
         let kw = self.bump();
@@ -1569,7 +1569,7 @@ mod tests {
         }
     }
 
-    // ---- blocks (docs/DESIGN.md §5.7) ----
+    // ---- blocks (docs/reference/language.md) ----
 
     fn block_of(f: &File, name: &str) -> (Stmt, Block) {
         let s = f.stmts.iter().find(|s| s.name.name == name).unwrap();
@@ -1713,7 +1713,7 @@ mod tests {
             assert!(matches!(&b.tail.kind, TailKind::Named(e) if e.len() == 2));
         }
         // A parenthesised expression after a `let` whose value ends in a number
-        // cannot be absorbed: `(b + chip) |> round(0.01)` is the tail (§5.3).
+        // cannot be absorbed: `(b + chip) |> round(0.01)` is the tail (docs/reference/language.md).
         let f = clean(
             "block s(b = 1) -> s {\n    let chip = fbm(uv, freq=16, octaves=4) * 0.04\n    (b + chip) |> round(0.01)\n}",
         );

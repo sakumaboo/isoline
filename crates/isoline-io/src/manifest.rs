@@ -1,4 +1,4 @@
-//! The project manifest, `isoline.toml` (docs/DESIGN.md §13.1).
+//! The project manifest, `isoline.toml` (docs/guides/cli.md).
 //!
 //! ```toml
 //! [project]

@@ -1,5 +1,5 @@
-//! INSERT-mode autocompletion and signature hints (#57, docs/DESIGN.md
-//! §14.3), for the code pane and the node editor: the popup, its keys and
+//! INSERT-mode autocompletion and signature hints (#57, docs/guides/editor.md),
+//! for the code pane and the node editor: the popup, its keys and
 //! the signature hint, drawn with egui.
 //!
 //! What may be completed where, the candidates, their ranking, the text an

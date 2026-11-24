@@ -1,0 +1,14 @@
+[book]
+title = "isoline"
+description = "Procedural textures and signed distance fields, as code."
+language = "en"
+src = "."
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/sakumaboo/isoline"
+edit-url-template = "https://github.com/sakumaboo/isoline/edit/main/docs/{path}"
+site-url = "/isoline/"

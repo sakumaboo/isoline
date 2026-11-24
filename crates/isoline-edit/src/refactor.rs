@@ -1,4 +1,4 @@
-//! Node refactorings as pure text transforms (docs/DESIGN.md §14.3).
+//! Node refactorings as pure text transforms (docs/guides/editor.md).
 //!
 //! - **promote** (#16): wrap a plain `let` in a block. Its inputs are the
 //!   let's free names, each bound to that name (`block h(mask = mask) -> h:
@@ -24,7 +24,7 @@
 //! step; if the file was `fmt`-clean it is formatted afterwards.
 //!
 //! References are found syntactically: top-level names are unique (E0207)
-//! and a block body is a closed scope (§5.7.3), so a top-level reference is
+//! and a block body is a closed scope (docs/reference/language.md), so a top-level reference is
 //! any matching name in a top-level value, a param range or a block input
 //! binding, and never one inside a body. Names in an enum argument position
 //! (`basis=perlin`) are enum values, not references.

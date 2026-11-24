@@ -87,7 +87,7 @@ impl Edit {
     }
 
     /// An entry of a `graph apply` file: an object with `"op"` and the
-    /// subcommand's arguments by name (docs/DESIGN.md §14.4).
+    /// subcommand's arguments by name (docs/reference/session-protocol.md).
     pub fn from_json(v: &Value) -> Result<Edit, String> {
         let op = v
             .get("op")

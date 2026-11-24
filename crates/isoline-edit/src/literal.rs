@@ -1,5 +1,5 @@
 //! Literals as the editor's inline widgets read and write them (#12, #50,
-//! #86, #98, docs/DESIGN.md §14.3): numbers, `vec2(x, y)`, colour literals and
+//! #86, #98, docs/guides/editor.md): numbers, `vec2(x, y)`, colour literals and
 //! colour constructor calls, parsed by an input's type, checked as typed, and
 //! written back over their span.
 

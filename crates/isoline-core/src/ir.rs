@@ -8,10 +8,10 @@
 //!
 //! [`Op::Param`] loads a *uniform slot*: a value that is not baked into the
 //! program's structure, so two programs that differ only in their
-//! [`Program::uniforms`] share one GPU pipeline (docs/DESIGN.md §8.1). The
+//! [`Program::uniforms`] share one GPU pipeline (docs/design/backends.md). The
 //! builder never folds a slot.
 //!
-//! **Stages** (docs/DESIGN.md §19.6). A graph with passes compiles to a
+//! **Stages** (docs/design/passes.md). A graph with passes compiles to a
 //! [`Staged`] program: a list of [`Pass`]es in topological order, each
 //! evaluated into a [`Texture`](crate::Texture) on its own grid, then the
 //! `main` program that produces the outputs. Later stages read earlier passes
@@ -163,7 +163,7 @@ pub enum Op {
     },
     /// Exact read of channel `chan` of `pass`: the texel that contains the
     /// current coordinate ([`Texture::load`]). Lowering emits it for aligned
-    /// reads only (§19.4): the coordinate is the stage's own `uv` and the
+    /// reads only (docs/design/passes.md): the coordinate is the stage's own `uv` and the
     /// pass's grid is the stage's grid, so it reads texel `(x, y)` at pixel
     /// `(x, y)`.
     Load {
@@ -429,7 +429,7 @@ struct PassDef {
     image: Option<Arc<ImageData>>,
 }
 
-/// What identifies a pass (§19.2, "Identity"): the IR of its input, its
+/// What identifies a pass (docs/design/passes.md): the IR of its input, its
 /// kind, resolution and addressing. Its name does not count.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PassKey {
@@ -448,7 +448,7 @@ enum DefKind {
     Kernel(Kernel),
 }
 
-/// An operator kernel (§19.5) as the [`Builder`] takes it: its scalar
+/// An operator kernel (docs/design/passes.md) as the [`Builder`] takes it: its scalar
 /// arguments are registers that must be constants or uniform slots
 /// ([`Builder::param`]), which become a [`Scalar`] in the [`PassKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -623,7 +623,7 @@ impl Builder {
         self.intern(Op::CoordV)
     }
 
-    /// Register a pointwise pass (§19.6, `PassKind::Eval`): `regs` (one per
+    /// Register a pointwise pass (docs/design/passes.md, `PassKind::Eval`): `regs` (one per
     /// component of `ty`, 1–4) evaluated at the texel centres of its grid,
     /// where `uv` is the pass's own pixel centre. Identical passes (same
     /// registers, resolution and addressing) are one pass; the first name
@@ -664,7 +664,7 @@ impl Builder {
         p
     }
 
-    /// Register an image input as a pass (docs/DESIGN.md §11.4): its texels
+    /// Register an image input as a pass (docs/design/compiler.md): its texels
     /// are the decoded image (RGBA, so four channels) on a
     /// `width × height` grid, read with `addr`. The same image with the same
     /// addressing is one pass.
@@ -688,7 +688,7 @@ impl Builder {
         p
     }
 
-    /// Register an operator kernel (§19.5) as a pass of type `ty` reading
+    /// Register an operator kernel (docs/design/passes.md) as a pass of type `ty` reading
     /// `kernel.src()`, on that pass's grid and addressing. Identical kernels
     /// over the same pass with the same arguments are one pass.
     ///
@@ -769,7 +769,7 @@ impl Builder {
 
     /// Read channel `chan` of pass `p` at `(u, v)` from a stage whose grid
     /// is `reader`: a [`Self::load`] when the read is aligned (the
-    /// coordinate is the stage's own `uv` and the grids are equal, §19.4),
+    /// coordinate is the stage's own `uv` and the grids are equal, docs/design/passes.md),
     /// else a [`Self::sample`].
     pub fn read(&mut self, p: PassId, chan: u8, u: Reg, v: Reg, reader: Res) -> Reg {
         let aligned = self.ops[u as usize] == Op::CoordU
@@ -967,7 +967,7 @@ impl Builder {
     }
 }
 
-/// The grid of a pass (§19.3, `res`).
+/// The grid of a pass (docs/design/passes.md, `res`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Res {
     /// A square `R×R` grid.
@@ -1008,7 +1008,7 @@ impl fmt::Display for Res {
     }
 }
 
-/// One materialised field (§19.2): evaluated once on its own grid, stored as
+/// One materialised field (docs/design/passes.md): evaluated once on its own grid, stored as
 /// `channels` planes of `f32`, and read by later stages.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pass {
@@ -1023,7 +1023,7 @@ pub struct Pass {
 }
 
 /// A scalar argument of an operator kernel: a constant, or a uniform slot
-/// (§19.4, "Params"), so a change to it reruns the kernel without
+/// (docs/design/passes.md), so a change to it reruns the kernel without
 /// recompiling anything.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
@@ -1124,7 +1124,7 @@ pub enum PassKind {
     /// pass's grid (with `uv` bound to that centre), and its single output
     /// has `channels` components.
     Eval(Program),
-    /// An image input (docs/DESIGN.md §11.4): the texels are the decoded
+    /// An image input (docs/design/compiler.md): the texels are the decoded
     /// image, used as they are; `res` is its size and `channels` is 4.
     Image(Arc<ImageData>),
     /// One direction of a separable blur of pass `src` (same grid,
@@ -1257,7 +1257,7 @@ impl Pass {
     }
 }
 
-/// A compiled graph as a stage DAG (§19.6): `passes` in topological order
+/// A compiled graph as a stage DAG (docs/design/passes.md): `passes` in topological order
 /// (each reads only earlier ones), then `main`, which produces the outputs
 /// and may read any pass. Stage `k < passes.len()` is pass `k`; stage
 /// `passes.len()` is `main`.
@@ -1292,7 +1292,7 @@ impl Staged {
     }
 
     /// For each pass, the last stage that reads it, after which its
-    /// texture can be freed (liveness over the DAG, §19.7).
+    /// texture can be freed (liveness over the DAG, docs/design/passes.md).
     pub fn last_use(&self) -> Vec<usize> {
         let mut last = vec![0; self.passes.len()];
         for stage in 0..=self.passes.len() {
@@ -1507,7 +1507,7 @@ impl Staged {
 
 impl fmt::Display for Staged {
     /// A graph without passes prints exactly as its [`Program`]. Otherwise
-    /// each pass is a header followed by its program (§19.6), then `main`.
+    /// each pass is a header followed by its program (docs/design/passes.md), then `main`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_single() {
             return self.main.fmt(f);
@@ -1515,7 +1515,7 @@ impl fmt::Display for Staged {
         for (k, p) in self.passes.iter().enumerate() {
             if let PassKind::Image(img) = &p.kind {
                 // The content hash (in `describe`) brings the image's bytes
-                // into build stamps (§13.1), which hash this text.
+                // into build stamps (docs/guides/cli.md), which hash this text.
                 writeln!(
                     f,
                     "pass {k} · {:?} · {} {} · {}",

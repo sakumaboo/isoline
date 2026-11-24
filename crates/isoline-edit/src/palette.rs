@@ -1,4 +1,4 @@
-//! The add-node palette's entries (#13, #68, #85, #97, docs/DESIGN.md §14.3):
+//! The add-node palette's entries (#13, #68, #85, #97, docs/guides/editor.md):
 //! every builtin from the catalogue grouped by category, the param / out
 //! entries, expression presets, "empty block" and the file's own `fn`s, and
 //! [`insert`], which writes an entry's statement into the text.
@@ -161,7 +161,7 @@ pub fn items() -> Vec<Item> {
         "A new vec4 param, a slider per component from 0 to 1.",
         "A new colour param with a colour picker.",
         "A new output: wired from the port it was opened from, else uv.x.",
-        "A new pass (docs/DESIGN.md §19.2): the value of the port it was opened from,          computed once on a grid at the bake size and sampled by what reads it.",
+        "A new pass (docs/guides/passes.md): the value of the port it was opened from,          computed once on a grid at the bake size and sampled by what reads it.",
     ];
     for ((name, entry), doc) in IO_ENTRIES.into_iter().zip(docs) {
         v.push(Item {

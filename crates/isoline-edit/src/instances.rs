@@ -1,4 +1,4 @@
-//! Instances of implicit inputs (#94, #108, docs/DESIGN.md §14.3): every
+//! Instances of implicit inputs (#94, #108, docs/guides/editor.md): every
 //! `uv` (or `texel`) node belongs to one consumer, the statement that reads
 //! it; there is no shared node. The text stays plain `uv`; where the node
 //! sits is layout, stored on the consumer as `#[uv(dx, dy)]`

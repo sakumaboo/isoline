@@ -1,5 +1,5 @@
-//! Running a [`Staged`] program with a caller in the loop (docs/DESIGN.md
-//! §19.9): reusing pass results kept from an earlier bake, reporting
+//! Running a [`Staged`] program with a caller in the loop (docs/design/passes.md):
+//! reusing pass results kept from an earlier bake, reporting
 //! progress between stages, and stopping early.
 //!
 //! The backends' stage runners (`isoline_cpu::bake_staged_with`,
@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::ir::{Op, PassKind, Program, Scalar, Staged};
 
-/// What a stage runner reports before each step (docs/DESIGN.md §19.9).
+/// What a stage runner reports before each step (docs/design/passes.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress<'a> {
     /// Passes run so far in this bake.

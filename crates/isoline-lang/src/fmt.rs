@@ -1,4 +1,4 @@
-//! `isoline fmt`: canonical formatting (docs/DESIGN.md §5.6).
+//! `isoline fmt`: canonical formatting (docs/reference/language.md).
 //!
 //! - one statement per line, with exactly one space on each side of a statement's
 //!   `=` (never aligned across statements);
@@ -17,7 +17,7 @@
 //!   and the end of the statement keeps the whole thing (attributes included)
 //!   verbatim, like any other comment inside a statement.
 //!
-//! - `block` items (§5.6, "Blocks and attributes"): the header on one line,
+//! - `block` items (docs/reference/language.md): the header on one line,
 //!   `block name(a: T = x, b = y) -> out: T {`, or past [`MAX_WIDTH`] one input
 //!   per line (indented 4, trailing comma) with `) -> outputs {` on its own line,
 //!   the parenthesised output list breaking the same way if still too long. The
@@ -30,7 +30,7 @@
 //!   attribute lines, the header (`block` to `{`), one body `let`, or the tail. A
 //!   comment right after `{` trails the header line.
 //!
-//! - `fn` items (§5.8.7): a one-expression `fn` is one line,
+//! - `fn` items (docs/reference/language.md): a one-expression `fn` is one line,
 //!   `fn name(p: T, q: U = d) -> R = expr`, never part of a run;
 //!   past [`MAX_WIDTH`] its parameters break one per line and `) -> R = expr`
 //!   follows. A block-body `fn` is laid out like a `block` item. A comment

@@ -24,7 +24,7 @@ pub mod mcp;
 pub mod out;
 pub mod term;
 
-/// Exit codes (see docs/DESIGN.md §13).
+/// Exit codes (see docs/guides/cli.md).
 pub const EXIT_DIAGNOSTICS: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_IO: u8 = 3;
@@ -48,7 +48,7 @@ pub fn parse_param(s: &str) -> Result<(String, Vec<f64>), String> {
     Ok((k.trim().to_string(), isoline_lang::parse_param_value(v)?))
 }
 
-/// The image loader of this process (docs/DESIGN.md §11.4): one cache of
+/// The image loader of this process (docs/design/compiler.md): one cache of
 /// decoded image inputs, shared by every compile, so `watch` and the editor
 /// decode a file again only after it changes.
 pub fn image_loader() -> std::sync::Arc<isoline_io::FileLoader> {

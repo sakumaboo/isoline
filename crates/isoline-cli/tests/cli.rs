@@ -444,7 +444,7 @@ fn targets_share_a_gpu_pipeline() {
     assert_ne!(a, b);
 }
 
-/// Graphs with passes (docs/DESIGN.md §19) bake through their stages on
+/// Graphs with passes (docs/design/passes.md) bake through their stages on
 /// either backend (`--backend gpu` is skipped without a GPU adapter).
 #[test]
 fn pass_graphs_bake_on_either_backend() {

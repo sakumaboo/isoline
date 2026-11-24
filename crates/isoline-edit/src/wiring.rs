@@ -1,6 +1,6 @@
-//! Graph-pane wiring edits (docs/DESIGN.md §14.3), applied as text edits.
+//! Graph-pane wiring edits (docs/guides/editor.md), applied as text edits.
 //!
-//! These are the rules for plain `let` and `out` nodes (open question 31);
+//! These are the rules for plain `let` and `out` nodes;
 //! block inputs are wired per port by [`crate::ports`].
 //!
 //! - **connect A → B**: B's *source input* is rewritten to `A` (written

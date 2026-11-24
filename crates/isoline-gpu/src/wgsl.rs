@@ -2,7 +2,7 @@
 //! evaluates the whole program per pixel and writes every output channel into
 //! one planar `array<f32>` storage buffer.
 //!
-//! **Stages** (docs/DESIGN.md §19.7). A [`Staged`] program gives one shader
+//! **Stages** (docs/design/passes.md). A [`Staged`] program gives one shader
 //! per stage ([`generate_stage`]). A pass stage writes its single output into
 //! a storage texture ([`Target::Texture`]) at every texel of the pass grid;
 //! the main stage writes the output buffer in row bands as above. A stage
@@ -10,7 +10,7 @@
 //! [`FIRST_TEXTURE`] onwards, in pass order) and reads it with the helpers in
 //! `sample.wgsl`, which mirror [`isoline_core::sample`]. A stage that reads no
 //! pass is generated exactly as a single-stage program is. An operator pass
-//! (`blur`, `distance_transform`, an erosion step, §19.5) runs a fixed kernel
+//! (`blur`, `distance_transform`, an erosion step, docs/design/passes.md) runs a fixed kernel
 //! instead ([`kernel_source`]), with its own small uniform block
 //! ([`kernel_params`]).
 
@@ -44,7 +44,7 @@ pub enum Target {
 
 /// The WGSL texel format of a pass texture with `channels` channels:
 /// `r32float` for one, else `rgba32float` with the unused channels zero
-/// (docs/DESIGN.md §19.7).
+/// (docs/design/passes.md).
 pub fn format_name(channels: u8) -> &'static str {
     if channels == 1 {
         "r32float"
@@ -257,7 +257,7 @@ pub fn params_bytes(program: &Program, width: u32, height: u32, y0: u32, rows: u
 
 /// Generate the complete WGSL module for `program`. It depends only on the
 /// program's structure, never on its uniform values, so programs that differ
-/// only in those share one module and one pipeline (docs/DESIGN.md §8.1).
+/// only in those share one module and one pipeline (docs/design/backends.md).
 pub fn generate(program: &Program) -> String {
     generate_stage(program, Target::Buffer, &[])
 }

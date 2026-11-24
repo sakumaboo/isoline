@@ -1,4 +1,4 @@
-//! The isoline language server (#102, docs/DESIGN.md §14.5): `isoline lsp`
+//! The isoline language server (#102, docs/design/editor.md): `isoline lsp`
 //! speaks the Language Server Protocol over stdin/stdout, so other editors
 //! (VS Code, Neovim, Zed, …) get what the editor's code pane has.
 //!

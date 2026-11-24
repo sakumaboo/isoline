@@ -1,4 +1,4 @@
-//! The erosion operators on the CPU (docs/DESIGN.md §19.5, #78): thermal
+//! The erosion operators on the CPU (docs/design/passes.md, #78): thermal
 //! weathering conserves material and flattens slopes over the talus,
 //! hydraulic erosion keeps its water and sediment sane, the three hydraulic
 //! builtins read one simulation, and every bake is the same at any thread

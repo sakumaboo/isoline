@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::EXIT_IO;
 use crate::term::{MessageFormat, Term};
 
-const MANIFEST: &str = r#"# isoline project manifest — see docs/DESIGN.md §13.1
+const MANIFEST: &str = r#"# isoline project manifest — see
+# https://github.com/sakumaboo/isoline/blob/main/docs/guides/cli.md#the-project-manifest
 [project]
 name    = "textures"
 out_dir = "out"

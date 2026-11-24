@@ -1,5 +1,5 @@
 //! CPU/GPU cross-check: the same programs baked on both backends must agree
-//! within tolerance (docs/DESIGN.md §8.3). Skipped with a notice when no GPU
+//! within tolerance (docs/design/backends.md). Skipped with a notice when no GPU
 //! adapter (hardware or software) is available.
 
 use isoline_core::{Baked, Program};
@@ -8,7 +8,7 @@ use isoline_lang::{Options, compile};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
+/// The process's shared device (docs/design/backends.md), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| match Gpu::shared() {
@@ -129,7 +129,7 @@ fn compare_compiled(gpu: &Gpu, c: &isoline_lang::Compiled, w: u32, h: u32) -> Ve
 }
 
 /// Whether a graph runs a long simulation, which is held to the looser bound
-/// of `erosion_examples_agree` (§19.12, item 12) instead of `examples_agree`'s.
+/// of `erosion_examples_agree` (docs/design/passes.md) instead of `examples_agree`'s.
 fn simulates(src: &str) -> bool {
     ["erode_hydraulic", "erosion_flow", "erosion_deposit"]
         .iter()
@@ -183,7 +183,7 @@ fn gpu_is_deterministic_on_one_device() {
 fn block_graph_agrees() {
     let Some(g) = gpu() else { return };
     // Blocks with ports, several outputs, `at()` through a wire and a field
-    // builtin sampling a block output (docs/DESIGN.md §5.7.8).
+    // builtin sampling a block output (docs/reference/language.md).
     let src = "
         param rows: int = 8
         param cols: int = 4
@@ -261,7 +261,7 @@ fn shapes_and_scatter_agree() {
     }
 }
 
-// ---- params as uniforms (#66, docs/DESIGN.md §5.2) -------------------------
+// ---- params as uniforms (#66, docs/design/compiler.md) -------------------------
 
 fn compiled(src: &str, w: u32, h: u32, params: Vec<(String, Vec<f64>)>) -> isoline_lang::Compiled {
     let c = compile(
@@ -393,7 +393,7 @@ fn non_structural_param_changes_reuse_the_pipeline() {
     }
 }
 
-/// The pass graph (`examples/blur.isoline`, docs/DESIGN.md §19): a pass at
+/// The pass graph (`examples/blur.isoline`, docs/design/passes.md): a pass at
 /// a fixed 256² grid, two `auto` passes that sample it, and outputs that load
 /// and sample them, at sizes where the `auto` passes differ.
 #[test]
@@ -419,7 +419,7 @@ fn pass_example_agrees() {
     }
 }
 
-// ---- image inputs (#70, docs/DESIGN.md §11.4) -----------------------------
+// ---- image inputs (#70, docs/design/compiler.md) -----------------------------
 
 /// Compile `src` reading images from `tests/images/` (or `dir`).
 fn compiled_images(src: &str, w: u32, h: u32, dir: &str) -> isoline_lang::Compiled {
@@ -479,14 +479,14 @@ fn image_reads_agree_with_either_addressing_and_any_coordinate() {
             // Far reads (a thousand periods away) round `u + 1000` the
             // same way on both backends but keep fewer bits of `uv`, which
             // the GPU computes with a division that is not correctly
-            // rounded (§19.7): within the extreme-coordinate bound.
+            // rounded (docs/design/passes.md): within the extreme-coordinate bound.
             let tol = if name == "far" { 1e-3 } else { 1e-4 };
             assert!(d <= tol, "{w}×{h}: output `{name}` differs by {d}");
         }
     }
 }
 
-// ---- multi-pass operators (#77, docs/DESIGN.md §19.5) ----------------------
+// ---- multi-pass operators (#77, docs/design/passes.md) ----------------------
 
 /// `blur` and `distance_transform` on both backends, wrapped and clamped, on
 /// square and non-square grids, as implicit calls and as `pass` items.
@@ -551,7 +551,7 @@ fn operator_examples_agree() {
     }
 }
 
-// ---- erosion (#78, docs/DESIGN.md §19.5, §19.8) -----------------------------
+// ---- erosion (#78, docs/design/passes.md) -----------------------------
 
 /// Mean and max |Δ| per output between two bakes.
 fn mean_max(a: &Baked, b: &Baked) -> Vec<(String, f64, f32)> {
@@ -588,7 +588,7 @@ fn compare_mean_max(
 
 /// 8-step erosion graphs on both backends, wrapped and clamped, square and
 /// not, in `pass` items and on the default 512² grid: within `max |Δ| ≤
-/// 1e-3` (§19.12, item 12).
+/// 1e-3` (docs/design/passes.md).
 #[test]
 fn erosion_steps_agree() {
     let Some(g) = gpu() else { return };
@@ -646,7 +646,7 @@ fn erosion_params_reuse_their_pipelines() {
 
 /// The erosion examples (`tests/passes/erosion.isoline` and every example that
 /// simulates, such as `examples/terrain.isoline`): a full simulation on both
-/// backends, within mean `|Δ| ≤ 1e-3` and max `|Δ| ≤ 1e-2` (§19.12, item 12).
+/// backends, within mean `|Δ| ≤ 1e-3` and max `|Δ| ≤ 1e-2` (docs/design/passes.md).
 #[test]
 fn erosion_examples_agree() {
     let Some(g) = gpu() else { return };

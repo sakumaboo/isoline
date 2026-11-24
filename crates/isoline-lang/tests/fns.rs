@@ -1,4 +1,4 @@
-//! User functions (`fn`, docs/DESIGN.md §5.8): parsing, the closed scope,
+//! User functions (`fn`, docs/reference/language.md): parsing, the closed scope,
 //! calls (positional, named, pipe, method), inlining to identical IR, per-call
 //! constness, every new diagnostic and the existing ones extended to `fn`s,
 //! and formatting.

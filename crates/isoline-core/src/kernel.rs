@@ -1,10 +1,10 @@
-//! Shared definitions of the operator kernels (docs/DESIGN.md §19.5): the
+//! Shared definitions of the operator kernels (docs/design/passes.md): the
 //! separable blur and the exact Euclidean distance transform.
 //!
 //! The kernels themselves are written twice, in Rust (`isoline-cpu`) and in
 //! WGSL (`isoline-gpu`), like the noise intrinsics. What both need to agree
 //! on lives here: the blur's tap weights (computed once on the host and
-//! uploaded, §19.8), the radius cap, and the distance transform's constants.
+//! uploaded, docs/design/passes.md), the radius cap, and the distance transform's constants.
 //!
 //! **Blur.** A pass of `n` texels along the blur's axis blurs over
 //! `r_px = radius · n` texels ([`blur_px`]). Taps are summed from `−m` to `m`
@@ -66,7 +66,7 @@ impl fmt::Display for BlurKind {
     }
 }
 
-/// The largest blur radius in texels (§19.12, item 11). Lowering rejects a
+/// The largest blur radius in texels (docs/design/passes.md). Lowering rejects a
 /// larger one; the kernels clamp to it, so a uniform radius dragged past it
 /// cannot make a bake run away.
 pub const MAX_BLUR_PX: f32 = 512.0;

@@ -1,4 +1,4 @@
-//! Node positions persisted in the source as `#[pos(x, y)]` (DESIGN §5.7.1).
+//! Node positions persisted in the source as `#[pos(x, y)]` (docs/reference/language.md).
 //!
 //! Pure text helpers: reading a statement's position, snapping to the canvas
 //! grid, and rewriting the source so a set of statements carry new
@@ -245,7 +245,7 @@ pub fn set_attr(
 }
 
 /// `text` as a string literal for an attribute argument: quoted, with `"`
-/// and `\` escaped (the only escapes, §5.1); line breaks become spaces.
+/// and `\` escaped (the only escapes, docs/reference/language.md); line breaks become spaces.
 pub fn string_literal(text: &str) -> String {
     let one: String = text
         .chars()

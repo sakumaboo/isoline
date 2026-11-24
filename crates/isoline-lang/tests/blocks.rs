@@ -1,4 +1,4 @@
-//! Checker tests for `block` items (docs/DESIGN.md §5.7): the closed scope,
+//! Checker tests for `block` items (docs/reference/language.md): the closed scope,
 //! references to outputs, every block diagnostic, the attribute warnings, the
 //! per-block info on `Compiled`, and locality of errors.
 
@@ -757,7 +757,7 @@ out normal = normal_from_height(warped, strength=2.0)
 #[test]
 fn at_on_a_block_output_matches_the_flat_form() {
     // `mask.at(q)` re-evaluates `mask` and the `shape` it is wired to at `q`;
-    // only the literal `soft` stays constant (§5.7.8).
+    // only the literal `soft` stays constant (docs/reference/language.md).
     let shifted = "let shifted = mask.at(uv + vec2(0.5 / cols, 0.0))\nout shifted = shifted\n";
     let blocks = format!("{BRICKS_BLOCKS}{shifted}");
     let flat = format!("{}{shifted}", bricks_flat());

@@ -25,13 +25,13 @@ pub fn run(file: &Path, emit: Emit, size: (u32, u32), args: &CompileArgs) -> u8 
         return EXIT_DIAGNOSTICS;
     };
     match emit {
-        // A graph with passes prints each pass, then `main` (§19.6).
+        // A graph with passes prints each pass, then `main` (docs/design/passes.md).
         Emit::Ir => out!("{program}"),
         // What the GPU bakes: non-structural params read from uniform slots.
         Emit::Wgsl if gpu_program.is_single() => {
             out!("{}", isoline_gpu::wgsl::generate(&gpu_program.main))
         }
-        // One shader per stage (§19.6): each pass, then `main`.
+        // One shader per stage (docs/design/passes.md): each pass, then `main`.
         Emit::Wgsl => {
             let n = gpu_program.passes.len();
             for (k, src) in isoline_gpu::wgsl::generate_staged(gpu_program)

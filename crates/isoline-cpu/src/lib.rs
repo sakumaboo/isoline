@@ -7,15 +7,15 @@
 //! All scalar semantics come from `isoline_core::scalar` (libm-based), so the
 //! result is also identical across platforms.
 //!
-//! **Stages** (docs/DESIGN.md §19.7). [`bake_staged`] runs a [`Staged`]
+//! **Stages** (docs/design/passes.md). [`bake_staged`] runs a [`Staged`]
 //! program's passes in order, each into a whole-grid [`Texture`] through the
 //! same banded evaluator, with a barrier between stages, then the final
 //! stage. Each texture is freed after the last stage that reads it. Sampling
 //! is [`Texture::sample`] / [`Texture::load`], so it is as deterministic as
 //! every other op. A program without passes bakes exactly as [`bake`].
-//! An image input (`image()`, docs/DESIGN.md §11.4) is a pass whose texture
+//! An image input (`image()`, docs/design/compiler.md) is a pass whose texture
 //! is the decoded image itself, so it is sampled by the same code. Operator
-//! passes (`blur`, `distance_transform`, the erosion steps, §19.5) run the
+//! passes (`blur`, `distance_transform`, the erosion steps, docs/design/passes.md) run the
 //! kernels of [`kernels`] over the textures of the passes they read.
 
 pub mod kernels;
@@ -270,7 +270,7 @@ pub fn bake_staged(staged: &Staged, width: u32, height: u32) -> Baked {
     bake_staged_with(staged, width, height, &mut NoHooks).expect("NoHooks never stops a bake")
 }
 
-/// [`bake_staged`] with the caller in the loop (docs/DESIGN.md §19.9):
+/// [`bake_staged`] with the caller in the loop (docs/design/passes.md):
 /// passes that `hooks` kept are reused, and the passes only they read are
 /// not run ([`isoline_core::stages::plan`]); each computed pass is handed to
 /// `hooks`; and `hooks` can stop the bake before each pass and before the

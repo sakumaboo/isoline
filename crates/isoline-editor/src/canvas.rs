@@ -1034,7 +1034,7 @@ pub enum NodeOp {
     Promote(usize),
     /// Replace a single-expression block by a plain `let` (#16).
     Inline(usize),
-    /// Turn a `let` into a `pass` item (#79, docs/DESIGN.md §19.9).
+    /// Turn a `let` into a `pass` item (#79, docs/guides/passes.md).
     Materialise(usize),
     /// Turn a `pass` item back into a plain `let` (#79).
     MakePlain(usize),
@@ -2697,7 +2697,7 @@ impl Canvas {
                 && ui
                     .button(label)
                     .on_hover_text(
-                        "compute the value once on a grid and sample it (docs/DESIGN.md §19.2);                          one undo step",
+                        "compute the value once on a grid and sample it (docs/guides/passes.md);                          one undo step",
                     )
                     .clicked()
             {

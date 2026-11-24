@@ -4,7 +4,7 @@
 //! lazily and memoised per `(let, coordinate)` pair; `at()` and other field
 //! builtins re-lower sub-expressions with a different coordinate binding.
 //!
-//! Blocks need nothing here (docs/DESIGN.md §5.7.6): the checker turns every
+//! Blocks need nothing here (docs/design/compiler.md): the checker turns every
 //! block input, body `let` and output into an ordinary let, so a block is
 //! inlined, each output is computed once per coordinate however often it is
 //! used, and `at()` re-evaluates a block (inputs included) at the new
@@ -15,14 +15,14 @@
 //! param into the ops: the canonical program, which the CPU bakes. In
 //! [`Mode::Uniform`] every *non-structural* param is a uniform slot instead
 //! ([`isoline_core::Op::Param`]), so a change to it keeps the program's
-//! structure and the GPU reuses its pipeline (docs/DESIGN.md §5.2, §8.1). A
+//! structure and the GPU reuses its pipeline (docs/design/compiler.md). A
 //! constant sub-expression of such params (`gap * 0.5`) becomes one slot
 //! holding the value the checker folded, so the slots hold exactly the
 //! constants the folded program has. A param is *structural* when a builtin
 //! needs its value at compile time ([`Lowerer::konst`]); [`lower_uniform`]
 //! finds those by lowering until no new one turns up.
 //!
-//! **Passes** (docs/DESIGN.md §19.2, §19.6). A `pass` item is lowered once,
+//! **Passes** (docs/design/passes.md). A `pass` item is lowered once,
 //! the first time something reads it: its value is lowered with `uv` bound to
 //! the pass's own texel centres (the builder's coordinate registers, as in
 //! every stage) and `texel` to its grid, then registered with
@@ -32,7 +32,7 @@
 //! samples a pass at `q`. The result is a [`Staged`] program; a graph
 //! without passes is one stage, exactly the [`Program`] it always was.
 //!
-//! **Multi-pass builtins** (§19.5, [`Lowerer::multipass`]). `blur`,
+//! **Multi-pass builtins** (docs/design/passes.md, [`Lowerer::multipass`]). `blur`,
 //! `distance_transform` and the erosion builtins lower their field argument
 //! as a pass on the operator's grid (the bake size, 512² for erosion, or the
 //! `res` of the `pass` item whose whole value the call is), add the
@@ -209,7 +209,7 @@ pub type ExtraLets<'l> = (&'l [(String, TExpr)], u32, u32);
 /// Lower with every non-structural param as a uniform slot (the GPU's
 /// program), and the lets in `extra` the same way (as [`lower_lets`]).
 /// Returns the main program, the extra one (when `extra` is given) and, per
-/// param, whether it is structural (docs/DESIGN.md §5.2).
+/// param, whether it is structural (docs/design/compiler.md).
 pub fn lower_uniform(
     checked: &Checked,
     width: u32,
@@ -268,7 +268,7 @@ pub fn lower_uniform(
 /// computed passes alike, #79): `auto` passes on its own grid
 /// (`width × height`), fixed ones on theirs, so the editor's pass cache
 /// gives a thumbnail the fixed-grid passes the preview already ran
-/// (docs/DESIGN.md §19.9).
+/// (docs/design/passes.md).
 pub fn lower_lets(
     checked: &Checked,
     lets: &[(String, TExpr)],
@@ -664,7 +664,7 @@ impl<'a> Lowerer<'a> {
         let passes = self.passes;
         let cp = &passes[i];
         // A multi-pass builtin that is the whole value runs on the item's
-        // grid, and its result is the pass (§19.3, "Resolution of builtins").
+        // grid, and its result is the pass (docs/design/passes.md).
         if let TKind::Call(call) = &cp.value.kind
             && is_multipass(call.builtin.name)
             && operator_channels(call) == cp.ty.components()
@@ -707,7 +707,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower a call of a multi-pass builtin (`blur`, `distance_transform`,
-    /// §19.5) outside a `pass` item: its passes at the bake size, read at the
+    /// docs/design/passes.md) outside a `pass` item: its passes at the bake size, read at the
     /// current coordinate.
     pub fn multipass(&mut self, call: &TCall) -> V {
         match self.operator(call, None) {
@@ -730,7 +730,7 @@ impl<'a> Lowerer<'a> {
         let default_addr = if self.tile { Addr::Wrap } else { Addr::Clamp };
         let erosion = is_erosion(call.builtin.name);
         // Erosion depends on its grid, so it does not follow the bake size
-        // (§19.12, item 3).
+        // (docs/design/passes.md).
         let default_res = if erosion {
             Res::Fixed(EROSION_RES)
         } else {
@@ -793,7 +793,7 @@ impl<'a> Lowerer<'a> {
         PassRef::Pass(y, n as u8)
     }
 
-    /// The passes of an erosion builtin (§19.5) over `input`, already lowered
+    /// The passes of an erosion builtin (docs/design/passes.md) over `input`, already lowered
     /// on `grid`: one pass per thermal half-step, three per hydraulic step.
     /// As the whole value of a `pass` item (`item`), the result is a
     /// one-channel pass named after the item; otherwise it is the value read
@@ -1036,7 +1036,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// E0312 when a blur's radius is more than [`MAX_BLUR_PX`] texels of its
-    /// grid (§19.12, item 11). The radius is a constant here (a uniform
+    /// grid (docs/design/passes.md). The radius is a constant here (a uniform
     /// one at its current value); the kernels clamp it at bake time.
     fn check_blur_radius(&mut self, call: &TCall, res: Res, name: &str) {
         let e = self.arg_expr(call, 1);
@@ -1089,7 +1089,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// Lower a call of `image()` (docs/DESIGN.md §11.4): register the image
+    /// Lower a call of `image()` (docs/design/compiler.md): register the image
     /// as a pass with its addressing and read its four channels at `p`.
     pub fn image(&mut self, call: &TCall) -> V {
         let TArg::Image(i) = call.args[0] else {
@@ -1116,8 +1116,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The step for finite differences of the field `e`: `texel`, but at
-    /// least one texel of every pass that `e` reads (§19.4, "Derivatives of
-    /// a pass"), so differencing a bilinear pass does not show its grid. For
+    /// least one texel of every pass that `e` reads (docs/design/passes.md), so differencing a bilinear pass does not show its grid. For
     /// a field without passes this is `texel`.
     pub fn fd_step(&self, e: &TExpr) -> (f32, f32) {
         let mut step = self.texel;
@@ -1268,7 +1267,7 @@ fn is_multipass(name: &str) -> bool {
     matches!(name, "blur" | "distance_transform") || is_erosion(name)
 }
 
-/// Is `name` an erosion builtin (§19.5)?
+/// Is `name` an erosion builtin (docs/design/passes.md)?
 fn is_erosion(name: &str) -> bool {
     matches!(
         name,
@@ -1276,7 +1275,7 @@ fn is_erosion(name: &str) -> bool {
     )
 }
 
-/// The grid of an erosion builtin outside a `pass` item: 512² (§19.12,
+/// The grid of an erosion builtin outside a `pass` item: 512² (docs/design/passes.md,
 /// item 3).
 pub const EROSION_RES: u32 = 512;
 

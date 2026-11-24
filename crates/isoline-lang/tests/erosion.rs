@@ -1,4 +1,4 @@
-//! Erosion builtins (docs/DESIGN.md §19.5, #78): how `erode_thermal`,
+//! Erosion builtins (docs/design/passes.md, #78): how `erode_thermal`,
 //! `erode_hydraulic`, `erosion_flow` and `erosion_deposit` lower to stages,
 //! their grids, the shared simulation, params and diagnostics. Their
 //! results are tested in `isoline-cpu/tests/kernels.rs` and
@@ -44,7 +44,7 @@ fn thermal_is_an_input_pass_and_two_passes_per_step() {
     let s = staged(&format!("{F}out o = erode_thermal(f, steps=3)"));
     assert_eq!(s.passes.len(), 1 + 2 * 3, "{s}");
     assert!(matches!(s.passes[0].kind, PassKind::Eval(_)));
-    // Outside a `pass` item, erosion runs on 512² (§19.12, item 3).
+    // Outside a `pass` item, erosion runs on 512² (docs/design/passes.md).
     for p in &s.passes {
         assert_eq!((p.res, p.addr), (Res::Fixed(512), Addr::Wrap), "{}", p.name);
     }

@@ -8,9 +8,9 @@
 //! ([`isoline_lang::Compiled::gpu_program`]). The GPU device lives on this
 //! worker for the whole session, so its pipeline cache does too: a param drag
 //! that leaves the program's structure alone (a non-structural param, docs/
-//! DESIGN.md §5.2) only rewrites the uniform buffer and re-dispatches.
+//! docs/design/compiler.md) only rewrites the uniform buffer and re-dispatches.
 //!
-//! **Passes** (docs/DESIGN.md §19.9, #79). A graph with passes bakes through
+//! **Passes** (docs/design/passes.md, #79). A graph with passes bakes through
 //! its stages on either backend, with the worker in the loop:
 //!
 //! - pass results are kept in a [`PassCache`] per backend, shared by the
@@ -26,7 +26,7 @@
 //! it ran on ([`Device`]).
 //!
 //! **The GPU** is the process's shared device ([`isoline_gpu::Gpu::shared`],
-//! docs/DESIGN.md §8.1), which `:bake` and File → Export use too.
+//! docs/design/backends.md), which `:bake` and File → Export use too.
 //!
 //! **GPU health and reset** (#125). After each GPU bake the worker reads the
 //! device's [`GpuHealth`]. A lost device is replaced before the next main

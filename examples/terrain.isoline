@@ -1,4 +1,4 @@
-// examples/terrain.isoline — a blurred and eroded terrain (docs/DESIGN.md §19):
+// examples/terrain.isoline — a blurred and eroded terrain (docs/guides/passes.md):
 // fbm with ridged noise is softened by a blur, weathered by thermal erosion,
 // then carved by hydraulic erosion. The same simulation's water flow, blurred
 // again, tints the wet ground. Every pass is on a 128² grid, so it bakes

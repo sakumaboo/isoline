@@ -1,4 +1,4 @@
-//! Copy, cut and paste of canvas nodes (#105, docs/DESIGN.md §14). The
+//! Copy, cut and paste of canvas nodes (#105, docs/design/editor.md). The
 //! clipboard holds plain isoline text: the copied statements with their
 //! attributes (`#[pos]`, `#[uv]` instances, `#[preview]`, …), so it pastes
 //! into the code pane or any editor as well.

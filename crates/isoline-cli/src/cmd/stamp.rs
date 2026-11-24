@@ -1,4 +1,4 @@
-//! Incremental builds (docs/DESIGN.md §13.1): a target is skipped when its
+//! Incremental builds (docs/guides/cli.md): a target is skipped when its
 //! stamp file records the same build key and every output file still exists.
 //!
 //! The key hashes the isoline version, the optimised IR (which already folds in

@@ -1,4 +1,4 @@
-//! The GPU stage runner with the caller in the loop (docs/DESIGN.md §19.9,
+//! The GPU stage runner with the caller in the loop (docs/design/passes.md,
 //! #79): kept pass textures are reused bit for bit, progress is reported per
 //! submission, and a bake can stop between submissions. Skipped without a
 //! GPU adapter.
@@ -10,7 +10,7 @@ use isoline_core::{Progress, StageHooks, Staged};
 use isoline_gpu::Gpu;
 use isoline_lang::{Options, compile};
 
-/// The process's shared device (docs/DESIGN.md §8.1), as every test uses.
+/// The process's shared device (docs/design/backends.md), as every test uses.
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| match Gpu::shared() {

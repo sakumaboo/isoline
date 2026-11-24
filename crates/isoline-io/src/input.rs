@@ -1,5 +1,5 @@
-//! Input side: decoding image files for `image("x.png")` (docs/DESIGN.md
-//! §11.4) and a caching file loader for the compiler.
+//! Input side: decoding image files for `image("x.png")` (docs/design/compiler.md)
+//! and a caching file loader for the compiler.
 //!
 //! Every image becomes four planes of linear `f32` (R, G, B, A): greyscale
 //! is copied to R, G and B, a missing alpha is 1. PNG (8 or 16 bits per

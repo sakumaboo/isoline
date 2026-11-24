@@ -1,4 +1,4 @@
-//! Params as uniforms (#66, docs/DESIGN.md §5.2): which params are
+//! Params as uniforms (#66, docs/design/compiler.md): which params are
 //! structural, and the GPU's program (`Compiled::gpu_program`), where every
 //! other param is a uniform slot. It must compute what the canonical program
 //! computes, and keep its structure when a non-structural param changes.

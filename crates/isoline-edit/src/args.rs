@@ -1,4 +1,4 @@
-//! Call nodes and expression nodes (#85, docs/DESIGN.md §14.1): the
+//! Call nodes and expression nodes (#85, docs/guides/editor.md): the
 //! signatures their rows come from, and the text edits that wire, unplug and
 //! set one row.
 //!
@@ -663,7 +663,7 @@ pub fn is_operand_literal(e: &Expr) -> bool {
 }
 
 /// The literal operands of `e`'s operator tree, in source order (#94,
-/// docs/DESIGN.md §14.1): the walk goes through binary operators, unary
+/// docs/guides/editor.md): the walk goes through binary operators, unary
 /// minus and parentheses, and a literal ([`is_operand_literal`]) it reaches
 /// is an operand (under a unary minus, the literal itself: `-0.0` has the
 /// operand `0.0`). Anything else ends the walk: names, calls (and pipes and
