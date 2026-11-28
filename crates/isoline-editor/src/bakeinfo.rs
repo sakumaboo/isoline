@@ -531,6 +531,8 @@ mod tests {
                 device_type: if software { "cpu" } else { "discrete" },
                 driver: "drv 1.2".into(),
                 software,
+                shader_compiler: None,
+                chosen_by: "default".into(),
             },
             cached_pipelines: 7,
             health,

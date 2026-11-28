@@ -29,6 +29,7 @@
 
 pub mod budget;
 mod health;
+mod select;
 mod timing;
 pub mod wgsl;
 
@@ -155,6 +156,14 @@ pub struct GpuInfo {
     /// A software (CPU) adapter such as lavapipe or WARP: bakes are much
     /// slower than on hardware.
     pub software: bool,
+    /// On DX12, the shader compiler: `FXC`, or `DXC <path>` for a
+    /// `dxcompiler.dll` next to the executable, with
+    /// ` (WGPU_DX12_COMPILER=…)` when that variable chose it. `None` on
+    /// other backends (docs/design/backends.md#choosing-an-adapter).
+    pub shader_compiler: Option<String>,
+    /// How the adapter was chosen: `default` (isoline's ranking), or the
+    /// `WGPU_BACKEND` / `WGPU_ADAPTER_NAME` settings that narrowed it.
+    pub chosen_by: String,
 }
 
 /// Settings made with the `with_*` builders. They belong to a handle, not to
@@ -174,6 +183,9 @@ struct Core {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
+    /// [`GpuInfo::shader_compiler`] and [`GpuInfo::chosen_by`].
+    shader_compiler: Option<String>,
+    chosen_by: String,
     limits: wgpu::Limits,
     layouts: Mutex<HashMap<LayoutKey, Arc<Layout>>>,
     cache: Mutex<HashMap<u64, Arc<wgpu::ComputePipeline>>>,
@@ -319,34 +331,79 @@ impl fmt::Debug for Gpu {
 }
 
 impl Core {
-    /// Open the best available adapter headlessly. Respects `WGPU_BACKEND`,
-    /// `WGPU_ADAPTER_NAME` and friends.
+    /// Open the best available adapter headlessly
+    /// (docs/design/backends.md#choosing-an-adapter): among those
+    /// `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` allow, hardware before
+    /// software, discrete first, Vulkan or Metal before DX12 before GL. When
+    /// the best one's device fails to open, the next is tried, with a
+    /// one-line note. DX12 compiles with FXC unless a `dxcompiler.dll` sits
+    /// next to the executable or `WGPU_DX12_COMPILER` says otherwise.
     fn open() -> Result<Arc<Core>, GpuError> {
         pollster::block_on(Self::open_async()).map(Arc::new)
     }
 
     async fn open_async() -> Result<Core, GpuError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| err(format!("no GPU adapter available ({e})")))?;
-        let info = adapter.get_info();
-        let limits = adapter.limits();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("isoline"),
-                required_limits: limits.clone(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| err(format!("could not open GPU device: {e}")))?;
+        let env = select::Env::read();
+        let (compiler, compiler_label) =
+            select::dx12_compiler(env.dx12_compiler.as_deref(), select::exe_dir().as_deref());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = env.backends();
+        desc.backend_options.dx12.shader_compiler = compiler;
+        let instance = wgpu::Instance::new(desc);
+        let adapters = instance.enumerate_adapters(env.backends()).await;
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
+        let order = select::rank(&infos, env.adapter_name.as_deref());
+        if order.is_empty() {
+            return Err(err(match &env.adapter_name {
+                Some(n) if !infos.is_empty() => {
+                    let found: Vec<String> = infos
+                        .iter()
+                        .map(|i| format!("{} ({:?})", i.name, i.backend))
+                        .collect();
+                    format!(
+                        "no GPU adapter matches WGPU_ADAPTER_NAME={n} (found: {})",
+                        found.join(", ")
+                    )
+                }
+                _ if env.backend.is_some() => {
+                    format!("no GPU adapter available for {}", env.chosen_by())
+                }
+                _ => "no GPU adapter available".to_string(),
+            }));
+        }
+        let mut failed: Vec<String> = Vec::new();
+        let mut opened = None;
+        for &i in &order {
+            let adapter = &adapters[i];
+            let limits = adapter.limits();
+            match adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("isoline"),
+                    required_limits: limits.clone(),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(dq) => {
+                    opened = Some((i, limits, dq));
+                    break;
+                }
+                Err(e) => {
+                    let name = format!("{} ({:?})", infos[i].name, infos[i].backend);
+                    eprintln!("isoline-gpu: could not open {name}: {e}; trying the next adapter");
+                    failed.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        let Some((i, limits, (device, queue))) = opened else {
+            return Err(err(format!(
+                "could not open GPU device: {}",
+                failed.join("; ")
+            )));
+        };
+        let info = infos[i].clone();
+        let shader_compiler = (info.backend == wgpu::Backend::Dx12).then_some(compiler_label);
+        let chosen_by = env.chosen_by();
         // Errors are captured with error scopes; never panic on stray ones,
         // but remember them for `health`, as well as a device loss.
         let health = Arc::new(Mutex::new(health::State::default()));
@@ -361,8 +418,9 @@ impl Core {
             eprintln!("isoline-gpu: GPU device lost: {reason}");
             h.lock().unwrap().lose(reason);
         });
-        let max_binding =
-            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let env = std::env::var(budget::BUDGET_ENV).ok();
         let memory = match budget::budget_from_env(env.as_deref()) {
             Ok(b) => b,
@@ -376,6 +434,8 @@ impl Core {
             device,
             queue,
             info,
+            shader_compiler,
+            chosen_by,
             limits,
             layouts: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
@@ -412,7 +472,7 @@ impl Gpu {
 
     /// Open a device of this handle's own instead of the shared one: another
     /// wgpu `Instance` and `Device` in the process, with its own pipeline
-    /// cache. Respects `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and friends. Most
+    /// cache. Chooses its adapter as [`Self::shared`] does. Most
     /// callers want [`Self::shared`].
     pub fn new() -> Result<Gpu, GpuError> {
         Ok(Gpu {
@@ -527,6 +587,8 @@ impl Gpu {
             },
             driver,
             software: i.device_type == wgpu::DeviceType::Cpu,
+            shader_compiler: d.shader_compiler.clone(),
+            chosen_by: d.chosen_by.clone(),
         }
     }
 

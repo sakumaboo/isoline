@@ -44,6 +44,13 @@ $ isoline build examples/bricks.isoline --size 1024 --backend cpu
 `--backend auto|cpu|gpu`. `auto`, the default, uses the GPU when an adapter is
 available and the CPU otherwise.
 
+The GPU line of a build names the adapter, its graphics backend and, on DX12, the
+shader compiler: `gpu  NVIDIA GeForce RTX 4060 (Vulkan)`. isoline prefers hardware
+over software, discrete over integrated, and Vulkan or Metal over DX12 over GL. Set
+`WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`, or a comma-separated list) or
+`WGPU_ADAPTER_NAME` (part of the adapter's name) to choose another; see
+[Choosing an adapter](../design/backends.md#choosing-an-adapter).
+
 | Backend | Guarantee |
 |---|---|
 | CPU, on any machine, OS and thread count | Bit-identical images. |
@@ -211,6 +218,8 @@ including `--only` and `--tile`.
   A diagnostic is `{"type": "diagnostic", "severity", "code", "message", "file",
   "primary", "rendered", …}`; for `--only` errors `primary` is `null` and
   `valid_names` lists `outputs`, `lets`, `params` and `block_outputs`.
+  A build that opens the GPU reports it as `{"type": "gpu", "adapter", "backend",
+  "device_type", "driver", "software", "shader_compiler", "chosen_by", "open_ms"}`.
 - Exit codes are the same for every command:
 
 | Code | Meaning |
@@ -226,5 +235,8 @@ including `--only` and `--tile`.
 |---|---|
 | `NO_COLOR` | Plain output, without colour. |
 | `ISOLINE_GPU_MEMORY_MIB` | The GPU memory budget for graphs with passes, in MiB. |
+| `WGPU_BACKEND` | Only consider these GPU backends: `vulkan`, `dx12`, `metal`, `gl` (comma-separated). |
+| `WGPU_ADAPTER_NAME` | Only consider GPU adapters whose name contains this (case-insensitive). |
+| `WGPU_DX12_COMPILER` | DX12's shader compiler: `fxc` (the default unless a `dxcompiler.dll` is next to isoline), or `dxc` to load `dxcompiler.dll` from `PATH`. |
 | `ISOLINE_SESSION_DIR` | Where running editors write their session files ([Scripts and agents](agents.md)). |
 | `ISOLINE_PROFILE` | `1`: the editor logs one line per preview bake to stderr. |
