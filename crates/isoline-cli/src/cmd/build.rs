@@ -328,14 +328,23 @@ impl Baker {
                 let t = Instant::now();
                 let g = Gpu::shared().map_err(|e| e.to_string());
                 if let Ok(g) = &g {
+                    let i = g.info();
+                    let opened = t.elapsed();
                     term.verb(
                         "gpu",
                         format!(
                             "{}  {}",
-                            g.adapter_name(),
-                            term.dim(&format!("(opened in {})", fmt_ms(t.elapsed())))
+                            gpu_summary(&i),
+                            term.dim(&format!("(opened in {})", fmt_ms(opened)))
                         ),
                     );
+                    term.emit(json!({
+                        "type": "gpu", "adapter": i.adapter, "backend": i.backend,
+                        "device_type": i.device_type, "driver": i.driver,
+                        "software": i.software, "shader_compiler": i.shader_compiler,
+                        "chosen_by": i.chosen_by,
+                        "open_ms": opened.as_secs_f64() * 1e3,
+                    }));
                 }
                 g
             })
@@ -397,6 +406,18 @@ impl Baker {
             },
         }
     }
+}
+
+/// `NVIDIA GeForce RTX 4060 (DX12 · FXC · WGPU_BACKEND=dx12)`: the adapter,
+/// its backend, DX12's shader compiler, and what chose it unless isoline's
+/// default ranking did (docs/design/backends.md#choosing-an-adapter).
+fn gpu_summary(i: &isoline_gpu::GpuInfo) -> String {
+    let mut parts = vec![i.backend.to_string()];
+    parts.extend(i.shader_compiler.clone());
+    if i.chosen_by != "default" {
+        parts.push(i.chosen_by.clone());
+    }
+    format!("{} ({})", i.adapter, parts.join(" · "))
 }
 
 /// Bake every target; returns the process exit code.

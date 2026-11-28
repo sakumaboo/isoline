@@ -5,8 +5,9 @@ The IR runs on two backends: the GPU, for speed, and the CPU, as the reference.
 ## GPU (`isoline-gpu`)
 
 - **Headless wgpu.** The adapter is requested with `compatible_surface: None`; no
-  window is ever created. It works with Vulkan, Metal and DX12, and with software
-  adapters (lavapipe, WARP) on CI machines.
+  window is ever created. It works with Vulkan, Metal, DX12 and GL, and with
+  software adapters (lavapipe, WARP) on CI machines. Which adapter it opens is
+  explicit: [Choosing an adapter](#choosing-an-adapter).
 - **One compute shader per stage.** Code generation emits a fixed **prelude** (hash and
   noise kernels, written once in WGSL) and `fn eval(u, v)`, which writes every
   output's channels into one `array<f32>` storage buffer, planar per output.
@@ -38,6 +39,51 @@ The IR runs on two backends: the GPU, for speed, and the CPU, as the reference.
   in a new process; measure compile time with a program it has not seen. So for
   one-shot CLI bakes at 1024² or less the CPU is often faster end to end; the GPU wins
   at large sizes and in the editor, where the device and pipelines are reused.
+
+### Choosing an adapter
+
+`Gpu::shared` and `Gpu::new` choose the adapter themselves, rather than through
+wgpu's `request_adapter`, so the choice is explicit and the same on every machine:
+
+1. **Candidates.** Every adapter of the backends `WGPU_BACKEND` names (a
+   comma-separated list: `vulkan`, `dx12`, `metal`, `gl`), or of all backends when it
+   is unset. `WGPU_ADAPTER_NAME` keeps only adapters whose name contains it
+   (case-insensitive); when none match, opening fails and lists the adapters found.
+2. **Ranking.** Hardware before software, discrete first (wgpu's high-performance
+   preference), then **Vulkan or Metal before DX12 before GL**. On Windows an NVIDIA
+   or AMD GPU usually offers both Vulkan and DX12. Vulkan wins: it compiles our
+   shaders faster and needs no shader compiler DLL.
+3. **Fallback.** When the best adapter's device fails to open, the next one is tried,
+   with a one-line `isoline-gpu: could not open …; trying the next adapter` on stderr.
+   When no adapter is left, `--backend auto` bakes on the CPU with a note, and
+   `--backend gpu` fails.
+
+**DX12's shader compiler.** isoline never uses wgpu's default
+(`Dx12Compiler::Auto`), which loads `dxcompiler.dll` from the DLL search path, so a
+copy that any other program put on `PATH` gets used. That crashed every DX12 bake
+(#144): an Electron app on `PATH` shipped Chromium's own "Dawn custom build" of DXC
+1.8.2505, and it hits a deliberate trap (`ud2`, "Illegal instruction") compiling our
+shaders. No error can be caught across that. isoline instead uses:
+
+- `WGPU_DX12_COMPILER`, when set (`fxc`, `dxc`, `staticdxc`, `auto`). `dxc` loads
+  `dxcompiler.dll` from the search path, so it is the user's choice to trust the copy found.
+- otherwise a `dxcompiler.dll` **next to the isoline executable**, loaded by its
+  full path (ship `dxil.dll` beside it).
+- otherwise **FXC** (`d3dcompiler_47.dll`, part of Windows, found in `System32`
+  before `PATH`). It is slower to compile than DXC, but DX12 is only chosen when
+  there is no hardware Vulkan or when it is asked for.
+
+**Reporting.** `GpuInfo` has the `backend`, the DX12 `shader_compiler` (`FXC`,
+`DXC <path>`, plus `(WGPU_DX12_COMPILER=…)` when the variable chose it; `None` on
+other backends) and `chosen_by` (`default`, or the `WGPU_BACKEND` /
+`WGPU_ADAPTER_NAME` settings that narrowed the choice). `isoline build` prints them
+on its `gpu` line and, with `--message-format json`, as a `{"type": "gpu", …}`
+message; the editor's bake info shows the adapter and backend.
+
+**Tests.** `tests/backends.rs` bakes a tiny graph on each of Vulkan, DX12, Metal and
+GL in a child process (the test binary re-run with `WGPU_BACKEND` set), compares it
+with the CPU, and skips a backend with no adapter here. A crash fails that backend's
+check with its exit code instead of killing the test run.
 
 ### Timing and health
 
