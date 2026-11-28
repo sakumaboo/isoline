@@ -47,6 +47,9 @@ mod agent;
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
+/// What the preview, and the session's `state`, say for a graph with no
+/// `out` (#141).
+pub const NO_OUTPUTS: &str = "no outputs: add `out NAME = …`";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -202,7 +205,11 @@ pub struct App {
     pending_g: bool,
     message: Option<(String, Color32)>,
     bake_job: Option<Receiver<(u8, Vec<String>)>>,
+    /// The last bake's, export's or GPU reset's lines in the diagnostics
+    /// pane, and the buffer generation they were made at: the next edit
+    /// clears them (#141), so they never outlive the text they were about.
     log: Vec<String>,
+    log_generation: u64,
     allow_close: bool,
     /// Slider ranges for params without a declared range, fixed when first
     /// seen so the slider does not drift as the value changes.
@@ -354,6 +361,7 @@ impl App {
             ))),
             bake_job: None,
             log: Vec::new(),
+            log_generation: 0,
             allow_close: false,
             ranges: std::collections::HashMap::new(),
             good_params: Vec::new(),
@@ -551,7 +559,7 @@ impl App {
             self.finished = Some(generation);
             if let Some(n) = note {
                 let reset = n.starts_with("GPU reset");
-                self.log.push(n.clone());
+                self.add_log(vec![n.clone()]);
                 self.message = Some((n, if reset { WARNING } else { DIM }));
                 if reset {
                     self.slow.clear();
@@ -581,16 +589,12 @@ impl App {
                     self.slow.clear();
                     None
                 } else {
-                    // Compiling a new program is not what a reset helps.
-                    let compile = timing.gpu.as_ref().map_or(Duration::ZERO, |g| g.compile);
-                    self.slow.record(
-                        backend,
-                        timing.elapsed.saturating_sub(compile),
-                        timing.same_structure,
-                    )
+                    // The whole bake counts, compiles too (#141); the hint
+                    // says which part was slow.
+                    self.slow.record(backend, timing.elapsed)
                 };
                 if let Some(n) = run {
-                    self.message = Some((bakeinfo::slow_hint(n, timing.elapsed), WARNING));
+                    self.message = Some((bakeinfo::slow_hint(n, &timing), WARNING));
                 } else if self.slow_run.is_some()
                     && self
                         .message
@@ -641,9 +645,31 @@ impl App {
             } else {
                 (format!("bake failed (exit {code}); see diagnostics"), ERROR)
             });
-            self.log = lines;
+            self.log.clear();
+            self.add_log(lines);
         }
         self.receive_export();
+    }
+
+    /// Add lines to the diagnostics pane's log, after dropping what an
+    /// older buffer left there.
+    fn add_log(&mut self, lines: Vec<String>) {
+        self.drop_stale_log();
+        self.log.extend(lines);
+        self.log_generation = self.doc.generation;
+    }
+
+    /// The log is about an older buffer: drop it (#141).
+    fn drop_stale_log(&mut self) {
+        if self.log_generation != self.doc.generation {
+            self.log.clear();
+        }
+    }
+
+    /// The graph compiles but has no `out` (#141): nothing to bake or
+    /// show. With errors, the last good outputs stand in, so it is not this.
+    fn no_outputs(&self) -> bool {
+        !self.doc.compiled.has_errors() && self.doc.compiled.outputs.is_empty()
     }
 
     fn output_names(&self) -> Vec<(String, Type)> {
@@ -1565,7 +1591,11 @@ impl App {
         }
     }
 
-    /// `:bake` runs `isoline build FILE` in-process (same code path as the CLI).
+    /// `:bake` (F5) runs `isoline build FILE` in-process, the CLI's code path,
+    /// with the graph's own manifest (#141): the nearest `isoline.toml` from
+    /// the graph's folder up, as Export finds it, not from the editor's
+    /// working folder. A graph with a manifest target is baked as that
+    /// target, file names and all.
     fn bake(&mut self, size: Option<(u32, u32)>) {
         let Some(path) = self.doc.path.clone() else {
             self.message = Some(("save the graph first (:w FILE)".into(), ERROR));
@@ -1586,26 +1616,7 @@ impl App {
         self.bake_job = Some(rx);
         self.message = Some((format!("baking {} …", self.doc.name()), ACCENT));
         std::thread::spawn(move || {
-            use isoline_cli::cmd::build::{self, BuildArgs};
-            let term = isoline_cli::term::Term::capture();
-            let args = BuildArgs {
-                paths: vec![path],
-                size,
-                ..BuildArgs::default()
-            };
-            let code = match build::find_manifest(None)
-                .map_err(|e| (isoline_cli::EXIT_USAGE, e))
-                .and_then(|m| build::resolve_targets(&args, m.as_ref()))
-            {
-                Ok(targets) => {
-                    build::build_targets(&term, &build::Baker::default(), &targets, &args.compile)
-                }
-                Err((code, msg)) => {
-                    term.verb("error", msg);
-                    code
-                }
-            };
-            let _ = tx.send((code, term.take_lines()));
+            let _ = tx.send(export::bake(&path, size));
         });
     }
 
@@ -3332,7 +3343,7 @@ Ctrl+Shift+O (NORMAL): choose a file
     }
 
     /// Rewrite a literal from its inline widget (#12). One press-drag-release
-    /// is one undo step, labelled like "set mask.soft".
+    /// is one undo step, labelled like "set mask.soft = 0.5".
     fn set_literal(&mut self, c: canvas::LitChange, down: bool) {
         self.flush();
         if self.graph.stale || self.graph.recovered {
@@ -3356,7 +3367,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
                 self.doc.changed();
                 self.after_compile();
-                self.message = Some((format!("{label} = {} · u to undo", c.text), OK));
+                self.message = Some((format!("{label} · u to undo"), OK));
             }
             Ok(_) => {}
             Err(e) => self.message = Some((e, WARNING)),
@@ -3604,7 +3615,17 @@ Ctrl+Shift+O (NORMAL): choose a file
         );
         let p = ui.painter_at(avail);
         p.rect_filled(img, CornerRadius::ZERO, theme::PANEL);
-        if let Some(t) = &self.texture {
+        if self.no_outputs() {
+            // Not "baking…" forever (#141): say what to add, as `check`
+            // does (W0003).
+            p.text(
+                img.center(),
+                egui::Align2::CENTER_CENTER,
+                NO_OUTPUTS,
+                theme::mono(),
+                DIM,
+            );
+        } else if let Some(t) = &self.texture {
             let n = self.tile as f32;
             p.image(
                 t.id(),
@@ -3626,7 +3647,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 .last
                 .as_ref()
                 .is_some_and(|l| l.generation != self.doc.generation);
-        if stale && self.texture.is_some() {
+        if stale && self.texture.is_some() && !self.no_outputs() {
             let msg = if self.doc.compiled.has_errors() {
                 " errors · showing last good bake "
             } else {
@@ -3904,6 +3925,7 @@ Ctrl+Shift+O (NORMAL): choose a file
     }
 
     fn diagnostics_pane(&mut self, ui: &mut Ui) {
+        self.drop_stale_log();
         let c = &self.doc.compiled;
         let mut jump = None;
         egui::ScrollArea::vertical()
@@ -4319,7 +4341,8 @@ Ctrl+Shift+O (NORMAL): choose a file
                 if o.code == 0 {
                     self.exported = Some((o.out_dir.clone(), summary.clone()));
                 }
-                self.log = o.log();
+                self.log.clear();
+                self.add_log(o.log());
                 self.message = Some((summary, color));
                 self.export_job = None;
             }
@@ -5435,10 +5458,13 @@ impl App {
         }
         // A vim `a A I o O` is for the field that took the keyboard this frame.
         self.enter = None;
-        let out_name = self
-            .output_names()
-            .get(self.output)
-            .map_or(String::new(), |(n, _)| n.clone());
+        let out_name = if self.no_outputs() {
+            "no outputs".to_string()
+        } else {
+            self.output_names()
+                .get(self.output)
+                .map_or(String::new(), |(n, _)| n.clone())
+        };
         let info = format!("{}² · tile {}×{}", self.doc.size, self.tile, self.tile);
         theme::pane(
             ui,

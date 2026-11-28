@@ -551,7 +551,10 @@ fn state_text(v: &Value) -> String {
     }
     s += &format!(
         "preview: {}  on screen: {}\n",
-        v["preview"]["output"].as_str().unwrap_or("-"),
+        match v["preview"]["why"].as_str() {
+            Some(why) => format!("- ({why})"),
+            None => v["preview"]["output"].as_str().unwrap_or("-").to_string(),
+        },
         list(&v["canvas"]["on_screen"])
     );
     let b = &v["bake"];
@@ -578,7 +581,9 @@ fn state_text(v: &Value) -> String {
         if let Some(c) = b["compile"].as_str() {
             s += &format!(" · {c}");
         }
-        if let Some(n) = b["slow"].as_u64() {
+        if let Some(h) = b["hint"].as_str() {
+            s += &format!(" · {h}");
+        } else if let Some(n) = b["slow"].as_u64() {
             s += &format!(" · slow ({n} in a row): try `isoline session gpu-reset`");
         }
         s += "\n";

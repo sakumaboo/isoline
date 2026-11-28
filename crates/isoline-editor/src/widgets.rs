@@ -146,14 +146,16 @@ pub fn tab_target<T: PartialEq + Copy>(order: &[T], cur: T, back: bool) -> Optio
 
 /// Coalesces the edits of one gesture (a press-drag-release on a widget)
 /// into one undo step, as the params pane does for its sliders: the step is
-/// recorded at the gesture's first edit; later edits with the same label
-/// while the pointer stays down join it.
+/// recorded at the gesture's first edit; later edits of the same input while
+/// the pointer stays down join it. A label is "set mask.soft = 0.5" (#141):
+/// the input is what comes before ` = `, and the step takes the newest
+/// label, so it names the value the gesture ended on.
 #[derive(Debug, Default)]
 pub struct Run(Option<String>);
 
 impl Run {
-    /// An edit labelled `label` (e.g. "set mask.soft"); `before` is the
-    /// buffer just before it.
+    /// An edit labelled `label` (e.g. "set mask.soft = 0.5"); `before` is
+    /// the buffer just before it.
     pub fn edit(
         &mut self,
         history: &mut History,
@@ -161,10 +163,16 @@ impl Run {
         label: String,
         pointer_down: bool,
     ) {
-        if self.0.as_ref() != Some(&label) {
-            history.record(before, Some(label.clone()));
+        let input = label
+            .split_once(" = ")
+            .map_or(label.as_str(), |(k, _)| k)
+            .to_string();
+        if self.0.as_ref() == Some(&input) {
+            history.relabel(label);
+        } else {
+            history.record(before, Some(label));
         }
-        self.0 = pointer_down.then_some(label);
+        self.0 = pointer_down.then_some(input);
     }
 
     /// The pointer is up (or the buffer was replaced): the gesture is over.
@@ -302,21 +310,22 @@ mod tests {
             text: t.into(),
             cursor: 0,
         };
-        let label = || "set mask.soft".to_string();
+        let label = || "set mask.soft = 0.1".to_string();
         // Five edits during one press-drag-release.
         let mut text = "soft = 0.004".to_string();
         for v in ["0.0041", "0.0042", "0.0043", "0.0044", "0.0045"] {
             let before = snap(&text);
             text = format!("soft = {v}");
-            run.edit(&mut h, before, label(), true);
+            run.edit(&mut h, before, format!("set mask.soft = {v}"), true);
         }
         // The release frame: one last edit, pointer up.
         let before = snap(&text);
         text = "soft = 0.005".into();
-        run.edit(&mut h, before, label(), false);
+        run.edit(&mut h, before, "set mask.soft = 0.005".into(), false);
         let r = h.undo(snap(&text)).unwrap();
         assert_eq!(r.state.text, "soft = 0.004");
-        assert_eq!(r.label.as_deref(), Some("set mask.soft"));
+        // The step names the value the drag ended on (#141).
+        assert_eq!(r.label.as_deref(), Some("set mask.soft = 0.005"));
         assert!(!h.can_undo(), "the whole drag is one step");
         // A second drag is a second step.
         let mut h = History::default();
@@ -330,10 +339,10 @@ mod tests {
         let mut h = History::default();
         let mut run = Run::default();
         run.edit(&mut h, snap("a"), label(), true);
-        run.edit(&mut h, snap("b"), "set shape.gap".into(), true);
+        run.edit(&mut h, snap("b"), "set shape.gap = 2".into(), true);
         assert_eq!(
             h.undo(snap("c")).unwrap().label.as_deref(),
-            Some("set shape.gap")
+            Some("set shape.gap = 2")
         );
     }
 

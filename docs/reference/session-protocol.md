@@ -153,7 +153,7 @@ can't reach an editor, and 1 otherwise.
 | `cmd` | `args` | Answer |
 |---|---|---|
 | `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
-| `state` | | `file`, `dirty`, `revision`, `generation`, `stale`, `baking` ([freshness](#freshness)), `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size}`, `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
+| `state` | | `file`, `dirty`, `revision`, `generation`, `stale`, `baking` ([freshness](#freshness)), `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size, why}` (`why`: ``no outputs: add `out NAME = …` `` for a graph with no `out`, else `null`), `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
 | `events` | `since`, `wait` (seconds, at most 60; the MCP tool caps it at 30) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
 | `text` | | `text`, `file`, `revision`: the buffer, unsaved edits included |
 | `select` | `nodes` | `selection` |
@@ -182,7 +182,7 @@ Kinds: `selection`, `mode`, `focus`, `edit` (`actor` is `user`, the caller's `"a
 name, or `external`; with `revision` and the undo `label`), `saved`, `reloaded` (the
 file changed on disk; not an `edit`), `opened`, `mark` (`actor` as for `edit`),
 `toast` (`actor`, `text`) and `permission`. The user's own edits carry their undo
-step's label (`moved albedo_col`, `set detail.octaves`, `typing`); an undo or redo
+step's label (`moved albedo_col`, `set detail.octaves = 6`, `typing`); an undo or redo
 says `undone · …` or `redone · …`. `selection`, `mode` and `focus` events say who
 changed them: `user`, or the caller's name for a change its request made. The
 counter numbers them. The log keeps
@@ -225,7 +225,8 @@ tooltip shows it:
 - `gpu` `{adapter, backend, device_type, driver, software, cached_pipelines, health,
   health_detail?, resets}`, where `health` is `ok`, `degraded` (uncaptured GPU
   errors) or `lost`;
-- `slow`, the slow-bake hint's run;
+- `slow`, the slow-bake hint's run (three or more GPU bakes in a row over 3 s each,
+  compiles included), and `hint`, what the status line says then;
 - `compile`, on a compile-bound GPU bake (at least 1 s compiling shaders, and four
   times the GPU time), what the status line says: `shader compile took 19.2 s`;
 - `error`.

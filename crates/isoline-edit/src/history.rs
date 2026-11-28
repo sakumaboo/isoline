@@ -125,6 +125,14 @@ impl History {
         });
     }
 
+    /// Relabel the newest undo step, as a gesture that is one step goes on
+    /// ("set base.freq = 7", then "= 8", #141).
+    pub fn relabel(&mut self, label: String) {
+        if let Some(s) = self.undo.last_mut() {
+            s.label = Some(label);
+        }
+    }
+
     /// Record a keystroke's edit in the code pane: `before` is the buffer
     /// before it, `after_text` / `after_cursor` the buffer after it. Joins
     /// the open typing run when the rules in the module docs allow.

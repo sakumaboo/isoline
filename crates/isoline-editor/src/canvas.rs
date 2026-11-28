@@ -18,8 +18,9 @@
 //! incompatible ones dimmed); the app decides by checking the edit
 //! ([`crate::ports`], [`crate::args`]). Dropping on a block input rewrites
 //! its binding, on a call row that argument, on an expression row every
-//! reference to that name; dropping on an expression or `out` node's body
-//! uses the M5 rules ([`crate::wiring`]); dropping on empty canvas opens the
+//! reference to that name. The whole row counts, not just its port dot
+//! ([`input_row`], #141). Dropping on an expression node's header or an
+//! `out` node's body uses the M5 rules ([`crate::wiring`]); dropping on empty canvas opens the
 //! add-node palette from that port, there (#86).
 //!
 //! Wiring from inputs (#46): dragging from an empty input (or a plain node's
@@ -36,8 +37,8 @@
 //! default the same way, dimmed. Any other argument is a read-only chip. A
 //! click types into a value and a drag scrubs it; Tab moves to the next
 //! value (#86). The widget takes its own input, so using it
-//! never moves a node or pans; it is still a drop target for wires (the whole
-//! row up to the widget's right edge counts as the port). Below
+//! never moves a node or pans; it is still a drop target for wires (as is
+//! the rest of its row). Below
 //! [`crate::widgets::MIN_ZOOM`] widgets are plain text again.
 //!
 //! A statement's position comes from its `#[pos(x, y)]` attribute when it has
@@ -426,14 +427,17 @@ pub fn widget_rect(n: &Node, r: Rect, k: usize, pch: f32) -> Option<Rect> {
     ))
 }
 
-/// The input of block `n` (rectangle `r`, canvas units) whose widget row
-/// contains `p`: from the node's left edge to the widget's right edge, so a
-/// wire may be dropped on the widget as on the port.
-pub fn widget_row(n: &Node, r: Rect, p: Pos2, pch: f32) -> Option<usize> {
+/// The input of node `n` (rectangle `r`, canvas units) whose row contains
+/// `p` (#141): the whole row across the node, its name, widget or chip, so a
+/// wire may be dropped anywhere on the row as on its port. Only expanded
+/// nodes with rows (blocks, calls, expressions) have input rows.
+pub fn input_row(n: &Node, r: Rect, p: Pos2) -> Option<usize> {
+    if !n.has_rows() || n.collapsed || p.x < r.left() || p.x > r.right() {
+        return None;
+    }
     (0..n.inputs.len()).find(|&k| {
-        widget_rect(n, r, k, pch).is_some_and(|w| {
-            Rect::from_min_max(pos2(r.left(), w.top() - 2.0), w.max + vec2(0.0, 2.0)).contains(p)
-        })
+        let y = in_port(n, r, k, 1.0).y;
+        (y - PORT_ROW * 0.5..y + PORT_ROW * 0.5).contains(&p.y)
     })
 }
 
@@ -708,11 +712,12 @@ pub fn hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
 }
 
 /// What a dragged wire would be dropped on at `p`: as [`hit`], except that a
-/// block's widget row counts as its input port ([`widget_row`]).
-pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32, pch: f32) -> Option<Hit> {
+/// node's input row counts as its input port ([`input_row`], #141); the
+/// header (and a compact node's body) is still the body, for the M5 rules.
+pub fn drop_hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
     match hit(nodes, rects, p, slop) {
         Some(Hit::Body(i)) => {
-            Some(widget_row(&nodes[i], rects[i], p, pch).map_or(Hit::Body(i), |k| Hit::Input(i, k)))
+            Some(input_row(&nodes[i], rects[i], p).map_or(Hit::Body(i), |k| Hit::Input(i, k)))
         }
         h => h,
     }
@@ -1432,7 +1437,6 @@ impl Canvas {
                 rects,
                 view.to_canvas(origin, s),
                 PORT_R + 5.0 / view.zoom,
-                pch,
             )
         };
 
@@ -4605,22 +4609,81 @@ out o = mix2
         assert!(rects[m].contains_rect(w), "{w:?} in {:?}", rects[m]);
         let port = in_port(&nodes[m], rects[m], 2, 1.0);
         assert!(w.top() < port.y && port.y < w.bottom());
-        // Dropping on the widget is dropping on its port; elsewhere in the
-        // body it is still the body.
+        // Dropping on the widget is dropping on its port; on the header it
+        // is still the body.
         let slop = PORT_R + 2.0;
         assert_eq!(
-            drop_hit(&nodes, &rects, w.center(), slop, pch),
+            drop_hit(&nodes, &rects, w.center(), slop),
             Some(Hit::Input(m, 2))
         );
         assert_eq!(hit(&nodes, &rects, w.center(), slop), Some(Hit::Body(m)));
         let header = rects[m].center_top() + vec2(0.0, 4.0);
-        assert_eq!(
-            drop_hit(&nodes, &rects, header, slop, pch),
-            Some(Hit::Body(m))
-        );
+        assert_eq!(drop_hit(&nodes, &rects, header, slop), Some(Hit::Body(m)));
         // `freq: int = 6` is an int widget; `sea` is wired from the param.
         assert_eq!(widget_lit(&nodes[t].inputs[0]), Some(Lit::Int(6)));
         assert!(widget_rect(&nodes[t], rects[t], 1, pch).is_none());
+    }
+
+    /// Getting-started step 5 (#141): a wire dropped on the text of an
+    /// expression node's `warp` row wires that row, not the first operand.
+    #[test]
+    fn a_wire_dropped_on_a_rows_text_wires_that_row() {
+        let src = "param scale: int = 6 in 1..32\n\
+            block cells(freq: int = scale, jitter: float = 0.9) -> h: float {\n    worley(uv, freq=freq, jitter=jitter)\n}\n\
+            block warp(freq: int = 4, amount: float = 0.02) -> v: float {\n    fbm(uv, freq=freq)\n}\n\
+            let invert2 = invert(warp)\n\
+            let height = cells * mix(0.8, 1.0, warp)\n\
+            out height = height\n";
+        let compiled = crate::doc::compile_at(src, 16);
+        let g = graph::build(src, &compiled);
+        let nodes = &g.nodes;
+        let idx = |n: &str| {
+            nodes
+                .iter()
+                .position(|x| x.name == n && x.kind == Some(StmtKind::Let))
+                .unwrap()
+        };
+        let (h, inv) = (idx("height"), idx("invert2"));
+        let k = nodes[h]
+            .inputs
+            .iter()
+            .position(|p| p.name == "warp")
+            .unwrap();
+        let rects = layout(nodes, &HashMap::new(), &mut HashMap::new(), 8.0);
+        let slop = PORT_R + 2.0;
+        let port = in_port(&nodes[h], rects[h], k, 1.0);
+        // On the row's name, in the middle of the row, and near its right
+        // edge: the row's input, all of them.
+        for x in [port.x + 20.0, rects[h].center().x, rects[h].right() - 2.0] {
+            let p = pos2(x, port.y + 3.0);
+            assert_eq!(hit(nodes, &rects, p, slop), Some(Hit::Body(h)));
+            assert_eq!(drop_hit(nodes, &rects, p, slop), Some(Hit::Input(h, k)));
+        }
+        // The header is still the body (the M5 "source input" rule).
+        let header = rects[h].center_top() + vec2(0.0, 4.0);
+        assert_eq!(drop_hit(nodes, &rects, header, slop), Some(Hit::Body(h)));
+        // And the app's edit for that drop rewires `warp` only.
+        let w = Wire::Port {
+            from: inv,
+            out: 0,
+            to: h,
+            input: k,
+        };
+        let done = isoline_edit::actions::wire(src, &compiled, &g, w, &HashMap::new()).unwrap();
+        assert!(
+            done.done
+                .text
+                .contains("let height = cells * mix(0.8, 1.0, invert2)"),
+            "{}",
+            done.done.text
+        );
+        // A collapsed node has no rows to drop on.
+        let mut folded = nodes.clone();
+        folded[h].collapsed = true;
+        assert_eq!(
+            input_row(&folded[h], rects[h], pos2(port.x + 20.0, port.y)),
+            None
+        );
     }
 
     #[test]
