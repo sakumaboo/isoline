@@ -23,6 +23,12 @@ pub const OK: Color32 = Color32::from_rgb(0x87, 0xaf, 0x87);
 /// What an external program points out, changes or says (#104): marks, toasts, the
 /// status bar's indicator.
 pub const AGENT: Color32 = Color32::from_rgb(0xd7, 0x87, 0xff);
+/// The row under the pointer or the keyboard (#163): menu entries, list
+/// rows, palette and completion entries, a hovered or focused button.
+pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
+/// The node at the code editor's cursor (#163): a dashed ring just outside
+/// the node, light grey, so it never reads as the amber selection.
+pub const CURSOR: Color32 = Color32::from_rgb(0xe0, 0xe0, 0xe0);
 
 // The node canvas ("modern console", after n8n): a near-black field with a
 // faint dot grid, dark-grey rounded nodes with a thin border.
@@ -35,7 +41,7 @@ pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
 /// The stripe on a block node's left edge.
 pub const BLOCK: Color32 = Color32::from_rgb(0x5f, 0x87, 0xaf);
 
-/// The stripe on a `pass` node's left edge, and the `▦` mark on nodes that
+/// The stripe on a `pass` node's left edge, and the badge on nodes that
 /// call a multi-pass builtin (#79, docs/design/passes.md): a muted blue,
 /// greyer and darker than [`BLOCK`] so the two kinds stay apart.
 pub const PASS: Color32 = Color32::from_rgb(0x5a, 0x6e, 0x96);
@@ -182,7 +188,32 @@ pub fn apply(ctx: &egui::Context) {
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, DIM);
         v.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
         v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        // A hovered, focused (keyboard) or pressed entry and an open menu's
+        // title get the row fill (#163). Menus drop the button stroke and
+        // lay entries out full width, so the fill is the whole row.
+        v.widgets.hovered.weak_bg_fill = HOVER;
+        v.widgets.active.weak_bg_fill = HOVER;
+        v.widgets.open.weak_bg_fill = HOVER;
     });
+}
+
+/// Reserve the slot for a row's highlight before drawing the row, so the
+/// fill goes under its text: pass the slot to [`highlight_row`].
+pub fn row_slot(ui: &Ui) -> egui::layers::ShapeIdx {
+    ui.painter().add(egui::Shape::Noop)
+}
+
+/// Fill `slot` (from [`row_slot`]) with the [`HOVER`] highlight behind
+/// `row` (#163): the palette and the code completion list highlight their
+/// selected row as menus do. `full` widens it to the whole of `ui`.
+pub fn highlight_row(ui: &Ui, slot: egui::layers::ShapeIdx, row: Rect, full: bool) {
+    let r = if full {
+        Rect::from_x_y_ranges(ui.max_rect().x_range(), row.y_range())
+    } else {
+        row
+    };
+    ui.painter()
+        .set(slot, egui::Shape::rect_filled(r, CornerRadius::ZERO, HOVER));
 }
 
 /// Draw a box-drawing style pane in `rect` with `title` inset in the top

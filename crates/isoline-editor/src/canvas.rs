@@ -85,6 +85,18 @@ const MIN_NODE_W: f32 = 96.0;
 const PAD: f32 = 12.0;
 const STRIPE: f32 = 3.0;
 const RADIUS: f32 = 7.0;
+/// The least gap between a node and its subtitle (screen pixels): clear of
+/// the cursor ring (#163), [`theme::GAP_S`] out and 1.5 wide.
+const SUBTITLE_MIN_GAP: f32 = 7.0;
+/// The error dot's centre, from a node's right edge.
+const DOT_X: f32 = 9.0;
+/// The multi-pass badge (#163): its size, and the gap between it and the
+/// error dot's place on its right.
+const BADGE_W: f32 = 14.0;
+const BADGE_H: f32 = 12.0;
+const BADGE_RIGHT: f32 = 18.0;
+/// The gap between the title and the badge.
+const BADGE_GAP: f32 = 6.0;
 pub const PORT_R: f32 = 4.5;
 /// Radius of the `+` beside a hovered output port (screen pixels).
 const PLUS_R: f32 = 7.0;
@@ -471,6 +483,88 @@ pub fn port_rows(n: &Node) -> usize {
     }
 }
 
+/// Canvas units right of a node's title: the padding, or the multi-pass
+/// badge's slot and the error dot's place (#163), so the badge never sits on
+/// the name.
+fn title_right(n: &Node) -> f32 {
+    if n.multipass.is_empty() {
+        PAD
+    } else {
+        BADGE_GAP + BADGE_W + BADGE_RIGHT
+    }
+}
+
+/// Screen width the title of `n` may take on its rectangle `r` at zoom `z`.
+fn title_room(n: &Node, r: Rect, z: f32) -> f32 {
+    r.width() - (STRIPE + PAD + title_right(n)) * z
+}
+
+/// `name` as drawn in `room` screen pixels of a monospace font `ch` wide:
+/// cut with `…` when it does not fit.
+fn fit_name(name: &str, room: f32, ch: f32) -> std::borrow::Cow<'_, str> {
+    let n = name.chars().count();
+    let fits = ((room + 0.5) / ch.max(0.1)).floor().max(0.0) as usize;
+    if n <= fits {
+        return name.into();
+    }
+    let keep = fits.saturating_sub(1);
+    format!("{}…", name.chars().take(keep).collect::<String>()).into()
+}
+
+/// Where the multi-pass badge of `n` goes on its screen rectangle `r` at
+/// zoom `z`: in the title band, left of the error dot's place. `None`
+/// without multi-pass calls.
+fn badge_rect(n: &Node, r: Rect, z: f32) -> Option<Rect> {
+    if n.multipass.is_empty() {
+        return None;
+    }
+    let cy = r.top() + title_band(n) * 0.5 * z;
+    let right = r.right() - BADGE_RIGHT * z;
+    Some(Rect::from_min_max(
+        pos2(right - BADGE_W * z, cy - BADGE_H * 0.5 * z),
+        pos2(right, cy + BADGE_H * 0.5 * z),
+    ))
+}
+
+/// The multi-pass badge in `b` (#163): two stacked squares, a layer baked
+/// on a grid, in the pass colour.
+fn draw_badge(painter: &egui::Painter, b: Rect, z: f32) {
+    let s = b.height() * 0.78;
+    let cr = CornerRadius::same((2.0 * z).clamp(1.0, 255.0) as u8);
+    let back = Rect::from_min_size(pos2(b.right() - s, b.top()), vec2(s, s));
+    let front = Rect::from_min_size(pos2(b.left(), b.bottom() - s), vec2(s, s));
+    let w = (1.2 * z).max(1.0);
+    painter.rect_stroke(back, cr, Stroke::new(w, theme::PASS), StrokeKind::Inside);
+    painter.rect(
+        front,
+        cr,
+        theme::PASS,
+        Stroke::new(w, NODE_FILL),
+        StrokeKind::Outside,
+    );
+}
+
+/// The ring around the node at the code cursor (#163): dashed, light,
+/// a small gap outside the node `r` (screen space, corner radius `radius`).
+fn cursor_ring(painter: &egui::Painter, r: Rect, radius: u8) {
+    use egui::epaint::{RoundedRect, tessellator::path};
+    let ring = r.expand(theme::GAP_S);
+    let mut pts = Vec::new();
+    path::rounded_rectangle(
+        &mut pts,
+        RoundedRect::new(ring, CornerRadius::same(radius.saturating_add(4))),
+    );
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+    painter.extend(Shape::dashed_line(
+        &pts,
+        Stroke::new(1.5, theme::CURSOR),
+        5.0,
+        3.0,
+    ));
+}
+
 /// Height in canvas units of the band a node's title is centred in: the
 /// header of a block (expanded or collapsed), or a compact node's box
 /// without its swatch strip.
@@ -502,7 +596,7 @@ fn rename_field(r: Rect, band: f32, z: f32, row_h: f32) -> (Rect, Vec2) {
 /// grow with their port count and labels.
 pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     let chars = |s: &str| s.chars().count() as f32 * ch;
-    let w = chars(&n.name) + 2.0 * PAD + STRIPE;
+    let w = chars(&n.name) + STRIPE + PAD + title_right(n);
     if n.collapsed {
         return vec2(w.max(MIN_NODE_W).ceil(), HEADER_H);
     }
@@ -1942,12 +2036,18 @@ impl Canvas {
             .iter()
             .map(|&r| view.rect_to_screen(origin, r))
             .collect();
+        // The node at the code cursor (#163): a dashed ring, never amber.
         let is_sel = |i: usize| selected.is_some() && nodes[i].stmt == selected;
         let picked: Vec<bool> = nodes
             .iter()
             .map(|n| self.selection.contains(&key(n)))
             .collect();
         let wire_sel = self.wire_sel.as_ref().and_then(|k| find_wire(graph, k));
+        // Thumbnails go under every wire and node (#163), so one never hides
+        // a wire, another node's border, error marks or port highlights.
+        for (i, n) in nodes.iter().enumerate() {
+            crate::thumbs::draw(ui.ctx(), &painter, n, screen[i], z);
+        }
         for hot_pass in [false, true] {
             for (ei, e) in graph.edges.iter().enumerate() {
                 let picked_wire = wire_sel == Some(ei);
@@ -1968,7 +2068,7 @@ impl Canvas {
                 } else if hovered_wire {
                     Stroke::new(2.0, theme::type_color(ty))
                 } else if hot {
-                    Stroke::new(2.0, ACCENT)
+                    Stroke::new(2.0, theme::CURSOR)
                 } else {
                     wire_stroke(theme::type_color(ty), dashed)
                 };
@@ -2029,6 +2129,7 @@ impl Canvas {
         let sub_font = FontId::new((theme::FONT_SIZE - 2.0) * z, FontFamily::Monospace);
         let port_font = FontId::new((theme::FONT_SIZE - 1.0) * z, FontFamily::Monospace);
         let port_ch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
+        let name_ch = ui.ctx().fonts_mut(|f| f.glyph_width(&name_font, 'M'));
         let radius = (RADIUS * z).round().clamp(1.0, 255.0) as u8;
         let text_ok = z * theme::FONT_SIZE >= 4.0;
         // Inline literal widgets, drawn and handled after the nodes.
@@ -2036,11 +2137,8 @@ impl Canvas {
         // error, like the params pane (#49).
         let live = z >= widgets::MIN_ZOOM && !graph.stale && !graph.recovered;
         let mut lit_widgets: Vec<(usize, usize, Rect)> = Vec::new();
-        // Thumbnails go under every node, so one never hides another node's
-        // border, error marks or port highlights.
-        for (i, n) in nodes.iter().enumerate() {
-            crate::thumbs::draw(ui.ctx(), &painter, n, screen[i], z);
-        }
+        // The pass badge under the pointer, for its tooltip.
+        let mut badge_tip: Option<(usize, Pos2)> = None;
         for (i, n) in nodes.iter().enumerate() {
             let r = screen[i];
             if !r.expand(40.0 * z).intersects(rect) {
@@ -2048,8 +2146,7 @@ impl Canvas {
             }
             let hovered = hover.is_some_and(|h| h.node() == i);
             let dropping = drop.filter(|&(t, _)| t == i).map(|(_, ok)| ok);
-            let accent = is_sel(i)
-                || picked[i]
+            let accent = picked[i]
                 || hovered
                 || dropping == Some(true)
                 || connecting.is_some_and(|(f, _)| f == i)
@@ -2111,34 +2208,38 @@ impl Canvas {
                     StrokeKind::Inside,
                 );
             }
+            if is_sel(i) {
+                cursor_ring(&painter, r, radius);
+            }
             let header_y = r.top() + title_band(n) * 0.5 * z;
             let renaming = self.renaming.as_ref().is_some_and(|rn| rn.key == key(n));
             if text_ok && !renaming {
                 painter.text(
                     pos2(r.left() + (STRIPE + PAD) * z, header_y),
                     Align2::LEFT_CENTER,
-                    &n.name,
+                    fit_name(&n.name, title_room(n, r, z), name_ch).as_ref(),
                     name_font.clone(),
-                    if is_sel(i) { ACCENT } else { TEXT },
+                    if picked[i] { ACCENT } else { TEXT },
                 );
             }
             if n.error {
                 painter.circle_filled(
-                    pos2(r.right() - 9.0 * z, header_y),
+                    pos2(r.right() - DOT_X * z, header_y),
                     (3.0 * z).max(1.5),
                     ERROR,
                 );
             }
-            // Calls a multi-pass builtin (#79): the `▦` mark, left of the
-            // error dot's place.
-            if text_ok && !n.multipass.is_empty() {
-                painter.text(
-                    pos2(r.right() - 18.0 * z, header_y),
-                    Align2::CENTER_CENTER,
-                    isoline_edit::passes::MARK,
-                    sub_font.clone(),
-                    theme::PASS,
-                );
+            // Calls a multi-pass builtin (#79, #163): the stacked-layers
+            // badge in its own slot right of the title, left of the error
+            // dot's place; hovering it says what it means.
+            if text_ok
+                && !n.multipass.is_empty()
+                && let Some(b) = badge_rect(n, r, z)
+            {
+                draw_badge(&painter, b, z);
+                if pointer.is_some_and(|p| b.expand(2.0).contains(p)) {
+                    badge_tip = Some((i, pointer.unwrap_or(b.center())));
+                }
             }
             if n.has_rows() && !n.collapsed {
                 let y = r.top() + HEADER_H * z;
@@ -2154,8 +2255,10 @@ impl Canvas {
                 && let Some(s) = subtitles.get(i)
                 && !s.is_empty()
             {
+                // Below the code cursor's ring (#163) at every zoom.
+                let gap = (4.0 * z).max(SUBTITLE_MIN_GAP);
                 painter.text(
-                    r.center_bottom() + vec2(0.0, 4.0 * z),
+                    r.center_bottom() + vec2(0.0, gap),
                     Align2::CENTER_TOP,
                     s,
                     sub_font.clone(),
@@ -2365,6 +2468,15 @@ impl Canvas {
         {
             draw_tip(ui, p, tip, "isoline-port-tip");
         }
+        // The multi-pass badge says what it means (#163), instead of the
+        // node's help.
+        if let Some((i, p)) = badge_tip
+            && !popup
+        {
+            let n = &nodes[i];
+            let tip = isoline_edit::passes::badge_tip(&n.multipass, n.pass.as_deref());
+            draw_tip(ui, p, tip, "isoline-badge-tip");
+        }
         // On a path row (#99) the row's own hint (the whole path) shows
         // instead of the node's help.
         let on_path = pointer
@@ -2379,6 +2491,7 @@ impl Canvas {
         if let (Some(Hit::Body(i)), Some(p), None) = (hover, pointer, &self.drag)
             && !popup
             && !on_path
+            && badge_tip.is_none()
             && self.attr_edit.is_none()
             && !ui.input(|i| i.pointer.any_down())
         {
@@ -2475,14 +2588,16 @@ impl Canvas {
         );
         let shown = resp.context_menu(|ui| {
             widgets::menu_keys(ui);
+            // Separators only between groups that have entries (#163).
+            let mut g = widgets::Groups::default();
             // A wire (#56): remove it, or jump to where it comes from.
             if let Some(e) = menu_wire {
-                if ui.button("disconnect       Del").clicked() {
+                if g.button(ui, "disconnect       Del").clicked() {
                     out.wire = Some(remove_wire(nodes, &e));
                     ui.close();
                 }
                 if let Some(s) = nodes[e.from].stmt
-                    && ui.button("go to source").clicked()
+                    && g.button(ui, "go to source").clicked()
                 {
                     out.select = Some(s);
                     ui.close();
@@ -2490,12 +2605,12 @@ impl Canvas {
                 return;
             }
             let Some(i) = menu else {
-                if ui.button("fit view           f").clicked() {
+                if g.button(ui, "fit view           f").clicked() {
                     fit = true;
                     ui.close();
                 }
                 // Paste here (#105): the clipboard comes as a paste event.
-                if ui.button(format!("{:<17}Ctrl+V", "paste")).clicked() {
+                if g.button(ui, format!("{:<17}Ctrl+V", "paste")).clicked() {
                     self.paste_at = Some(self.menu_at);
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -2507,14 +2622,14 @@ impl Canvas {
                 } else {
                     "hide all previews  p"
                 };
-                if ui.button(all).clicked() {
+                if g.button(ui, all).clicked() {
                     out.toggle_previews = true;
                     ui.close();
                 }
                 // Add a param or an out where the menu was opened (#47).
-                ui.separator();
+                g.group();
                 for (name, entry) in palette::IO_ENTRIES {
-                    if ui.button(format!("add {name}")).clicked() {
+                    if g.button(ui, format!("add {name}")).clicked() {
                         out.add = Some(AddNode {
                             entry,
                             at: menu_at,
@@ -2543,28 +2658,28 @@ impl Canvas {
                     } else {
                         format!("disconnect {}", source_label(nodes, e))
                     };
-                    if ui.button(label).clicked() {
+                    if g.button(ui, label).clicked() {
                         out.wire = Some(remove_wire(nodes, e));
                         ui.close();
                     }
                 }
-                ui.separator();
+                g.group();
             }
             if let Some(s) = n.stmt
-                && ui.button("go to definition").clicked()
+                && g.button(ui, "go to definition").clicked()
             {
                 out.select = Some(s);
                 ui.close();
             }
             // The `fn`s it calls (#68), which are not nodes.
             for (name, s) in crate::graph::called_fns(graph, i) {
-                if ui.button(format!("go to fn {name}")).clicked() {
+                if g.button(ui, format!("go to fn {name}")).clicked() {
                     out.select = Some(s);
                     ui.close();
                 }
             }
             // The whole statement, a block's header and body included (#47).
-            if n.stmt.is_some() && ui.button("edit").clicked() {
+            if n.stmt.is_some() && g.button(ui, "edit").clicked() {
                 out.expand = Some((i, Expand::Whole));
                 ui.close();
             }
@@ -2578,7 +2693,7 @@ impl Canvas {
                     // One entry per output; the first is plain `preview`.
                     for (o, port) in n.outputs.iter().enumerate() {
                         let b = egui::Button::new(format!("preview {}", port.name));
-                        if ui.add_enabled(shown != Some(o), b).clicked() {
+                        if g.add_enabled(ui, shown != Some(o), b).clicked() {
                             let arg = (o > 0).then(|| port.name.clone());
                             out.preview = Some((s, PreviewAttr::On(arg)));
                             ui.close();
@@ -2590,7 +2705,7 @@ impl Canvas {
                     None if n.outputs.len() > 1 => "",
                     None => "show preview",
                 };
-                if !label.is_empty() && ui.button(label).clicked() {
+                if !label.is_empty() && g.button(ui, label).clicked() {
                     let want = match shown {
                         Some(_) => PreviewAttr::Off,
                         None => PreviewAttr::On(None),
@@ -2613,12 +2728,12 @@ impl Canvas {
                 };
                 // An error node can only be moved, deleted and edited (#49).
                 let whole = n.broken.is_none();
-                if whole && !many && ui.button("rename           F2").clicked() {
+                if whole && !many && g.button(ui, "rename           F2").clicked() {
                     self.start_rename(n);
                     ui.close();
                 }
                 // The node's `#[color]` and `#[doc]` (#40).
-                if whole && !many && ui.button("set colour…").clicked() {
+                if whole && !many && g.button(ui, "set colour…").clicked() {
                     self.open_attr(AttrEdit::Color {
                         key: key(n),
                         rgba: n.tint.unwrap_or(DEFAULT_TINT),
@@ -2626,11 +2741,11 @@ impl Canvas {
                     });
                     ui.close();
                 }
-                if whole && !many && n.tint.is_some() && ui.button("clear colour").clicked() {
+                if whole && !many && n.tint.is_some() && g.button(ui, "clear colour").clicked() {
                     out.attr = Some(AttrChange::Color { stmt: s, hex: None });
                     ui.close();
                 }
-                if whole && !many && ui.button("edit doc").clicked() {
+                if whole && !many && g.button(ui, "edit doc").clicked() {
                     self.open_attr(AttrEdit::Doc {
                         key: key(n),
                         buf: n.doc.clone().unwrap_or_default(),
@@ -2639,62 +2754,62 @@ impl Canvas {
                     ui.close();
                 }
                 if whole
-                    && ui
-                        .button(format!("{:<17}Ctrl+D", what("duplicate")))
+                    && g
+                        .button(ui, format!("{:<17}Ctrl+D", what("duplicate")))
                         .clicked()
                 {
                     out.op = Some(NodeOp::Duplicate(group.clone()));
                     ui.close();
                 }
                 // As text on the clipboard (#105).
-                if whole && ui.button(format!("{:<17}Ctrl+C", what("copy"))).clicked() {
+                if whole && g.button(ui, format!("{:<17}Ctrl+C", what("copy"))).clicked() {
                     out.op = Some(NodeOp::Copy(group.clone()));
                     ui.close();
                 }
-                if whole && ui.button(format!("{:<17}Ctrl+X", what("cut"))).clicked() {
+                if whole && g.button(ui, format!("{:<17}Ctrl+X", what("cut"))).clicked() {
                     out.op = Some(NodeOp::Cut {
                         items: group.clone(),
                         implicit: Vec::new(),
                     });
                     ui.close();
                 }
-                if ui.button(format!("{:<17}Del", what("delete"))).clicked() {
+                if g.button(ui, format!("{:<17}Del", what("delete"))).clicked() {
                     out.op = Some(NodeOp::Delete(group.iter().map(|g| g.0).collect()));
                     ui.close();
                 }
                 let label = if n.collapsed { "expand" } else { "collapse" };
-                if n.has_rows() && ui.button(label).clicked() {
+                if n.has_rows() && g.button(ui, label).clicked() {
                     out.op = Some(NodeOp::Collapse {
                         stmt: s,
                         on: !n.collapsed,
                     });
                     ui.close();
                 }
-                ui.separator();
+                g.group();
             }
             // An implicit value's node: duplicating places a transient one
             // beside it (#97, #108); deleting a transient one is the
             // canvas's own, deleting a consumer's disconnects it (#108).
             if let Some(id) = n.transient {
-                if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
+                if g.button(ui, format!("{:<17}Ctrl+D", "duplicate")).clicked() {
                     let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
                     self.add_transient(&n.name, at);
                     out.transients = true;
                     ui.close();
                 }
-                if ui.button(format!("{:<17}Del", "delete")).clicked() {
+                if g.button(ui, format!("{:<17}Del", "delete")).clicked() {
                     self.remove_transient(id);
                     out.transients = true;
                     ui.close();
                 }
             } else if n.kind.is_none() && n.broken.is_none() {
-                if ui.button(format!("{:<17}Ctrl+D", "duplicate")).clicked() {
+                if g.button(ui, format!("{:<17}Ctrl+D", "duplicate")).clicked() {
                     let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
                     self.add_transient(&n.name, at);
                     out.transients = true;
                     ui.close();
                 }
-                if ui.button(format!("{:<17}Del", "delete")).clicked() {
+                if g.button(ui, format!("{:<17}Del", "delete")).clicked() {
                     out.delete_implicit
                         .extend(crate::instances::target(graph, i));
                     ui.close();
@@ -2707,7 +2822,7 @@ impl Canvas {
                 _ => None,
             };
             if let Some((label, op)) = refactor
-                && ui.button(label).clicked()
+                && g.button(ui, label).clicked()
             {
                 out.op = Some(op);
                 ui.close();
@@ -2721,8 +2836,8 @@ impl Canvas {
                 _ => None,
             };
             if let Some((label, op)) = toggle
-                && ui
-                    .button(label)
+                && g
+                    .button(ui, label)
                     .on_hover_text(
                         "compute the value once on a grid and sample it (docs/guides/passes.md);                          one undo step",
                     )
@@ -2736,7 +2851,7 @@ impl Canvas {
                 for &d in &n.deps {
                     let dep = &nodes[d];
                     if matches!(dep.kind, Some(StmtKind::Let | StmtKind::Param))
-                        && ui.button(format!("bypass {}", dep.name)).clicked()
+                        && g.button(ui, format!("bypass {}", dep.name)).clicked()
                     {
                         out.wire = Some(Wire::Bypass { node: d, inside: i });
                         ui.close();
@@ -4005,16 +4120,21 @@ impl Canvas {
                     .inner_margin(theme::margin2(theme::GAP_S, theme::GAP_XS))
                     .show(ui, |ui| {
                         ui.set_min_width(wr.width());
-                        let mut picked = None;
-                        for &o in p.options {
-                            let text = egui::RichText::new(o)
-                                .font(font.clone())
-                                .color(if o == cur { ACCENT } else { TEXT });
-                            if ui.selectable_label(o == cur, text).clicked() {
-                                picked = Some(o);
+                        // Full-width rows, so the hover fill is the row (#163).
+                        let rows = egui::Layout::top_down_justified(egui::Align::Min);
+                        ui.with_layout(rows, |ui| {
+                            let mut picked = None;
+                            for &o in p.options {
+                                let text = egui::RichText::new(o)
+                                    .font(font.clone())
+                                    .color(if o == cur { ACCENT } else { TEXT });
+                                if ui.selectable_label(o == cur, text).clicked() {
+                                    picked = Some(o);
+                                }
                             }
-                        }
-                        picked
+                            picked
+                        })
+                        .inner
                     })
                     .inner
             });
@@ -4391,6 +4511,42 @@ mod tests {
         let b = bounds(&rects).unwrap();
         assert!(rects.iter().all(|r| b.contains_rect(*r)));
         assert_eq!(hit(&nodes, &rects, b.max + vec2(50.0, 50.0), slop), None);
+    }
+
+    #[test]
+    fn the_pass_badge_has_its_own_slot() {
+        let src = "pass weathered = erode_thermal(uv.x, steps=6) with res=128
+let plain = weathered * 2.0
+out o = plain
+";
+        let nodes = nodes_of(src);
+        let find = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        let (w, p) = (find("weathered"), find("plain"));
+        assert_eq!(w.multipass, ["erode_thermal"]);
+        assert!(p.multipass.is_empty() && badge_rect(p, Rect::ZERO, 1.0).is_none());
+        let ch = 8.0;
+        for z in [0.5, 1.0, 1.5, 2.0] {
+            let size = node_size(w, ch) * z;
+            let r = Rect::from_min_size(pos2(10.0, 20.0), size);
+            let b = badge_rect(w, r, z).unwrap();
+            // The name ends a gap before the badge, which ends before the
+            // error dot's place.
+            let name_end = r.left() + (STRIPE + PAD) * z + w.name.chars().count() as f32 * ch * z;
+            assert!(name_end + BADGE_GAP * z <= b.left() + 1e-3, "zoom {z}");
+            assert!(b.right() <= r.right() - (DOT_X + 3.0) * z, "zoom {z}");
+            assert!(r.contains_rect(b));
+            // The whole name is drawn.
+            assert_eq!(fit_name(&w.name, title_room(w, r, z), ch * z), w.name);
+        }
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_room_ends_in_an_ellipsis() {
+        assert_eq!(fit_name("weathered", 72.0, 8.0), "weathered");
+        assert_eq!(fit_name("weathered", 71.0, 8.0), "weather…");
+        assert_eq!(fit_name("weathered", 40.0, 8.0), "weat…");
+        assert_eq!(fit_name("weathered", 8.0, 8.0), "…");
+        assert_eq!(fit_name("weathered", 0.0, 8.0), "…");
     }
 
     #[test]

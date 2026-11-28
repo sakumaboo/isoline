@@ -2,7 +2,7 @@
 //! passes, and the "materialise as pass" / "make plain let" toggle.
 //!
 //! - [`multipass_calls`]: the multi-pass builtins a statement calls (the
-//!   `▦` mark). Keyed off the builtin registry
+//!   node's multi-pass badge, [`badge_tip`]). Keyed off the builtin registry
 //!   ([`isoline_lang::builtins::Category::Pass`]), so new operators get the
 //!   mark without changes here.
 //! - [`subtitle`]: a `pass` item's `pass 512² wrap` / `pass auto clamp`.
@@ -15,9 +15,6 @@ use isoline_lang::ast::{ExprKind, Stmt, StmtKind, TailKind};
 use isoline_lang::builtins::{self, Category};
 
 use crate::refactor::{compile, tidy};
-
-/// The `▦` mark on a node that calls a multi-pass builtin.
-pub const MARK: &str = "▦";
 
 /// Is `name` a multi-pass builtin (`blur`, `distance_transform`, the erosion
 /// builtins)?
@@ -71,6 +68,49 @@ pub fn subtitle(text: &str, s: &Stmt, tile: bool) -> String {
     };
     let addr = setting("addr").unwrap_or(if tile { "wrap" } else { "clamp" });
     format!("pass {res} {addr}")
+}
+
+/// The grid multi-pass builtin `name` runs on outside a `pass` item
+/// (docs/guides/passes.md): erosion on a fixed 512², the others at the bake
+/// size.
+fn own_grid(name: &str) -> &'static str {
+    if name.starts_with("erod") || name.starts_with("erosion") {
+        "512²"
+    } else {
+        "the bake size"
+    }
+}
+
+/// The tooltip of a node's multi-pass badge (#163): the multi-pass
+/// builtins it calls and the grid they run on. `pass` is a `pass` item's
+/// subtitle (`pass 128² wrap`, [`subtitle`]): its calls run on its grid.
+pub fn badge_tip(calls: &[String], pass: Option<&str>) -> String {
+    let names = calls
+        .iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut tip = format!("multi-pass: calls {names}, computed on a grid in several passes");
+    match pass.and_then(|p| p.strip_prefix("pass ")) {
+        Some(rest) => {
+            let (res, addr) = rest.split_once(' ').unwrap_or((rest, ""));
+            let res = if res == "auto" { "the bake size" } else { res };
+            tip += &format!(
+                "
+materialised as a pass at {res}, {addr}"
+            );
+        }
+        None => {
+            for c in calls {
+                tip += &format!(
+                    "
+`{c}` runs at {}",
+                    own_grid(c)
+                );
+            }
+        }
+    }
+    tip
 }
 
 /// The first error of `text`, if any.
@@ -248,6 +288,24 @@ mod tests {
                 .unwrap_err()
                 .starts_with("fix the errors first")
         );
+    }
+
+    #[test]
+    fn badge_tips_say_what_runs_where() {
+        let calls = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            badge_tip(&calls(&["erode_thermal"]), Some("pass 128² wrap")),
+            "multi-pass: calls `erode_thermal`, computed on a grid in several passes
+materialised as a pass at 128², wrap"
+        );
+        assert!(
+            badge_tip(&calls(&["blur"]), Some("pass auto clamp"))
+                .ends_with("as a pass at the bake size, clamp")
+        );
+        let t = badge_tip(&calls(&["blur", "erosion_flow"]), None);
+        assert!(t.contains("calls `blur`, `erosion_flow`"), "{t}");
+        assert!(t.contains("`blur` runs at the bake size"), "{t}");
+        assert!(t.contains("`erosion_flow` runs at 512²"), "{t}");
     }
 
     #[test]

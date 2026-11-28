@@ -339,6 +339,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                             if extra == 1 {
                                 let sel = state.selected == 0;
                                 let (note, color) = quick_note(state);
+                                let slot = crate::theme::row_slot(ui);
                                 let r = ui
                                     .horizontal(|ui| {
                                         let r = ui.add(
@@ -361,6 +362,9 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                         r
                                     })
                                     .inner;
+                                if sel {
+                                    crate::theme::highlight_row(ui, slot, r.rect, true);
+                                }
                                 if r.clicked()
                                     && let a @ Action::Quick(_) =
                                         pick(&state.query, state.quick.as_ref(), 0, &matches)
@@ -388,6 +392,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                     if sel { "▸ " } else { "  " },
                                     it.name
                                 );
+                                let slot = crate::theme::row_slot(ui);
                                 let r = ui.add(
                                     egui::Label::new(egui::RichText::new(text).color(if sel {
                                         ACCENT
@@ -396,6 +401,10 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                     }))
                                     .sense(Sense::click()),
                                 );
+                                // The full-width row highlight (#163).
+                                if sel {
+                                    crate::theme::highlight_row(ui, slot, r.rect, true);
+                                }
                                 if r.clicked() {
                                     action = Action::Choose(i);
                                 }

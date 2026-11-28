@@ -299,79 +299,64 @@ fn body(ui: &mut Ui, rgba: &mut [u8; 4], alpha: bool, palette: &[[u8; 4]]) -> bo
         StrokeKind::Inside,
     );
 
-    // Hex and component fields, labelled underneath.
+    // Hex and component fields on one row, one height, each labelled
+    // under its centre (#163).
     let font = FontId::monospace(crate::theme::FONT_SIZE);
     let mut focused: Option<Id> = None;
     let fields = 3 + usize::from(alpha);
-    let gap = crate::theme::GAP_M;
-    let hex_w = 86.0;
-    let num_w = (W - hex_w - gap * fields as f32) / fields as f32;
-    let typed = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let hex_id = Id::unique("isoline-colorpick-hex");
-            let editing = ui.memory(|m| m.has_focus(hex_id));
-            let mut buf = if editing {
-                ui.data(|d| d.get_temp::<String>(hex_id))
-                    .unwrap_or_else(|| hex_text(*rgba, alpha))
-            } else {
-                ui.data_mut(|d| d.remove::<String>(hex_id));
-                hex_text(*rgba, alpha)
-            };
-            let hr = ui.add_sized(
-                vec2(hex_w, 22.0),
-                egui::TextEdit::singleline(&mut buf)
-                    .id(hex_id)
-                    .font(font.clone())
-                    .margin(vec2(4.0, 2.0)),
-            );
-            if hr.has_focus() {
-                focused = Some(hr.id);
-            }
-            let mut typed = None;
-            if hr.has_focus() {
-                ui.data_mut(|d| d.insert_temp(hex_id, buf.clone()));
-            }
-            if hr.lost_focus() || (hr.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
-                typed = parse_hex(&buf, *rgba);
-            }
-            let mut comps = *rgba;
-            for v in comps.iter_mut().take(fields) {
-                let d = ui.add_sized(
-                    vec2(num_w, 22.0),
-                    egui::DragValue::new(v).range(0..=255).speed(0.5),
-                );
-                if d.has_focus() {
-                    focused = Some(d.id);
-                }
-            }
-            if comps != *rgba {
-                typed = Some(comps);
-            }
-            typed
-        })
-        .inner;
+    let (row, _) = ui.allocate_exact_size(vec2(W, crate::theme::ROW_H), Sense::hover());
+    let rects = field_rects(row, fields);
+    let row_h = crate::theme::row_height(ui);
+    let my = ((crate::theme::ROW_H - row_h) * 0.5).floor().max(0.0);
+    let hex_id = Id::unique("isoline-colorpick-hex");
+    let editing = ui.memory(|m| m.has_focus(hex_id));
+    let mut buf = if editing {
+        ui.data(|d| d.get_temp::<String>(hex_id))
+            .unwrap_or_else(|| hex_text(*rgba, alpha))
+    } else {
+        ui.data_mut(|d| d.remove::<String>(hex_id));
+        hex_text(*rgba, alpha)
+    };
+    let hr = ui.put(
+        rects[0],
+        egui::TextEdit::singleline(&mut buf)
+            .id(hex_id)
+            .font(font.clone())
+            .desired_width(f32::INFINITY)
+            .min_size(rects[0].size())
+            .margin(vec2(crate::theme::GAP_S, my)),
+    );
+    if hr.has_focus() {
+        focused = Some(hr.id);
+        ui.data_mut(|d| d.insert_temp(hex_id, buf.clone()));
+    }
+    let mut typed = None;
+    if hr.lost_focus() || (hr.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+        typed = parse_hex(&buf, *rgba);
+    }
+    let mut comps = *rgba;
+    for (v, r) in comps.iter_mut().zip(&rects[1..]) {
+        let d = ui.put(*r, egui::DragValue::new(v).range(0..=255).speed(0.5));
+        if d.has_focus() {
+            focused = Some(d.id);
+        }
+    }
+    if comps != *rgba {
+        typed = Some(comps);
+    }
     if let Some(t) = typed {
         *rgba = t;
         hsv = hsv_for([t[0], t[1], t[2]], Some(hsv));
     }
     let (labels, _) = ui.allocate_exact_size(vec2(W, 10.0), Sense::hover());
     let small = FontId::monospace(10.0);
-    let label = |x: f32, s: &str| {
+    for (r, s) in rects.iter().zip(["hex", "r", "g", "b", "a"]) {
         painter.text(
-            pos2(x, labels.center().y),
+            pos2(r.center().x, labels.center().y),
             Align2::CENTER_CENTER,
             s,
             small.clone(),
             DIM,
-        );
-    };
-    label(labels.left() + hex_w / 2.0, "hex");
-    for (k, s) in ["r", "g", "b", "a"].iter().take(fields).enumerate() {
-        label(
-            labels.left() + hex_w + gap + k as f32 * (num_w + gap) + num_w / 2.0,
-            s,
         );
     }
 
@@ -424,6 +409,26 @@ fn body(ui: &mut Ui, rgba: &mut [u8; 4], alpha: bool, palette: &[[u8; 4]]) -> bo
         d.insert_temp(focus_id(), focused);
     });
     *rgba != before
+}
+
+/// Width of the hex field.
+const HEX_W: f32 = 86.0;
+
+/// The hex field, then `fields` component fields, across `row` (#163):
+/// one top edge and height, a gap between, the last ending at the row's
+/// right edge.
+fn field_rects(row: Rect, fields: usize) -> Vec<Rect> {
+    let gap = crate::theme::GAP_M;
+    let num_w = (row.width() - HEX_W - gap * fields as f32) / fields as f32;
+    let mut out = vec![Rect::from_min_size(row.min, vec2(HEX_W, row.height()))];
+    for k in 0..fields {
+        let x = row.left() + HEX_W + gap + k as f32 * (num_w + gap);
+        out.push(Rect::from_min_size(
+            pos2(x, row.top()),
+            vec2(num_w, row.height()),
+        ));
+    }
+    out
 }
 
 fn hover_hand(ui: &Ui, r: &egui::Response) {
@@ -581,6 +586,30 @@ mod tests {
         assert_eq!(parse_hex("#fc8a", like), Some([0xff, 0xcc, 0x88, 0xaa]));
         assert_eq!(parse_hex("nope", like), None);
         assert_eq!(parse_hex("#12345", like), None);
+    }
+
+    #[test]
+    fn the_fields_share_one_row() {
+        let row = Rect::from_min_size(pos2(10.0, 50.0), vec2(W, crate::theme::ROW_H));
+        for fields in [3, 4] {
+            let rs = field_rects(row, fields);
+            assert_eq!(rs.len(), fields + 1);
+            for r in &rs {
+                assert_eq!(r.top(), row.top());
+                assert_eq!(r.height(), row.height());
+            }
+            assert_eq!(rs[0].left(), row.left());
+            assert!((rs[fields].right() - row.right()).abs() < 1e-3);
+            for w in rs.windows(2) {
+                assert!((w[1].left() - w[0].right() - crate::theme::GAP_M).abs() < 1e-3);
+            }
+            // The component fields are the same width.
+            assert!(
+                rs[1..]
+                    .iter()
+                    .all(|r| (r.width() - rs[1].width()).abs() < 1e-3)
+            );
+        }
     }
 
     #[test]

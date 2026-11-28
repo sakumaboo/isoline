@@ -284,9 +284,14 @@ impl Popup {
                                         0.0,
                                         fmt(DIM),
                                     );
+                                    let slot = crate::theme::row_slot(ui);
                                     let r = ui.add(
                                         egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend),
                                     );
+                                    // Rows are padded to one width (#163).
+                                    if sel {
+                                        crate::theme::highlight_row(ui, slot, r.rect, false);
+                                    }
                                     if sel && scroll {
                                         r.scroll_to_me(None);
                                     }

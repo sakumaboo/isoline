@@ -177,7 +177,7 @@ pub struct Node {
     /// A `pass` item's subtitle, `pass 512² wrap` (docs/design/passes.md).
     pub pass: Option<String>,
     /// The multi-pass builtins the statement calls (`blur`, …): the node's
-    /// `▦` mark (#79, [`crate::passes::multipass_calls`]).
+    /// multi-pass badge (#79, #163, [`crate::passes::multipass_calls`]).
     pub multipass: Vec<String>,
 }
 
