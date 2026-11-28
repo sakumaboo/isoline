@@ -260,7 +260,7 @@ impl Popup {
                 egui::Frame::NONE
                     .fill(PANEL)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .inner_margin(4.0)
+                    .inner_margin(crate::theme::margin(crate::theme::GAP_S))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .max_height(row * ROWS as f32 + 4.0)
@@ -332,7 +332,7 @@ impl Popup {
                 egui::Frame::NONE
                     .fill(PANEL)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .inner_margin(6.0)
+                    .inner_margin(crate::theme::margin(crate::theme::PAD_POPUP))
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
                         ui.label(egui::RichText::new(text).font(mono()).color(TEXT));
@@ -389,7 +389,7 @@ pub fn show_hint(
             egui::Frame::NONE
                 .fill(PANEL)
                 .stroke(egui::Stroke::new(1.0, BORDER))
-                .inner_margin(4.0)
+                .inner_margin(crate::theme::margin(crate::theme::GAP_S))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                 });

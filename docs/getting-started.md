@@ -110,7 +110,7 @@ block cells(freq: int = scale, jitter: float = 0.9) -> h: float {
     worley(uv, freq=freq, jitter=jitter) |> smoothstep(0.0, 0.6) |> invert
 }
 
-#[pos(300, 180)]
+#[pos(300, 200)]
 block warp(freq: int = 4, amount: float = 0.02) -> v: float {
     fbm(uv, freq=freq, octaves=5).at(uv + curl(uv, freq=3) * amount)
 }

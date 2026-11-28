@@ -186,10 +186,10 @@ pub fn popup(
                 .fill(PANEL)
                 .stroke(Stroke::new(1.0, ACCENT))
                 .corner_radius(CornerRadius::same(4))
-                .inner_margin(8.0)
+                .inner_margin(crate::theme::margin(crate::theme::PAD_POPUP))
                 .show(ui, |ui| {
                     ui.set_width(W);
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.spacing_mut().item_spacing = vec2(crate::theme::GAP_M, crate::theme::GAP_M);
                     ui.horizontal(|ui| {
                         ui.colored_label(ACCENT, title);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -303,7 +303,7 @@ fn body(ui: &mut Ui, rgba: &mut [u8; 4], alpha: bool, palette: &[[u8; 4]]) -> bo
     let font = FontId::monospace(crate::theme::FONT_SIZE);
     let mut focused: Option<Id> = None;
     let fields = 3 + usize::from(alpha);
-    let gap = 6.0;
+    let gap = crate::theme::GAP_M;
     let hex_w = 86.0;
     let num_w = (W - hex_w - gap * fields as f32) / fields as f32;
     let typed = ui
@@ -378,7 +378,7 @@ fn body(ui: &mut Ui, rgba: &mut [u8; 4], alpha: bool, palette: &[[u8; 4]]) -> bo
     // Colours already in the file.
     let chips: Vec<[u8; 4]> = palette.iter().copied().take(MAX_CHIPS).collect();
     if !chips.is_empty() {
-        ui.add_space(2.0);
+        ui.add_space(crate::theme::GAP_XS);
         ui.colored_label(DIM, "in this file");
         let per_row = ((W + 4.0) / (CHIP + 4.0)).floor() as usize;
         let rows = chips.len().div_ceil(per_row);

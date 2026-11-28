@@ -88,6 +88,29 @@ Colours are the constants in `crates/isoline-editor/src/theme.rs`:
 | `PORT` | `#5a5a5a` | ports |
 | `WIRE` | `#4a4a4a` | wires |
 
+Spacing comes from the tokens in `theme.rs`, applied to egui's `Spacing` once in
+`theme::apply`; panes, bars, dialogs and popups use them instead of pixel numbers:
+
+| Token | Points | Used for |
+|---|---|---|
+| `GAP_XS` | 2 | between lines of a list, inside tight chips |
+| `GAP_S` | 4 | between a label and its control, rows of a form, the pane title and its content |
+| `GAP_M` | 8 | between adjacent controls and buttons, before a dialog's note |
+| `GAP_L` | 12 | between sections of a dialog, above its footer |
+| `PAD_PANE` | 8 | a pane's border to its content |
+| `PAD_BAR` | 8 | the window's edge to the menu bar's and status line's content |
+| `PAD_DIALOG` | 14 | a modal dialog's border to its content |
+| `PAD_POPUP` | 8 | a popup, tooltip, toast or the palette to its content |
+| `PAD_BUTTON` | 8 × 2 | inside a button |
+| `ROW_H` | 20 | a control's and a menu row's height |
+
+A dialog has a title and a rule, sections `GAP_L` apart, labels on one column and
+values on a second, and its buttons right-aligned in a footer (`theme::footer`), with
+the primary one rightmost in the accent colour (`theme::primary`). A choice with no
+safe default (the disk conflict) has no primary. On a node, every input's value
+(widget, chip or binding) starts on one column, one character past the longest name
+of an input with a value (`canvas::value_col`).
+
 Canvas details: the dot grid has a 20-unit pitch at 100% zoom, the same as the
 placement grid, doubling when dots would be closer than 12 px. Nodes have 7-unit
 corners and a 1 px border, are 32 units tall and at least 96 wide; subtitles hide

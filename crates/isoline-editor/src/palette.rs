@@ -42,7 +42,7 @@
 use egui::{Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use isoline_core::Type;
 
-use crate::theme::{ACCENT, BORDER, DIM, ERROR, PANEL, TEXT};
+use crate::theme::{ACCENT, DIM, ERROR, PANEL, TEXT};
 
 pub use isoline_edit::palette::*;
 
@@ -293,7 +293,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
             egui::Frame::NONE
                 .fill(PANEL)
                 .stroke(Stroke::new(1.0, ACCENT))
-                .inner_margin(8.0)
+                .inner_margin(crate::theme::margin(crate::theme::PAD_POPUP))
                 .show(ui, |ui| {
                     ui.set_width(WIDTH);
                     ui.horizontal(|ui| {
@@ -318,15 +318,18 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                             state.selected = 0;
                         }
                     });
-                    ui.colored_label(BORDER, "─".repeat(46));
+                    crate::theme::rule(ui);
                     let matches = state.matches(items);
                     let extra = usize::from(quick_row(state.pick_query()));
                     if matches.is_empty() && extra == 0 {
                         ui.colored_label(DIM, "no match");
                     }
                     let grouped = state.query.trim().is_empty();
+                    // Whole rows, so the last visible entry is never cut
+                    // in half (#156).
+                    let pitch = crate::theme::row_height(ui) + ui.spacing().item_spacing.y;
                     egui::ScrollArea::vertical()
-                        .max_height(LIST_H)
+                        .max_height((LIST_H / pitch).floor() * pitch)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let mut group = "";
@@ -419,7 +422,7 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                                 }
                             }
                         });
-                    ui.colored_label(BORDER, "─".repeat(46));
+                    crate::theme::rule(ui);
                     if extra == 1 && state.selected == 0 {
                         // The statement it inserts, or why it can't.
                         let (line, color) = match state.quick.as_ref().map(|p| &p.result) {
