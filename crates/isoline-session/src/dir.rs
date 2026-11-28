@@ -277,14 +277,55 @@ pub fn read_all(d: &Path) -> Vec<Session> {
     out
 }
 
+/// The editor the last `--live` edit went to (#142): its pid and file. With
+/// several editors running, a request that names none goes to the one with
+/// this file open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastLive {
+    pub pid: u32,
+    pub file: Option<PathBuf>,
+}
+
+/// The file in `d` that holds [`LastLive`] (not a `.json`, so it is never
+/// read as a session).
+fn last_live_path(d: &Path) -> PathBuf {
+    d.join("last-live.edit")
+}
+
+/// Note that a `--live` edit just went to `s`.
+pub fn note_live(d: &Path, s: &Session) -> std::io::Result<()> {
+    create(d)?;
+    let v = json!({
+        "pid": s.pid,
+        "file": s.file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+    });
+    std::fs::write(last_live_path(d), v.to_string())
+}
+
+/// The editor the last `--live` edit went to, if noted.
+pub fn last_live(d: &Path) -> Option<LastLive> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(last_live_path(d)).ok()?).ok()?;
+    Some(LastLive {
+        pid: v.get("pid")?.as_u64()? as u32,
+        file: v.get("file").and_then(Value::as_str).map(PathBuf::from),
+    })
+}
+
 /// The session `spec` names among `all`: a pid, or a file (matched by its
-/// absolute path, else by its name). `None` picks the only one.
-pub fn pick<'a>(all: &'a [Session], spec: Option<&str>) -> Result<&'a Session, String> {
+/// absolute path, else by its name). `None` picks the only one; with several
+/// running, the one that has the file of the last `--live` edit open
+/// (`last`; the same editor first when several have it), else it is an
+/// error listing each with its `--session` value.
+pub fn pick<'a>(
+    all: &'a [Session],
+    spec: Option<&str>,
+    last: Option<&LastLive>,
+) -> Result<&'a Session, String> {
     let list = || {
         all.iter()
             .map(|s| {
                 format!(
-                    "  {}  {}",
+                    "  --session {:<8} {}",
                     s.pid,
                     s.file
                         .as_ref()
@@ -292,17 +333,36 @@ pub fn pick<'a>(all: &'a [Session], spec: Option<&str>) -> Result<&'a Session, S
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join(
+                "
+",
+            )
     };
     match spec {
         None => match all {
             [] => Err("no running editor (start one with `isoline edit FILE`)".into()),
             [one] => Ok(one),
-            _ => Err(format!(
-                "{} editors are running; pick one with --session PID|FILE:\n{}",
-                all.len(),
-                list()
-            )),
+            _ => {
+                let by_last: Vec<&Session> = last
+                    .filter(|l| l.file.is_some())
+                    .map(|l| {
+                        all.iter()
+                            .filter(|s| same_file(s.file.as_deref(), l.file.as_deref()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let same_pid = last.and_then(|l| by_last.iter().find(|s| s.pid == l.pid));
+                match (by_last.as_slice(), same_pid) {
+                    ([one], _) => Ok(one),
+                    (_, Some(s)) => Ok(s),
+                    _ => Err(format!(
+                        "{} editors are running and none has the file of the last --live edit;                          pick one with --session PID|FILE (the `session` argument over MCP):
+{}",
+                        all.len(),
+                        list()
+                    )),
+                }
+            }
         },
         Some(spec) => {
             if let Ok(pid) = spec.parse::<u32>()
@@ -387,24 +447,54 @@ mod tests {
         let all = read_all(&d);
         assert_eq!(all.len(), 3);
         assert_eq!(all[0], a);
-        assert_eq!(pick(&all, Some("20")).unwrap().pid, 20);
-        assert_eq!(pick(&all, Some("b.isoline")).unwrap().pid, 20);
-        assert_eq!(pick(&all, Some("a.isoline")).unwrap().pid, 10);
+        assert_eq!(pick(&all, Some("20"), None).unwrap().pid, 20);
+        assert_eq!(pick(&all, Some("b.isoline"), None).unwrap().pid, 20);
+        assert_eq!(pick(&all, Some("a.isoline"), None).unwrap().pid, 10);
         assert_eq!(
-            pick(&all, Some(&b.file.clone().unwrap().to_string_lossy()))
+            pick(&all, Some(&b.file.clone().unwrap().to_string_lossy()), None)
                 .unwrap()
                 .pid,
             20
         );
-        let e = pick(&all, None).unwrap_err();
+        let e = pick(&all, None, None).unwrap_err();
         assert!(e.contains("3 editors") && e.contains("20"), "{e}");
         assert!(
-            pick(&all, Some("c.isoline"))
+            pick(&all, Some("c.isoline"), None)
                 .unwrap_err()
                 .contains("no running editor")
         );
-        assert_eq!(pick(&all[..1], None).unwrap().pid, 10);
-        assert!(pick(&[], None).unwrap_err().contains("no running editor"));
+        assert_eq!(pick(&all[..1], None, None).unwrap().pid, 10);
+        assert!(
+            pick(&[], None, None)
+                .unwrap_err()
+                .contains("no running editor")
+        );
+        // Several running: the one with the file of the last live edit.
+        assert!(last_live(&d).is_none());
+        note_live(&d, &b).unwrap();
+        let last = last_live(&d).unwrap();
+        assert_eq!(last.pid, 20);
+        assert_eq!(pick(&all, None, Some(&last)).unwrap().pid, 20);
+        // An explicit --session still wins.
+        assert_eq!(pick(&all, Some("10"), Some(&last)).unwrap().pid, 10);
+        // The editor restarted on that file: matched by the file.
+        let moved = LastLive {
+            pid: 99,
+            file: last.file.clone(),
+        };
+        assert_eq!(pick(&all, None, Some(&moved)).unwrap().pid, 20);
+        // No editor has it: the error lists the --session values.
+        let gone = LastLive {
+            pid: 20,
+            file: Some(d.join("gone.isoline")),
+        };
+        let e = pick(&all, None, Some(&gone)).unwrap_err();
+        assert!(
+            e.contains("--session 10") && e.contains("--session 30"),
+            "{e}"
+        );
+        // The note is not read as a session.
+        assert_eq!(read_all(&d).len(), 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -180,8 +180,15 @@ impl App {
                     continue;
                 };
                 // Outside the code cursor's ring (#163), which takes the
-                // small gap around the node; a small gap between the
+                // small gap around the node, and around the subtitle under
+                // it rather than through it (#142); a small gap between the
                 // outline and its caption (#156).
+                let sub = isoline_edit::graph::subtitle(&self.graph.nodes[i]);
+                let z = self.canvas.view.zoom;
+                let r = match crate::canvas::subtitle_rect(ui, *r, z, &sub) {
+                    Some(s) => r.union(s.expand2(vec2(0.0, theme::GAP_XS))),
+                    None => *r,
+                };
                 let r = r.expand(theme::GAP_M);
                 painter.rect_stroke(r, 9.0, Stroke::new(2.0, AGENT), StrokeKind::Outside);
                 if first {

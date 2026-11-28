@@ -922,9 +922,10 @@ pub fn call_text(b: &Builtin, receiver: bool) -> (String, Range<usize>) {
         .rfind(|(_, p)| p.default == Dflt::Required)
         .map(|(j, _)| j);
     let args: Vec<String> = match last {
-        Some(last) => crate::palette::args(b, None)[skip..=last]
-            .iter()
-            .map(|(a, _)| a.clone())
+        Some(last) => crate::palette::args(b, None)
+            .into_iter()
+            .filter(|(j, _, _)| (skip..=last).contains(j))
+            .map(|(_, a, _)| a)
             .collect(),
         None => Vec::new(),
     };

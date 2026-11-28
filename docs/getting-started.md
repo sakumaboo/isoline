@@ -174,7 +174,7 @@ it.
    from `warp`.
 5. **Wire it in.** Drag from the new node's output port onto the `warp` row of the
    `height` node, anywhere on the row: its name or the dot at its left. Now `height`
-   uses the inverted warp: `let height = cells * mix(0.8, 1.0, invert2)`.
+   uses the inverted warp: `let height = cells * mix(0.8, 1.0, invert_1)`.
 6. **See the text.** Press `e` to open the code pane. Every change you made is a
    line of text: the node you added is a `let` that calls `invert` on `warp`, its
    `#[pos]` holds where it sits, and `height` now reads it. Press `e` again to close

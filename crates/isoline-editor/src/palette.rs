@@ -9,10 +9,11 @@
 //! the cursor's canvas position, as `#[pos(x, y)]` snapped to the grid
 //! ([`insert`]):
 //!
-//! - a builtin becomes `let fbm2 = fbm(uv, freq=4, …)`: required inputs
-//!   positionally, optional ones by name with their defaults;
+//! - a builtin becomes `let fbm_1 = fbm(uv)`: required inputs (and a
+//!   leading `uv`) positionally; inputs with a default are left out (#142),
+//!   so the node shows them dimmed, as setting one back to its default does;
 //! - "empty block" becomes `block node(v: float = 0.0) -> o: float { v }`;
-//! - a `fn` becomes `let ring2 = ring(uv, 0.5)`: required arguments
+//! - a `fn` becomes `let ring_1 = ring(uv, 0.5)`: required arguments
 //!   positionally, with a placeholder of their type, after the `fn` itself
 //!   (docs/reference/language.md);
 //! - "param int" / "param float" become `param count: int = 4 in 1..16` /
@@ -48,6 +49,14 @@ pub use isoline_edit::palette::*;
 
 // ---- the popup --------------------------------------------------------------
 
+/// The top-left corner of a popup of `size` opened at `anchor`: there,
+/// moved only as far as it must to fit inside `clip` (to its top-left when
+/// it is larger).
+pub fn place(anchor: Pos2, size: egui::Vec2, clip: Rect) -> Pos2 {
+    let max = (clip.max - size).max(clip.min);
+    anchor.clamp(clip.min, max)
+}
+
 /// The open palette.
 pub struct State {
     pub query: String,
@@ -74,6 +83,10 @@ pub struct State {
     scroll: bool,
     /// Keyboard input held back from an earlier frame ([`hold_keys`]).
     held: Vec<Event>,
+    /// The popup's size as drawn, the largest so far: what keeps it inside
+    /// the window (#142), so it moves only as far as it must and stays put
+    /// while the list shrinks under a query.
+    size: Option<egui::Vec2>,
 }
 
 impl State {
@@ -90,6 +103,7 @@ impl State {
             quick: None,
             scroll: false,
             held: Vec::new(),
+            size: None,
         }
     }
 }
@@ -281,12 +295,17 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
             a => return a,
         }
     }
-    // The whole popup: text field, list, doc line and key hint, with margins.
-    let size = vec2(WIDTH + 18.0, LIST_H + 140.0);
-    let max = (clip.max - size).max(clip.min);
-    let pos = state.anchor.clamp(clip.min, max);
+    // The whole popup opens at the cursor (#142), moved only as far as it
+    // must to stay inside the window: by its size as drawn (the last time it
+    // was open, before its first frame).
+    let id = Id::unique("isoline-add-node");
+    let size = state
+        .size
+        .or_else(|| ctx.memory(|m| m.area_rect(id)).map(|r| r.size()))
+        .unwrap_or(vec2(WIDTH + 18.0, LIST_H + 100.0));
+    let pos = place(state.anchor, size, clip);
     let mut action = Action::Stay;
-    let area = egui::Area::new(Id::unique("isoline-add-node"))
+    let area = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
@@ -464,6 +483,8 @@ pub fn show(ui: &Ui, state: &mut State, items: &[Item], clip: Rect) -> Action {
                 });
         });
     let fresh = std::mem::take(&mut state.fresh);
+    let drawn = area.response.rect.size();
+    state.size = Some(state.size.map_or(drawn, |s| s.max(drawn)));
     if matches!(action, Action::Stay) && !fresh && area.response.clicked_elsewhere() {
         action = Action::Close;
     }
@@ -628,5 +649,26 @@ mod tests {
             corner: Pos2::ZERO,
         });
         assert!(!quick_row(st.pick_query()));
+    }
+
+    #[test]
+    fn the_popup_opens_at_the_cursor_inside_the_window() {
+        // #142: at the cursor when it fits, moved only as far as it must.
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        let size = vec2(380.0, 360.0);
+        assert_eq!(
+            place(Pos2::new(100.0, 400.0), size, clip),
+            Pos2::new(100.0, 400.0)
+        );
+        assert_eq!(
+            place(Pos2::new(900.0, 700.0), size, clip),
+            Pos2::new(620.0, 440.0)
+        );
+        assert_eq!(place(Pos2::new(-5.0, -5.0), size, clip), Pos2::ZERO);
+        // Larger than the window: its top-left corner stays visible.
+        assert_eq!(
+            place(Pos2::new(50.0, 50.0), vec2(2000.0, 2000.0), clip),
+            Pos2::ZERO
+        );
     }
 }

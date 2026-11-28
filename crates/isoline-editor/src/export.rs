@@ -323,11 +323,18 @@ pub fn existing_target(m: &Manifest, graph: &Path) -> Option<Target> {
 }
 
 /// Write `s` as the `[[target]]` for `graph` into the manifest `text` (in
-/// `dir`), keeping everything else, comments included. An existing target
-/// for the graph is updated: its size, backend, folder, `only` and
-/// per-output settings are replaced, and its `format`, `bits` and `params`
-/// removed (each output names its own encoding, and params are exported
-/// with the graph's values). Without one, a target is added.
+/// `dir`), keeping everything else, comments and layout included (#142). An
+/// existing target for the graph is updated in place: its size, backend,
+/// folder, `only` and per-output settings are set, and its `format`, `bits`
+/// and `params` removed (each output names its own encoding, and params are
+/// exported with the graph's values). Without one, a target is added.
+///
+/// Only what differs from what the target would get anyway is written: a
+/// size, backend or folder equal to the manifest's `[defaults]` (or
+/// `[project] out_dir`, or the CLI's own default) is left out, and so is an
+/// output's format, bit depth or file name at its default. `[target.outputs.x]`
+/// tables stay tables and dotted keys stay dotted; new output entries take
+/// the style of the ones already there.
 pub fn remember(
     text: &str,
     dir: &Path,
@@ -335,8 +342,22 @@ pub fn remember(
     s: &Settings,
     out_dir: &Path,
 ) -> Result<String, String> {
-    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, value};
     let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let m = Manifest::parse(text, dir).map_err(|e| format!("{e}"))?;
+    let d = &m.defaults;
+    let size = d.size.map_or((1024, 1024), |s| s.get());
+    let backend = d
+        .backend
+        .as_deref()
+        .map(Backend::from_name)
+        .unwrap_or_default();
+    let format = d
+        .format
+        .as_deref()
+        .and_then(Format::from_name)
+        .unwrap_or(Format::Png);
+    let folder = dir.join(m.project.out_dir.as_deref().unwrap_or("out"));
     if !doc.contains_key("target") {
         doc.insert("target", Item::ArrayOfTables(ArrayOfTables::new()));
     }
@@ -357,44 +378,143 @@ pub fn remember(
             targets.iter_mut().last().expect("just pushed")
         }
     };
-    t["size"] = if s.size.0 == s.size.1 {
-        value(i64::from(s.size.0))
+    // Set `k` to `v`, or remove it when `v` is `None`; a key already set to
+    // the same value keeps its formatting and comment.
+    fn put(t: &mut dyn TableLike, k: &str, v: Option<toml_edit::Value>) {
+        match v {
+            Some(mut v) => match t.get_mut(k) {
+                Some(Item::Value(old)) => {
+                    let bare = |x: &toml_edit::Value| {
+                        let mut x = x.clone();
+                        x.decor_mut().clear();
+                        x.to_string()
+                    };
+                    if bare(old) != bare(&v) {
+                        *v.decor_mut() = old.decor().clone();
+                        *old = v;
+                    }
+                }
+                _ => {
+                    t.insert(k, Item::Value(v));
+                }
+            },
+            None => {
+                t.remove(k);
+            }
+        }
+    }
+    let size_value = if s.size.0 == s.size.1 {
+        toml_edit::Value::from(i64::from(s.size.0))
     } else {
-        value(size_text(s.size))
+        toml_edit::Value::from(size_text(s.size))
     };
-    t["backend"] = value(s.backend.name());
-    t["out_dir"] = value(relative(out_dir, dir));
-    if s.rows.iter().all(|r| r.on) {
-        t.remove("only");
-    } else {
+    put(t, "size", (s.size != size).then_some(size_value));
+    put(
+        t,
+        "backend",
+        (s.backend != backend).then(|| s.backend.name().into()),
+    );
+    put(
+        t,
+        "out_dir",
+        (!same_path(out_dir, &folder)).then(|| relative(out_dir, dir).into()),
+    );
+    let only = (!s.rows.iter().all(|r| r.on)).then(|| {
         let mut only = toml_edit::Array::new();
         for r in s.rows.iter().filter(|r| r.on) {
             only.push(r.name.as_str());
         }
-        t["only"] = value(only);
-    }
+        toml_edit::Value::Array(only)
+    });
+    put(t, "only", only);
     for k in ["format", "bits", "params"] {
         t.remove(k);
     }
-    // `outputs.height.format = "exr"`: dotted keys stay inside this
-    // `[[target]]`, wherever it is in the file.
-    let mut outputs = Table::new();
-    outputs.set_dotted(true);
-    for r in s.rows.iter().filter(|r| r.on) {
-        let mut o = Table::new();
-        o.set_dotted(true);
-        o["format"] = value(r.format.ext());
-        if r.bits != default_bits(r.format, r.ty) {
-            o["bits"] = value(i64::from(r.bits));
+    // Per output: the keys that differ from the defaults.
+    let stem = stem_of(graph);
+    let wanted: Vec<(&Row, Keys)> = s
+        .rows
+        .iter()
+        .filter(|r| r.on)
+        .map(|r| {
+            let file = r.file.trim();
+            let named = file != output_file_name(&stem, &r.name, r.format);
+            // A written file name's extension picks the format when none is
+            // given.
+            let implied = Path::new(file)
+                .extension()
+                .filter(|_| named)
+                .and_then(|e| Format::from_name(&e.to_string_lossy()))
+                .unwrap_or(format);
+            let bits = d.bits.unwrap_or_else(|| default_bits(r.format, r.ty));
+            let keys = [
+                (
+                    "format",
+                    (r.format != implied).then(|| r.format.ext().into()),
+                ),
+                ("bits", (r.bits != bits).then(|| i64::from(r.bits).into())),
+                ("file", named.then(|| file.into())),
+            ];
+            (r, keys)
+        })
+        .collect();
+    if !t.contains_key("outputs") {
+        if wanted
+            .iter()
+            .all(|(_, k)| k.iter().all(|(_, v)| v.is_none()))
+        {
+            return finish(doc, dir);
         }
-        let file = r.file.trim();
-        if file != output_file_name(&stem_of(graph), &r.name, r.format) {
-            o["file"] = value(file);
-        }
-        outputs.insert(&r.name, Item::Table(o));
+        // A new outputs table: `[target.outputs.NAME]` headers, as the docs
+        // write them.
+        let mut outputs = Table::new();
+        outputs.set_implicit(true);
+        t.insert("outputs", Item::Table(outputs));
     }
-    t.remove("outputs");
-    t.insert("outputs", Item::Table(outputs));
+    let outputs = t["outputs"]
+        .as_table_like_mut()
+        .ok_or("`outputs` of the target is not a table")?;
+    // New entries follow the style of the existing ones: dotted keys, inline
+    // tables or `[target.outputs.NAME]` headers.
+    let dotted = outputs.is_dotted();
+    let inline = outputs.iter().any(|(_, v)| v.is_inline_table());
+    for (r, keys) in wanted {
+        if !outputs.contains_key(&r.name) {
+            if keys.iter().all(|(_, v)| v.is_none()) {
+                continue;
+            }
+            let item = if inline {
+                Item::Value(toml_edit::Value::InlineTable(Default::default()))
+            } else {
+                let mut o = Table::new();
+                o.set_dotted(dotted);
+                Item::Table(o)
+            };
+            outputs.insert(&r.name, item);
+        }
+        let o = outputs
+            .get_mut(&r.name)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| format!("`outputs.{}` of the target is not a table", r.name))?;
+        for (k, v) in keys {
+            put(o, k, v);
+        }
+        if o.is_empty() {
+            outputs.remove(&r.name);
+        }
+    }
+    if outputs.is_empty() {
+        t.remove("outputs");
+    }
+    finish(doc, dir)
+}
+
+/// An output's keys in a target, each with its value or `None` to leave it
+/// out.
+type Keys = [(&'static str, Option<toml_edit::Value>); 3];
+
+/// The manifest text of `doc`, once it reads back.
+fn finish(doc: toml_edit::DocumentMut, dir: &Path) -> Result<String, String> {
     let out = doc.to_string();
     Manifest::parse(&out, dir).map_err(|e| format!("the result does not read back: {e}"))?;
     Ok(out)
@@ -896,7 +1016,7 @@ mod tests {
         assert_eq!(m.targets.len(), 1, "{text}");
         let t = &m.targets[0];
         assert_eq!(t.graph, "mat/cells.isoline");
-        assert_eq!(t.size.unwrap().get(), (1024, 1024));
+        assert_eq!(t.size, None, "the default size is left out: {text}");
         assert_eq!(t.backend.as_deref(), Some("cpu"));
         assert_eq!(t.out_dir.as_deref(), Some("tex"));
         assert_eq!(t.only, ["height", "albedo"]);
@@ -904,6 +1024,17 @@ mod tests {
         assert_eq!(t.outputs["height"].bits, Some(16));
         assert_eq!(t.outputs["height"].file, None);
         assert_eq!(t.outputs["albedo"].bits, None, "default bits are left out");
+        assert_eq!(t.outputs["albedo"].format, None, "so is the default format");
+        assert!(!t.outputs.contains_key("normal"));
+        // `[target.outputs.NAME]` tables, as the docs write them.
+        assert!(
+            text.contains(
+                "[target.outputs.height]
+"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("outputs.height.format"), "{text}");
         assert_eq!(
             t.outputs["albedo"].file.as_deref(),
             Some("cells_BaseColor.png")
@@ -952,9 +1083,9 @@ size  = 64
         assert_eq!(t.format, None);
         assert!(t.params.is_empty());
         assert!(t.only.is_empty());
-        assert_eq!(t.outputs.len(), 3);
-        assert_eq!(t.outputs["height"].file, None);
-        assert_eq!(t.outputs["height"].format.as_deref(), Some("png"));
+        // Every output is at its default now, so `outputs` goes.
+        assert!(t.outputs.is_empty(), "{out}");
+        assert!(!out.contains("h.exr"), "{out}");
         let o = &m.targets[1];
         assert_eq!(o.graph, "other.isoline");
         assert_eq!(o.size.unwrap().get(), (64, 64));
@@ -963,6 +1094,87 @@ size  = 64
         // Remembering again changes nothing.
         let (twice, _) = remembered(&out, &s);
         assert_eq!(twice, out);
+    }
+
+    #[test]
+    fn remember_keeps_the_layout_and_writes_only_what_differs() {
+        // #142: tables stay tables, and `[defaults]` are not copied in.
+        let text = "[defaults]
+size = 512
+backend = \"gpu\"
+
+[project]
+out_dir = \"gen\"
+
+[[target]]
+graph = \"mat/cells.isoline\"
+
+  [target.outputs.albedo]
+  file = \"cells_BaseColor.png\" # the engine's name
+
+[[target]]
+graph = \"other.isoline\"
+";
+        let dir = absolute(Path::new("proj"));
+        let graph = dir.join("mat/cells.isoline");
+        let m = Manifest::parse(text, &dir).unwrap();
+        let t = existing_target(&m, &graph).unwrap();
+        let s = Settings::from_target("cells", &outs(), &t);
+        // Unchanged settings write the same text back.
+        let same = remember(text, &dir, &graph, &s, &t.out_dir).unwrap();
+        assert_eq!(same, text);
+        // A change touches only its own lines.
+        let mut s2 = s.clone();
+        s2.rows[0].set_format("cells", Format::Exr);
+        let out = remember(text, &dir, &graph, &s2, &t.out_dir).unwrap();
+        for k in ["size =", "backend =", "out_dir ="] {
+            assert_eq!(
+                out.matches(k).count(),
+                text.matches(k).count(),
+                "{k}: {out}"
+            );
+        }
+        assert!(
+            out.contains(
+                "  [target.outputs.albedo]
+  file = \"cells_BaseColor.png\" # the engine's name
+"
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains("outputs.height.") && !out.contains("outputs.albedo."),
+            "{out}"
+        );
+        let m2 = Manifest::parse(&out, &dir).unwrap();
+        assert_eq!(
+            m2.targets[0].outputs["height"].format.as_deref(),
+            Some("exr")
+        );
+        assert!(
+            m2.targets[1].outputs.is_empty(),
+            "stays in its own target: {out}"
+        );
+        // It reads back as the settings it was given.
+        let back = existing_target(&m2, &graph).unwrap();
+        let again = Settings::from_target("cells", &outs(), &back);
+        assert_eq!(again.rows, s2.rows);
+        assert_eq!(again.size, (512, 512));
+        assert_eq!(again.backend, Backend::Gpu);
+        // And setting it back removes the entry again.
+        assert_eq!(remember(&out, &dir, &graph, &s, &t.out_dir).unwrap(), text);
+        // Dotted keys stay dotted.
+        let dotted = "[[target]]
+graph = \"mat/cells.isoline\"
+outputs.albedo.file = \"a.png\"
+";
+        let out = remember(dotted, &dir, &graph, &s2, &dir.join("out")).unwrap();
+        assert!(
+            out.contains("outputs.albedo.file = \"cells_BaseColor.png\""),
+            "{out}"
+        );
+        assert!(out.contains("outputs.height.format = \"exr\""), "{out}");
+        assert!(!out.contains("[target.outputs"), "{out}");
     }
 
     #[test]

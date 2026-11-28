@@ -96,7 +96,13 @@ feeds it.
   `min`, `max`, `mix`). Type to filter, `↑` / `↓` or hover to pick, `Enter` to add.
 - The `+` on a hovered output port opens the list from that port: it shows only nodes
   with an input that takes the port's type, and wires the new node from it.
+  The wire goes into the first input that takes the type as it is; when only an
+  input that converts it fits (a float into `vec2 p`), the status line says so.
 - Dropping an output's wire on empty canvas opens the same list there.
+- A new node writes only its required inputs (`fbm(uv)`), so the others show as dimmed
+  defaults. It is named after the entry, with `_1`, `_2`, … when that name is taken.
+  A builtin's name always counts as taken, so the `let` does not hide the function it
+  calls: the first `invert` node is `invert_1`.
 - A `+` on an unwired `vec2` input offers `uv` and `texel`.
 - New params are inserted after the last param, with a fresh name and a range (for
   example `param amount: float = 0.5 in 0.0..1.0`); the rename editor opens on them.
@@ -110,7 +116,7 @@ Type a formula into the add-node list to add it as a `let`:
   `let expr = (add + 7) / 4`, and `_ * _` squares it.
 - A formula that starts with an operator gets `_` in front: `*3+2` from `add` adds
   `let expr = add * 3 + 2`. To negate the source, write `-_`.
-- A call works too: `fbm(_, 5, 7)` from `add` adds `let fbm2 = fbm(add, 5, 7)`, a call
+- A call works too: `fbm(_, 5, 7)` from `add` adds `let fbm_1 = fbm(add, 5, 7)`, a call
   node with its `p` wired; `_ |> fbm(5, 7)` adds the same call as a pipe.
 - On empty canvas `_` becomes a placeholder of the type its position needs
   (`fbm(_, 5, 7)` gives `fbm(vec2(0.0, 0.0), 5, 7)`), selected in the node editor so
@@ -302,7 +308,8 @@ preview reloads it.
   Unsaved changes are saved first. **Remember settings** writes the choices as the
   graph's `[[target]]` in the nearest `isoline.toml` (or a new one next to the
   graph), so `isoline build` reproduces the export. An existing target is updated in
-  place, and the dialog starts from it next time.
+  place, keeping its layout and comments, and the dialog starts from it next time.
+  Only what differs from the file's `[defaults]` is written into the target.
 
 ## The preview
 

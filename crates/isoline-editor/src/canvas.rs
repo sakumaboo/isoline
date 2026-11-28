@@ -710,9 +710,31 @@ pub fn out_port(n: &Node, r: Rect, k: usize, z: f32) -> Pos2 {
     }
 }
 
+/// How far below node `n`'s box (at canvas rect `r`) its thumbnail reaches,
+/// when `thumb(n)` says it shows one: room auto-layout leaves (#142).
+fn thumb_room(n: &Node, r: Rect, thumb: &dyn Fn(&Node) -> bool) -> f32 {
+    if thumb(n) {
+        (crate::thumbs::rect_for(n, r, 1.0).bottom() - r.bottom()).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// What node `n` at canvas rect `r` covers: its box, and its thumbnail when
+/// `thumb(n)` says it shows one.
+fn footprint(n: &Node, r: Rect, thumb: &dyn Fn(&Node) -> bool) -> Rect {
+    if thumb(n) {
+        r.union(crate::thumbs::rect_for(n, r, 1.0))
+    } else {
+        r
+    }
+}
+
 /// Top-left corners from the layered auto-layout: one column per layer, as
-/// wide as its widest node; nodes stack down their column.
-pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
+/// wide as its widest node; nodes stack down their column, leaving room
+/// under each node that `thumb` says shows a thumbnail (#142), so it never
+/// sits under the next node.
+pub fn auto_layout(nodes: &[Node], ch: f32, thumb: &dyn Fn(&Node) -> bool) -> Vec<Pos2> {
     let layers = nodes.iter().map(|n| n.layer + 1).max().unwrap_or(0);
     let mut width = vec![0.0f32; layers];
     // How far a layer's nodes' own `uv` nodes (#108) reach left of them:
@@ -742,7 +764,9 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
             // Instances sit by their owners (#94), transient nodes where
             // they were placed (#97): they take no room here.
             if n.instance.is_none() && n.transient.is_none() {
-                y[n.layer] += node_size(n, ch).y - NODE_H + ROW_PITCH;
+                let size = node_size(n, ch);
+                let room = thumb_room(n, Rect::from_min_size(at, size), thumb);
+                y[n.layer] += size.y - NODE_H + ROW_PITCH + room;
             }
             at
         })
@@ -753,14 +777,17 @@ pub fn auto_layout(nodes: &[Node], ch: f32) -> Vec<Pos2> {
 /// with a stored session position keep it; the rest get their auto-layout
 /// position (moved down past any node already there), which is then stored
 /// so later recompiles keep it too. An implicit value's own node (#94) goes
-/// at its offset from its owner.
-pub fn layout(
+/// at its offset from its owner. A node that `thumb` says shows a thumbnail
+/// takes the room of its box and thumbnail (#142): auto-placed nodes go
+/// clear of both.
+pub fn layout_with(
     nodes: &[Node],
     pins: &HashMap<NodeKey, Pos2>,
     positions: &mut HashMap<NodeKey, Pos2>,
     ch: f32,
+    thumb: &dyn Fn(&Node) -> bool,
 ) -> Vec<Rect> {
-    let auto = auto_layout(nodes, ch);
+    let auto = auto_layout(nodes, ch, thumb);
     let mut rects: Vec<Option<Rect>> = nodes
         .iter()
         .map(|n| {
@@ -776,7 +803,13 @@ pub fn layout(
             continue;
         }
         let mut r = Rect::from_min_size(auto[i], node_size(n, ch));
-        while rects.iter().flatten().any(|o| o.expand(8.0).intersects(r)) {
+        let taken = |r: Rect, rects: &[Option<Rect>]| {
+            let mine = footprint(n, r, thumb);
+            rects.iter().zip(nodes).any(|(o, m)| {
+                o.is_some_and(|o| footprint(m, o, thumb).expand(8.0).intersects(mine))
+            })
+        };
+        while taken(r, &rects) {
             r = r.translate(vec2(0.0, ROW_PITCH));
         }
         positions.insert(key(n), r.min);
@@ -907,6 +940,28 @@ pub fn can_preview(n: &Node) -> bool {
             .is_some_and(crate::thumbs::param_shows),
         _ => false,
     }
+}
+
+/// Where a node's subtitle hangs (its top centre) under the node's screen
+/// rect `r` at zoom `z`: clear of the code cursor's ring (#163).
+pub fn subtitle_anchor(r: Rect, z: f32) -> Pos2 {
+    r.center_bottom() + vec2(0.0, (4.0 * z).max(SUBTITLE_MIN_GAP))
+}
+
+/// The screen rect of subtitle `s` under node rect `r` at zoom `z`, as the
+/// canvas draws it, or `None` when it is not drawn (empty, or zoomed out
+/// past half size): what an agent's mark outlines with the node (#142).
+pub fn subtitle_rect(ui: &Ui, r: Rect, z: f32, s: &str) -> Option<Rect> {
+    if z < 0.5 || s.is_empty() {
+        return None;
+    }
+    let font = FontId::new((theme::FONT_SIZE - 2.0) * z, FontFamily::Monospace);
+    let g = ui.painter().layout_no_wrap(s.to_string(), font, DIM);
+    let top = subtitle_anchor(r, z);
+    Some(Rect::from_min_size(
+        pos2(top.x - g.size().x / 2.0, top.y),
+        g.size(),
+    ))
 }
 
 /// What fitting the view frames: every node rectangle, plus the thumbnail
@@ -1511,7 +1566,10 @@ impl Canvas {
         let mut out = Output::default();
         let ch = theme::char_width(ui);
         let origin = rect.min;
-        let base = layout(nodes, &self.pins, &mut self.positions, ch);
+        let ctx = ui.ctx().clone();
+        let base = layout_with(nodes, &self.pins, &mut self.positions, ch, &|n| {
+            crate::thumbs::is_previewed(&ctx, n)
+        });
         let mut rects = base.clone();
         if self.fit && rect.is_positive() {
             let ctx = ui.ctx().clone();
@@ -2146,8 +2204,9 @@ impl Canvas {
             }
             let hovered = hover.is_some_and(|h| h.node() == i);
             let dropping = drop.filter(|&(t, _)| t == i).map(|(_, ok)| ok);
-            let accent = picked[i]
-                || hovered
+            // Hover and wire drags get a neutral border (#142): amber is the
+            // selection only.
+            let hot = hovered
                 || dropping == Some(true)
                 || connecting.is_some_and(|(f, _)| f == i)
                 || pulling.is_some_and(|(n, _)| n == i);
@@ -2190,17 +2249,19 @@ impl Canvas {
                 Stroke::new(1.5, ERROR)
             } else if picked[i] {
                 Stroke::new(2.0, ACCENT)
-            } else if accent {
-                Stroke::new(1.0, ACCENT)
+            } else if dropping == Some(true) {
+                Stroke::new(1.5, theme::NODE_HOVER)
+            } else if hot {
+                Stroke::new(1.0, theme::NODE_HOVER)
             } else if n.error {
                 Stroke::new(1.5, ERROR.gamma_multiply(0.8))
             } else {
                 Stroke::new(1.0, NODE_BORDER)
             };
             painter.rect_stroke(r, CornerRadius::same(radius), border, StrokeKind::Inside);
-            // Under an amber selection or hover border, an inner ERROR border
-            // keeps the node's errors visible.
-            if n.error && border.color == ACCENT {
+            // Under a selection or hover border, an inner ERROR border keeps
+            // the node's errors visible.
+            if n.error && (border.color == ACCENT || border.color == theme::NODE_HOVER) {
                 painter.rect_stroke(
                     r.shrink(border.width),
                     CornerRadius::same(radius.saturating_sub(border.width as u8)),
@@ -2256,9 +2317,8 @@ impl Canvas {
                 && !s.is_empty()
             {
                 // Below the code cursor's ring (#163) at every zoom.
-                let gap = (4.0 * z).max(SUBTITLE_MIN_GAP);
                 painter.text(
-                    r.center_bottom() + vec2(0.0, gap),
+                    subtitle_anchor(r, z),
                     Align2::CENTER_TOP,
                     s,
                     sub_font.clone(),
@@ -4336,6 +4396,16 @@ fn wire_shape(a: Pos2, b: Pos2, zoom: f32, stroke: Stroke) -> CubicBezierShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`layout_with`] with no thumbnails shown.
+    fn layout(
+        nodes: &[Node],
+        pins: &HashMap<NodeKey, Pos2>,
+        positions: &mut HashMap<NodeKey, Pos2>,
+        ch: f32,
+    ) -> Vec<Rect> {
+        layout_with(nodes, pins, positions, ch, &|_| false)
+    }
     use crate::graph;
     use crate::graph::Form;
 
@@ -4564,6 +4634,34 @@ out o = plain
         let framed = bounds(&fit_rects(&nodes, &rects, |n| n.name == "mix2")).unwrap();
         assert!(framed.contains_rect(thumb));
         assert!(rects.iter().all(|r| framed.contains_rect(*r)));
+    }
+
+    #[test]
+    fn auto_layout_leaves_room_for_thumbnails() {
+        // #142: with every node showing a thumbnail, none sits under the
+        // next node's box or thumbnail.
+        let nodes = nodes_of(BLOCKS);
+        let all = |n: &Node| n.instance.is_none() && n.transient.is_none();
+        let rects = layout_with(&nodes, &HashMap::new(), &mut HashMap::new(), 8.0, &all);
+        let placed: Vec<usize> = (0..nodes.len()).filter(|&i| all(&nodes[i])).collect();
+        for &i in &placed {
+            let t = crate::thumbs::rect_for(&nodes[i], rects[i], 1.0);
+            for &j in &placed {
+                if j != i {
+                    let other = footprint(&nodes[j], rects[j], &all);
+                    assert!(
+                        !t.intersects(other),
+                        "{}'s thumbnail meets {}",
+                        nodes[i].name,
+                        nodes[j].name
+                    );
+                }
+            }
+        }
+        // Without thumbnails the layout is as before: tighter.
+        let plain = layout(&nodes, &HashMap::new(), &mut HashMap::new(), 8.0);
+        let low = |r: &[Rect]| r.iter().map(|r| r.bottom()).fold(0.0, f32::max);
+        assert!(low(&plain) < low(&rects));
     }
 
     #[test]

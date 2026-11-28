@@ -18,8 +18,8 @@
 //!   compile, the checker decides among `0.0`, `vec2(0.0, 0.0)`, `vec3(0.0, 0.0, 0.0)` and a
 //!   colour. The first placeholder is selected after inserting.
 //! - **Naming** ([`base`]): a single call is named after its function
-//!   (`fbm2`, through [`palette::unique_name`]); anything else `expr`,
-//!   `expr2`, ….
+//!   (`fbm_1`, through [`palette::unique_name`]); anything else `expr`,
+//!   `expr_1`, ….
 //! - **Insertion** ([`insert`]): `let NAME = EXPR` with `#[pos]`, after the
 //!   source's definition and every top-level name the expression reads, as
 //!   the palette places nodes. It is refused unless the new statement
@@ -451,7 +451,7 @@ mod tests {
         // A second one gets a fresh name.
         let r = ins(T, "_ / 4", Some(&add));
         let r2 = ins(&r.text, "_ / 2", Some(&add));
-        assert_eq!(r2.name, "expr2");
+        assert_eq!(r2.name, "expr_1");
     }
 
     #[test]
@@ -470,14 +470,14 @@ mod tests {
     fn a_single_call_is_named_after_its_function() {
         let add = src("add", None, Type::Float);
         let r = ins(T, "fbm(_, 5, 7)", Some(&add));
-        assert_eq!(r.name, "fbm2");
-        assert_eq!(r.stmt, "let fbm2 = fbm(add, 5, 7)");
+        assert_eq!(r.name, "fbm_1");
+        assert_eq!(r.stmt, "let fbm_1 = fbm(add, 5, 7)");
         let r = ins(T, "_ |> fbm(5, 7)", Some(&add));
-        assert_eq!(r.name, "fbm2");
-        assert_eq!(r.stmt, "let fbm2 = add |> fbm(5, 7)");
+        assert_eq!(r.name, "fbm_1");
+        assert_eq!(r.stmt, "let fbm_1 = add |> fbm(5, 7)");
         // The same call node with `p` wired (#85).
         let c = compiled(&r.text);
-        let i = c.file.stmts.iter().position(|s| s.name.name == "fbm2");
+        let i = c.file.stmts.iter().position(|s| s.name.name == "fbm_1");
         let (_, ps, bound) = crate::args::call_at(&r.text, &c.file, i.unwrap()).unwrap();
         assert_eq!(ps[0].name, "p");
         assert!(bound[0].is_some());
@@ -501,7 +501,7 @@ mod tests {
         let r = ins(T, "(_ + 7) / 4", None);
         assert_eq!(r.stmt, "let expr = (0.0 + 7) / 4");
         let r = ins(T, "fbm(_, 5, 7)", None);
-        assert_eq!(r.stmt, "let fbm2 = fbm(vec2(0.0, 0.0), 5, 7)");
+        assert_eq!(r.stmt, "let fbm_1 = fbm(vec2(0.0, 0.0), 5, 7)");
         let r = ins(T, "_.y * 2", None);
         assert_eq!(r.ty, Some(Type::Float));
         assert!(
@@ -514,8 +514,8 @@ mod tests {
         let file = compiled(t).file;
         assert_eq!(guesses(&file, t, "f(_, _)"), ["vec3(0.0, 0.0, 0.0)", "0.0"]);
         let r = ins(t, "f(_, 2)", None);
-        assert_eq!(r.stmt, "let f2 = f(vec3(0.0, 0.0, 0.0), 2)");
-        assert!(r.text.find("let f2").unwrap() > r.text.find("fn f").unwrap());
+        assert_eq!(r.stmt, "let f_1 = f(vec3(0.0, 0.0, 0.0), 2)");
+        assert!(r.text.find("let f_1").unwrap() > r.text.find("fn f").unwrap());
     }
 
     #[test]

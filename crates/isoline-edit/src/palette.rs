@@ -349,13 +349,16 @@ pub fn free(file: &File, name: &str) -> bool {
 }
 
 /// A fresh name derived from `base`: `base` itself when it is free,
-/// otherwise `base2`, `base3`, … (so `fbm`, a builtin, gives `fbm2`).
+/// otherwise `base_1`, `base_2`, … (#142). A builtin's name is never free,
+/// so a `let` does not shadow the function it calls: adding `invert` gives
+/// `invert_1` even with no `invert` node, and the `_1` reads as "the first
+/// `invert` node", not as a copy of one.
 pub fn unique_name(file: &File, base: &str) -> String {
     if free(file, base) {
         return base.to_string();
     }
-    (2..)
-        .map(|n| format!("{base}{n}"))
+    (1..)
+        .map(|n| format!("{base}_{n}"))
         .find(|n| free(file, n))
         .unwrap_or_default()
 }
@@ -434,32 +437,37 @@ pub fn fn_args(f: &FnDef, wire: Option<(usize, &str)>) -> Vec<String> {
     out
 }
 
-/// The call `b(…)` with every input at its default, except input `wire`,
-/// which takes `src`. Required inputs (and leading `uv` inputs) are
-/// positional; the rest are named.
+/// The call `b(…)` an insertion writes, with input `wire` taking `src`.
+/// Required inputs (and leading `uv` inputs) are positional; an input with
+/// a number or option default is left out (#142), as the editor's "setting
+/// it back removes it", so the node shows it as a dimmed default.
 pub fn call(b: &Builtin, wire: Option<(usize, &str)>) -> String {
-    let args: Vec<String> = args(b, wire).into_iter().map(|(a, _)| a).collect();
+    let args: Vec<String> = args(b, wire).into_iter().map(|(_, a, _)| a).collect();
     format!("{}({})", b.name, args.join(", "))
 }
 
-/// The arguments of [`call`], in order, each with whether it is written by
-/// name (`freq=4`) rather than positionally.
-pub fn args(b: &Builtin, wire: Option<(usize, &str)>) -> Vec<(String, bool)> {
+/// The arguments of [`call`], in order, each with its parameter's index and
+/// whether it is written by name (`freq=8`) rather than positionally. Once
+/// an input is left out, the ones after it are named.
+pub fn args(b: &Builtin, wire: Option<(usize, &str)>) -> Vec<(usize, String, bool)> {
     let mut args = Vec::new();
     let mut named = false;
     for (j, p) in b.params.iter().enumerate() {
         let wired = wire.filter(|&(w, _)| w == j).map(|(_, s)| s.to_string());
-        let value = match p.default {
-            Dflt::Required => wired.unwrap_or_else(|| placeholder(p.kind)),
-            Dflt::Uv => wired.unwrap_or_else(|| "uv".into()),
-            Dflt::Num(v) => wired.unwrap_or_else(|| number(v, p.kind)),
-            Dflt::Enum(s) => wired.unwrap_or_else(|| s.into()),
+        let value = match (p.default, wired) {
+            (_, Some(w)) => w,
+            (Dflt::Required, None) => placeholder(p.kind),
+            (Dflt::Uv, None) => "uv".into(),
+            (Dflt::Num(_) | Dflt::Enum(_), None) => {
+                named = true;
+                continue;
+            }
         };
         named |= !matches!(p.default, Dflt::Required | Dflt::Uv);
         args.push(if named {
-            (format!("{}={value}", p.name), true)
+            (j, format!("{}={value}", p.name), true)
         } else {
-            (value, false)
+            (j, value, false)
         });
     }
     args
@@ -479,6 +487,35 @@ pub struct Inserted {
     pub text: String,
     /// The new node's name.
     pub name: String,
+    /// The builtin input the wire went into, when the entry is a builtin.
+    pub into: Option<String>,
+    /// Set when no input takes the wire's type as it is, so it went into one
+    /// that converts it (a float into `vec2 p` fills both coordinates,
+    /// #142): what happened, for the caller to show.
+    pub warning: Option<String>,
+}
+
+/// Whether a builtin parameter of kind `k` takes a value of type `t` as it
+/// is, without broadcasting a scalar into a vector (#142): what `--from`
+/// prefers.
+fn kind_exact(k: Kind, t: Type) -> bool {
+    use Type::*;
+    match k {
+        Kind::Vec2 => t == Vec2,
+        Kind::Vec3 => t == Vec3,
+        Kind::Vec4 | Kind::Color => matches!(t, Vec4 | Color),
+        _ => kind_takes(k, t),
+    }
+}
+
+/// The order a wire of type `ty` tries a builtin's inputs in: those taking
+/// it as it is first, then the ones that convert it, each in parameter
+/// order.
+pub fn wire_order(b: &Builtin, ty: Option<Type>) -> Vec<usize> {
+    let exact = |j: usize| ty.is_none_or(|t| kind_exact(b.params[j].kind, t));
+    let (mut a, rest): (Vec<usize>, Vec<usize>) = (0..b.params.len()).partition(|&j| exact(j));
+    a.extend(rest);
+    a
 }
 
 /// The statement index defining top-level `name` (a param, `let` or block).
@@ -616,7 +653,8 @@ pub fn insert(
         },
         Entry::Builtin(b) => match &src {
             None => vec![format!("let {name} = {}", call(b, None))],
-            Some(s) => (0..b.params.len())
+            Some(s) => wire_order(b, from.and_then(|f| f.ty))
+                .into_iter()
                 .map(|j| format!("let {name} = {}", call(b, Some((j, s)))))
                 .collect(),
         },
@@ -659,10 +697,32 @@ pub fn insert(
         Entry::Input(_) => Vec::new(),
     };
     let mut first_error = None;
-    for body in &bodies {
+    for (k, body) in bodies.iter().enumerate() {
         let new = place(text, file, body, at, after);
         match errors_of(&new, &name, kind).into_iter().next() {
-            None => return Ok(Inserted { text: new, name }),
+            None => {
+                let ty = from.and_then(|f| f.ty);
+                let (into, warning) = match (entry, &src) {
+                    (Entry::Builtin(b), Some(s)) if b.name != HEX => {
+                        let j = wire_order(b, ty)[k];
+                        let p = &b.params[j];
+                        let warning = ty.filter(|&t| !kind_exact(p.kind, t)).map(|t| {
+                            format!(
+                                "no input of {} takes a {t} as it is: {s} went into `{}`, which converts it",
+                                b.name, p.name
+                            )
+                        });
+                        (Some(p.name.to_string()), warning)
+                    }
+                    _ => (None, None),
+                };
+                return Ok(Inserted {
+                    text: new,
+                    name,
+                    into,
+                    warning,
+                });
+            }
             Some(e) => {
                 first_error.get_or_insert(e);
             }
@@ -853,20 +913,23 @@ let color = #ffffff
 
     #[test]
     fn names_are_fresh() {
-        let t = "let fbm2 = fbm(uv)\nlet node = 1.0\nlet circle3 = 0.0\nout o = fbm2\n";
+        let t = "let fbm_1 = fbm(uv)\nlet node = 1.0\nlet circle_2 = 0.0\nout o = fbm_1\n";
         let file = compiled(t).file;
-        // Builtin names are avoided.
-        assert_eq!(unique_name(&file, "fbm"), "fbm3");
-        assert_eq!(unique_name(&file, "circle"), "circle2");
-        assert_eq!(unique_name(&file, "node"), "node2");
+        // Builtin names are avoided, with `_1` and up (#142).
+        assert_eq!(unique_name(&file, "fbm"), "fbm_2");
+        assert_eq!(unique_name(&file, "circle"), "circle_1");
+        assert_eq!(unique_name(&file, "invert"), "invert_1");
+        assert_eq!(unique_name(&file, "node"), "node_1");
         assert_eq!(unique_name(&file, "grain"), "grain");
+        // A name ending in a digit stays readable.
+        assert_eq!(unique_name(&file, "vec2"), "vec2_1");
         // Swizzles, keywords and implicit values too.
-        assert_eq!(unique_name(&file, "xy"), "xy2");
-        assert_eq!(unique_name(&file, "rgb"), "rgb2");
-        assert_eq!(unique_name(&file, "uv"), "uv2");
-        assert_eq!(unique_name(&file, "block"), "block2");
+        assert_eq!(unique_name(&file, "xy"), "xy_1");
+        assert_eq!(unique_name(&file, "rgb"), "rgb_1");
+        assert_eq!(unique_name(&file, "uv"), "uv_1");
+        assert_eq!(unique_name(&file, "block"), "block_1");
         // `out` names count as taken, too.
-        assert_eq!(unique_name(&file, "o"), "o2");
+        assert_eq!(unique_name(&file, "o"), "o_1");
     }
 
     #[test]
@@ -884,9 +947,10 @@ let color = #ffffff
             assert_eq!(isoline_lang::fmt::format(&f).unwrap(), f);
         }
         let r = insert(&t, &file, builtin("fbm"), (40, 600), None).unwrap();
-        assert_eq!(r.name, "fbm2");
+        assert_eq!(r.name, "fbm_1");
         assert!(
-            r.text.contains("\n\n#[pos(40, 600)]\nlet fbm2 = fbm(uv, "),
+            r.text
+                .contains("\n\n#[pos(40, 600)]\nlet fbm_1 = fbm(uv)\n"),
             "{}",
             r.text
         );
@@ -908,7 +972,7 @@ let color = #ffffff
         // A second one gets a fresh name.
         let file = compiled(&r.text).file;
         let r2 = insert(&r.text, &file, Entry::EmptyBlock, (0, 600), None).unwrap();
-        assert_eq!(r2.name, "node2");
+        assert_eq!(r2.name, "node_1");
         clean(&r2.text);
     }
 
@@ -953,11 +1017,11 @@ let color = #ffffff
         // fbm from uv: `p` (a vec2) takes it.
         let r = insert(&t, &file, builtin("fbm"), (600, 400), Some(&uv())).unwrap();
         clean(&r.text);
-        assert!(r.text.contains("let fbm2 = fbm(uv, freq="), "{}", r.text);
-        // The graph has the edge uv → fbm2.
+        assert!(r.text.contains("let fbm_1 = fbm(uv)"), "{}", r.text);
+        // The graph has the edge uv → fbm_1.
         let c = compiled(&r.text);
         let g = crate::graph::build(&r.text, &c);
-        let f = g.nodes.iter().position(|n| n.name == "fbm2").unwrap();
+        let f = g.nodes.iter().position(|n| n.name == "fbm_1").unwrap();
         // Its own uv node (#108).
         let u = g
             .nodes
@@ -980,6 +1044,23 @@ let color = #ffffff
             "{}",
             r.text
         );
+        assert_eq!(r.into.as_deref(), Some("a"));
+        assert_eq!(r.warning, None);
+        // fbm from a float (#142): every input taking a float as it is is
+        // compile-time, so it goes into `vec2 p`, with a warning.
+        let r = insert(&t, &file, builtin("fbm"), (1000, 400), Some(&h)).unwrap();
+        clean(&r.text);
+        assert!(
+            r.text.contains(&format!("let {} = fbm(height)", r.name)),
+            "{}",
+            r.text
+        );
+        assert_eq!(r.into.as_deref(), Some("p"));
+        assert!(r.warning.as_deref().is_some_and(|w| w.contains("`p`")));
+        // A float into a builtin taking only vectors converts, with a warning.
+        let r = insert(&t, &file, builtin("repeat"), (1000, 400), Some(&h)).unwrap();
+        assert_eq!(r.into.as_deref(), Some("p"), "{}", r.text);
+        assert!(r.warning.as_deref().is_some_and(|w| w.contains("converts")));
         // An empty block from a port: typed like the port.
         let r = insert(&t, &file, Entry::EmptyBlock, (0, 0), Some(&uv())).unwrap();
         assert!(
@@ -1039,7 +1120,7 @@ let color = #ffffff
         clean(&r.text);
         let file2 = compiled(&r.text).file;
         let r2 = insert(&r.text, &file2, Entry::Param(Type::Int), (0, 0), None).unwrap();
-        assert_eq!(r2.name, "count2");
+        assert_eq!(r2.name, "count_1");
         clean(&r2.text);
         // With no param in the file: at the end.
         let t = "out o = uv.x\n";
@@ -1093,7 +1174,7 @@ let color = #ffffff
         // A second out gets a fresh name.
         let file = c.file;
         let r2 = insert(&r.text, &file, Entry::Out, (900, 200), Some(&uv())).unwrap();
-        assert_eq!(r2.name, "output2");
+        assert_eq!(r2.name, "output_1");
     }
 
     /// "pass" (#79): `pass NAME = source`, right after the source, wired.
@@ -1305,10 +1386,10 @@ let color = #ffffff
     fn a_fn_entry_inserts_a_call_after_the_fn() {
         let c = compiled(FNS);
         let r = insert(FNS, &c.file, Entry::Fn(0), (40, 600), None).unwrap();
-        assert_eq!(r.name, "ring2");
+        assert_eq!(r.name, "ring_1");
         assert!(
             r.text
-                .contains("#[pos(40, 600)]\nlet ring2 = ring(uv, 0.5)\n"),
+                .contains("#[pos(40, 600)]\nlet ring_1 = ring(uv, 0.5)\n"),
             "{}",
             r.text
         );
@@ -1317,7 +1398,7 @@ let color = #ffffff
         let src = "fn f(a: float = 1, n: int, c: color) -> float = a + n + c.r\nout o = 1\n";
         let c = compiled(src);
         let r = insert(src, &c.file, Entry::Fn(0), (0, 0), None).unwrap();
-        assert!(r.text.contains("let f2 = f(n=1, c=#808080)"), "{}", r.text);
+        assert!(r.text.contains("let f_1 = f(n=1, c=#808080)"), "{}", r.text);
         // From a port: the first parameter that takes it, and after the fn
         // even when the source is defined above it.
         let src = "let a = uv\nfn g(x: float, p: vec2) -> float = x + p.x\nout o = 1\n";
@@ -1330,10 +1411,10 @@ let color = #ffffff
             ty: Some(Type::Vec2),
         };
         let r = insert(src, &c.file, Entry::Fn(1), (0, 0), Some(&from)).unwrap();
-        assert!(r.text.contains("let g2 = g(0.5, a)"), "{}", r.text);
+        assert!(r.text.contains("let g_1 = g(0.5, a)"), "{}", r.text);
         let c2 = compiled(&r.text);
         assert!(!c2.has_errors(), "{}", r.text);
-        assert!(stmt(&r.text, "g2") > stmt(&r.text, "g"));
+        assert!(stmt(&r.text, "g_1") > stmt(&r.text, "g"));
         // A stale index is refused.
         assert!(insert(src, &c.file, Entry::Fn(0), (0, 0), None).is_err());
     }

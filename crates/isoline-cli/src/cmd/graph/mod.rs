@@ -155,7 +155,8 @@ pub enum GraphCmd {
         /// Canvas position X,Y (default: free space right of --from, else of the graph)
         #[arg(long, value_parser = xy, allow_hyphen_values = true)]
         at: Option<(i64, i64)>,
-        /// Wire the new node from NODE[.OUTPUT], into its first input that takes it
+        /// Wire the new node from NODE[.OUTPUT], into its first input that takes
+        /// its type as it is (else one that converts it, with a warning)
         #[arg(long)]
         from: Option<String>,
         #[command(flatten)]
@@ -783,8 +784,14 @@ fn live_text(file: &Path, live: &Live) -> Result<String, crate::cmd::session::Fa
 fn live_edits(file: &Path, out: &EditOut, list: &[Edit]) -> u8 {
     use crate::cmd::session::{call_as, connect};
     let edits: Vec<Value> = list.iter().map(Edit::to_json).collect();
-    let r = connect(out.live.session.as_deref(), Some(file))
-        .and_then(|s| call_as(&s, out.as_.as_deref(), "edit", json!({"edits": edits})));
+    let r = connect(out.live.session.as_deref(), Some(file)).and_then(|s| {
+        let r = call_as(&s, out.as_.as_deref(), "edit", json!({"edits": edits}))?;
+        // Later session commands that name no editor follow this one (#142).
+        if let Ok(d) = isoline_session::dir::dir() {
+            let _ = isoline_session::dir::note_live(&d, &s);
+        }
+        Ok(r)
+    });
     match r {
         Ok(v) => {
             if out.json {
