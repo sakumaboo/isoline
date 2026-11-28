@@ -291,6 +291,7 @@ fn typed(text: &str, compiled: &Compiled) -> Option<Compiled> {
         gpu_staged: None,
         diagnostics: compiled.diagnostics.clone(),
         params: c.params,
+        structural_literals: Vec::new(),
         outputs: c.outputs.into_iter().map(|o| (o.name, o.ty)).collect(),
         blocks: c.blocks,
         let_types: c.let_types,

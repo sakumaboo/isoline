@@ -393,6 +393,188 @@ fn non_structural_param_changes_reuse_the_pipeline() {
     }
 }
 
+// ---- literals as uniforms (#138, docs/design/compiler.md) -----------------------
+
+/// `src` with the literal at `span` (a byte range) replaced by `text`.
+fn with_literal(src: &str, span: isoline_lang::Span, text: &str) -> String {
+    let mut s = src.to_string();
+    s.replace_range(span.start as usize..span.end as usize, text);
+    s
+}
+
+/// The span of the literal that ends the first occurrence of `needle` in
+/// `src`: a number, or a colour after its `#`, as in `soft: float = 0.25`
+/// or `mix(0.8`.
+fn literal_at(src: &str, needle: &str) -> isoline_lang::Span {
+    let at = src.find(needle).expect("the literal is in the source");
+    let tail = needle
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'#')
+        .count();
+    let end = at + needle.len();
+    isoline_lang::Span::new(end - tail, end)
+}
+
+#[test]
+fn literal_edits_reuse_the_pipeline() {
+    let Some(g) = gpu() else { return };
+    // A structure of this test's own, so its first bake compiles; every
+    // number and colour in it can be scrubbed without a new pipeline.
+    let src = "block shade(edge: float = 0.31, soft: float = 0.25) -> v: float {\n\
+               \x20   smoothstep(edge, edge + soft, fbm(uv, freq=4, octaves=3, seed=138) * 1.15)\n\
+               }\n\
+               out h = shade.v * mix(0.8, 1.0, uv.x)\n\
+               out c = gradient_map(shade.v, [0.0: #1a1c2c, 0.6: #5d275d, 1.0: hex(\"#ffcd75\")])";
+    let base = compiled(src, 48, 40, Vec::new());
+    assert!(
+        base.structural_literals.len() >= 3,
+        "octaves, seed, tiled freq"
+    );
+    let (first, t) = g
+        .bake_staged_timed(base.gpu_staged.as_ref().unwrap(), 48, 40)
+        .unwrap();
+    assert!(t.cache_misses <= 1, "{t}");
+    let edits = [
+        ("edge: float = 0.31", "0.42"),
+        ("soft: float = 0.25", "0.1"),
+        ("* 1.15", "0.9"),
+        ("mix(0.8", "0.55"),
+        ("#1a1c2c, 0.6", "0.4"),
+        ("#5d275d", "#20a040"),
+        ("#ffcd75", "#aa0000"),
+    ];
+    for (needle, value) in edits {
+        let edited = with_literal(src, literal_at(src, needle), value);
+        let c = compiled(&edited, 48, 40, Vec::new());
+        let (baked, t) = g
+            .bake_staged_timed(c.gpu_staged.as_ref().unwrap(), 48, 40)
+            .unwrap();
+        assert_eq!(t.cache_misses, 0, "`{needle}` → {value}: {t}");
+        // The new value reached the GPU: the image changed, and it is the
+        // canonical program's.
+        assert_ne!(baked, first, "`{needle}` → {value}");
+        for (name, d) in compare_compiled(g, &c, 48, 40) {
+            assert!(d <= 1e-3, "`{needle}` → {value}: `{name}` differs by {d}");
+        }
+    }
+    // A literal a builtin needs at compile time is compiled in: a new
+    // value is a new pipeline.
+    for (needle, value) in [("octaves=3", "4"), ("seed=138", "139"), ("freq=4", "5")] {
+        let span = literal_at(src, needle);
+        assert!(base.structural_literals.contains(&span), "`{needle}`");
+        let c = compiled(&with_literal(src, span, value), 48, 40, Vec::new());
+        assert!(misses(g, &c, 48, 40) >= 1, "`{needle}` → {value}");
+    }
+    // Without tiling a frequency is only a multiplier: a uniform.
+    let untiled = format!("set tile = false\n{src}");
+    let span = literal_at(&untiled, "freq=4");
+    let c = compiled(&untiled, 48, 40, Vec::new());
+    assert!(!c.structural_literals.contains(&span));
+    misses(g, &c, 48, 40);
+    let c = compiled(&with_literal(&untiled, span, "5.5"), 48, 40, Vec::new());
+    assert_eq!(misses(g, &c, 48, 40), 0);
+}
+
+#[test]
+fn compile_staged_compiles_what_a_bake_would() {
+    let Some(g) = gpu() else { return };
+    // Passes, an operator kernel and the main stage, in a structure of this
+    // test's own.
+    let src = "pass p = fbm(uv, freq=3, octaves=2, seed=1380) with res=32\n\
+               out o = blur(p, 0.05) + p.at(uv * 0.5) * 0.25";
+    let c = compiled(src, 40, 40, Vec::new());
+    let staged = c.gpu_staged.as_ref().unwrap();
+    assert!(g.needs_compile(staged));
+    let t = g.compile_staged(staged).unwrap();
+    assert!(t.cache_misses >= 2, "{t}");
+    assert!(!g.needs_compile(staged));
+    let (_, t) = g.bake_staged_timed(staged, 40, 40).unwrap();
+    assert_eq!(t.cache_misses, 0, "{t}");
+    // A new literal value is the same structure: nothing to compile.
+    let c = compiled(&src.replace("0.25", "0.75"), 40, 40, Vec::new());
+    assert!(!g.needs_compile(c.gpu_staged.as_ref().unwrap()));
+    let c = compiled(&src.replace("octaves=2", "octaves=3"), 40, 40, Vec::new());
+    assert!(g.needs_compile(c.gpu_staged.as_ref().unwrap()));
+}
+
+/// Every float literal that is a uniform slot in `src`, moved by up to 2%
+/// either way; attributes and ranges are left alone.
+fn move_literals(src: &str, rng: &mut Lcg) -> String {
+    let c = compiled(src, 8, 8, Vec::new());
+    let lexed = isoline_lang::lexer::lex(src);
+    let mut out = src.to_string();
+    let mut skip = 0usize;
+    // Back to front, so earlier spans stay valid.
+    let mut edits = Vec::new();
+    let toks = &lexed.tokens;
+    for (i, t) in toks.iter().enumerate() {
+        use isoline_lang::lexer::Tok;
+        match t.tok {
+            Tok::HashBracket => skip = usize::MAX,
+            Tok::RBracket if skip == usize::MAX => skip = 0,
+            // A range's bounds: `in A..B`.
+            Tok::In => skip = 3,
+            _ => {}
+        }
+        if skip > 0 {
+            if skip != usize::MAX {
+                skip -= 1;
+            }
+            continue;
+        }
+        let range_end = toks.get(i + 1).is_some_and(|n| n.tok == Tok::DotDot);
+        if t.tok != Tok::Float || range_end || c.structural_literals.contains(&t.span) {
+            continue;
+        }
+        let text = &src[t.span.start as usize..t.span.end as usize];
+        let v: f64 = text.parse().unwrap();
+        let f = 1.0 + 0.04 * (rng.next() - 0.5);
+        edits.push((t.span, format!("{:?}", v * f)));
+    }
+    for (span, text) in edits.into_iter().rev() {
+        out.replace_range(span.start as usize..span.end as usize, &text);
+    }
+    out
+}
+
+#[test]
+fn uniform_programs_agree_with_moved_literals() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Lcg(0x138);
+    let (w, h) = (96, 80);
+    let mut checked = 0;
+    for path in example_paths() {
+        let src = std::fs::read_to_string(&path).unwrap();
+        if simulates(&src) {
+            continue;
+        }
+        let moved = move_literals(&src, &mut rng);
+        let c = compile(
+            &moved,
+            &Options {
+                width: w,
+                height: h,
+                ..Options::default()
+            },
+        );
+        // A moved value can leave a declared range; such a graph is skipped.
+        if c.has_errors() {
+            continue;
+        }
+        checked += 1;
+        for (name, d) in compare_compiled(g, &c, w, h) {
+            assert!(
+                d <= 1e-3,
+                "{} with moved literals: output `{name}` differs by {d}",
+                path.display()
+            );
+        }
+    }
+    eprintln!("moved literals: {checked} examples checked");
+    assert!(checked >= 6, "only {checked} examples checked");
+}
+
 /// The pass graph (`examples/blur.isoline`, docs/design/passes.md): a pass at
 /// a fixed 256² grid, two `auto` passes that sample it, and outputs that load
 /// and sample them, at sizes where the `auto` passes differ.

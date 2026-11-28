@@ -179,6 +179,135 @@ fn a_non_structural_change_keeps_the_structure() {
     assert!(!x.same_structure(&y));
 }
 
+// ---- literals (#138) -----------------------------------------------------------
+
+/// The text of each structural literal of `src`, in source order.
+fn structural_literals(src: &str) -> Vec<&str> {
+    clean(src)
+        .structural_literals
+        .iter()
+        .map(|s| &src[s.start as usize..s.end as usize])
+        .collect()
+}
+
+/// `src` with the first `from` replaced by `to`.
+fn edit(src: &str, from: &str, to: &str) -> String {
+    assert!(src.contains(from), "{from}");
+    src.replacen(from, to, 1)
+}
+
+#[test]
+fn literals_a_builtin_needs_are_structural_and_the_rest_uniforms() {
+    // Octaves, seed and a tiled frequency shape the IR; edges, the colour
+    // and the multiplier do not. Lacunarity and gain are folded into the
+    // octaves' constants, so they shape it too.
+    let src = "out n = smoothstep(0.31, 0.62, fbm(uv, freq=4, octaves=3, seed=7, gain=0.45)) * 1.5\n\
+               out c = gradient_map(uv.x, [0.0: #102030, 1.0: #a0b0c0])\n\
+               out b = blur(uv.x, 0.02)";
+    assert_eq!(structural_literals(src), ["4", "3", "7", "0.45"]);
+    let c = clean(src);
+    let g = c.gpu_program.as_ref().unwrap();
+    // 0.31, 0.62, 1.5, two stop positions, six colour channels (an opaque
+    // alpha stays 1); the blur radius is a uniform of its kernel.
+    assert!(slots(g) >= 11, "{g}");
+    assert_eq!(slots(c.program.as_ref().unwrap()), 0);
+    let (cpu, gpu) = (c.staged.as_ref().unwrap(), c.gpu_staged.as_ref().unwrap());
+    assert_same_stages(cpu, gpu, "defaults");
+    // Untiled, the frequency is a multiplier: a uniform.
+    let untiled = format!("set tile = false\n{src}");
+    assert_eq!(structural_literals(&untiled), ["3", "7", "0.45"]);
+    // A literal through a let, a block input and a fn argument into
+    // `octaves` is structural there; the same literal elsewhere is not.
+    let through = "let o = 3\nblock b(k: int = 2) -> v: float { fbm(uv, octaves=k) }\n\
+                   fn f(p: vec2, n: int) -> float = fbm(p, octaves=n)\n\
+                   out a = fbm(uv, octaves=o) + b.v + f(uv, 4) + 0.25";
+    assert_eq!(structural_literals(through), ["3", "2", "4"]);
+}
+
+#[test]
+fn a_literal_edit_keeps_the_structure_and_a_structural_one_does_not() {
+    let src = std::fs::read_to_string(examples().join("bricks_blocks.isoline")).unwrap();
+    let base = clean(&src).gpu_staged.unwrap();
+    let same = |a: &Staged, b: &Staged| {
+        a.main.same_structure(&b.main)
+            && a.passes.len() == b.passes.len()
+            && a.passes
+                .iter()
+                .zip(&b.passes)
+                .all(|(p, q)| match (&p.kind, &q.kind) {
+                    (isoline_core::PassKind::Eval(x), isoline_core::PassKind::Eval(y)) => {
+                        x.same_structure(y)
+                    }
+                    (x, y) => x == y,
+                })
+    };
+    let lits = clean(&src).structural_literals;
+    let mut moved = 0;
+    // Every float literal outside attributes that is not structural.
+    for t in isoline_lang::lexer::lex(&src).tokens {
+        let text = &src[t.span.start as usize..t.span.end as usize];
+        let line = src[..t.span.start as usize].rsplit('\n').next().unwrap();
+        if t.tok != isoline_lang::lexer::Tok::Float
+            || lits.contains(&t.span)
+            || line.trim_start().starts_with("#[")
+            || line.contains(" in ")
+        {
+            continue;
+        }
+        let v: f64 = text.parse().unwrap();
+        let mut s = src.clone();
+        s.replace_range(
+            t.span.start as usize..t.span.end as usize,
+            &format!("{:?}", v * 1.07 + 0.01),
+        );
+        let c = clean(&s);
+        let g = c.gpu_staged.unwrap();
+        assert!(same(&base, &g), "`{text}` at {}", t.span.start);
+        assert_ne!(g.main.uniforms, base.main.uniforms, "`{text}`");
+        assert_same_stages(c.staged.as_ref().unwrap(), &g, text);
+        moved += 1;
+    }
+    assert!(moved >= 5, "{moved}");
+    // A structural literal gives a new structure.
+    let s = "out n = fbm(uv, freq=4, octaves=3)";
+    let x = clean(s).gpu_staged.unwrap();
+    let y = clean(&edit(s, "octaves=3", "octaves=4"))
+        .gpu_staged
+        .unwrap();
+    assert!(!same(&x, &y));
+}
+
+#[test]
+fn past_the_cap_literals_are_compiled_in() {
+    // More literals than uniform slots: the rest are constants, and the
+    // values are still the canonical ones.
+    let n = isoline_lang::lower::MAX_UNIFORMS + 40;
+    // A balanced sum, so the tree stays shallow.
+    fn sum(lo: usize, hi: usize) -> String {
+        if hi - lo == 1 {
+            return format!("uv.y * {}.5", lo % 97);
+        }
+        let mid = (lo + hi) / 2;
+        format!("({} + {})", sum(lo, mid), sum(mid, hi))
+    }
+    let src = format!("out o = {}", sum(0, n));
+    let c = clean(&src);
+    let g = c.gpu_program.as_ref().unwrap();
+    assert_eq!(g.uniforms.len(), isoline_lang::lower::MAX_UNIFORMS);
+    assert_eq!(
+        isoline_gpu_params_size(g.uniforms.len()),
+        16384,
+        "the uniform block fills 16 KiB"
+    );
+    assert_same_values(c.program.as_ref().unwrap(), g, "capped");
+}
+
+/// The uniform block's size for `n` slots (`isoline_gpu::wgsl::params_size`:
+/// a 32-byte head, then the slots four to a 16-byte `vec4`).
+fn isoline_gpu_params_size(n: usize) -> usize {
+    32 + 16 * n.div_ceil(4)
+}
+
 fn examples() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples"))
 }

@@ -409,6 +409,7 @@ impl Host for App {
             generation,
             shown: self.last.as_ref().map(|l| l.generation),
             baking,
+            compiling: self.compiling.map(|c| c.since.elapsed().as_secs_f64()),
             why,
         }
     }
@@ -553,6 +554,12 @@ impl Host for App {
                 "size": self.doc.size,
             },
             "diagnostics": diagnostics,
+            // The newest edit waits for its GPU shader to compile (#138);
+            // the preview shows the last image meanwhile.
+            "compiling": self.compiling.map(|c| json!({
+                "generation": c.generation,
+                "seconds": (c.since.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            })),
             "bake": self.last.as_ref().map(|l| {
                 let device = self
                     .gpu_device

@@ -441,11 +441,10 @@ fn colour_ctors() -> Vec<Builtin> {
         vec![req("text", Kind::HexStr)],
         Ret::Fixed(Type::Color),
         |lw, c| {
-            let TArg::Hex(rgba, _) = c.args[0] else {
+            let TArg::Hex(rgba, span) = c.args[0] else {
                 panic!("the text of `hex` was not checked");
             };
-            let regs: Vec<Reg> = rgba.iter().map(|&x| lw.c(x)).collect();
-            V::from_slice(&regs)
+            lw.color(rgba, span)
         },
     ));
     v

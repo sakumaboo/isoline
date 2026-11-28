@@ -607,6 +607,11 @@ impl Builder {
         self.intern(Op::Const(c))
     }
 
+    /// How many uniform slots the program has so far.
+    pub fn uniform_count(&self) -> usize {
+        self.uniforms.len()
+    }
+
     /// A new uniform slot holding `value`, loaded as an opaque register
     /// (never folded). Callers dedupe slots themselves; every call adds one.
     pub fn param(&mut self, value: f32) -> Reg {

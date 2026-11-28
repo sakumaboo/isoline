@@ -178,6 +178,12 @@ pub struct Compiled {
     pub diagnostics: Vec<Diagnostic>,
     /// Every param; [`ParamInfo::structural`] says which ones shape the program.
     pub params: Vec<ParamInfo>,
+    /// The literals the GPU's program compiles in, by span, in source order:
+    /// the ones a builtin needs at compile time (an `octaves`, a `seed`, a
+    /// tiled `freq`, docs/design/compiler.md). Editing one recompiles the
+    /// GPU pipeline; any other literal is a uniform slot. Empty when the
+    /// graph has errors.
+    pub structural_literals: Vec<diag::Span>,
     /// Declared outputs `(name, type)`, available even when lowering failed.
     pub outputs: Vec<(String, Type)>,
     /// Every `block` item, in source order, for the editor; available even when
@@ -254,6 +260,7 @@ pub fn compile_with_extra_outputs(
         gpu_staged: None,
         diagnostics: Vec::new(),
         params: Vec::new(),
+        structural_literals: Vec::new(),
         outputs: Vec::new(),
         blocks: Vec::new(),
         let_types: Vec::new(),
@@ -294,16 +301,22 @@ pub fn compile_with_extra_outputs(
             return (out, extra);
         }
         let lets = extra_lets(&checked, select);
-        let (gpu_program, gpu_extra, structural) = lower::lower_uniform(
+        let lower::Uniform {
+            main: gpu_program,
+            extra: gpu_extra,
+            structural_params,
+            structural_literals,
+        } = lower::lower_uniform(
             &checked,
             opts.width,
             opts.height,
             opts.seed,
             (!lets.is_empty()).then_some((lets.as_slice(), extra_size.0, extra_size.1)),
         );
-        for (p, s) in out.params.iter_mut().zip(structural) {
+        for (p, s) in out.params.iter_mut().zip(structural_params) {
             p.structural = s;
         }
+        out.structural_literals = structural_literals.into_iter().collect();
         out.program = Some(program.main.clone());
         out.gpu_program = Some(gpu_program.main.clone());
         out.staged = Some(program);

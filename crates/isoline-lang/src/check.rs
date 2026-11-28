@@ -27,7 +27,14 @@ pub struct TExpr {
 
 #[derive(Clone, Debug)]
 pub enum TKind {
+    /// A number the checker made: a builtin's default argument, `pi`,
+    /// `true`. Always compiled in.
     Number(f64),
+    /// A number written in the source, identified by its span. The GPU's
+    /// program loads it from a uniform slot unless it is structural
+    /// (docs/design/compiler.md, "Uniform slots"), so editing it keeps the
+    /// pipeline; the canonical program folds it like any number.
+    Literal(f64),
     Color([f32; 4]),
     /// A use of param `index` (into [`Checked::params`]), with its value: one
     /// number per component. A scalar use also carries it as `konst`.
@@ -316,6 +323,7 @@ pub fn param_refs(
         // A pass is never a constant, so the params inside it do not reach
         // its readers' constants.
         TKind::Number(_)
+        | TKind::Literal(_)
         | TKind::Color(_)
         | TKind::Uv
         | TKind::Texel
@@ -615,7 +623,7 @@ pub fn fold_const(e: &TExpr) -> Option<Vec<f64>> {
     }
     let n = e.ty.components();
     Some(match &e.kind {
-        TKind::Number(x) => vec![*x],
+        TKind::Number(x) | TKind::Literal(x) => vec![*x],
         TKind::Color(c) => c.iter().map(|&x| f64::from(x)).collect(),
         TKind::Param { value, .. } => value.clone(),
         TKind::Cast(inner) => {
@@ -2125,9 +2133,12 @@ impl<'a> Checker<'a> {
     pub fn expr(&mut self, e: &Expr) -> TExpr {
         let span = e.span;
         match &e.kind {
-            ExprKind::Number { value, is_int } => {
-                TExpr::number(*value, if *is_int { Type::Int } else { Type::Float }, span)
-            }
+            ExprKind::Number { value, is_int } => TExpr {
+                ty: if *is_int { Type::Int } else { Type::Float },
+                kind: TKind::Literal(*value),
+                span,
+                konst: Some(*value),
+            },
             ExprKind::Color(c) => TExpr {
                 ty: Type::Color,
                 kind: TKind::Color(*c),

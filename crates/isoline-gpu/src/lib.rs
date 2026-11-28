@@ -80,6 +80,64 @@ struct Layout {
     pipeline: wgpu::PipelineLayout,
 }
 
+/// The pipeline cache's key for a stage: its WGSL, layout and entry point.
+fn pipeline_key(source: &str, layout: LayoutKey, entry: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    layout.hash(&mut h);
+    entry.hash(&mut h);
+    h.finish()
+}
+
+/// Every compute pipeline a bake of `staged` looks up, as the bake does:
+/// each computed pass (its WGSL, or its operator's kernel), then the main
+/// stage. An image input has none.
+fn stage_pipelines(staged: &Staged) -> Vec<(String, LayoutKey, &'static str)> {
+    let mut v = Vec::new();
+    for pass in &staged.passes {
+        let target = Target::Texture {
+            channels: pass.channels,
+        };
+        match &pass.kind {
+            PassKind::Eval(program) => {
+                let layout = LayoutKey {
+                    target,
+                    textures: program.passes_read().len() as u32,
+                    weights: false,
+                };
+                let source = wgsl::generate_stage(program, target, &staged.passes);
+                v.push((source, layout, "main"));
+            }
+            PassKind::Image(_) => {}
+            _ => {
+                let (source, entry) = wgsl::kernel_source(pass).expect("an operator pass");
+                let layout = LayoutKey {
+                    target,
+                    textures: wgsl::kernel_textures(pass),
+                    weights: matches!(pass.kind, PassKind::Blur { .. }),
+                };
+                v.push((source, layout, entry));
+            }
+        }
+    }
+    let layout = LayoutKey {
+        target: Target::Buffer,
+        textures: staged.main.passes_read().len() as u32,
+        weights: false,
+    };
+    let passes: &[Pass] = if staged.is_single() {
+        &[]
+    } else {
+        &staged.passes
+    };
+    v.push((
+        wgsl::generate_stage(&staged.main, Target::Buffer, passes),
+        layout,
+        "main",
+    ));
+    v
+}
+
 /// What a [`Gpu`] runs on, for diagnostics ([`Gpu::info`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuInfo {
@@ -530,6 +588,40 @@ impl Gpu {
         self.dev().created.load(Ordering::Relaxed)
     }
 
+    /// Would baking `staged` compile a pipeline: is one of its stages' not
+    /// in the cache? Cheap next to a compile (it generates the stages' WGSL),
+    /// so a caller can compile first, off its own thread, and keep showing
+    /// what it had ([`Self::compile_staged`], the editor's preview, #138).
+    pub fn needs_compile(&self, staged: &Staged) -> bool {
+        let dev = self.dev();
+        let cache = dev.cache.lock().unwrap();
+        stage_pipelines(staged)
+            .iter()
+            .any(|(source, layout, entry)| {
+                !cache.contains_key(&pipeline_key(source, *layout, entry))
+            })
+    }
+
+    /// Compile every pipeline that baking `staged` uses and the cache does
+    /// not have, without baking; a bake of it (or of any program of its
+    /// structure) then compiles nothing. The timing has the pipeline lookups
+    /// only (`pipeline`, `compile`, `cache_hits`, `cache_misses`). A driver
+    /// compile cannot be interrupted once it started.
+    ///
+    /// Fails at once when the device is lost, or when a stage's WGSL does not
+    /// compile.
+    pub fn compile_staged(&self, staged: &Staged) -> Result<BakeTiming, GpuError> {
+        let dev = self.dev();
+        dev.check_alive()?;
+        let start = Instant::now();
+        let mut t = BakeTiming::default();
+        for (source, layout, entry) in stage_pipelines(staged) {
+            dev.pipeline_entry(&source, layout, entry, &mut t)?;
+        }
+        t.total = start.elapsed();
+        Ok(t)
+    }
+
     /// Bake `program` at `width × height`. The pipeline comes from the cache
     /// when a program of the same structure was baked before (see
     /// [`Self::pipelines_created`]). A program that reads passes is part of
@@ -728,11 +820,7 @@ impl Dev {
         entry: &str,
         t: &mut BakeTiming,
     ) -> Result<Arc<wgpu::ComputePipeline>, GpuError> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut h);
-        layout.hash(&mut h);
-        entry.hash(&mut h);
-        let key = h.finish();
+        let key = pipeline_key(source, layout, entry);
         if let Some(p) = self.cache.lock().unwrap().get(&key) {
             t.cache_hits += 1;
             return Ok(p.clone());
