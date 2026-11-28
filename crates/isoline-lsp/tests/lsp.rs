@@ -620,3 +620,61 @@ fn unknown_requests_and_documents_fail() {
         .unwrap_err();
     assert!(e.contains("not open"), "{e}");
 }
+
+/// A notice (a reinstalled binary, #157) is shown with `window/showMessage`
+/// once, the first time there is one.
+#[test]
+fn a_notice_is_shown_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (server, conn) = Connection::memory();
+    let stale = Arc::new(AtomicBool::new(false));
+    let flag = stale.clone();
+    let handle = std::thread::spawn(move || {
+        let notice = || {
+            flag.load(Ordering::Relaxed)
+                .then(|| "isoline was updated".to_string())
+        };
+        isoline_lsp::serve_with(&server, None, &notice).expect("the server runs");
+    });
+    let mut c = Client {
+        conn,
+        server: Some(handle),
+        next: 0,
+        pending: Vec::new(),
+        init: Value::Null,
+    };
+    let shown = |c: &Client| {
+        c.pending
+            .iter()
+            .filter(|n| n.method == "window/showMessage")
+            .count()
+    };
+    c.request(
+        "initialize",
+        json!({ "processId": null, "capabilities": {} }),
+    );
+    c.notify("initialized", json!({}));
+    let _ = c.try_request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    assert_eq!(shown(&c), 0, "{:?}", c.pending);
+    stale.store(true, Ordering::Relaxed);
+    let _ = c.try_request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let _ = c.try_request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    assert_eq!(shown(&c), 1, "{:?}", c.pending);
+    let n = c
+        .pending
+        .iter()
+        .find(|n| n.method == "window/showMessage")
+        .unwrap();
+    assert_eq!(n.params["type"], 2);
+    assert_eq!(n.params["message"], "isoline was updated");
+}

@@ -35,6 +35,9 @@ $ cargo install --path crates/isoline-cli      # the `isoline` command
 $ cargo install --path crates/isoline-editor   # the editor, `isoline-editor`
 ```
 
+To update on Windows while isoline runs (an MCP client, VS Code or the editor), use
+`scripts\install.ps1` instead: see [Getting started](docs/getting-started.md#update).
+
 ## An example
 
 ```isoline

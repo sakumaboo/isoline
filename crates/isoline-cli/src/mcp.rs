@@ -24,6 +24,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
 
 use crate::cli::Cli;
+use crate::install::BinaryWatch;
 use crate::{EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
 /// The commands served, by their path in the command tree. Left out:
@@ -585,21 +586,41 @@ fn base64(bytes: &[u8]) -> String {
 #[derive(Clone)]
 pub struct Server {
     tools: Arc<Vec<ToolSpec>>,
+    /// The binary this server runs from, to notice a reinstall (#157).
+    watch: Option<Arc<BinaryWatch>>,
 }
 
 impl Default for Server {
     fn default() -> Self {
         Server {
             tools: Arc::new(tools()),
+            watch: BinaryWatch::current().map(Arc::new),
         }
     }
+}
+
+/// How to restart the server, for the reinstall notice.
+const RECONNECT: &str = "Reconnect the isoline MCP server to use the new one (Claude Code: /mcp, then reconnect isoline).";
+
+/// `result` with the reinstall notice (#157): a `stale_binary` field in
+/// its structured content and a text block saying what to do.
+pub fn mark_stale(result: &mut CallToolResult, watch: &BinaryWatch) {
+    let message = watch.notice("MCP server", RECONNECT);
+    let field = json!({"path": watch.path().display().to_string(), "message": message});
+    match &mut result.structured_content {
+        Some(Value::Object(o)) => {
+            o.insert("stale_binary".into(), field);
+        }
+        other => *other = Some(json!({"stale_binary": field})),
+    }
+    result.content.push(ContentBlock::text(message));
 }
 
 const INSTRUCTIONS: &str = "Tools are the isoline CLI's commands, one each (`graph_set` is \
 `isoline graph set`), and return the command's --json output. Paths are relative to the \
 directory the server was started in. `session_*` tools and `live: true` drive a running \
 isoline editor; marks, toasts and live edits are labelled with this client's name unless \
-`as` is given.";
+`as` is given. A result with `stale_binary` means isoline was reinstalled while this server ran: ask the user to reconnect the isoline MCP server.";
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -638,12 +659,20 @@ impl ServerHandler for Server {
             .client_info()
             .and_then(|c| isoline_session::sanitize_actor(&c.name));
         let input = request.arguments.unwrap_or_default();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let mut outcome = tokio::task::spawn_blocking(move || {
             let o = call(&spec, &input, actor.as_deref());
             o.result(&spec.name)
         })
         .await
         .map_err(|e| ErrorData::internal_error(format!("the command panicked: {e}"), None))?;
+        // A reinstall while the server runs (#157), on every result from
+        // then on. (Not as a log message: MCP logging is deprecated,
+        // SEP-2577.)
+        if let Some(w) = self.watch.as_deref()
+            && w.stale()
+        {
+            mark_stale(&mut outcome, w);
+        }
         Ok(outcome.into())
     }
 }

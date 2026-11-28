@@ -24,6 +24,40 @@ $ isoline --version
 isoline 0.1.0
 ```
 
+### Update
+
+To update, pull and install again. On Windows, use the install script:
+
+```console
+> git pull
+> scripts\install.ps1
+```
+
+A plain `cargo install` fails on Windows with `Access is denied. (os error 5)`
+while anything runs from the installed binaries: `isoline mcp` (started by each
+Claude Code or other MCP client session that registered it), `isoline lsp` (started
+by VS Code and other editors) or an open `isoline-editor`. Windows does not let a
+running `.exe` be overwritten, but it does let one be renamed. The script renames
+`isoline.exe` and `isoline-editor.exe` in cargo's bin folder to
+`<name>.old-<timestamp>`, then runs `cargo install` for both. Programs that are
+running keep working from the renamed file. isoline deletes the renamed copies the
+next time it starts after they exit. If cargo fails, the script puts the old
+binaries back.
+
+- `scripts\install.ps1 -NoEditor` installs only `isoline`, `-Root DIR` installs
+  under another folder (as `cargo install --root` does), and any other argument goes
+  to `cargo install` (`--locked`). `scripts/install.sh` takes the same arguments
+  (`--no-editor`, `--root DIR`) for Git Bash, Linux and macOS. On Linux and macOS a
+  plain `cargo install` works too.
+- `isoline self-update --from PATH` does the same from an installed `isoline`, with
+  `PATH` the clone of the repository (`.` by default).
+
+The programs that were running are still the old version. A running MCP server
+says so: every tool result carries a `stale_binary` field
+([MCP clients](guides/agents.md#mcp-clients)). Reconnect it (in Claude Code, run
+`/mcp`, then reconnect isoline). The language server shows a message: restart it
+([Editor setup](guides/editor-setup.md#vs-code)). Reopen the editor.
+
 ## Make a project
 
 Make an empty folder and run `isoline init` in it:

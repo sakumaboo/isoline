@@ -36,6 +36,8 @@ use isoline_edit::{
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // Delete the copies a reinstall moved aside (#157); never fails.
+    isoline_cli::install::sweep_own();
     let mut path = None;
     for a in std::env::args_os().skip(1) {
         match a.to_str() {

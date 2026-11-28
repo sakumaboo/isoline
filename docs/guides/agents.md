@@ -244,3 +244,18 @@ Config), giving the full path to `isoline` if it is not on `PATH`:
 ```
 
 Claude Desktop does not start it in a project folder, so give it absolute paths.
+
+### Reinstalling while it runs
+
+Each client session that registered `isoline mcp` keeps one running. On Windows a
+running `.exe` cannot be overwritten, so `cargo install` fails with `Access is
+denied. (os error 5)`. Update with `scripts\install.ps1` (or `isoline self-update
+--from PATH`) instead: it renames the running binary aside before it installs
+([Getting started](../getting-started.md#update)).
+
+The server keeps running the old binary. When it sees a new one on disk, every
+tool result says so from then on: its structured content has a `stale_binary`
+field, `{"path", "message"}`, and its content an extra text block with the same
+message. Reconnect the server to use the new version: in Claude Code, run `/mcp`,
+choose isoline and reconnect. The server does not exit by itself, because a client
+might not start it again.
