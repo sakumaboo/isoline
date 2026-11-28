@@ -104,6 +104,12 @@ Spacing comes from the tokens in `theme.rs`, applied to egui's `Spacing` once in
 | `PAD_BUTTON` | 8 × 2 | inside a button |
 | `ROW_H` | 20 | a control's and a menu row's height |
 
+The row under the pointer or the keyboard is filled with `HOVER` (`#2a2a2a`) across
+its full width: menu entries (egui's hovered, focused and pressed button fill), list
+rows, the palette and the code completion list (`theme::highlight_row`). Menus whose
+entries come and go build their separators with `widgets::Groups`, so a separator
+only goes between two groups that both have entries: never first, last or doubled.
+
 A dialog has a title and a rule, sections `GAP_L` apart, labels on one column and
 values on a second, and its buttons right-aligned in a footer (`theme::footer`), with
 the primary one rightmost in the accent colour (`theme::primary`). A choice with no
@@ -114,11 +120,18 @@ of an input with a value (`canvas::value_col`).
 Canvas details: the dot grid has a 20-unit pitch at 100% zoom, the same as the
 placement grid, doubling when dots would be closer than 12 px. Nodes have 7-unit
 corners and a 1 px border, are 32 units tall and at least 96 wide; subtitles hide
-below 50% zoom. The kind stripe is 3 units wide. The border turns `ACCENT` when a node
-is hovered, a drop target or under the code cursor, and 2 px `ACCENT` when selected.
+below 50% zoom, and sit at least 7 px under the node, clear of the cursor ring. The
+kind stripe is 3 units wide. The border turns `ACCENT` when a node is hovered or a
+drop target, and 2 px `ACCENT` (and the title `ACCENT`) when selected. The node under
+the code cursor gets no amber: a dashed `CURSOR` (`#e0e0e0`) ring 4 px outside it
+(5 on, 3 off, 1.5 px), so selection and cursor read apart and combine. An agent mark
+is a solid `AGENT` ring 8 px outside, around the cursor ring. A node calling a
+multi-pass builtin has a badge, two stacked squares in `PASS`, in its own slot right
+of the title (the node is wider by the slot; a name that still does not fit ends in
+`…`), with a tooltip (`passes::badge_tip`). Thumbnails take their frame's rounding and sit under every wire and node.
 Ports have a 4.5-unit radius. Wires are cubic beziers with horizontal tangents,
 1.5 px in the source type's colour; wires touching the node under the code cursor
-are drawn on top, 2 px in `ACCENT`. Secondary wires (from a param or an implicit
+are drawn on top, 2 px in `CURSOR`. Secondary wires (from a param or an implicit
 value; `graph::secondary`) are dashed (6 on, 4 off) at a lower alpha, 1.2 px. A
 `#[color]` node takes the colour as its stripe (muted 15% towards `NODE_FILL`) and
 tints its header with 18% of it. The canvas zooms between 0.25× and 2×.

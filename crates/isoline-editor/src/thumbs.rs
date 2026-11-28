@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use egui::{
     Color32, ColorImage, Context, CornerRadius, Id, Painter, Rect, Stroke, StrokeKind,
-    TextureHandle, TextureId, TextureOptions, pos2, vec2,
+    TextureHandle, TextureId, TextureOptions, epaint::RectShape, pos2, vec2,
 };
 use isoline_core::{Baked, BakedOutput};
 use isoline_lang::ast::{File, StmtKind};
@@ -386,13 +386,11 @@ pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     }
     let radius = CornerRadius::same((3.0 * z).clamp(1.0, 255.0) as u8);
     painter.rect_filled(t, radius, NODE_FILL);
+    // The image takes the frame's rounding (#163): its corners never
+    // poke out past the border.
     if let Some(&tex) = s.textures.get(&k) {
-        painter.image(
-            tex,
-            t,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.add(RectShape::filled(t, radius, Color32::WHITE).with_texture(tex, uv));
     }
     painter.rect_stroke(
         t,

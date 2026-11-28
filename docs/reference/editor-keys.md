@@ -40,7 +40,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | click path row | click the name to type the path; … opens the file dialog; right-click: make relative / absolute; drop a file on it to replace |
 | drag files in | png / exr files dropped on the canvas become image nodes where they fall |
 | `Del` | delete the selected nodes (inputs wired to them reset) |
-| right-click node | menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, materialise as pass / make plain let (a `pass` node has a blue stripe and its grid as subtitle; ▦ marks a node calling blur, distance_transform, …), bypass |
+| right-click node | menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, materialise as pass / make plain let (a `pass` node has a blue stripe and its grid as subtitle; a stacked-squares badge marks a node calling blur, distance_transform, …), bypass |
 | dbl-click red error node | a statement that doesn't parse: fix it in its editor; it can be moved or deleted (references reset); other nodes can be moved, renamed, deleted and edited, widgets and pickers wait for the fix |
 
 ## wiring

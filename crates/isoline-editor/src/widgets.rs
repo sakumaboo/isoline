@@ -191,6 +191,59 @@ pub fn menu_keys(ui: &egui::Ui) {
     ui.ctx().memory_mut(|m| m.set_modal_layer(layer));
 }
 
+/// The groups of a menu whose entries come and go (#163): [`Groups::group`]
+/// starts a group, and its separator is drawn only when the group's first
+/// entry is, after an entry of an earlier group. So a menu never starts or
+/// ends with a separator, or shows two in a row.
+#[derive(Debug, Default)]
+pub struct Groups {
+    drawn: bool,
+    pending: bool,
+}
+
+impl Groups {
+    /// A new group starts: the next entry gets a separator above it.
+    pub fn group(&mut self) {
+        self.pending = self.drawn;
+    }
+
+    /// An entry is drawn next: whether a separator goes above it.
+    pub fn entry(&mut self) -> bool {
+        self.drawn = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    /// A menu entry, with its group's separator when due.
+    pub fn button(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response {
+        self.add(ui, egui::Button::new(text))
+    }
+
+    /// Any widget as a menu entry, with its group's separator when due.
+    pub fn add(&mut self, ui: &mut egui::Ui, w: impl egui::Widget) -> egui::Response {
+        if self.entry() {
+            ui.separator();
+        }
+        ui.add(w)
+    }
+
+    /// [`Groups::add`], enabled or not.
+    pub fn add_enabled(
+        &mut self,
+        ui: &mut egui::Ui,
+        enabled: bool,
+        w: impl egui::Widget,
+    ) -> egui::Response {
+        if self.entry() {
+            ui.separator();
+        }
+        ui.add_enabled(enabled, w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +263,34 @@ mod tests {
         let c = compiled(text);
         assert!(!c.has_errors(), "{text}\n{:?}", c.diagnostics);
         assert_eq!(isoline_lang::fmt::format(text).unwrap(), text);
+    }
+
+    #[test]
+    fn menu_groups_never_leave_a_stray_separator() {
+        // Each entry: Some(true) a separator above it, else none; `group`
+        // marks a group start.
+        fn run(ops: &str) -> String {
+            let mut g = Groups::default();
+            let mut out = String::new();
+            for c in ops.chars() {
+                match c {
+                    '|' => g.group(),
+                    _ => {
+                        if g.entry() {
+                            out.push('-');
+                        }
+                        out.push(c);
+                    }
+                }
+            }
+            out
+        }
+        assert_eq!(run("ab|c"), "ab-c");
+        assert_eq!(run("|ab|c|"), "ab-c", "no leading or trailing separator");
+        assert_eq!(run("a||b"), "a-b", "no doubled separator");
+        assert_eq!(run("a|||"), "a", "empty groups at the end");
+        assert_eq!(run("|||"), "");
+        assert_eq!(run("a|b|c"), "a-b-c");
     }
 
     #[test]

@@ -4878,7 +4878,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "right-click node",
-                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, materialise as pass / make plain let (a `pass` node has a blue stripe and its grid as subtitle; ▦ marks a node calling blur, distance_transform, …), bypass",
+                "menu: go to definition, edit (the whole statement), show / hide preview (blocks, lets, outs, vector and colour params), rename, set colour… / clear colour, edit doc, duplicate, delete, collapse, promote / inline, materialise as pass / make plain let (a `pass` node has a blue stripe and its grid as subtitle; a stacked-squares badge marks a node calling blur, distance_transform, …), bypass",
             ),
             (
                 "dbl-click red error node",

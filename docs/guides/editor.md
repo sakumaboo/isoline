@@ -73,6 +73,17 @@ feeds it.
 - Click a node to select it and move the code cursor to its statement. `Shift+click`
   toggles a node. Drag on empty canvas to box-select (`Shift+drag` adds,
   `Ctrl+drag` removes).
+- What a node's outline means:
+
+  | Look | Meaning |
+  |---|---|
+  | thick amber border, amber name | selected |
+  | dashed light-grey ring just outside | the node under the code cursor; its wires are drawn light too |
+  | both | selected and under the code cursor (a click does both) |
+  | thin amber border | under the pointer |
+  | red border and stripe, red dot | has errors (inside the amber border when selected) |
+  | purple ring further out, with a caption | marked by an external program |
+
 - Drag a node (or the selection) to move it. It snaps to a 20-unit grid, and its
   position is written as `#[pos(x, y)]`. Nodes without `#[pos]` are laid out
   automatically, in columns by dependency, until you move them.
@@ -341,7 +352,10 @@ preview reloads it.
 
 A `pass` node has a blue stripe and its grid as subtitle (`pass 512² clamp`,
 `pass auto wrap`). A node that calls a multi-pass builtin (`blur`,
-`distance_transform`, …) has a `▦` mark, and its tooltip says at what size it runs.
+`distance_transform`, the erosion builtins) has a badge right of its name, two
+stacked blue squares: a layer computed on a grid. Hover it to see the builtins and
+the grid they run on (`materialised as a pass at 128², wrap`, or the bake size or
+512² outside a `pass`).
 
 The preview keeps the results of passes in memory (up to 512 MiB per backend, least
 recently used first out), so an edit re-runs only the passes it reaches: dragging a

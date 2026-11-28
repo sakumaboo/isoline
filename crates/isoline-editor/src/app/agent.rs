@@ -179,9 +179,10 @@ impl App {
                 let Some(r) = self.screen.get(i) else {
                     continue;
                 };
-                // One small gap around the node, and the same between the
+                // Outside the code cursor's ring (#163), which takes the
+                // small gap around the node; a small gap between the
                 // outline and its caption (#156).
-                let r = r.expand(theme::GAP_S);
+                let r = r.expand(theme::GAP_M);
                 painter.rect_stroke(r, 9.0, Stroke::new(2.0, AGENT), StrokeKind::Outside);
                 if first {
                     painter.text(
