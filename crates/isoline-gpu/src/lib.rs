@@ -418,8 +418,9 @@ impl Core {
             eprintln!("isoline-gpu: GPU device lost: {reason}");
             h.lock().unwrap().lose(reason);
         });
-        let max_binding =
-            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let env = std::env::var(budget::BUDGET_ENV).ok();
         let memory = match budget::budget_from_env(env.as_deref()) {
             Ok(b) => b,
