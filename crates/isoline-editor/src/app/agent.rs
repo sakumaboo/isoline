@@ -68,22 +68,23 @@ impl App {
         }
         self.toasts.retain(|(_, t)| t.elapsed() < TOAST);
         if !self.toasts.is_empty() {
-            let bottom = ctx.content_rect().max - vec2(16.0, 40.0);
+            // Above the status line, inset like a pane's content.
+            let row = ctx.fonts_mut(|f| f.row_height(&theme::mono()));
+            let status_h = row + 2.0 * theme::STATUS_PAD_Y;
+            let bottom = ctx.content_rect().max
+                - vec2(theme::PAD_PANE * 2.0, status_h + theme::PAD_PANE * 2.0);
             egui::Area::new(Id::unique("isoline-agent-toasts"))
                 .order(egui::Order::Foreground)
                 .pivot(egui::Align2::RIGHT_BOTTOM)
                 .fixed_pos(bottom)
                 .interactable(false)
                 .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::GAP_S;
                     for (t, _) in &self.toasts {
-                        egui::Frame::new()
-                            .fill(theme::PANEL)
-                            .stroke(Stroke::new(1.0, AGENT))
-                            .inner_margin(8.0)
-                            .show(ui, |ui| {
-                                // `NAME: text`, named by the session.
-                                ui.colored_label(AGENT, t);
-                            });
+                        theme::popup_frame(AGENT).show(ui, |ui| {
+                            // `NAME: text`, named by the session.
+                            ui.colored_label(AGENT, t);
+                        });
                     }
                 });
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -178,11 +179,13 @@ impl App {
                 let Some(r) = self.screen.get(i) else {
                     continue;
                 };
-                let r = r.expand(5.0);
+                // One small gap around the node, and the same between the
+                // outline and its caption (#156).
+                let r = r.expand(theme::GAP_S);
                 painter.rect_stroke(r, 9.0, Stroke::new(2.0, AGENT), StrokeKind::Outside);
                 if first {
                     painter.text(
-                        r.left_top() - vec2(0.0, 4.0),
+                        r.left_top() - vec2(0.0, theme::GAP_S + 2.0),
                         egui::Align2::LEFT_BOTTOM,
                         m.caption(),
                         theme::mono(),

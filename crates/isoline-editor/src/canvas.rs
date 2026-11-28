@@ -410,6 +410,26 @@ fn port_widget_chars(p: &Port) -> Option<f32> {
     }
 }
 
+/// Whether input `p` shows a value after its name: a widget, an expression
+/// chip or a binding's text.
+fn has_value(p: &Port) -> bool {
+    port_widget_chars(p).is_some() || binding_label(p).is_some()
+}
+
+/// The column, in characters from where the input names start, at which
+/// every input row's value (widget, chip or binding text) starts (#156): one
+/// past the longest name of an input that shows a value, so the values line
+/// up down the node.
+pub fn value_col(n: &Node) -> f32 {
+    n.inputs
+        .iter()
+        .filter(|p| has_value(p))
+        .map(|p| p.name.chars().count())
+        .max()
+        .unwrap_or(0) as f32
+        + 1.0
+}
+
 /// Where the widget of input `k` of `n` sits on its rectangle `r` (canvas
 /// units); `pch` is the port font's advance at 100%. `None` unless the
 /// input is bound to a widget literal or an enum choice.
@@ -419,7 +439,7 @@ pub fn widget_rect(n: &Node, r: Rect, k: usize, pch: f32) -> Option<Rect> {
     }
     let p = n.inputs.get(k)?;
     let chars = port_widget_chars(p)?;
-    let x = r.left() + STRIPE + PAD + (p.name.chars().count() as f32 + 1.0) * pch;
+    let x = r.left() + STRIPE + PAD + value_col(n) * pch;
     let y = in_port(n, r, k, 1.0).y;
     Some(Rect::from_min_max(
         pos2(x, y - PORT_ROW * 0.5 + 2.0),
@@ -491,15 +511,17 @@ pub fn node_size(n: &Node, ch: f32) -> Vec2 {
     if !n.has_rows() {
         return vec2(w.max(MIN_NODE_W).ceil(), NODE_H + strip);
     }
+    // Names, then every value from one shared column ([`value_col`]).
+    let col = value_col(n) * ch;
     let in_w = n
         .inputs
         .iter()
-        .map(|p| {
-            let binding = match port_widget_chars(p) {
-                Some(c) => (1.0 + c) * ch,
-                None => binding_label(p).map_or(0.0, |b| chars(&b)),
-            };
-            chars(&p.name) + binding
+        .map(|p| match port_widget_chars(p) {
+            Some(c) => col + c * ch,
+            None => match binding_label(p) {
+                Some(b) => col + chars(b.trim_start()),
+                None => chars(&p.name),
+            },
         })
         .fold(0.0, f32::max);
     let out_w = n
@@ -2189,7 +2211,8 @@ impl Canvas {
                         port_font.clone(),
                         label,
                     );
-                    let after = x + p.name.chars().count() as f32 * port_ch;
+                    // Values start on one column down the node (#156).
+                    let value_x = x + value_col(n) * port_ch;
                     if live && let Some(w) = widget_rect(n, rects[i], k, pch) {
                         lit_widgets.push((i, k, view.rect_to_screen(origin, w)));
                     } else if let Binding::Chip(t) = &p.binding {
@@ -2197,7 +2220,7 @@ impl Canvas {
                         let text = cut(t, BINDING_CHARS);
                         let w = (text.chars().count() as f32 + 1.0) * port_ch;
                         let chip = Rect::from_min_size(
-                            pos2(after + port_ch, at.y - (PORT_ROW * 0.5 - 2.0) * z),
+                            pos2(value_x, at.y - (PORT_ROW * 0.5 - 2.0) * z),
                             vec2(w, (PORT_ROW - 4.0) * z),
                         );
                         painter.rect(
@@ -2221,9 +2244,9 @@ impl Canvas {
                             DIM
                         };
                         painter.text(
-                            pos2(after, at.y),
+                            pos2(value_x, at.y),
                             Align2::LEFT_CENTER,
-                            b,
+                            b.trim_start(),
                             port_font.clone(),
                             c,
                         );
@@ -2421,7 +2444,7 @@ impl Canvas {
             info += " · parse error: wiring and adding are off until it is fixed";
         }
         painter.text(
-            rect.min + vec2(12.0, 8.0),
+            rect.min + vec2(theme::PAD_PANE + theme::GAP_S, theme::PAD_PANE),
             Align2::LEFT_TOP,
             info,
             theme::mono(),
@@ -3979,7 +4002,7 @@ impl Canvas {
                 egui::Frame::NONE
                     .fill(PANEL)
                     .stroke(Stroke::new(1.0, ACCENT))
-                    .inner_margin(vec2(2.0, 2.0))
+                    .inner_margin(theme::margin2(theme::GAP_S, theme::GAP_XS))
                     .show(ui, |ui| {
                         ui.set_min_width(wr.width());
                         let mut picked = None;
@@ -4085,7 +4108,9 @@ fn draw_tip(ui: &Ui, p: Pos2, tip: String, layer: &str) {
         .ctx()
         .layer_painter(LayerId::new(egui::Order::Tooltip, Id::unique(layer)));
     let galley = painter.layout(tip, theme::mono(), TEXT, TIP_WIDTH);
-    let size = galley.size() + vec2(12.0, 6.0);
+    // The popup padding, as egui's own tooltips have (#156).
+    let pad = vec2(theme::PAD_POPUP, theme::PAD_POPUP);
+    let size = galley.size() + pad * 2.0;
     let screen = ui.ctx().content_rect();
     let mut at = p + vec2(14.0, 14.0);
     if at.x + size.x > screen.right() {
@@ -4094,7 +4119,7 @@ fn draw_tip(ui: &Ui, p: Pos2, tip: String, layer: &str) {
     if at.y + size.y > screen.bottom() {
         at.y = (p.y - 8.0 - size.y).max(screen.top());
     }
-    let r = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 3.0));
+    let r = Rect::from_min_size(at, size);
     painter.rect(
         r,
         CornerRadius::ZERO,
@@ -4102,7 +4127,7 @@ fn draw_tip(ui: &Ui, p: Pos2, tip: String, layer: &str) {
         Stroke::new(1.0, theme::BORDER),
         StrokeKind::Inside,
     );
-    painter.galley(at, galley, TEXT);
+    painter.galley(at + pad, galley, TEXT);
 }
 
 /// Widest a hover tip gets before its text wraps (screen pixels).
