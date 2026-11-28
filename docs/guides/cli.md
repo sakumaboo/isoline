@@ -17,6 +17,7 @@ lists every command and flag.
 | `isoline edit [FILE]` | Open the editor. |
 | `isoline lsp` | Run the language server ([Editor setup](editor-setup.md)). |
 | `isoline graph …`, `isoline session …`, `isoline mcp` | Edit graphs and drive the editor from scripts ([Scripts and agents](agents.md)). |
+| `isoline self-update --from REPO` | Reinstall from a clone, even while isoline runs ([Getting started](../getting-started.md#update)). |
 
 ## Bake a graph
 

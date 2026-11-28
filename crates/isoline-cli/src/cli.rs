@@ -99,6 +99,20 @@ pub enum Command {
         /// Graph to open
         file: Option<PathBuf>,
     },
+    /// Reinstall isoline from a clone of the repository, even while `isoline
+    /// mcp`, `isoline lsp` or the editor runs: move the installed binaries
+    /// aside, then `cargo install` them again
+    SelfUpdate {
+        /// The repository to install from
+        #[arg(long, value_name = "REPO", default_value = ".")]
+        from: PathBuf,
+        /// Install only `isoline`, not `isoline-editor`
+        #[arg(long)]
+        no_editor: bool,
+        /// More arguments for `cargo install` (`--locked`, `--debug`, …)
+        #[arg(last = true, value_name = "CARGO_ARGS")]
+        cargo_args: Vec<String>,
+    },
 }
 
 /// `isoline edit`: exec the editor binary that sits next to this one (or on PATH).
@@ -124,7 +138,18 @@ fn edit(file: Option<PathBuf>) -> u8 {
 /// `isoline lsp`: the language server (#102) on stdin/stdout, reading
 /// `image()` inputs like every other command.
 fn lsp() -> u8 {
-    match isoline_lsp::stdio(Some(crate::image_loader())) {
+    // A reinstall while the server runs (#157): say so once.
+    let watch = crate::install::BinaryWatch::current();
+    let stale = || {
+        let w = watch.as_ref()?;
+        w.stale().then(|| {
+            w.notice(
+                "language server",
+                "Restart the language server (VS Code: \"isoline: Restart Language Server\").",
+            )
+        })
+    };
+    match isoline_lsp::stdio_with(Some(crate::image_loader()), &stale) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: isoline lsp: {e}");
@@ -226,6 +251,11 @@ pub fn run(cli: Cli) -> u8 {
         Command::Init { dir } => cmd::init::run(&dir),
         Command::Mcp => crate::mcp::stdio(),
         Command::Edit { file } => edit(file),
+        Command::SelfUpdate {
+            from,
+            no_editor,
+            cargo_args,
+        } => crate::install::self_update(&from, !no_editor, &cargo_args),
     }
 }
 

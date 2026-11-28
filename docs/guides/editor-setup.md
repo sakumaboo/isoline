@@ -39,6 +39,13 @@ published to the marketplace. To run it from a clone of the repository:
 The command **isoline: Restart Language Server** restarts the server, for example
 after you rebuild the binary.
 
+When the server sees that its binary was replaced (a reinstall while it runs), it
+shows a message once: "isoline was updated … Restart the language server". On
+Windows, a plain `cargo install` fails with `Access is denied. (os error 5)` while
+VS Code runs the server. Update with `scripts\install.ps1` instead, which renames
+the running binary aside before it installs
+([Getting started](../getting-started.md#update)).
+
 ## Neovim
 
 ```lua

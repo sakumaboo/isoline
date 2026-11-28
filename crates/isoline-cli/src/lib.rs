@@ -20,6 +20,7 @@ macro_rules! errln {
 
 pub mod cli;
 pub mod cmd;
+pub mod install;
 pub mod mcp;
 pub mod out;
 pub mod term;

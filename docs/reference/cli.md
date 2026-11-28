@@ -60,6 +60,7 @@ and `mcp`. Every command exits with 0 (success), 1 (diagnostics), 2 (usage) or
 - [`isoline init`](#isoline-init): Write an isoline.toml and an example graph
 - [`isoline mcp`](#isoline-mcp): Serve the commands above to an MCP client (Claude Code, Claude Desktop, …) over stdin/stdout, and the running editor through them
 - [`isoline edit`](#isoline-edit): Launch the editor (the separate `isoline-editor` binary)
+- [`isoline self-update`](#isoline-self-update): Reinstall isoline from a clone of the repository, even while `isoline mcp`, `isoline lsp` or the editor runs: move the installed binaries aside, then `cargo install` them again
 
 ## isoline
 
@@ -69,19 +70,20 @@ Math-first procedural textures and SDFs, as code.
 Usage: isoline <COMMAND>
 
 Commands:
-  build    Bake graphs to image files
-  check    Parse and type-check graphs, print diagnostics (no bake)
-  fmt      Rewrite graphs in canonical form (idempotent; keeps comments)
-  watch    Rebuild on change (debounced); keeps running through errors
-  ir       Dump the optimised IR or the generated WGSL of a graph
-  nodes    List builtins, or a graph file's blocks and fns; show one's signature and docs
-  graph    Inspect and edit a graph as the editor does (for scripts and agents)
-  session  Drive the running editor from outside (a script, an agent, …): see what the user sees, point things out, drive the view (graph … --live edits)
-  lsp      Run the language server on stdin/stdout (for VS Code, Neovim, Zed, …)
-  init     Write an isoline.toml and an example graph
-  mcp      Serve the commands above to an MCP client (Claude Code, Claude Desktop, …) over stdin/stdout, and the running editor through them
-  edit     Launch the editor (the separate `isoline-editor` binary)
-  help     Print this message or the help of the given subcommand(s)
+  build        Bake graphs to image files
+  check        Parse and type-check graphs, print diagnostics (no bake)
+  fmt          Rewrite graphs in canonical form (idempotent; keeps comments)
+  watch        Rebuild on change (debounced); keeps running through errors
+  ir           Dump the optimised IR or the generated WGSL of a graph
+  nodes        List builtins, or a graph file's blocks and fns; show one's signature and docs
+  graph        Inspect and edit a graph as the editor does (for scripts and agents)
+  session      Drive the running editor from outside (a script, an agent, …): see what the user sees, point things out, drive the view (graph … --live edits)
+  lsp          Run the language server on stdin/stdout (for VS Code, Neovim, Zed, …)
+  init         Write an isoline.toml and an example graph
+  mcp          Serve the commands above to an MCP client (Claude Code, Claude Desktop, …) over stdin/stdout, and the running editor through them
+  edit         Launch the editor (the separate `isoline-editor` binary)
+  self-update  Reinstall isoline from a clone of the repository, even while `isoline mcp`, `isoline lsp` or the editor runs: move the installed binaries aside, then `cargo install` them again
+  help         Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
@@ -1626,6 +1628,30 @@ Arguments:
           Graph to open
 
 Options:
+  -h, --help
+          Print help
+```
+
+## isoline self-update
+
+```text
+Reinstall isoline from a clone of the repository, even while `isoline mcp`, `isoline lsp` or the editor runs: move the installed binaries aside, then `cargo install` them again
+
+Usage: isoline self-update [OPTIONS] [-- <CARGO_ARGS>...]
+
+Arguments:
+  [CARGO_ARGS]...
+          More arguments for `cargo install` (`--locked`, `--debug`, …)
+
+Options:
+      --from <REPO>
+          The repository to install from
+
+          [default: .]
+
+      --no-editor
+          Install only `isoline`, not `isoline-editor`
+
   -h, --help
           Print help
 ```

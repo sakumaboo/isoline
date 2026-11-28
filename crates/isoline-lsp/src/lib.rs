@@ -34,8 +34,18 @@ use serde::de::DeserializeOwned;
 /// reads `image()` inputs (relative to each graph's folder); without one,
 /// images are never read and every path stands for a valid image.
 pub fn stdio(loader: Option<Arc<dyn ImageLoader>>) -> Result<(), String> {
+    stdio_with(loader, &|| None)
+}
+
+/// [`stdio`], with a `notice` asked after each message: the first time it
+/// has one (say, "this binary was reinstalled", #157), the server shows
+/// it to the user (`window/showMessage`), once.
+pub fn stdio_with(
+    loader: Option<Arc<dyn ImageLoader>>,
+    notice: &dyn Fn() -> Option<String>,
+) -> Result<(), String> {
     let (conn, io) = Connection::stdio();
-    serve(&conn, loader).map_err(|e| e.to_string())?;
+    serve_with(&conn, loader, notice).map_err(|e| e.to_string())?;
     drop(conn);
     io.join().map_err(|e| e.to_string())
 }
@@ -46,6 +56,15 @@ pub fn stdio(loader: Option<Arc<dyn ImageLoader>>) -> Result<(), String> {
 pub fn serve(
     conn: &Connection,
     loader: Option<Arc<dyn ImageLoader>>,
+) -> Result<(), lsp_server::ProtocolError> {
+    serve_with(conn, loader, &|| None)
+}
+
+/// [`serve`], with a `notice` shown once, as [`stdio_with`] does.
+pub fn serve_with(
+    conn: &Connection,
+    loader: Option<Arc<dyn ImageLoader>>,
+    notice: &dyn Fn() -> Option<String>,
 ) -> Result<(), lsp_server::ProtocolError> {
     let (id, params) = conn.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params).unwrap_or_default();
@@ -67,7 +86,19 @@ pub fn serve(
         loader,
         snippets,
     };
+    let mut noticed = false;
     for msg in &conn.receiver {
+        if !noticed && let Some(message) = notice() {
+            noticed = true;
+            let params = lsp_types::ShowMessageParams {
+                typ: lsp_types::MessageType::WARNING,
+                message,
+            };
+            send(
+                conn,
+                Notification::new("window/showMessage".into(), params).into(),
+            );
+        }
         match msg {
             Message::Request(req) => {
                 if conn.handle_shutdown(&req)? {
