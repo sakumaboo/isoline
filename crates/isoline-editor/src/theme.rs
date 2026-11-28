@@ -68,6 +68,47 @@ pub fn type_color(ty: Option<isoline_core::Type>) -> Color32 {
 
 pub const FONT_SIZE: f32 = 13.0;
 
+// Spacing (#156), in points. Every gap, margin and padding in the panes,
+// bars, dialogs and overlays comes from these, so the UI keeps one rhythm.
+// The canvas has its own geometry in canvas units (`canvas.rs`), which zooms.
+
+/// Between lines of one list; inside tight chips.
+pub const GAP_XS: f32 = 2.0;
+/// Between a label and its control; between rows of a form.
+pub const GAP_S: f32 = 4.0;
+/// Between adjacent controls and buttons; before a footer note.
+pub const GAP_M: f32 = 8.0;
+/// Between sections of a dialog.
+pub const GAP_L: f32 = 12.0;
+/// From a pane's border to its content, left, right and bottom.
+pub const PAD_PANE: f32 = 8.0;
+/// From the window's edge to the menu bar's and the status line's content.
+pub const PAD_BAR: f32 = 8.0;
+/// From a modal dialog's border to its content.
+pub const PAD_DIALOG: f32 = 14.0;
+/// From a popup's border (menus, tooltips, toasts, the palette) to its content.
+pub const PAD_POPUP: f32 = 8.0;
+/// Inside a button, around its text.
+pub const PAD_BUTTON: egui::Vec2 = vec2(8.0, 2.0);
+/// The height of a control (button, field, checkbox, slider) and of a menu row.
+pub const ROW_H: f32 = 20.0;
+/// Indent of a nested list (help groups, tree rows).
+pub const INDENT: f32 = 16.0;
+/// The menu bar's padding above and below its text row.
+pub const BAR_PAD_Y: f32 = 5.0;
+/// The status line's padding above and below its text row.
+pub const STATUS_PAD_Y: f32 = 4.0;
+
+/// `v` on every side as a `Margin` (egui margins are whole pixels).
+pub fn margin(v: f32) -> egui::Margin {
+    egui::Margin::same(v as i8)
+}
+
+/// `x` left and right, `y` top and bottom, as a `Margin`.
+pub fn margin2(x: f32, y: f32) -> egui::Margin {
+    egui::Margin::symmetric(x as i8, y as i8)
+}
+
 pub fn mono() -> FontId {
     FontId::new(FONT_SIZE, FontFamily::Monospace)
 }
@@ -83,10 +124,17 @@ pub fn apply(ctx: &egui::Context) {
         ] {
             s.text_styles.insert(style, mono());
         }
-        s.spacing.item_spacing = vec2(6.0, 2.0);
-        s.spacing.button_padding = vec2(4.0, 0.0);
-        s.spacing.interact_size.y = 16.0;
-        s.spacing.slider_rail_height = 2.0;
+        // The spacing tokens, once, for every widget egui lays out.
+        let sp = &mut s.spacing;
+        sp.item_spacing = vec2(GAP_M, GAP_XS);
+        sp.button_padding = PAD_BUTTON;
+        sp.interact_size.y = ROW_H;
+        sp.indent = INDENT;
+        sp.icon_spacing = GAP_S;
+        sp.menu_margin = margin(PAD_POPUP);
+        sp.window_margin = margin(PAD_DIALOG);
+        sp.menu_spacing = GAP_XS;
+        sp.slider_rail_height = 2.0;
         // Labels are status text or click targets (output tabs, the status
         // bar, diagnostics), never text to select: a clickable label then
         // senses clicks only and gets the hand cursor ([`hand_cursor`]).
@@ -150,7 +198,7 @@ pub fn pane<R>(
     let p = ui.painter_at(rect.expand(1.0));
     let ch = char_width(ui);
     let half = (ch * 0.5).round();
-    let top = rect.top() + half + 4.0;
+    let top = rect.top() + half + GAP_S;
     let frame = Rect::from_min_max(pos2(rect.left() + half, top), rect.max - vec2(half, half));
     let border = if focused { ACCENT } else { BORDER };
     p.rect_stroke(
@@ -165,8 +213,11 @@ pub fn pane<R>(
         &format!(" {title} "),
         if focused { ACCENT } else { TEXT },
     );
-    if !info.is_empty() {
-        let w = (info.chars().count() as f32 + 2.0) * ch;
+    // The info goes only where it clears the title by a character, so a
+    // narrow pane never draws one over the other (#156).
+    let title_end = frame.left() + ch + (title.chars().count() as f32 + 2.0) * ch;
+    let w = (info.chars().count() as f32 + 2.0) * ch;
+    if !info.is_empty() && frame.right() - ch - w >= title_end + ch {
         inset(
             &p,
             pos2(frame.right() - ch - w, top),
@@ -174,13 +225,72 @@ pub fn pane<R>(
             DIM,
         );
     }
+    // The title is cut into the top border, so content starts half a row
+    // below the border plus a gap; the other sides get the pane padding.
     let inner = frame
-        .shrink2(vec2(ch, 0.0))
-        .with_min_y(top + 9.0)
-        .with_max_y(frame.bottom() - 4.0);
+        .shrink2(vec2(PAD_PANE, 0.0))
+        .with_min_y(top + row_height(ui) * 0.5 + GAP_S)
+        .with_max_y(frame.bottom() - PAD_PANE);
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     child.set_clip_rect(inner);
     add(&mut child)
+}
+
+/// The frame of a modal dialog (Export, confirmations, help): the panel
+/// fill, an accent border and the dialog padding.
+pub fn dialog_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, ACCENT))
+        .inner_margin(margin(PAD_DIALOG))
+}
+
+/// The frame of a popup or overlay (the palette, the add-node list, node
+/// editors, toasts): as a dialog, with the tighter popup padding.
+pub fn popup_frame(stroke: Color32) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, stroke))
+        .inner_margin(margin(PAD_POPUP))
+}
+
+/// A dialog's title and the rule under it, then a section gap.
+pub fn dialog_title(ui: &mut Ui, title: &str) {
+    ui.colored_label(ACCENT, title);
+    rule(ui);
+}
+
+/// A horizontal rule as wide as the dialog, with a small gap on each side.
+pub fn rule(ui: &mut Ui) {
+    ui.add_space(GAP_XS);
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), egui::Sense::hover());
+    ui.painter()
+        .hline(r.x_range(), r.center().y, Stroke::new(1.0, BORDER));
+    ui.add_space(GAP_S);
+}
+
+/// A dialog's footer: a section gap, then `add`'s buttons laid out from the
+/// right edge of what the dialog holds so far (so add the primary button
+/// first: it ends up rightmost). Measuring the content, not the space left,
+/// keeps an auto-sized dialog from growing to the window's width.
+pub fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(GAP_L);
+    let w = ui.min_rect().width().max(ui.spacing().interact_size.x);
+    ui.allocate_ui_with_layout(
+        vec2(w, ROW_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    )
+    .inner
+}
+
+/// The dialog's primary button: accent text on a dim accent fill, so it
+/// stands apart from the others in the footer.
+pub fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_string()).color(ACCENT))
+        .fill(Color32::from_rgb(0x2a, 0x20, 0x08))
+        .stroke(Stroke::new(1.0, ACCENT))
 }
 
 fn inset(p: &Painter, left_center: egui::Pos2, text: &str, color: Color32) {

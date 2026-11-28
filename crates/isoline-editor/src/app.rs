@@ -47,6 +47,14 @@ mod agent;
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
+/// The Export dialog's content width, its label column and the room its
+/// folder field leaves for the Browse… button (#156).
+const EXPORT_W: f32 = 620.0;
+const EXPORT_LABEL_W: f32 = 64.0;
+const EXPORT_BROWSE_W: f32 = 84.0;
+/// The File menu's width: room for the longest entry, a gap and its
+/// right-aligned shortcut.
+const MENU_W: f32 = 300.0;
 /// What the preview, and the session's `state`, say for a graph with no
 /// `out` (#141).
 pub const NO_OUTPUTS: &str = "no outputs: add `out NAME = …`";
@@ -1492,10 +1500,7 @@ impl App {
 
     /// The conflict dialog and the save warning (#103).
     fn disk_dialogs(&mut self, ctx: &egui::Context) {
-        let frame = egui::Frame::NONE
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, WARNING))
-            .inner_margin(12.0);
+        let frame = theme::dialog_frame().stroke(Stroke::new(1.0, WARNING));
         let name = self.doc.name();
         if let Some(c) = &mut self.disk_conflict {
             let mut pick = None;
@@ -1504,7 +1509,7 @@ impl App {
                 .frame(frame)
                 .show(ctx, |ui| {
                     ui.colored_label(WARNING, "changed on disk");
-                    ui.colored_label(BORDER, "─".repeat(52));
+                    theme::rule(ui);
                     ui.colored_label(
                         TEXT,
                         format!(
@@ -1513,24 +1518,8 @@ impl App {
                             if c.places == 1 { "" } else { "s" }
                         ),
                     );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("keep mine").clicked() {
-                            pick = Some(false);
-                        }
-                        if ui.button("take disk").clicked() {
-                            pick = Some(true);
-                        }
-                        let label = if c.diff.is_some() { "hide diff" } else { "show diff" };
-                        if ui.button(label).clicked() {
-                            c.diff = match c.diff {
-                                Some(_) => None,
-                                None => Some(reload::diff(&self.doc.text, &c.theirs, 2)),
-                            };
-                        }
-                    });
                     if let Some(d) = &c.diff {
-                        ui.add_space(6.0);
+                        ui.add_space(theme::GAP_M);
                         egui::ScrollArea::vertical()
                             .max_height(ctx.content_rect().height() * 0.5)
                             .max_width(ctx.content_rect().width() * 0.7)
@@ -1552,11 +1541,27 @@ impl App {
                             });
                         ui.colored_label(DIM, "- yours (the buffer) · + the disk's");
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(theme::GAP_M);
                     ui.colored_label(
                         DIM,
                         "keep mine: saving overwrites the disk · take disk: Ctrl+Z gets yours back",
                     );
+                    // No primary button: neither side is the safe default.
+                    theme::footer(ui, |ui| {
+                        if ui.button("take disk").clicked() {
+                            pick = Some(true);
+                        }
+                        if ui.button("keep mine").clicked() {
+                            pick = Some(false);
+                        }
+                        let label = if c.diff.is_some() { "hide diff" } else { "show diff" };
+                        if ui.button(label).clicked() {
+                            c.diff = match c.diff {
+                                Some(_) => None,
+                                None => Some(reload::diff(&self.doc.text, &c.theirs, 2)),
+                            };
+                        }
+                    });
                 });
             // No silent default: Esc only hides the diff.
             if esc && let Some(c) = &mut self.disk_conflict {
@@ -1572,28 +1577,28 @@ impl App {
                 .frame(frame)
                 .show(ctx, |ui| {
                     ui.colored_label(WARNING, "newer on disk");
-                    ui.colored_label(BORDER, "─".repeat(52));
+                    theme::rule(ui);
                     ui.colored_label(
                         TEXT,
                         format!("{name} changed on disk since it was loaded or saved."),
                     );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        for (label, c) in [
-                            ("overwrite", SaveChoice::Overwrite),
-                            ("merge", SaveChoice::Merge),
-                            ("cancel", SaveChoice::Cancel),
-                        ] {
-                            if ui.button(label).clicked() {
-                                pick = Some(c);
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
+                    ui.add_space(theme::GAP_M);
                     ui.colored_label(
                         DIM,
                         "merge: take the disk's changes into the buffer first · Esc cancels",
                     );
+                    // Right to left: merge, the safe choice, is the primary.
+                    theme::footer(ui, |ui| {
+                        if ui.add(theme::primary("merge")).clicked() {
+                            pick = Some(SaveChoice::Merge);
+                        }
+                        if ui.button("overwrite").clicked() {
+                            pick = Some(SaveChoice::Overwrite);
+                        }
+                        if ui.button("cancel").clicked() {
+                            pick = Some(SaveChoice::Cancel);
+                        }
+                    });
                 });
             if r.should_close() && pick.is_none() {
                 pick = Some(SaveChoice::Cancel);
@@ -2917,7 +2922,7 @@ Ctrl+Shift+O (NORMAL): choose a file
             .fill(theme::PANEL)
             .stroke(Stroke::new(1.0, ACCENT))
             .corner_radius(CornerRadius::same(4))
-            .inner_margin(6.0)
+            .inner_margin(theme::margin(theme::PAD_POPUP))
             .show(&mut child, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
@@ -3629,7 +3634,8 @@ Ctrl+Shift+O (NORMAL): choose a file
     }
 
     fn preview_pane(&mut self, ui: &mut Ui) {
-        let tabs_h = theme::row_height(ui) + 4.0;
+        // A horizontal row is at least a control tall (`interact_size`).
+        let tabs_h = theme::row_height(ui).max(theme::ROW_H) + theme::GAP_S;
         let avail = ui.available_rect_before_wrap();
         let side = (avail.width()).min(avail.height() - tabs_h).max(16.0);
         let img = Rect::from_min_size(
@@ -3672,14 +3678,19 @@ Ctrl+Shift+O (NORMAL): choose a file
                 .is_some_and(|l| l.generation != self.doc.generation);
         if stale && self.texture.is_some() && !self.no_outputs() {
             let msg = if self.doc.compiled.has_errors() {
-                " errors · showing last good bake ".to_string()
+                "errors · showing last good bake".to_string()
             } else if let Some(c) = self.compiling_text() {
-                format!(" {c} ")
+                c
             } else {
-                " baking… ".to_string()
+                "baking…".to_string()
             };
+            // A badge in the image's corner: button padding around the
+            // text, inset by a small gap (#156).
             let g = p.layout_no_wrap(msg, theme::mono(), BG);
-            let r = Rect::from_min_size(img.left_top() + vec2(4.0, 4.0), g.size());
+            let r = Rect::from_min_size(
+                img.left_top() + vec2(theme::GAP_S, theme::GAP_S),
+                g.size() + theme::PAD_BUTTON * 2.0,
+            );
             p.rect_filled(
                 r,
                 CornerRadius::ZERO,
@@ -3689,13 +3700,13 @@ Ctrl+Shift+O (NORMAL): choose a file
                     DIM
                 },
             );
-            p.galley(r.min, g, BG);
+            p.galley(r.min + theme::PAD_BUTTON, g, BG);
         }
         // Output tabs: [1]height [2]normal …
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                pos2(avail.left(), img.bottom() + 2.0),
-                vec2(avail.width(), tabs_h),
+                pos2(avail.left(), img.bottom() + theme::GAP_S),
+                vec2(avail.width(), tabs_h - theme::GAP_S),
             )),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3823,8 +3834,10 @@ Ctrl+Shift+O (NORMAL): choose a file
                                 if self.param_picker.is_some_and(|(j, _)| j == i) {
                                     picker_at = Some((i, rgba, alpha, r.left_bottom()));
                                 }
-                                ui.add_space(ui.available_width() - theme::char_width(ui) * 5.0);
-                                ui.colored_label(DIM, "color");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| ui.colored_label(DIM, "color"),
+                                );
                                 return;
                             }
                             let v0 = p.value.get(k).copied().unwrap_or(0.0);
@@ -3998,7 +4011,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                     ui.colored_label(color, l);
                 }
                 if !self.log.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(theme::GAP_S);
                     for l in &self.log {
                         ui.colored_label(DIM, l);
                     }
@@ -4015,6 +4028,10 @@ Ctrl+Shift+O (NORMAL): choose a file
         let rect = ui.available_rect_before_wrap();
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
+        // The bar padding from the window's edges; items clip at the right.
+        let inner = rect.shrink2(vec2(theme::PAD_BAR, 0.0));
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        ui.set_clip_rect(inner);
         ui.horizontal_centered(|ui| {
             if let Overlay::Command(input) = &mut self.overlay {
                 ui.colored_label(ACCENT, ":");
@@ -4075,7 +4092,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 // A new pipeline compiles in the background (#138); the
                 // preview keeps its last image meanwhile.
                 ui.colored_label(ACCENT, c).on_hover_text(
-                    "a structural edit: the GPU shader compiles in the background;                      the preview shows the last image until it is done",
+                    "a structural edit: the GPU shader compiles in the background; the preview shows the last image until it is done",
                 );
                 sep(ui);
             }
@@ -4186,10 +4203,18 @@ Ctrl+Shift+O (NORMAL): choose a file
         let rect = ui.max_rect();
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
+        // The bar padding from the window's edge; the bar's height centres
+        // the titles.
+        let inner = rect.shrink2(vec2(theme::PAD_BAR, 0.0));
+        let ui = &mut ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 widgets::menu_keys(ui);
-                ui.set_min_width(220.0);
+                ui.set_min_width(MENU_W);
                 for op in Op::ALL {
                     if op == Op::Exit {
                         // Every path argument (#99).
@@ -4409,19 +4434,15 @@ Ctrl+Shift+O (NORMAL): choose a file
         let dirty = self.doc.dirty();
         let running = self.export_job.is_some();
         let r = egui::Modal::new(Id::unique("isoline-export"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, ACCENT))
-                    .inner_margin(12.0),
-            )
+            .frame(theme::dialog_frame())
             .show(ctx, |ui| {
                 let mut text_ids = Vec::new();
                 // A fixed width, so the dialog does not shift as its
                 // contents change.
-                ui.set_width(600.0);
-                ui.colored_label(ACCENT, "export textures");
-                ui.colored_label(BORDER, "─".repeat(72));
+                // Narrower in a small window, so it never runs off screen.
+                let room = ctx.content_rect().width() - 2.0 * (theme::PAD_DIALOG + theme::GAP_L);
+                ui.set_width(EXPORT_W.min(room).max(EXPORT_LABEL_W * 4.0));
+                theme::dialog_title(ui, "export textures");
                 let export::Dialog {
                     settings: s,
                     size_text,
@@ -4432,9 +4453,11 @@ Ctrl+Shift+O (NORMAL): choose a file
                     error,
                     ..
                 } = &mut d;
+                // Labels on one column, values on a second.
                 egui::Grid::new("isoline-export-settings")
                     .num_columns(2)
-                    .spacing([12.0, 6.0])
+                    .min_col_width(EXPORT_LABEL_W)
+                    .spacing([theme::GAP_L, theme::GAP_S])
                     .show(ui, |ui| {
                         ui.colored_label(DIM, "folder");
                         ui.horizontal(|ui| {
@@ -4446,7 +4469,9 @@ Ctrl+Shift+O (NORMAL): choose a file
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut s.folder)
                                     .hint_text(hint)
-                                    .desired_width(380.0),
+                                    .desired_width(
+                                        (ui.available_width() - EXPORT_BROWSE_W).max(120.0),
+                                    ),
                             );
                             text_ids.push(r.id);
                             if ui.button("Browse…").clicked() {
@@ -4484,11 +4509,12 @@ Ctrl+Shift+O (NORMAL): choose a file
                         });
                         ui.end_row();
                     });
-                ui.add_space(6.0);
+                ui.add_space(theme::GAP_L);
                 ui.colored_label(DIM, "outputs");
+                ui.add_space(theme::GAP_XS);
                 egui::Grid::new("isoline-export-outputs")
                     .num_columns(5)
-                    .spacing([12.0, 4.0])
+                    .spacing([theme::GAP_L, theme::GAP_S])
                     .show(ui, |ui| {
                         for r in &mut s.rows {
                             let name = r.name.clone();
@@ -4513,19 +4539,29 @@ Ctrl+Shift+O (NORMAL): choose a file
                             });
                             let t = ui.add_enabled(
                                 r.on,
-                                egui::TextEdit::singleline(&mut r.file).desired_width(240.0),
+                                egui::TextEdit::singleline(&mut r.file)
+                                    .desired_width(ui.available_width().max(120.0)),
                             );
                             text_ids.push(t.id);
                             ui.end_row();
                         }
                     });
-                ui.add_space(6.0);
+                ui.add_space(theme::GAP_L);
                 let where_ = match remember_at {
                     Some((p, true)) => format!("updates this graph's target in {}", p.display()),
                     Some((p, false)) => format!("adds a [[target]] to {}", p.display()),
                     None => "a [[target]] in isoline.toml next to the graph".into(),
                 };
-                ui.checkbox(&mut s.remember, format!("remember settings ({where_})"));
+                // The box on its label's row; where it writes, wrapped
+                // under the label, so a long path never pushes the box down.
+                ui.checkbox(&mut s.remember, "remember settings");
+                let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
+                let under = ui
+                    .available_rect_before_wrap()
+                    .with_min_x(ui.max_rect().left() + indent);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(under), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(where_).color(DIM)).wrap());
+                });
                 if !overrides.is_empty() {
                     ui.colored_label(
                         WARNING,
@@ -4546,28 +4582,25 @@ Ctrl+Shift+O (NORMAL): choose a file
                 if let Some(e) = error {
                     ui.colored_label(ERROR, e.as_str());
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.add_space(theme::GAP_M);
+                ui.colored_label(
+                    DIM,
+                    "Enter export · Tab, then Enter / Space, presses a button · Esc cancel",
+                );
+                // The primary button first: it ends up rightmost.
+                theme::footer(ui, |ui| {
                     let label = if untitled || dirty {
                         "Save and export"
                     } else {
                         "Export"
                     };
-                    if ui
-                        .add_enabled(!running, egui::Button::new(label))
-                        .clicked()
-                    {
+                    if ui.add_enabled(!running, theme::primary(label)).clicked() {
                         action = Some(export::Action::Export);
                     }
                     if ui.button("Cancel").clicked() {
                         action = Some(export::Action::Cancel);
                     }
                 });
-                ui.add_space(4.0);
-                ui.colored_label(
-                    DIM,
-                    "Enter export · Tab, then Enter / Space, presses a button · Esc cancel",
-                );
                 text_ids
             });
         d.text_ids = r.inner;
@@ -4602,32 +4635,30 @@ Ctrl+Shift+O (NORMAL): choose a file
         };
         let mut choice = self.confirm_key.take();
         let r = egui::Modal::new(Id::unique("isoline-confirm"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, ACCENT))
-                    .inner_margin(12.0),
-            )
+            .frame(theme::dialog_frame())
             .show(ctx, |ui| {
-                ui.colored_label(ACCENT, "unsaved changes");
-                ui.colored_label(BORDER, "─".repeat(44));
+                theme::dialog_title(ui, "unsaved changes");
                 ui.colored_label(TEXT, format!("save {} before {what}?", self.doc.name()));
-                ui.add_space(8.0);
+                ui.add_space(theme::GAP_M);
+                ui.colored_label(
+                    DIM,
+                    "Enter save · Tab, then Enter / Space, picks a button · Esc cancel",
+                );
                 let mut ids = Vec::new();
-                ui.horizontal(|ui| {
-                    for c in Choice::ALL {
-                        let b = ui.button(c.label());
+                // Save, the first choice, is the primary: rightmost.
+                theme::footer(ui, |ui| {
+                    for (k, c) in Choice::ALL.into_iter().enumerate() {
+                        let b = if k == 0 {
+                            ui.add(theme::primary(c.label()))
+                        } else {
+                            ui.button(c.label())
+                        };
                         ids.push((b.id, c));
                         if b.clicked() {
                             choice = Some(c);
                         }
                     }
                 });
-                ui.add_space(4.0);
-                ui.colored_label(
-                    DIM,
-                    "Enter save · Tab, then Enter / Space, picks a button · Esc cancel",
-                );
                 ids
             });
         if r.should_close() && choice.is_none() {
@@ -4653,12 +4684,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                     })
                     .collect();
                 egui::Modal::new(Id::unique("palette"))
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(theme::PANEL)
-                            .stroke(Stroke::new(1.0, ACCENT))
-                            .inner_margin(8.0),
-                    )
+                    .frame(theme::popup_frame(ACCENT))
                     .show(ctx, |ui| {
                         ui.set_width(520.0);
                         ui.horizontal(|ui| {
@@ -4671,7 +4697,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                             );
                             r.request_focus();
                         });
-                        ui.colored_label(BORDER, "─".repeat(64));
+                        theme::rule(ui);
                         // ↑ / ↓ and the hovered entry share one selection,
                         // as in the add-node list (#58).
                         let (down, up, moved) = ui.input(|i| {
@@ -4722,20 +4748,17 @@ Ctrl+Shift+O (NORMAL): choose a file
             }
             Overlay::Help => {
                 let r = egui::Modal::new(Id::unique("help"))
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(theme::PANEL)
-                            .stroke(Stroke::new(1.0, ACCENT))
-                            .inner_margin(12.0),
-                    )
+                    .frame(theme::dialog_frame())
                     .show(ctx, |ui| {
-                        ui.colored_label(ACCENT, "isoline editor");
-                        ui.colored_label(BORDER, "─".repeat(60));
+                        theme::dialog_title(ui, "isoline editor");
                         let max_h = ui.ctx().content_rect().height() * 0.75;
                         egui::ScrollArea::vertical()
                             .max_height(max_h)
                             .show(ui, |ui| {
-                                for (group, rows) in HELP {
+                                for (g, (group, rows)) in HELP.iter().enumerate() {
+                                    if g > 0 {
+                                        ui.add_space(theme::GAP_M);
+                                    }
                                     ui.colored_label(DIM, *group);
                                     for (k, d) in *rows {
                                         ui.horizontal(|ui| {
@@ -4745,7 +4768,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                                     }
                                 }
                             });
-                        ui.colored_label(BORDER, "─".repeat(60));
+                        theme::rule(ui);
                         ui.colored_label(DIM, "Esc, ? or q to close");
                         ui.input(|i| {
                             i.key_pressed(Key::Escape)
@@ -5456,8 +5479,8 @@ impl App {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::ZERO, BG);
         let row = theme::row_height(ui);
-        let status_h = row + 6.0;
-        let bar_h = row + 8.0;
+        let status_h = row + 2.0 * theme::STATUS_PAD_Y;
+        let bar_h = row + 2.0 * theme::BAR_PAD_Y;
         let bar = full.with_max_y(full.top() + bar_h);
         let body = Rect::from_min_max(
             pos2(full.left(), bar.bottom()),

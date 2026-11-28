@@ -19,7 +19,7 @@ block cells(freq: int = scale) -> h: float {
     worley(uv, freq=freq, jitter=0.9) |> smoothstep(0.0, 0.6) |> invert
 }
 
-#[pos(300, 180)]
+#[pos(300, 200)]
 block dots(soft: float = soft) -> m: float {
     circle(repeat(uv, 4), 0.08) |> fill(soft=soft)
 }
