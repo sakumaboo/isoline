@@ -241,7 +241,7 @@ pub fn wire(
                 let src = ports::source(nodes, from, out);
                 refactor::unplug(text, compiled, s, &src.name, src.output.as_deref()).map(|u| {
                     let label = format!("disconnected {} → {}", src.text(), name(to));
-                    (u.text, label, format!(" · = {}", u.literal))
+                    (u.text, label, format!(" · now {}", u.literal))
                 })
             }
             None => Err(format!("`{}` has no inputs", name(to))),
@@ -330,8 +330,8 @@ pub fn wire(
 
 /// The edit a literal widget makes (#12, #50, #85, #94): input `input` of
 /// node `n` (inputs past its last are its swatches) set to literal `lit`,
-/// as its undo label and the new text. `None` when `n` has no statement or
-/// no such swatch.
+/// as its undo label (with the value, "set base.freq = 7", #141) and the new
+/// text. `None` when `n` has no statement or no such swatch.
 pub fn set_value(
     text: &str,
     file: &File,
@@ -344,19 +344,19 @@ pub fn set_value(
         // A call argument (#85): written by name when it was omitted,
         // removed when set back to its default.
         Some(p) if matches!(n.form, Form::Call { .. }) => (
-            format!("set {}.{}", n.name, p.name),
+            format!("set {}.{} = {lit}", n.name, p.name),
             args::set_value(text, file, stmt, input, lit),
         ),
         // An expression's literal operand (#94): rewritten in place.
         Some(p) if matches!(n.form, Form::Expr(_)) => (
-            format!("set {}.{}", n.name, p.name),
+            format!("set {}.{} = {lit}", n.name, p.name),
             match args::row(n, input) {
                 Some(args::Row::Lit(k)) => args::set_operand(text, file, stmt, k, lit),
                 _ => Err(format!("{}.{} is not a value", n.name, p.name)),
             },
         ),
         Some(p) => (
-            format!("set {}.{}", n.name, p.name),
+            format!("set {}.{} = {lit}", n.name, p.name),
             literal::set_literal(text, file, stmt, input, lit),
         ),
         // A swatch in the node's strip (#50): its colour literal's span.
@@ -364,7 +364,7 @@ pub fn set_value(
             let j = input - n.inputs.len();
             let s = n.swatches.get(j)?;
             (
-                format!("set {} colour {}", n.name, j + 1),
+                format!("set {} colour {} = {lit}", n.name, j + 1),
                 literal::set_span(text, s.span, lit),
             )
         }

@@ -146,8 +146,11 @@ the graph's folder or absolute; a file on another drive stays absolute.
 
 `isoline.toml` describes a project's targets. `isoline build` and `isoline watch`
 with no paths build every target of the nearest manifest, searching upwards from the
-current folder; `--manifest FILE` names one. Graphs given as paths are baked with
-the manifest's `[defaults]` merged in.
+current folder; `--manifest FILE` names one. A graph given as a path that the
+manifest has a `[[target]]` for is baked as that target (its folder, size, params
+and file names), so `isoline build graphs/x.isoline` writes the same files as
+`isoline build`; flags such as `--size` or `--param` still apply on top. Other
+graphs given as paths are baked with the manifest's `[defaults]` merged in.
 
 ```toml
 [project]

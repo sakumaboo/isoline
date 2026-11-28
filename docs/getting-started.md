@@ -145,7 +145,9 @@ Override the param for one bake, at a smaller size:
 $ isoline build graphs/example.isoline --param scale=12 --size 512
 ```
 
-The cells are smaller now: `scale` sets how many cells fit across the texture. Run
+The cells are smaller now: `scale` sets how many cells fit across the texture. A
+graph that has a target in `isoline.toml` is baked as that target, with the flags
+on top: this writes the same files as `isoline build`, in `out/`, at 512². Run
 `isoline watch` in a second terminal, and every time you save the graph it bakes
 again.
 
@@ -170,8 +172,9 @@ it.
 4. **Add a node.** Hover the output port on the right of the `warp` node and click
    the `+` that appears. Type `invert` and press `Enter`. A new node is added, wired
    from `warp`.
-5. **Wire it in.** Drag from the new node's output port onto the `height` node's
-   `warp` row. Now `height` uses the inverted warp.
+5. **Wire it in.** Drag from the new node's output port onto the `warp` row of the
+   `height` node, anywhere on the row: its name or the dot at its left. Now `height`
+   uses the inverted warp: `let height = cells * mix(0.8, 1.0, invert2)`.
 6. **See the text.** Press `e` to open the code pane. Every change you made is a
    line of text: the node you added is a `let` that calls `invert` on `warp`, its
    `#[pos]` holds where it sits, and `height` now reads it. Press `e` again to close
@@ -183,7 +186,9 @@ Press `?` at any time for the list of keys and mouse actions.
 
 ## Bake from the editor
 
-Press `F5`. The editor bakes every output to disk exactly as `isoline build` would.
+Press `F5`. The editor bakes every output to disk exactly as `isoline build` does
+for the graph's target in `isoline.toml`: the same folder, size and file names
+(`out/example_BaseColor.png`).
 For more control, press `Ctrl+Shift+E` (File → Export…): choose a folder, a size,
 which outputs, PNG or EXR, and the bit depth. Tick **Remember settings** to save
 these choices in `isoline.toml`, so that `isoline build` reproduces the export.

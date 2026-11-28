@@ -16,7 +16,7 @@ use isoline_cli::cmd::graph::model::{self, spec_name};
 use isoline_session::{Error, Permission, Reply, Request};
 use serde_json::{Value, json};
 
-use super::{App, CODE_ID, Overlay};
+use super::{App, CODE_ID, NO_OUTPUTS, Overlay};
 use crate::bakeinfo;
 use crate::canvas::{self, Expand, Hit};
 use crate::doc;
@@ -394,7 +394,9 @@ impl Host for App {
         let submitted = (self.submitted != u64::MAX).then_some(self.submitted);
         let baking = typing
             || submitted.is_some_and(|s| s >= self.doc.generation && self.finished < Some(s));
-        let why = if self.doc.compiled.staged.is_none() || self.doc.compiled.gpu_staged.is_none() {
+        let why = if self.no_outputs() {
+            Some(NO_OUTPUTS.to_string())
+        } else if self.doc.compiled.staged.is_none() || self.doc.compiled.gpu_staged.is_none() {
             Some("the graph does not compile; fix its errors".to_string())
         } else if let Some(e) = &self.bake_error {
             Some(format!("the bake failed: {e}"))
@@ -543,6 +545,9 @@ impl Host for App {
             "preview": {
                 "output": outputs.get(self.output),
                 "outputs": outputs,
+                // Why there is no picture to show, when there is none to
+                // make (#141).
+                "why": self.no_outputs().then_some(NO_OUTPUTS),
                 "channel": self.channel.name(),
                 "tile": self.tile,
                 "size": self.doc.size,
@@ -746,7 +751,9 @@ impl Host for App {
             }
             "node" => {
                 let Some(spec) = req.str("node") else {
-                    return Some(Err(Error::usage("snapshot node needs \"node\"")));
+                    return Some(Err(Error::usage(
+                        "name the node: a `node` snapshot needs `node` (`isoline session snapshot node NAME`)",
+                    )));
                 };
                 let i = match self.node(spec) {
                     Ok(i) => i,

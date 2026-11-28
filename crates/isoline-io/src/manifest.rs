@@ -215,6 +215,17 @@ impl Manifest {
         self.dir.join(&t.graph)
     }
 
+    /// The targets whose graph is the file at `graph` (#141), in manifest
+    /// order: paths are compared after making them absolute, with `.` and
+    /// `..` applied, and without case on Windows.
+    pub fn targets_for(&self, graph: &Path) -> Vec<&Target> {
+        let want = normal_path(graph);
+        self.targets
+            .iter()
+            .filter(|t| normal_path(&self.graph_path(t)) == want)
+            .collect()
+    }
+
     /// Output directory for a target (target > project > `out`).
     pub fn out_dir(&self, t: Option<&Target>) -> PathBuf {
         let d = t
@@ -223,6 +234,27 @@ impl Manifest {
             .unwrap_or("out");
         self.dir.join(d)
     }
+}
+
+/// `p` made absolute (without touching the disk), with `.` dropped and `..`
+/// applied, as components; lower-cased on Windows, where paths ignore case.
+pub fn normal_path(p: &Path) -> Vec<String> {
+    use std::path::Component;
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out: Vec<String> = Vec::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => {
+                let s = c.as_os_str().to_string_lossy().replace('\\', "/");
+                out.push(if cfg!(windows) { s.to_lowercase() } else { s });
+            }
+        }
+    }
+    out
 }
 
 /// Search `start` and its ancestors for `isoline.toml`.

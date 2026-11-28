@@ -21,7 +21,9 @@ has the same list.
   tiled 1×1, 2×2 or 3×3 (`t`), in one channel or all (`c`).
 - **The params pane** has a slider per param: one row per component of a vector
   param, a colour swatch for a `color` param.
-- **The diagnostics pane** lists errors and warnings; click one to jump to it.
+- **The diagnostics pane** lists errors and warnings; click one to jump to it. Below
+  them it shows the log of the last bake (`F5`), export or GPU reset, until the next
+  edit.
 - **The status line** shows the mode, the file, the error and warning count, the
   last bake's backend and time, the preview size and the cursor.
 
@@ -109,8 +111,10 @@ Type a formula into the add-node list to add it as a `let`:
 
 ## Wire
 
-- Drag an output port onto an input row to wire it. This rewrites a block input's
-  binding, that one call argument, or every use of an expression row's name. While
+- Drag an output port onto an input row to wire it: anywhere on the row (its name,
+  value or port dot) counts. This rewrites a block input's binding, that one call
+  argument, or every use of an expression row's name. Dropped on an expression
+  node's header, the wire replaces its source input instead. While
   you drag, inputs that can take the wire are ringed and the others dimmed, with the
   reason as a tooltip.
 - You can also drag from an unwired input onto an output.
@@ -277,8 +281,10 @@ preview reloads it.
 ### Bake and export
 
 - `F5` or `:bake [N]` bakes every output to disk through the same code as
-  `isoline build`, so the files are the same bytes. It bakes the saved file, so save
-  first.
+  `isoline build GRAPH`, so the files are the same bytes. It uses the nearest
+  `isoline.toml` above the graph: a graph with a target there is baked as that
+  target (its folder, size, params and file names), and `:bake N` overrides the
+  size. It bakes the saved file, so save first.
 - `Ctrl+Shift+E`, File → Export… or `:export` opens the export dialog: a folder
   (empty means the graph's folder), a size (256 to 4096, or a typed `N` or `WxH`), the
   backend, and per output a checkbox, PNG or EXR, the bit depth and the file name.
@@ -301,9 +307,14 @@ preview reloads it.
   `ao_from_height` make such an input a pass themselves
   ([Passes](passes.md#multi-tap-builtins)), and warning W0010 points out where they
   cannot.
-- If bakes turn slow (three in a row over 3 s, not counting shader compiles), the
-  status line offers to reset the GPU. `:gpu-reset` does it on request: it opens a new
-  GPU device, as a relaunch would. A lost device is reset by the next bake.
+- If bakes turn slow (three GPU bakes in a row over 3 s each, shader compiles
+  included), the status line says so and gives the tooltip's advice. When the time
+  went into compiling shaders, it says how long the compile took and suggests making
+  the heavy input a `pass`; a GPU reset would not help. Otherwise it offers to reset
+  the GPU. `:gpu-reset` does it on request: it opens a new GPU device, as a relaunch
+  would. A lost device is reset by the next bake.
+- A graph with no `out` has nothing to preview: the preview says ``no outputs: add
+  `out NAME = …` ``.
 
 ### Passes in the editor
 

@@ -1,7 +1,7 @@
 //! Where the preview's bake time goes, and the GPU it ran on (#125): the
 //! status line's tooltip, `isoline session state`'s `bake` object, the
 //! `ISOLINE_PROFILE=1` line per bake, the GPU health line in diagnostics, and
-//! the slow-bake hint ([`SlowBakes`]). All pure, from what the preview
+//! the slow-bake hint ([`SlowBakes`], [`slow_hint`]). All pure, from what the preview
 //! worker reports ([`preview::Done`]).
 
 use std::time::Duration;
@@ -19,41 +19,32 @@ pub const SLOW: Duration = Duration::from_secs(3);
 /// This many slow bakes in a row of one structure show the hint.
 pub const SLOW_RUN: u32 = 3;
 
-/// The slow-bake rule: [`SLOW_RUN`] or more GPU bakes in a row, of programs
-/// with one structure (so no pipeline to compile, only uniforms changed),
-/// each over [`SLOW`], suggest a GPU reset. A device that has turned slow
-/// (#125: 40–50 s bakes cured by a relaunch) shows this way; a graph that is
-/// slow from its first bake shows it too, which is harmless: it is a hint.
-/// The caller leaves shader compile time out of `elapsed`: a reset does not
-/// make compiling faster (#137, [`compile_bound`]).
+/// The slow-bake rule (#141): [`SLOW_RUN`] or more GPU bakes in a row, each
+/// over [`SLOW`] in all (opening the device, compiling shaders and running
+/// them), show the hint ([`slow_hint`]). What it suggests depends on where
+/// the time went: a compile-bound bake ([`compile_bound`], #137) points at
+/// the slow compile, which a GPU reset does not help; any other suggests a
+/// reset, for a device that has turned slow (#125: 40–50 s bakes cured by a
+/// relaunch). CPU bakes don't count: a GPU reset does not help them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlowBakes {
-    /// Slow bakes in a row of the current structure.
+    /// Slow bakes in a row.
     run: u32,
 }
 
 impl SlowBakes {
-    /// Record a finished main bake: on `backend`, taking `elapsed`, with
-    /// the structure of the bake before it or not. Returns the length of the
-    /// slow run when the hint should show.
-    pub fn record(
-        &mut self,
-        backend: PreviewBackend,
-        elapsed: Duration,
-        same_structure: bool,
-    ) -> Option<u32> {
+    /// Record a finished main bake: on `backend`, taking `elapsed` in all.
+    /// Returns the length of the slow run when the hint should show.
+    pub fn record(&mut self, backend: PreviewBackend, elapsed: Duration) -> Option<u32> {
         self.run = match (backend == PreviewBackend::Gpu, elapsed > SLOW) {
-            (true, true) if same_structure => self.run + 1,
-            // The first slow bake of a new structure.
-            (true, true) => 1,
-            // A CPU bake is not helped by a GPU reset; a quick bake ends
-            // the run.
+            (true, true) => self.run + 1,
+            // A quick bake, or a CPU one, ends the run.
             _ => 0,
         };
         (self.run >= SLOW_RUN).then_some(self.run)
     }
 
-    /// After a GPU reset: start counting again.
+    /// After a GPU reset or a failed bake: start counting again.
     pub fn clear(&mut self) {
         self.run = 0;
     }
@@ -78,12 +69,26 @@ pub fn compile_note(compile: Duration) -> String {
     format!("shader compile took {:.1} s", compile.as_secs_f64())
 }
 
-/// The status message of the slow-bake hint.
-pub fn slow_hint(run: u32, elapsed: Duration) -> String {
-    format!(
-        "bakes are slow ({:.0} s, {run} in a row) · reset the GPU? (:gpu-reset)",
-        elapsed.as_secs_f64()
-    )
+/// What to do about a compile-bound bake: the tooltip's line, and the end of
+/// the slow-bake hint.
+pub const COMPILE_ADVICE: &str =
+    "a heavy input read at many offsets makes a large shader (warning W0010): make it a `pass`";
+
+/// What to do about a slow bake that is not compile-bound.
+pub const RESET_ADVICE: &str = "slow or stuck? :gpu-reset opens a new GPU device";
+
+/// The status message of the slow-bake hint, after `run` slow bakes in a
+/// row, the last of them timed `t`. It gives the advice the tooltip does
+/// for that bake.
+pub fn slow_hint(run: u32, t: &Timing) -> String {
+    let head = format!(
+        "bakes are slow ({:.0} s, {run} in a row)",
+        t.elapsed.as_secs_f64()
+    );
+    match compile_bound(t) {
+        Some(c) => format!("{head}: {} · {COMPILE_ADVICE}", compile_note(c)),
+        None => format!("{head} · reset the GPU? (:gpu-reset)"),
+    }
 }
 
 fn ms(d: Duration) -> f64 {
@@ -281,12 +286,9 @@ pub fn tooltip(
                 "{}: a new program's shaders compile once, and a GPU reset does not help",
                 compile_note(c)
             ));
-            lines.push(
-                "a heavy input read at many offsets makes a large shader (warning W0010): make it a `pass`"
-                    .into(),
-            );
+            lines.push(COMPILE_ADVICE.into());
         }
-        None => lines.push("slow or stuck? :gpu-reset opens a new GPU device".into()),
+        None => lines.push(RESET_ADVICE.into()),
     }
     lines.join(
         "
@@ -366,6 +368,7 @@ pub fn bake_json(r: &Report) -> Value {
         "thumbs_ms": r.thumbs.map(ms),
         "gpu": r.device.map(device_json),
         "slow": r.slow,
+        "hint": r.slow.map(|n| slow_hint(n, t)),
         "compile": compile_bound(t).map(compile_note),
         "error": r.error,
     })
@@ -414,42 +417,72 @@ mod tests {
         Duration::from_secs_f64(s)
     }
 
+    /// #141: the whole bake counts, compiles included, whatever its
+    /// structure.
     #[test]
-    fn three_slow_bakes_of_one_structure_suggest_a_reset() {
+    fn three_slow_bakes_in_a_row_show_the_hint() {
         let mut s = SlowBakes::default();
-        // The first bake of a structure (it compiles) starts the run.
-        assert_eq!(s.record(GPU, secs(40.0), false), None);
-        assert_eq!(s.record(GPU, secs(41.0), true), None);
-        assert_eq!(s.record(GPU, secs(45.0), true), Some(3));
-        assert_eq!(s.record(GPU, secs(45.0), true), Some(4));
+        assert_eq!(s.record(GPU, secs(40.0)), None);
+        assert_eq!(s.record(GPU, secs(41.0)), None);
+        assert_eq!(s.record(GPU, secs(45.0)), Some(3));
+        assert_eq!(s.record(GPU, secs(45.0)), Some(4));
         // A quick bake ends it.
-        assert_eq!(s.record(GPU, secs(0.2), true), None);
-        assert_eq!(s.record(GPU, secs(4.0), true), None);
-        assert_eq!(s.record(GPU, secs(4.0), true), None);
-        // A structural edit starts a new run, counting itself.
-        assert_eq!(s.record(GPU, secs(4.0), false), None);
-        assert_eq!(s.record(GPU, secs(4.0), true), None);
-        assert_eq!(s.record(GPU, secs(4.0), true), Some(3));
+        assert_eq!(s.record(GPU, secs(0.2)), None);
+        assert_eq!(s.record(GPU, secs(4.0)), None);
+        assert_eq!(s.record(GPU, secs(4.0)), None);
+        assert_eq!(s.record(GPU, secs(4.0)), Some(3));
         // Exactly 3 s is not slow.
         let mut s = SlowBakes::default();
         for _ in 0..5 {
-            assert_eq!(s.record(GPU, SLOW, true), None);
+            assert_eq!(s.record(GPU, SLOW), None);
         }
-        // CPU bakes never suggest a GPU reset.
+        // CPU bakes never show it.
         for _ in 0..5 {
-            assert_eq!(s.record(PreviewBackend::Cpu, secs(10.0), true), None);
+            assert_eq!(s.record(PreviewBackend::Cpu, secs(10.0)), None);
         }
         // Nor after a reset, until the run builds up again.
         let mut s = SlowBakes::default();
         for _ in 0..3 {
-            s.record(GPU, secs(10.0), true);
+            s.record(GPU, secs(10.0));
         }
         s.clear();
-        assert_eq!(s.record(GPU, secs(10.0), true), None);
+        assert_eq!(s.record(GPU, secs(10.0)), None);
+        // Not compile-bound: a reset.
+        let mut t = timing();
+        t.elapsed = secs(42.4);
+        t.gpu.as_mut().unwrap().gpu = secs(42.0);
         assert_eq!(
-            slow_hint(3, secs(42.4)),
+            slow_hint(3, &t),
             "bakes are slow (42 s, 3 in a row) · reset the GPU? (:gpu-reset)"
         );
+        // Compile-bound (the UX test's 19 s compiles): the compile, as the
+        // tooltip says, and no reset.
+        let g = t.gpu.as_mut().unwrap();
+        g.compile = secs(18.5);
+        g.pipeline = secs(18.6);
+        g.gpu = secs(0.2);
+        t.elapsed = secs(19.0);
+        let hint = slow_hint(3, &t);
+        assert_eq!(
+            hint,
+            format!(
+                "bakes are slow (19 s, 3 in a row): shader compile took 18.5 s · {COMPILE_ADVICE}"
+            )
+        );
+        let tip = tooltip(GPU, 1, &t, None, None);
+        assert!(tip.contains(&compile_note(secs(18.5))), "{tip}");
+        assert!(tip.contains(COMPILE_ADVICE), "{tip}");
+        assert!(!hint.contains("gpu-reset") && !tip.contains("gpu-reset"));
+        let json = bake_json(&Report {
+            backend: GPU,
+            generation: 1,
+            timing: &t,
+            thumbs: None,
+            device: None,
+            slow: Some(3),
+            error: None,
+        });
+        assert_eq!(json["hint"], hint);
     }
 
     #[test]

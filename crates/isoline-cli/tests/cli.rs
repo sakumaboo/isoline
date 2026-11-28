@@ -201,6 +201,68 @@ fn init_then_build_from_manifest() {
     assert_eq!(code, 2, "{err}");
 }
 
+/// `isoline build FILE` inside a project bakes a graph the manifest has a
+/// target for as that target (#141): its file names, size and folder, with
+/// the flags given on top. A graph with no target gets the defaults.
+#[test]
+fn building_a_file_uses_its_manifest_target() {
+    let dir = scratch("file-target");
+    let (code, _, err) = run(bin().arg("init").arg(&dir));
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(
+        dir.join("isoline.toml"),
+        "[defaults]\nsize = 16\nbackend = \"cpu\"\n\n[[target]]\ngraph = \"graphs/example.isoline\"\nsize = 24\n  [target.outputs.albedo]\n  file = \"example_BaseColor.png\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("graphs/other.isoline"),
+        "out a = fbm(uv, freq=4)\n",
+    )
+    .unwrap();
+    let out = dir.join("out");
+    // From the project's root, and from below it with a different spelling.
+    for (cwd, file) in [
+        (dir.clone(), "graphs/example.isoline"),
+        (dir.join("graphs"), "./../graphs/example.isoline"),
+    ] {
+        let _ = std::fs::remove_dir_all(&out);
+        let (code, _, err) = run(bin()
+            .current_dir(&cwd)
+            .args(["build", file, "--param", "scale=3"]));
+        assert_eq!(code, 0, "{err}");
+        assert!(out.join("example_BaseColor.png").is_file(), "{err}");
+        assert!(!out.join("example_albedo.png").exists(), "{err}");
+        assert_eq!(
+            png_size(&out.join("example_height.png")),
+            (24, 24),
+            "the target's size"
+        );
+    }
+    // Flags still win over the target.
+    let (code, _, err) = run(bin().current_dir(&dir).args([
+        "build",
+        "graphs/example.isoline",
+        "--size",
+        "8",
+        "--force",
+    ]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(png_size(&out.join("example_height.png")), (8, 8));
+    // A graph the manifest doesn't list: the defaults.
+    let (code, _, err) = run(bin()
+        .current_dir(&dir)
+        .args(["build", "graphs/other.isoline"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(png_size(&dir.join("out/other_a.png")), (16, 16));
+}
+
+/// A PNG's width and height, from its IHDR chunk.
+fn png_size(p: &Path) -> (u32, u32) {
+    let b = std::fs::read(p).unwrap();
+    let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    (be(16), be(20))
+}
+
 #[test]
 fn incremental_builds_skip_fresh_targets() {
     let dir = scratch("incremental");
