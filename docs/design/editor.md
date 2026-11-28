@@ -126,9 +126,11 @@ tints its header with 18% of it. The canvas zooms between 0.25× and 2×.
 - **Preview bakes.** The preview worker keeps one shared GPU handle. After each GPU
   bake it reads the device's health: degraded adds a diagnostics line; lost shows in
   the status line and the next bake opens a new device. Three or more GPU bakes in a
-  row of one program structure, each over 3 s, show a hint to reset the GPU
-  (`bakeinfo::SlowBakes`). `:gpu-reset` drops the device, the pipeline cache and the
-  GPU pass cache (the CPU pass cache stays) and bakes again.
+  row, each over 3 s in all (compiles included), show the slow-bake hint
+  (`bakeinfo::SlowBakes`, `bakeinfo::slow_hint`): on a compile-bound bake it names
+  the compile time and suggests a pass, as the tooltip does; otherwise a GPU reset.
+  `:gpu-reset` drops the device, the pipeline cache and the GPU pass cache (the CPU
+  pass cache stays) and bakes again.
 - **Thumbnails** are extra low-resolution outputs of the same program
   (`compile_with_extra_outputs`, also used by `isoline build --only`). While previews
   are hidden, no thumbnail program is built.

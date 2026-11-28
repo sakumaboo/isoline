@@ -453,13 +453,13 @@ pub fn apply_one(text: &str, path: Option<&Path>, e: &Edit) -> Result<(String, S
             let lit = typed_value(&n.inputs[k], value)?;
             let (label, r) = actions::set_value(text, m.file(), n, k, &lit)
                 .ok_or_else(|| format!("`{node}` has no statement"))?;
-            Ok((r?, step(label, format!(" = {lit}"))))
+            Ok((r?, step(label, String::new())))
         }
         Edit::Dup(node) => {
             let s = m.stmt(node)?;
             let d = refactor::duplicate(text, m.file(), &[(s, None)])?;
-            let note = format!(" as {}", d.names.join(", "));
-            Ok((d.text, step(format!("duplicated {node}"), note)))
+            let label = format!("duplicated {node} as {}", d.names.join(", "));
+            Ok((d.text, step(label, String::new())))
         }
         Edit::Promote(node) => {
             let s = m.stmt(node)?;

@@ -274,20 +274,7 @@ pub fn absolute(p: &Path) -> PathBuf {
 /// `p`'s components with `.` dropped and `..` applied; compared without
 /// case on Windows.
 fn normal(p: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for c in absolute(p).components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => {
-                let s = c.as_os_str().to_string_lossy().replace('\\', "/");
-                out.push(if cfg!(windows) { s.to_lowercase() } else { s });
-            }
-        }
-    }
-    out
+    isoline_io::manifest::normal_path(p)
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -462,6 +449,38 @@ pub struct Outcome {
     pub remembered: Option<Result<PathBuf, String>>,
 }
 
+/// F5 / `:bake` (#141): `isoline build GRAPH [--size N]` in-process, with
+/// the graph's own manifest (the nearest `isoline.toml` from its folder up,
+/// as Export finds it; none if there is none, whatever the editor's working
+/// folder). A graph the manifest has a target for is baked as that target:
+/// its file names, folder, size and params. Returns the exit code and the
+/// lines `build` printed.
+pub fn bake(graph: &Path, size: Option<(u32, u32)>) -> (u8, Vec<String>) {
+    let term = isoline_cli::term::Term::capture();
+    let args = BuildArgs {
+        paths: vec![graph.to_path_buf()],
+        size,
+        manifest: find_manifest(graph),
+        ..BuildArgs::default()
+    };
+    let manifest = match &args.manifest {
+        Some(p) => Manifest::load(p)
+            .map(Some)
+            .map_err(|e| (isoline_cli::EXIT_USAGE, e.to_string())),
+        None => Ok(None),
+    };
+    let code = match manifest.and_then(|m| build::resolve_targets(&args, m.as_ref())) {
+        Ok(targets) => {
+            build::build_targets(&term, &build::Baker::default(), &targets, &args.compile)
+        }
+        Err((code, msg)) => {
+            term.verb("error", msg);
+            code
+        }
+    };
+    (code, term.take_lines())
+}
+
 /// Run an export: `isoline build` on the graph with the dialog's settings,
 /// then, if asked and the bake succeeded, write the manifest target.
 pub fn run(job: &Job) -> Outcome {
@@ -479,6 +498,9 @@ pub fn run(job: &Job) -> Outcome {
     };
     let code = match manifest.and_then(|m| build::resolve_targets(&args, m.as_ref())) {
         Ok(mut targets) => {
+            // The dialog's settings make every manifest target of the graph
+            // the same export: bake it once.
+            targets.truncate(1);
             for t in &mut targets {
                 s.apply(t);
             }
@@ -1178,6 +1200,29 @@ size  = 64
         assert_eq!(back.rows, s.rows);
         assert_eq!(back.size, (80, 40));
         assert!(same_path(&t.out_dir, &root.join("tex")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F5 bakes as `isoline build` does for the graph's manifest target
+    /// (#141): the target's file names and folder, with the manifest found
+    /// from the graph's folder, not the editor's working folder.
+    #[test]
+    fn f5_bakes_the_manifest_target() {
+        let root = temp("f5");
+        let graph = root.join("graphs/example.isoline");
+        std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+        std::fs::write(&graph, crate::doc::STARTER).unwrap();
+        std::fs::write(
+            root.join(MANIFEST_NAME),
+            "[project]\nout_dir = \"tex\"\n[defaults]\nbackend = \"cpu\"\n\n[[target]]\ngraph = \"graphs/example.isoline\"\n  [target.outputs.albedo]\n  file = \"example_BaseColor.png\"\n",
+        )
+        .unwrap();
+        let (code, lines) = bake(&graph, Some((16, 16)));
+        assert_eq!(code, 0, "{lines:#?}");
+        let tex = root.join("tex");
+        assert!(tex.join("example_BaseColor.png").is_file(), "{lines:#?}");
+        assert!(tex.join("example_height.png").is_file(), "{lines:#?}");
+        assert!(!tex.join("example_albedo.png").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -146,7 +146,10 @@ fn session_commands_reach_the_editor() {
     assert_eq!(code, 2, "{err}");
     let (code, _, err) = isoline(&e, &["session", "snapshot", "node"]);
     assert_eq!(code, 2, "{err}");
-    assert!(err.contains("snapshot node NAME"), "{err}");
+    assert!(
+        err.contains("name the node: `isoline session snapshot node NAME`"),
+        "{err}"
+    );
     let asked = e.asked.lock().unwrap();
     let waits: Vec<&Value> = asked
         .iter()

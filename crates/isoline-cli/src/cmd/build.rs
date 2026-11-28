@@ -257,7 +257,21 @@ pub fn resolve_targets(
     if files.is_empty() {
         return Err((EXIT_USAGE, "no .isoline files found".into()));
     }
-    Ok(files.into_iter().map(|f| base(None, f)).collect())
+    // A graph the manifest has a target for is baked as that target (#141):
+    // its file names, size, params and folder, under the flags given here,
+    // so `isoline build FILE` and `isoline build` write the same files.
+    // Other graphs get the `[defaults]`.
+    Ok(files
+        .into_iter()
+        .flat_map(|f| {
+            let mine = m.map(|m| m.targets_for(&f)).unwrap_or_default();
+            if mine.is_empty() {
+                vec![base(None, f)]
+            } else {
+                mine.into_iter().map(|t| base(Some(t), f.clone())).collect()
+            }
+        })
+        .collect())
 }
 
 pub fn run(args: &BuildArgs) -> u8 {
