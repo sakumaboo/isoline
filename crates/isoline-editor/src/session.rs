@@ -68,6 +68,9 @@ pub struct Freshness {
     pub shown: Option<u64>,
     /// A bake newer than `shown` is on its way (or about to be submitted).
     pub baking: bool,
+    /// The bake on its way waits for its GPU shader to compile (#138): the
+    /// seconds it has waited so far. Part of `baking`.
+    pub compiling: Option<f64>,
     /// Why no bake of `generation` is coming, when none is: the last bake's
     /// error, a graph that does not compile, a cancelled bake.
     pub why: Option<String>,
@@ -87,6 +90,7 @@ impl Freshness {
             "current_generation": self.generation,
             "stale": self.stale(),
             "baking": self.baking,
+            "compiling": self.compiling.is_some(),
         });
         if self.stale()
             && !self.baking
@@ -409,8 +413,13 @@ impl Agent {
             let mut extra = f.to_json(self.revision);
             extra["waited"] = json!(round_ms(now - w.since));
             if f.stale() && f.baking {
+                let what = if f.compiling.is_some() {
+                    "was still compiling its GPU shader"
+                } else {
+                    "was still running"
+                };
                 extra["why"] = json!(format!(
-                    "the bake of generation {} was still running after {:.1} s",
+                    "the bake of generation {} {what} after {:.1} s",
                     f.generation,
                     (now - w.since).as_secs_f64()
                 ));
@@ -786,6 +795,8 @@ pub mod headless {
         pub baked: Option<u64>,
         /// A bake is on its way.
         pub baking: bool,
+        /// It waits for its shader to compile (#138).
+        pub compiling: bool,
     }
 
     impl Headless {
@@ -812,6 +823,7 @@ pub mod headless {
                 framed: Vec::new(),
                 baked: None,
                 baking: false,
+                compiling: false,
             }
         }
 
@@ -819,6 +831,7 @@ pub mod headless {
         pub fn bake(&mut self) {
             self.baked = Some(self.doc.generation);
             self.baking = false;
+            self.compiling = false;
         }
 
         pub fn undo(&mut self) -> Option<String> {
@@ -857,6 +870,7 @@ pub mod headless {
                 generation: self.doc.generation,
                 shown: self.baked,
                 baking: self.baking,
+                compiling: self.compiling.then_some(0.5),
                 why: None,
             }
         }
@@ -1433,6 +1447,36 @@ mod tests {
         let v = rx.try_recv().unwrap().unwrap();
         assert_eq!(v["stale"], true, "{v}");
         assert!(v["why"].as_str().unwrap().contains("still running"), "{v}");
+        assert_eq!(v["compiling"], false, "{v}");
+        // A bake held for its shader compile (#138) says so; `baking` and
+        // `stale` stay as they were.
+        r.host.compiling = true;
+        let shot = r.ask(
+            "snapshot",
+            json!({"what": "preview", "out": "/x.png", "wait": 0}),
+        );
+        assert_eq!(
+            (&shot["stale"], &shot["baking"], &shot["compiling"]),
+            (&json!(true), &json!(true), &json!(true)),
+            "{shot}"
+        );
+        assert!(r.agent.handle(&mut r.host, &req, &tx).is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        r.agent.tick(&mut r.host);
+        let v = rx.try_recv().unwrap().unwrap();
+        assert!(
+            v["why"]
+                .as_str()
+                .unwrap()
+                .contains("compiling its GPU shader"),
+            "{v}"
+        );
+        r.host.bake();
+        let shot = r.ask("snapshot", json!({"what": "preview", "out": "/x.png"}));
+        assert_eq!(
+            (&shot["stale"], &shot["compiling"]),
+            (&json!(false), &json!(false))
+        );
         // The server thread waits long enough for it.
         assert_eq!(
             answer_timeout(&req),

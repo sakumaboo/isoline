@@ -11,16 +11,22 @@
 //! coordinate. A block graph and its flat equivalent lower to identical IR
 //! (`tests/blocks.rs`).
 //!
-//! Params lower in one of two ways ([`Mode`]). [`Mode::Folded`] folds every
-//! param into the ops: the canonical program, which the CPU bakes. In
-//! [`Mode::Uniform`] every *non-structural* param is a uniform slot instead
-//! ([`isoline_core::Op::Param`]), so a change to it keeps the program's
-//! structure and the GPU reuses its pipeline (docs/design/compiler.md). A
-//! constant sub-expression of such params (`gap * 0.5`) becomes one slot
-//! holding the value the checker folded, so the slots hold exactly the
-//! constants the folded program has. A param is *structural* when a builtin
-//! needs its value at compile time ([`Lowerer::konst`]); [`lower_uniform`]
-//! finds those by lowering until no new one turns up.
+//! Params and literals lower in one of two ways ([`Mode`]). [`Mode::Folded`]
+//! folds every param and literal into the ops: the canonical program, which
+//! the CPU bakes. In [`Mode::Uniform`] every *non-structural* param and
+//! every non-structural value written in the source (a number,
+//! [`TKind::Literal`]; a colour literal; `hex`'s text) is a uniform slot
+//! instead ([`isoline_core::Op::Param`]), so a change to its value keeps the
+//! program's structure and the GPU reuses its pipeline
+//! (docs/design/compiler.md, #66, #138). A constant sub-expression of such
+//! values (`gap * 0.5`) becomes one slot holding the value the checker
+//! folded, so the slots hold exactly the constants the folded program has.
+//! A param or literal is *structural* when a builtin needs its value at
+//! compile time: [`Lowerer::konst`] is the one place that decides it, and
+//! [`lower_uniform`] finds them all by lowering until no new one turns up.
+//! A literal is known by its span; the defaults the checker fills in, `pi`
+//! and `true` are [`TKind::Number`]s, always compiled in. Past
+//! [`MAX_UNIFORMS`] slots, further values are compiled in.
 //!
 //! **Passes** (docs/design/passes.md). A `pass` item is lowered once,
 //! the first time something reads it: its value is lowered with `uv` bound to
@@ -55,14 +61,37 @@ use crate::builtins::{Kind, Param};
 use crate::check::{Checked, CheckedImage, CheckedPass, TArg, TCall, TExpr, TKind, param_refs};
 use crate::diag::{Diagnostic, Span};
 
-/// How params lower; see the module docs.
+/// How params and literals lower; see the module docs.
 #[derive(Clone, Copy, Debug)]
 pub enum Mode<'s> {
-    /// Every param is folded into the ops.
+    /// Every param and literal is folded into the ops.
     Folded,
-    /// Params not marked in the slice (by param index) are uniform slots.
-    Uniform(&'s [bool]),
+    /// The params and literals not in [`Structural`] are uniform slots.
+    Uniform(&'s Structural),
 }
+
+/// The values a builtin needs at compile time ([`Lowerer::konst`]), which
+/// stay compiled into the GPU's program.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Structural {
+    /// Per param (by index).
+    pub params: Vec<bool>,
+    /// Literals ([`TKind::Literal`]), by span.
+    pub literals: BTreeSet<Span>,
+}
+
+/// What [`Lowerer::konst`] found structural in one lowering.
+#[derive(Clone, Debug, Default)]
+pub struct Consumed {
+    pub params: BTreeSet<usize>,
+    pub literals: BTreeSet<Span>,
+}
+
+/// The most uniform slots a program has: the `vec4`s after the 32-byte head
+/// of the uniform block fill 16 KiB, the smallest uniform binding wgpu's
+/// downlevel limits allow. Past it, a param or literal is compiled in (so
+/// editing it recompiles); few graphs come close.
+pub const MAX_UNIFORMS: usize = (16384 - 32) / 4;
 
 /// The compile-time value of a builtin argument that only *may* be constant
 /// ([`Lowerer::konst_opt`]).
@@ -157,13 +186,15 @@ pub struct Lowerer<'a> {
     pub diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
     /// `Some(structural)` in [`Mode::Uniform`].
-    structural: Option<&'a [bool]>,
+    structural: Option<&'a Structural>,
     /// Uniform slots by the structure of the expression they hold.
     slots: HashMap<String, Reg>,
-    /// Params whose value a builtin needed at compile time.
-    consumed: RefCell<BTreeSet<usize>>,
+    /// Params and literals whose value a builtin needed at compile time.
+    consumed: RefCell<Consumed>,
     /// The params each let uses ([`param_refs`]).
     let_params: RefCell<HashMap<usize, Vec<usize>>>,
+    /// The literals each let uses ([`literal_refs`]).
+    let_literals: RefCell<HashMap<usize, Vec<Span>>>,
 }
 
 /// Lower a checked graph to an optimised staged program.
@@ -177,15 +208,15 @@ pub fn lower(
     (p, diags)
 }
 
-/// Lower a checked graph with params as `mode` says. Also returns the
-/// params a builtin needed at compile time.
+/// Lower a checked graph with params and literals as `mode` says. Also
+/// returns the ones a builtin needed at compile time.
 pub fn lower_mode(
     checked: &Checked,
     width: u32,
     height: u32,
     cli_seed: i64,
     mode: Mode,
-) -> (Staged, Vec<Diagnostic>, BTreeSet<usize>) {
+) -> (Staged, Vec<Diagnostic>, Consumed) {
     let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for o in &checked.outputs {
@@ -207,40 +238,63 @@ pub fn lower_mode(
 /// or outs of the checked tree, with its size ([`lower_lets`]).
 pub type ExtraLets<'l> = (&'l [(String, TExpr)], u32, u32);
 
-/// Lower with every non-structural param as a uniform slot (the GPU's
-/// program), and the lets in `extra` the same way (as [`lower_lets`]).
-/// Returns the main program, the extra one (when `extra` is given) and, per
-/// param, whether it is structural (docs/design/compiler.md).
+/// The GPU's program ([`lower_uniform`]): its stages, the extra program,
+/// and what stays compiled in.
+pub struct Uniform {
+    pub main: Staged,
+    pub extra: Option<Staged>,
+    /// Per param: does its value shape the program (docs/design/compiler.md)?
+    pub structural_params: Vec<bool>,
+    /// The literals compiled in, by span: the ones a builtin needs at
+    /// compile time. Every other literal is a uniform slot.
+    pub structural_literals: BTreeSet<Span>,
+}
+
+/// Lower with every non-structural param and literal as a uniform slot (the
+/// GPU's program), and the lets in `extra` the same way (as [`lower_lets`]).
+/// Returns the main program, the extra one (when `extra` is given) and what
+/// is structural (docs/design/compiler.md).
 pub fn lower_uniform(
     checked: &Checked,
     width: u32,
     height: u32,
     cli_seed: i64,
     extra: Option<ExtraLets>,
-) -> (Staged, Option<Staged>, Vec<bool>) {
+) -> Uniform {
     let n = checked.params.len();
-    // Lowering needs the value of the params in `structural`; lower again
-    // until it asks for no other (each round adds one at least, so this ends).
-    let mut structural = vec![false; n];
+    // Lowering needs the value of the params and literals in `structural`;
+    // lower again until it asks for no other (each round adds one at least,
+    // so this ends).
+    let mut structural = Structural {
+        params: vec![false; n],
+        literals: BTreeSet::new(),
+    };
     let (main, extra) = loop {
         let mode = Mode::Uniform(&structural);
         let (main, _, mut used) = lower_mode(checked, width, height, cli_seed, mode);
         let extra = extra.map(|(lets, w, h)| {
             let (p, more) = lower_lets_mode(checked, lets, w, h, cli_seed, mode);
-            used.extend(more);
+            used.params.extend(more.params);
+            used.literals.extend(more.literals);
             p
         });
-        let new: Vec<usize> = used.into_iter().filter(|&i| !structural[i]).collect();
-        if new.is_empty() {
+        let new: Vec<usize> = (used.params.iter().copied())
+            .filter(|&i| !structural.params[i])
+            .collect();
+        let lits: Vec<Span> = (used.literals.iter().copied())
+            .filter(|s| !structural.literals.contains(s))
+            .collect();
+        if new.is_empty() && lits.is_empty() {
             break (main, extra);
         }
         for i in new {
-            structural[i] = true;
+            structural.params[i] = true;
         }
+        structural.literals.extend(lits);
     };
     // For the editor's flag: a setting's params, and the params a structural
     // param's value is computed from, shape the program too.
-    let mut flags = structural;
+    let mut flags = structural.params;
     for &i in &checked.setting_params {
         flags[i] = true;
     }
@@ -257,7 +311,12 @@ pub fn lower_uniform(
             break;
         }
     }
-    (main, extra, flags)
+    Uniform {
+        main,
+        extra,
+        structural_params: flags,
+        structural_literals: structural.literals,
+    }
 }
 
 /// Lower some values of the checked tree (block outputs, lets, params or
@@ -287,7 +346,7 @@ fn lower_lets_mode(
     height: u32,
     cli_seed: i64,
     mode: Mode,
-) -> (Staged, BTreeSet<usize>) {
+) -> (Staged, Consumed) {
     let mut lw = Lowerer::new(checked, width, height, cli_seed, mode);
     let mut outputs = Vec::new();
     for (name, e) in lets {
@@ -343,8 +402,9 @@ impl<'a> Lowerer<'a> {
                 Mode::Uniform(s) => Some(s),
             },
             slots: HashMap::new(),
-            consumed: RefCell::new(BTreeSet::new()),
+            consumed: RefCell::new(Consumed::default()),
             let_params: RefCell::new(HashMap::new()),
+            let_literals: RefCell::new(HashMap::new()),
         }
     }
 
@@ -355,12 +415,40 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    /// Does `e` use a param that is a uniform slot (never in folded mode)?
+    /// The literals `e` uses.
+    fn literals_of(&self, e: &TExpr) -> BTreeSet<Span> {
+        let mut out = BTreeSet::new();
+        literal_refs(e, self.lets, &mut self.let_literals.borrow_mut(), &mut out);
+        out
+    }
+
+    /// Does `e` use a param or literal that is a uniform slot (never in
+    /// folded mode)?
     fn uses_uniform(&self, e: &TExpr) -> bool {
         match self.structural {
             None => false,
-            Some(s) => self.params_of(e).iter().any(|&i| !s[i]),
+            Some(s) => {
+                self.params_of(e).iter().any(|&i| !s.params[i])
+                    || (self.literals_of(e).iter()).any(|l| !s.literals.contains(l))
+            }
         }
+    }
+
+    /// A colour written in the source (a colour literal, `hex`'s text) at
+    /// `span`: uniform slots in [`Mode::Uniform`] (no builtin needs a colour
+    /// at compile time), else constants. An opaque colour's alpha stays a
+    /// constant 1, so a gradient of opaque stops is still exactly opaque
+    /// (`mix(1, 1, t)` folds) and editing a colour's RGB keeps the pipeline.
+    pub fn color(&mut self, rgba: [f32; 4], span: Span) -> V {
+        let mut r = [0; 4];
+        for (i, &x) in rgba.iter().enumerate() {
+            r[i] = if self.structural.is_some() && !(i == 3 && x == 1.0) {
+                self.slot(format!("c{}:{}.{i}", span.start, span.end), x)
+            } else {
+                self.c(x)
+            };
+        }
+        V::from_slice(&r)
     }
 
     /// A key naming what a constant scalar expression computes, by its
@@ -370,6 +458,11 @@ impl<'a> Lowerer<'a> {
         match &e.kind {
             TKind::Number(x) => {
                 let _ = write!(out, "{:x}", x.to_bits());
+            }
+            // A literal by where it is, not its value, so a new value keeps
+            // the slots.
+            TKind::Literal(_) => {
+                let _ = write!(out, "s{}:{}", e.span.start, e.span.end);
             }
             TKind::Param { index, .. } => {
                 let _ = write!(out, "p{index}");
@@ -401,10 +494,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The slot holding `value` under `key`.
+    /// The slot holding `value` under `key`; a constant once the program
+    /// has [`MAX_UNIFORMS`] slots.
     fn slot(&mut self, key: String, value: f32) -> Reg {
         if let Some(&r) = self.slots.get(&key) {
             return r;
+        }
+        if self.b.uniform_count() >= MAX_UNIFORMS {
+            return self.c(value);
         }
         let r = self.b.param(value);
         self.slots.insert(key, r);
@@ -578,13 +675,11 @@ impl<'a> Lowerer<'a> {
             return V::scalar(self.c(k as f32));
         }
         match &e.kind {
-            TKind::Number(x) => V::scalar(self.c(*x as f32)),
-            TKind::Color(c) => {
-                let r = [self.c(c[0]), self.c(c[1]), self.c(c[2]), self.c(c[3])];
-                V::from_slice(&r)
-            }
+            // A literal always has a value, so the branch above lowers it.
+            TKind::Number(x) | TKind::Literal(x) => V::scalar(self.c(*x as f32)),
+            TKind::Color(c) => self.color(*c, e.span),
             TKind::Param { index, value } => {
-                let uniform = self.structural.is_some_and(|s| !s[*index]);
+                let uniform = self.structural.is_some_and(|s| !s.params[*index]);
                 let r: Vec<Reg> = value
                     .iter()
                     .enumerate()
@@ -1170,6 +1265,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             TKind::Number(_)
+            | TKind::Literal(_)
             | TKind::Color(_)
             | TKind::Param { .. }
             | TKind::Uv
@@ -1275,6 +1371,7 @@ impl<'a> Lowerer<'a> {
             TKind::Arith(_, a, b) => n + self.cost_in(a, seen) + self.cost_in(b, seen),
             TKind::Call(c) => self.call_cost(c, seen),
             TKind::Number(_)
+            | TKind::Literal(_)
             | TKind::Color(_)
             | TKind::Param { .. }
             | TKind::Uv
@@ -1378,7 +1475,10 @@ impl<'a> Lowerer<'a> {
         match &call.args[i] {
             TArg::Expr(e) => {
                 if e.konst.is_some() && self.structural.is_some() {
-                    self.consumed.borrow_mut().extend(self.params_of(e));
+                    let (params, literals) = (self.params_of(e), self.literals_of(e));
+                    let mut c = self.consumed.borrow_mut();
+                    c.params.extend(params);
+                    c.literals.extend(literals);
                 }
                 e.konst
             }
@@ -1485,6 +1585,58 @@ fn operator_channels(call: &TCall) -> usize {
     match call.builtin.name {
         "blur" => call.t.components(),
         _ => 1,
+    }
+}
+
+/// Add every literal ([`TKind::Literal`]) that `e` uses, directly or
+/// through lets (into `lets`), to `out`, as [`param_refs`] does for params.
+/// A literal inside a pass never reaches its readers' constants.
+pub fn literal_refs(
+    e: &TExpr,
+    lets: &[TExpr],
+    memo: &mut HashMap<usize, Vec<Span>>,
+    out: &mut BTreeSet<Span>,
+) {
+    match &e.kind {
+        TKind::Literal(_) => {
+            out.insert(e.span);
+        }
+        TKind::Let(i) => {
+            if !memo.contains_key(i) {
+                let mut own = BTreeSet::new();
+                if let Some(l) = lets.get(*i) {
+                    literal_refs(l, lets, memo, &mut own);
+                }
+                memo.insert(*i, own.into_iter().collect());
+            }
+            out.extend(memo[i].iter().copied());
+        }
+        TKind::Cast(a) | TKind::Neg(a) | TKind::Swizzle(a, _) => literal_refs(a, lets, memo, out),
+        TKind::Arith(_, a, b) => {
+            literal_refs(a, lets, memo, out);
+            literal_refs(b, lets, memo, out);
+        }
+        TKind::Call(c) => {
+            for a in &c.args {
+                match a {
+                    TArg::Expr(x) => literal_refs(x, lets, memo, out),
+                    TArg::Stops(stops) => {
+                        for (t, v) in stops {
+                            literal_refs(t, lets, memo, out);
+                            literal_refs(v, lets, memo, out);
+                        }
+                    }
+                    TArg::Enum(..) | TArg::Path(..) | TArg::Image(_) | TArg::Hex(..) => {}
+                }
+            }
+        }
+        TKind::Number(_)
+        | TKind::Color(_)
+        | TKind::Param { .. }
+        | TKind::Uv
+        | TKind::Texel
+        | TKind::Pass(_)
+        | TKind::Error => {}
     }
 }
 

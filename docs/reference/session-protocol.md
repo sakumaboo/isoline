@@ -200,6 +200,8 @@ preview bakes it in the background; a bake can take seconds on a large graph.
   answers with the one it makes.
 - `stale`: the image is older than the buffer.
 - `baking`: a newer bake is on its way.
+- `compiling`: that bake waits for its GPU shader to compile, which a structural edit
+  needs (most edits do not, [The preview](../guides/editor.md#the-preview)).
 - `why`, when stale: the bake was still running when the wait ran out, or none is
   coming (the graph does not compile, the bake failed, or it was cancelled).
 - `waited`: how long the snapshot waited, in seconds.
@@ -209,6 +211,10 @@ generation, no bake is coming, or the wait runs out. It never fails for being st
 it answers with the image it has and `stale: true`. The freshness is that of the
 main preview bake; node thumbnails bake right after it.
 
+`state` also has `compiling`: `null`, or `{generation, seconds}` while the newest
+edit's bake waits for its GPU shader to compile, as the preview's `compiling… n s`
+says. A snapshot that runs out of `wait` meanwhile says so in `why`.
+
 ### The `bake` object
 
 `state`'s `bake` describes the last preview bake, as the status bar's bake-time
@@ -216,7 +222,8 @@ tooltip shows it:
 
 - `backend` (`cpu` or `gpu`), `generation`, `ms` (the whole bake);
 - `timing`, on the GPU: `open_ms` (opening the device, on the first bake and the
-  first after a reset), `pipeline_ms`, `compile_ms`, `cache_hits`, `cache_misses`,
+  first after a reset), `pipeline_ms`, `compile_ms` (a compile in the background
+  counts in the bake that waited for it), `cache_hits`, `cache_misses`,
   `upload_ms`, `gpu_ms`, `readback_ms`, `other_ms` (the rest: buffers, encoding,
   validation, the pass cache), `submissions` and `total_ms` (the GPU bake alone). The
   `_ms` parts other than `compile_ms` and `total_ms` add up to `ms`;

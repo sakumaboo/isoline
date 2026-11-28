@@ -16,8 +16,11 @@ The IR runs on two backends: the GPU, for speed, and the CPU, as the reference.
   `Compiled::gpu_program` ([params as uniforms](compiler.md#params-as-uniforms)), whose
   WGSL depends only on its structure: uniform slots are read from the uniform block
   (`P.u[i / 4][i % 4]`, four to a `vec4` as std140 requires) and written on every
-  bake. A non-structural param change therefore only rewrites the uniform buffer and
-  dispatches again. A test counts pipeline creations, and `isoline build` reuses a
+  bake. A non-structural param or literal change therefore only rewrites the uniform
+  buffer and dispatches again ([literals as uniforms](compiler.md#literals-as-uniforms)).
+  `Gpu::needs_compile` says whether a bake would compile, and `Gpu::compile_staged`
+  compiles a program's pipelines without baking, so a caller can compile on another
+  thread (the editor's preview does). A test counts pipeline creations, and `isoline build` reuses a
   pipeline across targets of one graph that differ only in such params
   (`gpu_pipelines` in its JSON `build-finished` message).
 - **Constants** are printed as `f`-suffixed literals in shortest round-trip form, so
@@ -93,7 +96,8 @@ stalls had in common.
 2. **Cross-check tests.** Every example and every builtin's unit graph is baked on
    both backends and compared within `max |Δ| ≤ 1e-3` on normalised outputs (tighter
    on intrinsic-only tests). The GPU also bakes each example's uniform program with
-   randomised non-structural params against the CPU's canonical program.
+   randomised non-structural params, and again with every float literal moved,
+   against the CPU's canonical program.
 3. **Golden images** come from the CPU backend only.
 
 ## Determinism

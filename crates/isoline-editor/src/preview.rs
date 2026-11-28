@@ -28,6 +28,21 @@
 //! **The GPU** is the process's shared device ([`isoline_gpu::Gpu::shared`],
 //! docs/design/backends.md), which `:bake` and File → Export use too.
 //!
+//! **Compiling in the background** (#138). Before a GPU bake the worker
+//! asks whether its pipelines are cached ([`isoline_gpu::Gpu::needs_compile`]).
+//! When one is not, a side thread compiles them
+//! ([`isoline_gpu::Gpu::compile_staged`]) while the worker holds the job and
+//! the preview keeps its last image, with "compiling… n s"
+//! ([`Preview::poll_compile`]). A newer job takes the held one's place: if
+//! its pipelines are cached it bakes at once (the compile goes on and only
+//! fills the cache); if not, it waits for the compile in flight, and its own
+//! starts next. Only one compile runs at a time, and only the newest job's
+//! is ever started: a driver compile cannot be interrupted, so stale
+//! structures are never queued behind it. Most edits never compile: a
+//! literal or non-structural param edit only rewrites uniforms
+//! (docs/design/compiler.md). Thumbnails compile the same way, without the
+//! indicator.
+//!
 //! **GPU health and reset** (#125). After each GPU bake the worker reads the
 //! device's [`GpuHealth`]. A lost device is replaced before the next main
 //! bake (an automatic reset, reported in [`Done::note`]);
@@ -38,7 +53,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use isoline_core::{Baked, Pass, PassKind, Staged, Texture};
@@ -137,6 +152,7 @@ pub struct Preview {
     rx: Receiver<Done>,
     thumbs: Receiver<ThumbsDone>,
     progress: Receiver<Progress>,
+    compile: Receiver<Option<CompileWait>>,
     /// Jobs below this generation are cancelled (0: none; generations
     /// start at 0).
     cancel: Arc<AtomicU64>,
@@ -151,6 +167,7 @@ impl Preview {
         let (done, rx) = channel::<Done>();
         let (thumbs_done, thumbs) = channel::<ThumbsDone>();
         let (progress_tx, progress) = channel::<Progress>();
+        let (compile_tx, compile) = channel::<Option<CompileWait>>();
         let cancel = Arc::new(AtomicU64::new(0));
         let reset = Arc::new(AtomicBool::new(false));
         let ch = Channels {
@@ -158,6 +175,7 @@ impl Preview {
             done,
             thumbs: thumbs_done,
             progress: progress_tx,
+            compile: compile_tx,
             cancel: cancel.clone(),
             reset: reset.clone(),
         };
@@ -170,6 +188,7 @@ impl Preview {
             rx,
             thumbs,
             progress,
+            compile,
             cancel,
             reset,
         }
@@ -206,6 +225,22 @@ impl Preview {
     pub fn poll_progress(&self) -> Option<Progress> {
         self.progress.try_iter().last()
     }
+
+    /// The newest change of the compile wait, if any arrived since the last
+    /// call: `Some(Some(w))` when the preview's newest job started waiting
+    /// for a pipeline compile, `Some(None)` when it stopped (baked, failed,
+    /// or replaced by a job that needs none).
+    pub fn poll_compile(&self) -> Option<Option<CompileWait>> {
+        self.compile.try_iter().last()
+    }
+}
+
+/// The preview's newest job waits for its GPU pipelines to compile
+/// ([`Preview::poll_compile`], #138).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileWait {
+    pub generation: u64,
+    pub since: Instant,
 }
 
 struct Channels {
@@ -213,6 +248,7 @@ struct Channels {
     done: Sender<Done>,
     thumbs: Sender<ThumbsDone>,
     progress: Sender<Progress>,
+    compile: Sender<Option<CompileWait>>,
     cancel: Arc<AtomicU64>,
     reset: Arc<AtomicBool>,
 }
@@ -232,6 +268,9 @@ struct State {
     resets: u64,
     /// Why the GPU was last reset, until a bake reports it.
     reset_why: Option<String>,
+    /// Opening (or resetting) the device took this long, and ended then;
+    /// the next bake reports it ([`Timing::open`]).
+    opened: Option<(Duration, Instant)>,
 }
 
 impl State {
@@ -243,7 +282,36 @@ impl State {
             gpu_passes: PassCache::new(passcache::CAP),
             resets: 0,
             reset_why: None,
+            opened: None,
         }
+    }
+
+    /// The GPU to bake on with `backend`: replaced first when a reset is
+    /// pending, opened on first use (both timed for the next bake's
+    /// [`Timing::open`]). `None` on the CPU backend or without a GPU.
+    fn gpu_for(&mut self, backend: PreviewBackend) -> Option<isoline_gpu::Gpu> {
+        // A reset replaces the device whatever the backend, so `:bake` and
+        // export get the new one too.
+        if std::mem::take(&mut self.reset_pending)
+            && let Some(Ok(g)) = &mut self.gpu
+        {
+            let o = Instant::now();
+            let r = g.reset();
+            self.opened = Some((o.elapsed(), Instant::now()));
+            if let Err(e) = r {
+                self.gpu = Some(Err(e.to_string()));
+            }
+        }
+        if backend == PreviewBackend::Cpu {
+            return None;
+        }
+        let g = self.gpu.get_or_insert_with(|| {
+            let o = Instant::now();
+            let r = isoline_gpu::Gpu::shared().map_err(|e| e.to_string());
+            self.opened = Some((o.elapsed(), Instant::now()));
+            r
+        });
+        g.as_ref().ok().cloned()
     }
 
     /// Before a main bake: when `asked` to or when the device is lost, drop
@@ -317,30 +385,13 @@ fn bake(
 ) -> Done {
     let t = Instant::now();
     let mut note = None;
-    let mut open = None;
-    // A reset replaces the device whatever the backend, so `:bake` and
-    // export get the new one too.
-    if std::mem::take(&mut state.reset_pending)
-        && let Some(Ok(g)) = &mut state.gpu
-    {
-        let o = Instant::now();
-        let r = g.reset();
-        open = Some(o.elapsed());
-        if let Err(e) = r {
-            state.gpu = Some(Err(e.to_string()));
-        }
-    }
-    let use_gpu = match backend {
-        PreviewBackend::Cpu => false,
-        PreviewBackend::Gpu | PreviewBackend::Auto => {
-            let g = state.gpu.get_or_insert_with(|| {
-                let o = Instant::now();
-                let r = isoline_gpu::Gpu::shared().map_err(|e| e.to_string());
-                open = Some(o.elapsed());
-                r
-            });
-            g.is_ok()
-        }
+    let use_gpu = state.gpu_for(backend).is_some();
+    // Opened by this bake, or for it just before (the worker's compile
+    // check): either way part of its time.
+    let (open, before) = match state.opened.take() {
+        Some((d, end)) if end < t => (Some(d), d),
+        Some((d, _)) => (Some(d), Duration::ZERO),
+        None => (None, Duration::ZERO),
     };
     // Say which device the preview is on when it changes: on the first GPU
     // bake, and after a reset.
@@ -399,7 +450,7 @@ fn bake(
         _ => None,
     };
     let timing = Timing {
-        elapsed: t.elapsed(),
+        elapsed: t.elapsed() + before,
         open,
         passes,
         gpu,
@@ -415,82 +466,203 @@ fn bake(
     }
 }
 
+/// How often the worker looks for new jobs while a compile runs.
+const COMPILE_POLL: Duration = Duration::from_millis(15);
+
+/// A pipeline compile running on its side thread
+/// ([`isoline_gpu::Gpu::compile_staged`]).
+struct InFlight {
+    /// The program whose pipelines it compiles.
+    program: Arc<Staged>,
+    started: Instant,
+    done: Receiver<Result<BakeTiming, String>>,
+}
+
+impl InFlight {
+    fn start(gpu: isoline_gpu::Gpu, program: Arc<Staged>) -> InFlight {
+        let (tx, done) = channel();
+        let p = program.clone();
+        std::thread::Builder::new()
+            .name("isoline-compile".into())
+            .spawn(move || {
+                let _ = tx.send(gpu.compile_staged(&p).map_err(|e| e.to_string()));
+            })
+            .expect("spawn compile thread");
+        InFlight {
+            program,
+            started: Instant::now(),
+            done,
+        }
+    }
+}
+
+/// A finished compile, until the first bake of its structure reports it
+/// (so that bake's timing shows the compile it waited for).
+struct Compiled {
+    program: Arc<Staged>,
+    timing: BakeTiming,
+}
+
+/// Add a background compile's lookups to the bake that waited for it.
+fn add_compile(timing: &mut Timing, c: &BakeTiming) {
+    timing.elapsed += c.total;
+    if let Some(g) = &mut timing.gpu {
+        g.total += c.total;
+        g.pipeline += c.pipeline;
+        g.compile += c.compile;
+        g.cache_hits = g.cache_hits.saturating_sub(c.cache_misses);
+        g.cache_misses += c.cache_misses;
+    }
+}
+
+/// The thumbnails of a main bake, until they are baked: its generation,
+/// backend and programs.
+type ThumbsDue = Option<(u64, PreviewBackend, Arc<Extra>)>;
+
 fn worker(ch: Channels, wake: impl Fn()) {
     let mut state = State::new();
-    // A job taken off the queue while deciding whether to bake thumbnails,
-    // or while a bake was running.
+    // The newest main job not baked yet: just taken, or held while its
+    // pipelines compile.
+    let mut job: Option<Job> = None;
+    // A job taken off the queue during a bake.
     let mut next: Option<Job> = None;
+    let mut thumbs_due: ThumbsDue = None;
     let mut last_thumbs: Option<Instant> = None;
     // The last main bake's GPU program, for `Timing::same_structure`.
     let mut previous: Option<Arc<Staged>> = None;
+    let mut inflight: Option<InFlight> = None;
+    let mut compiled: Option<Compiled> = None;
+    // What the UI was last told about the compile wait.
+    let mut told: Option<CompileWait> = None;
+    let tell = |w: Option<CompileWait>, told: &mut Option<CompileWait>| {
+        if w != *told {
+            *told = w;
+            let _ = ch.compile.send(w);
+            wake();
+        }
+    };
     loop {
-        let mut job = match next.take() {
-            Some(j) => j,
-            None => match ch.jobs.recv() {
-                Ok(j) => j,
+        // Wait for work: a job, or the compile in flight to end.
+        let idle = job.is_none() && next.is_none() && thumbs_due.is_none();
+        if idle && inflight.is_none() {
+            match ch.jobs.recv() {
+                Ok(j) => next = Some(j),
                 Err(_) => return,
-            },
-        };
-        // Skip to the newest job.
-        while let Ok(newer) = ch.jobs.try_recv() {
-            job = newer;
-        }
-        let generation = job.generation;
-        // A newer job, or the user, stops the bake between passes.
-        let stopped = |next: &mut Option<Job>| {
-            if let Some(newer) = ch.jobs.try_iter().last() {
-                *next = Some(newer);
             }
-            next.is_some() || ch.cancel.load(Ordering::Relaxed) > generation
-        };
-        let mut control = |p: isoline_core::Progress<'_>| {
-            // Only a bake with passes to run reports progress.
-            if p.total > 0 {
-                let _ = ch.progress.send(Progress {
-                    generation,
-                    done: p.done,
-                    total: p.total,
-                    pass: p.next.map(str::to_string),
-                });
-                wake();
+        } else if inflight.is_some() && next.is_none() {
+            match ch.jobs.recv_timeout(COMPILE_POLL) {
+                Ok(j) => next = Some(j),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
-            !stopped(&mut next)
-        };
-        state.prepare(ch.reset.swap(false, Ordering::Relaxed));
-        let mut msg = bake(
-            &mut state,
-            job.backend,
-            &job.program,
-            &job.gpu_program,
-            job.size,
-            &mut control,
-        );
-        msg.generation = generation;
-        msg.timing.same_structure = previous
-            .as_ref()
-            .is_some_and(|p| same_structure(p, &job.gpu_program));
-        previous = Some(job.gpu_program.clone());
-        let cancelled = matches!(msg.outcome, Outcome::Cancelled);
-        if ch.done.send(msg).is_err() {
-            return;
         }
-        wake();
-        let Some(extra) = &job.thumbs else {
-            continue;
-        };
-        if cancelled {
-            continue;
-        }
-        // While newer work waits (a slider drag), keep the main preview first
-        // and refresh thumbnails only every THROTTLE.
+        // Skip to the newest job; it replaces a held one.
         if let Some(newer) = ch.jobs.try_iter().last() {
             next = Some(newer);
         }
-        if next.is_some() && last_thumbs.is_some_and(|l| l.elapsed() < thumbs::THROTTLE) {
+        if let Some(j) = next.take() {
+            job = Some(j);
+        }
+        // Did the compile in flight end?
+        let ended = inflight.as_ref().and_then(|f| f.done.try_recv().ok());
+        if let Some(r) = ended {
+            let f = inflight.take().expect("a compile in flight");
+            match r {
+                Ok(timing) => {
+                    compiled = Some(Compiled {
+                        program: f.program,
+                        timing,
+                    })
+                }
+                // The job that waited for it fails as its bake would.
+                Err(e) => {
+                    if let Some(j) = job.take_if(|j| same_structure(&j.gpu_program, &f.program)) {
+                        tell(None, &mut told);
+                        let timing = Timing {
+                            elapsed: f.started.elapsed(),
+                            ..Timing::default()
+                        };
+                        if !report(&ch, &wake, j.generation, Outcome::Failed(e), timing) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // The user stopped the held job (:cancel).
+        if let Some(j) = job.take_if(|j| ch.cancel.load(Ordering::Relaxed) > j.generation) {
+            tell(None, &mut told);
+            if !report(
+                &ch,
+                &wake,
+                j.generation,
+                Outcome::Cancelled,
+                Timing::default(),
+            ) {
+                return;
+            }
             continue;
         }
-        // Thumbnails read the passes the preview kept; the job waiting in
-        // `next` does not stop them, a newer one or the user does.
+        if let Some(j) = job.take() {
+            state.prepare(ch.reset.swap(false, Ordering::Relaxed));
+            // Its pipelines first, off this thread, when they are not cached.
+            if let Some(g) = state.gpu_for(j.backend)
+                && g.needs_compile(&j.gpu_program)
+            {
+                // A job that replaces a waiting one goes on waiting from
+                // when the wait began.
+                let since = told.map_or_else(Instant::now, |w| w.since);
+                if inflight.is_none() {
+                    inflight = Some(InFlight::start(g, j.gpu_program.clone()));
+                }
+                let wait = CompileWait {
+                    generation: j.generation,
+                    since,
+                };
+                tell(Some(wait), &mut told);
+                job = Some(j);
+                // Meanwhile, the last bake's thumbnails (below).
+            } else {
+                tell(None, &mut told);
+                if !bake_main(
+                    &ch,
+                    &wake,
+                    &mut state,
+                    j,
+                    &mut next,
+                    &mut previous,
+                    &mut compiled,
+                    &mut thumbs_due,
+                ) {
+                    return;
+                }
+                // While newer work waits (a slider drag), keep the main
+                // preview first and refresh thumbnails only every THROTTLE.
+                if let Some(newer) = ch.jobs.try_iter().last() {
+                    next = Some(newer);
+                }
+                if next.is_some() && last_thumbs.is_some_and(|l| l.elapsed() < thumbs::THROTTLE) {
+                    thumbs_due = None;
+                }
+                continue;
+            }
+        }
+        let Some((generation, backend, extra)) = thumbs_due.take() else {
+            continue;
+        };
+        // Thumbnail pipelines compile in the background too (one compile
+        // at a time; the main job's comes first).
+        if let Some(g) = state.gpu_for(backend)
+            && g.needs_compile(&extra.gpu_program)
+        {
+            if inflight.is_none() {
+                inflight = Some(InFlight::start(g, Arc::new(extra.gpu_program.clone())));
+            }
+            thumbs_due = Some((generation, backend, extra));
+            continue;
+        }
+        // Thumbnails read the passes the preview kept; a newer job or the
+        // user stops them.
         let mut control = |_: isoline_core::Progress<'_>| {
             if let Some(newer) = ch.jobs.try_iter().last() {
                 next = Some(newer);
@@ -502,7 +674,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
             outcome, timing, ..
         } = bake(
             &mut state,
-            job.backend,
+            backend,
             &extra.program,
             &extra.gpu_program,
             thumbs::SIZE,
@@ -523,6 +695,92 @@ fn worker(ch: Channels, wake: impl Fn()) {
         }
         wake();
     }
+}
+
+/// Report a main job that ended without a bake (a failed compile, a
+/// cancel). Returns `false` when the editor is gone.
+fn report(
+    ch: &Channels,
+    wake: &impl Fn(),
+    generation: u64,
+    outcome: Outcome,
+    timing: Timing,
+) -> bool {
+    let msg = Done {
+        generation,
+        outcome,
+        backend: PreviewBackend::Gpu,
+        timing,
+        note: None,
+        device: None,
+    };
+    if ch.done.send(msg).is_err() {
+        return false;
+    }
+    wake();
+    true
+}
+
+/// Bake main job `job` and report it; its thumbnails become due. Returns
+/// `false` when the editor is gone.
+#[allow(clippy::too_many_arguments)]
+fn bake_main(
+    ch: &Channels,
+    wake: &impl Fn(),
+    state: &mut State,
+    job: Job,
+    next: &mut Option<Job>,
+    previous: &mut Option<Arc<Staged>>,
+    compiled: &mut Option<Compiled>,
+    thumbs_due: &mut ThumbsDue,
+) -> bool {
+    let generation = job.generation;
+    // A newer job, or the user, stops the bake between passes.
+    let mut control = |p: isoline_core::Progress<'_>| {
+        // Only a bake with passes to run reports progress.
+        if p.total > 0 {
+            let _ = ch.progress.send(Progress {
+                generation,
+                done: p.done,
+                total: p.total,
+                pass: p.next.map(str::to_string),
+            });
+            wake();
+        }
+        if let Some(newer) = ch.jobs.try_iter().last() {
+            *next = Some(newer);
+        }
+        next.is_none() && ch.cancel.load(Ordering::Relaxed) <= generation
+    };
+    let mut msg = bake(
+        state,
+        job.backend,
+        &job.program,
+        &job.gpu_program,
+        job.size,
+        &mut control,
+    );
+    msg.generation = generation;
+    msg.timing.same_structure = previous
+        .as_ref()
+        .is_some_and(|p| same_structure(p, &job.gpu_program));
+    // The compile this structure waited for counts in its first bake.
+    if msg.backend == PreviewBackend::Gpu
+        && let Some(c) = compiled.take_if(|c| same_structure(&c.program, &job.gpu_program))
+    {
+        add_compile(&mut msg.timing, &c.timing);
+    }
+    *previous = Some(job.gpu_program.clone());
+    let cancelled = matches!(msg.outcome, Outcome::Cancelled);
+    if ch.done.send(msg).is_err() {
+        return false;
+    }
+    wake();
+    *thumbs_due = match (&job.thumbs, cancelled) {
+        (Some(extra), false) => Some((generation, job.backend, extra.clone())),
+        _ => None,
+    };
+    true
 }
 
 #[cfg(test)]
@@ -878,5 +1136,86 @@ out o = p.at(uv * 2)",
         p.submit(job(2));
         let d = wait(&p);
         assert!(matches!(d.outcome, Outcome::Baked(_)), "{:?}", d.outcome);
+    }
+
+    /// A graph of its own per run (the seed is structural, so the driver's
+    /// shader cache has never seen it), heavy enough to take a while to
+    /// compile, with `k` as a scrubbable literal.
+    fn heavy(seed: u64, k: f64) -> Job {
+        let src = format!(
+            "let h = fbm(uv, freq=6, octaves=7, basis=worley, seed={seed}) * {k:?}
+             out a = h + fbm(uv, freq=9, octaves=6, seed={seed}) * 0.3
+             out n = normal_from_height(h, strength=3.0)"
+        );
+        let c = compiled(&src);
+        Job {
+            generation: 0,
+            program: Arc::new(c.staged.unwrap()),
+            gpu_program: Arc::new(c.gpu_staged.unwrap()),
+            size: 32,
+            backend: PreviewBackend::Gpu,
+            thumbs: None,
+        }
+    }
+
+    /// On a GPU (skipped without one): a job whose pipeline is not cached
+    /// waits for a background compile, said so through `poll_compile`, and
+    /// its bake reports the compile; a newer job with a cached pipeline
+    /// bakes without waiting for it; a literal edit compiles nothing (#138).
+    #[test]
+    fn a_new_pipeline_compiles_in_the_background() {
+        if isoline_gpu::Gpu::shared().is_err() {
+            eprintln!("a_new_pipeline_compiles_in_the_background: SKIPPED, no GPU");
+            return;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64
+            % 1_000_000
+            + 1000;
+        let at = |generation, mut j: Job| {
+            j.generation = generation;
+            j
+        };
+        let p = Preview::spawn(|| {});
+        let wait = |p: &Preview| loop {
+            if let Some(d) = p.poll() {
+                return d;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        // A new structure: the worker holds it and says it is compiling.
+        p.submit(at(0, heavy(seed, 0.5)));
+        let w = loop {
+            if let Some(Some(w)) = p.poll_compile() {
+                break w;
+            }
+            assert!(p.poll().is_none(), "baked before compiling");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(w.generation, 0);
+        let d = wait(&p);
+        assert_eq!(d.generation, 0);
+        let t = d.timing.gpu.expect("a GPU bake");
+        assert!(t.cache_misses >= 1 && t.compile > Duration::ZERO, "{t}");
+        assert_eq!(p.poll_compile(), Some(None), "the wait ended");
+        // A new literal value: the same pipeline, no wait.
+        p.submit(at(1, heavy(seed, 0.75)));
+        let d = wait(&p);
+        assert_eq!(d.generation, 1);
+        assert_eq!(d.timing.gpu.unwrap().cache_misses, 0);
+        assert_eq!(p.poll_compile(), None, "never waited");
+        // A structural edit starts a compile; the edit after it (back to
+        // a cached structure) supersedes it and bakes at once.
+        p.submit(at(2, heavy(seed + 1, 0.75)));
+        while p.poll_compile().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        p.submit(at(3, heavy(seed, 0.6)));
+        let d = wait(&p);
+        assert_eq!(d.generation, 3, "the held job was superseded");
+        assert_eq!(d.timing.gpu.unwrap().cache_misses, 0);
+        assert_eq!(p.poll_compile(), Some(None));
     }
 }

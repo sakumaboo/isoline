@@ -166,6 +166,11 @@ can lag behind the last edit.
   graph does not compile, the bake failed or was cancelled). `--wait 0` takes the
   image shown now.
 - `state` has `generation`, `stale` and `baking` too, so you can poll it instead.
+- Setting a number or colour (`graph set`, `graph set-code` on a value) bakes in
+  milliseconds on the GPU: it only rewrites a uniform. A structural edit (`octaves`, a
+  `seed`, a tiled `freq`, a new node or wire) compiles a new shader first, which can
+  take seconds on a big graph; meanwhile `compiling` is `true` in the snapshot and
+  `{generation, seconds}` in `state` ([which edits recompile](editor.md#the-preview)).
 
 ### Saying who you are: `--as`
 

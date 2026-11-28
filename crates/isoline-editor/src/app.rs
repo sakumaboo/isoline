@@ -175,6 +175,9 @@ pub struct App {
     bake_error: Option<String>,
     /// The running preview bake's progress through its passes (#79).
     bake_progress: Option<preview::Progress>,
+    /// The newest edit waits for its GPU pipelines to compile (#138): the
+    /// preview keeps the last image and says "compiling… n s".
+    compiling: Option<preview::CompileWait>,
     /// The GPU device of the last GPU bake, as it was after it (#125).
     gpu_device: Option<preview::Device>,
     /// The slow-bake rule's count, and its run while the hint shows (#125).
@@ -337,6 +340,7 @@ impl App {
             texture_dirty: false,
             bake_error: None,
             bake_progress: None,
+            compiling: None,
             gpu_device: None,
             slow: bakeinfo::SlowBakes::default(),
             slow_run: None,
@@ -544,7 +548,16 @@ impl App {
         {
             self.bake_progress = Some(p);
         }
+        if let Some(c) = self.preview.poll_compile() {
+            self.compiling = c;
+        }
         if let Some(done) = self.preview.poll() {
+            if self
+                .compiling
+                .is_some_and(|c| c.generation <= done.generation)
+            {
+                self.compiling = None;
+            }
             if self.profile.on() {
                 eprintln!("{}", bakeinfo::profile_line(&done));
             }
@@ -3605,6 +3618,16 @@ Ctrl+Shift+O (NORMAL): choose a file
         });
     }
 
+    /// "compiling… 2.4 s" while the newest edit waits for its GPU
+    /// pipelines (#138).
+    fn compiling_text(&self) -> Option<String> {
+        let c = self.compiling?;
+        Some(format!(
+            "compiling… {:.1} s",
+            c.since.elapsed().as_secs_f64()
+        ))
+    }
+
     fn preview_pane(&mut self, ui: &mut Ui) {
         let tabs_h = theme::row_height(ui) + 4.0;
         let avail = ui.available_rect_before_wrap();
@@ -3637,7 +3660,7 @@ Ctrl+Shift+O (NORMAL): choose a file
             p.text(
                 img.center(),
                 egui::Align2::CENTER_CENTER,
-                "baking…",
+                self.compiling_text().unwrap_or_else(|| "baking…".into()),
                 theme::mono(),
                 DIM,
             );
@@ -3649,11 +3672,13 @@ Ctrl+Shift+O (NORMAL): choose a file
                 .is_some_and(|l| l.generation != self.doc.generation);
         if stale && self.texture.is_some() && !self.no_outputs() {
             let msg = if self.doc.compiled.has_errors() {
-                " errors · showing last good bake "
+                " errors · showing last good bake ".to_string()
+            } else if let Some(c) = self.compiling_text() {
+                format!(" {c} ")
             } else {
-                " baking… "
+                " baking… ".to_string()
             };
-            let g = p.layout_no_wrap(msg.into(), theme::mono(), BG);
+            let g = p.layout_no_wrap(msg, theme::mono(), BG);
             let r = Rect::from_min_size(img.left_top() + vec2(4.0, 4.0), g.size());
             p.rect_filled(
                 r,
@@ -4046,6 +4071,14 @@ Ctrl+Shift+O (NORMAL): choose a file
                 );
             }
             sep(ui);
+            if let Some(c) = self.compiling_text() {
+                // A new pipeline compiles in the background (#138); the
+                // preview keeps its last image meanwhile.
+                ui.colored_label(ACCENT, c).on_hover_text(
+                    "a structural edit: the GPU shader compiles in the background;                      the preview shows the last image until it is done",
+                );
+                sep(ui);
+            }
             if let Some(p) = &self.bake_progress {
                 // A long pass chain (#79): where the bake is, and a ✕ to stop
                 // it (as :cancel).
@@ -5407,7 +5440,7 @@ impl App {
         self.watch_disk(&ctx);
         self.update_texture(&ctx);
         self.thumbs.upload(&ctx);
-        if self.bake_job.is_some() || self.export_job.is_some() {
+        if self.bake_job.is_some() || self.export_job.is_some() || self.compiling.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let title = files::title(&self.doc.name(), self.doc.dirty(), self.disk.deleted());

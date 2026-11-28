@@ -155,7 +155,7 @@ Type a formula into the add-node list to add it as a `let`:
   argument of `vecN(…)`, so `vec2(gap, 0.0)` keeps its reference to `gap`.
 - A params pane type tag with a `◆` marks a *structural* param: changing it rebuilds
   the GPU pipeline, so its slider is slower. Other params only update a value on the
-  GPU.
+  GPU, as most literals do ([The preview](#the-preview)).
 
 ## Edit code on a node
 
@@ -297,6 +297,27 @@ preview reloads it.
 
 - The preview bakes on the GPU when one is available and on the CPU otherwise
   (`:backend cpu|gpu|auto`, `:size N`).
+- **Which edits recompile the GPU shader.** A number or colour written in the graph
+  (a block input's value, a call argument, `smoothstep`'s edges, a gradient's stops
+  and colours, a `hex("…")`) and a param without `◆` are *uniforms* on the GPU:
+  changing one, by slider, scrub, typing, `graph set` or `graph set-code`, only
+  rewrites a value, and the preview follows in milliseconds. These edits compile a
+  new shader:
+  - a value a builtin needs while it builds the shader: `octaves`, `lacunarity`,
+    `gain`, a `seed`, the corners of `ngon` and `star`, a frequency while `tile` is on
+    (it is rounded to a period), a pass's `res`, erosion `steps`, and a `◆` param;
+  - anything that changes the graph's shape: a new node, wire or expression, an enum
+    such as `basis`, an argument written for the first time (over its default) or
+    removed, a colour's alpha moved away from 1;
+  - more than 4088 values in one graph: the ones past that are compiled in.
+
+  A shader seen before this session comes from the cache at once.
+- **While a shader compiles**, the preview keeps the last image and says
+  `compiling… 2.4 s` over it and in the status line; the editor stays responsive. A
+  newer edit does not queue behind the compile: one that needs no new shader bakes at
+  once, and one that does waits for the compile in flight (a driver compile cannot be
+  stopped), then compiles next. Edits in between are skipped. The live session's
+  `state` has `compiling` meanwhile.
 - Hover the bake time in the status line to see where the time went: pipelines and
   their cache, upload, GPU work, readback, passes and thumbnails, and the GPU adapter
   (a software adapter is flagged) and its health.

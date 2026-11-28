@@ -131,6 +131,18 @@ tints its header with 18% of it. The canvas zooms between 0.25× and 2×.
   the compile time and suggests a pass, as the tooltip does; otherwise a GPU reset.
   `:gpu-reset` drops the device, the pipeline cache and the GPU pass cache (the CPU
   pass cache stays) and bakes again.
+- **Compiling in the background** (#138). Before a GPU bake the worker asks
+  `Gpu::needs_compile`. When a pipeline is missing, a side thread runs
+  `Gpu::compile_staged` while the worker holds the job, and the UI shows
+  `compiling… n s` over the last image (`Preview::poll_compile`). Each new job
+  replaces the held one: a cached one bakes at once (the compile goes on and only
+  fills the cache), an uncached one waits for the compile in flight, then has its
+  own. One compile runs at a time, and only the newest job's is started, since a
+  driver compile cannot be interrupted. The bake that waited reports the compile in
+  its timing, so `compile_ms`, `cache_misses` and the slow-bake hint read as before.
+  Thumbnail pipelines compile the same way, without the indicator. Most edits never
+  get here: literals and non-structural params are uniforms
+  ([Compiler](compiler.md#literals-as-uniforms)).
 - **Thumbnails** are extra low-resolution outputs of the same program
   (`compile_with_extra_outputs`, also used by `isoline build --only`). While previews
   are hidden, no thumbnail program is built.

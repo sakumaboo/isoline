@@ -150,6 +150,39 @@ drag used to compile a new pipeline per value (a median of 210 ms per step, meas
 on `bricks_blocks` at 512²); with uniforms it is 7 ms, of which the language compile is
 0.2 ms.
 
+### Literals as uniforms
+
+Literals written in the source get the same treatment (#138), since editing them is
+what sliders, scrubbing and agents' `graph set` do most:
+
+- The checker marks a number written in the source as `TKind::Literal`, known by its
+  span. The numbers it makes itself (a builtin's default argument, `pi`, `true`)
+  stay `TKind::Number` and always fold.
+- In `gpu_program`, a non-structural literal, a colour literal and `hex`'s text are
+  uniform slots, keyed by span rather than value, so a new value keeps every slot
+  where it was. A constant expression of literals and params (`0.5 * gap`) is one
+  slot, as for params. An opaque colour's alpha stays a constant 1, so a gradient of
+  opaque stops is exactly opaque as in the canonical program.
+- **The rule is one place:** a literal or param is structural exactly when
+  `Lowerer::konst` reads its value, which a builtin does for an argument it needs
+  while lowering (the list above). Settings, a pass's `res` and enums such as `basis`
+  never reach the IR as values, so they are structure anyway. `lower_uniform` lowers
+  until no new structural literal or param turns up, and
+  `Compiled::structural_literals` lists the spans of the structural literals.
+- **A cap:** a program has at most `lower::MAX_UNIFORMS` (4088) slots, so its
+  uniform block fits in 16 KiB, the smallest uniform binding wgpu's downlevel limits
+  allow. Past it, values are compiled in again, and editing them recompiles.
+- The canonical program is unchanged, and so are golden images. The uniform program
+  computes the same values bit for bit on the CPU (tested over every example, with
+  every float literal moved too), and the GPU's within the cross-check bound.
+
+Measured on an RTX 4060 at 512² (`cargo run --release -p isoline-gpu --example
+literal_drag -- FILE LITERAL`), a new literal value went from 490 ms to 4 ms on the
+`isoline init` example and from 550–600 ms to 5 ms on `tests/multitap/mossy.isoline`,
+with no pipeline compiled. A structural edit (`octaves`) costs what it did, about
+0.6–0.7 s, as does the GPU's own time (2–3 ms). The editor compiles such a pipeline in
+the background ([Editor](editor.md)).
+
 ## Image inputs
 
 An image is a pass of its own kind, `PassKind::Image`, whose texels are the decoded
