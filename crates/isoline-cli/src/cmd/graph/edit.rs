@@ -369,7 +369,8 @@ pub fn apply_one(text: &str, path: Option<&Path>, e: &Edit) -> Result<(String, S
             from,
         } => {
             needs_parse()?;
-            let (t, new, label) = add(&m, entry, *at, from.as_deref())?;
+            let (t, new, label, warn) = add(&m, entry, *at, from.as_deref())?;
+            let done = |t: String, label: String| Ok((t, step(label, warn.clone())));
             match name {
                 Some(n) if *n != new => {
                     let c = compile(&t, path);
@@ -581,7 +582,7 @@ fn add(
     entry: &str,
     at: Option<(i64, i64)>,
     from: Option<&str>,
-) -> Result<(String, String, String), String> {
+) -> Result<(String, String, String, String), String> {
     let g = &m.graph;
     let src = match from {
         Some(spec) => {
@@ -603,13 +604,20 @@ fn add(
         .iter()
         .find(|it| it.name == entry)
         .or_else(|| items.iter().find(|it| it.name.eq_ignore_ascii_case(entry)));
-    let note = from
+    let mut note = from
         .as_ref()
         .map(|f| format!(" ← {}", f.src.text()))
         .unwrap_or_default();
+    let mut warn = String::new();
     let (text, name) = match item {
         Some(it) => {
             let r = palette::insert(&m.text, m.file(), it.entry, at, from.as_ref())?;
+            if let Some(p) = &r.into {
+                note.push_str(&format!(" into {p}"));
+            }
+            if let Some(w) = r.warning {
+                warn = format!(" · warning: {w}");
+            }
             (r.text, r.name)
         }
         None if quick::is_expr(entry) => {
@@ -627,7 +635,7 @@ fn add(
         }
     };
     let text = instances::with_own(&text, &name);
-    Ok((text, name.clone(), format!("added {name}{note}")))
+    Ok((text, name.clone(), format!("added {name}{note}"), warn))
 }
 
 /// `` `a`, `b` or `c` ``.

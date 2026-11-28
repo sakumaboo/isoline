@@ -3062,7 +3062,7 @@ Ctrl+Shift+O (NORMAL): choose a file
     }
 
     /// Insert a node chosen in the add-node palette (#13): one undoable edit,
-    /// labelled "added fbm2". The cursor moves to the new statement.
+    /// labelled "added fbm_1". The cursor moves to the new statement.
     fn add_node(&mut self, a: canvas::AddNode) {
         self.flush();
         if self.graph.stale || self.graph.recovered {
@@ -3111,7 +3111,11 @@ Ctrl+Shift+O (NORMAL): choose a file
                 {
                     self.canvas.start_rename(n);
                 }
-                self.message = Some((format!("{label}{note} · u to undo"), OK));
+                self.message = Some(match &r.warning {
+                    // A wire that only fits by converting (#142).
+                    Some(w) => (format!("{label}{note} · {w}"), WARNING),
+                    None => (format!("{label}{note} · u to undo"), OK),
+                });
                 // An expression preset opens in the node editor, to write
                 // its expression (#85).
                 if matches!(a.entry, palette::Entry::Expr(_))

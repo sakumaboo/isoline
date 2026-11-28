@@ -26,7 +26,8 @@ pub struct SessionArgs {
 /// Flags of every command that talks to one editor.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Pick {
-    /// The editor: its pid, or the file it has open (default: the only one)
+    /// The editor: its pid, or the file it has open (default: the only one,
+    /// else the one with the file of the last --live edit)
     #[arg(long, value_name = "PID|FILE")]
     pub session: Option<String>,
     /// Print the editor's response as one JSON object
@@ -245,13 +246,15 @@ impl Failed {
 }
 
 /// The editor `spec` names (a pid or a file); with none, the one that has
-/// `file` open, else the only one running.
+/// `file` open, else the only one running, else the one that has the file
+/// of the last `--live` edit open (#142).
 pub fn connect(spec: Option<&str>, file: Option<&Path>) -> Result<Session, Failed> {
     let d = isoline_session::dir::dir().map_err(|e| Failed::local(e, EXIT_IO, "no_session"))?;
     let all = client::live(&d);
     let file_spec = file.map(|f| f.to_string_lossy().into_owned());
     let spec = spec.or(file_spec.as_deref());
-    isoline_session::dir::pick(&all, spec)
+    let last = isoline_session::dir::last_live(&d);
+    isoline_session::dir::pick(&all, spec, last.as_ref())
         .cloned()
         .map_err(|e| {
             // None matched: say so, or that one runs with access off.

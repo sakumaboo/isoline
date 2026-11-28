@@ -268,7 +268,13 @@ fn add_matches_the_palette() {
     let r = palette::insert(&before, &c.file, entry, (880, 200), Some(&from)).unwrap();
     let want = formatted(&before, instances::with_own(&r.text, &r.name));
     assert_eq!(after, want);
-    assert!(after.contains("let fbm2 = fbm(mask,"), "{after}");
+    assert!(
+        after.contains(
+            "let fbm_1 = fbm(mask)
+"
+        ),
+        "{after}"
+    );
 }
 
 #[test]
@@ -442,12 +448,12 @@ fn wire_uv_gives_the_consumer_its_own_node() {
     let f = copy("wire-uv", "bricks_blocks.isoline");
     edit(&f, &["add", "fbm", "--at", "880,400"]);
     let before = read(&f);
-    edit(&f, &["unwire", "fbm2.p"]);
+    edit(&f, &["unwire", "fbm_1.p"]);
     let unwired = read(&f);
     assert_ne!(unwired, before);
-    let after = edit(&f, &["wire", "uv", "fbm2.p"]);
+    let after = edit(&f, &["wire", "uv", "fbm_1.p"]);
     let (c, g) = model(&unwired);
-    let to = node(&g, "fbm2");
+    let to = node(&g, "fbm_1");
     let k = input(&g, to, "p");
     let w = Wire::Implicit {
         name: "uv",

@@ -572,7 +572,7 @@ Options:
           Canvas position X,Y (default: free space right of --from, else of the graph)
 
       --from <FROM>
-          Wire the new node from NODE[.OUTPUT], into its first input that takes it
+          Wire the new node from NODE[.OUTPUT], into its first input that takes its type as it is (else one that converts it, with a warning)
 
       --dry-run
           Don't write: print the change as a unified diff
@@ -1185,7 +1185,7 @@ Usage: isoline session state [OPTIONS]
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1214,7 +1214,7 @@ Options:
           Wait up to SECS for an event when there is none yet (max 60; over MCP, 30)
 
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1239,7 +1239,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1264,7 +1264,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1292,7 +1292,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1317,7 +1317,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1342,7 +1342,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1367,7 +1367,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1394,7 +1394,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1430,7 +1430,7 @@ Options:
           Remove the mark after SECS
 
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1457,7 +1457,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1478,7 +1478,7 @@ Usage: isoline session gpu-reset [OPTIONS]
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1503,7 +1503,7 @@ Arguments:
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1524,7 +1524,7 @@ Usage: isoline session save [OPTIONS]
 
 Options:
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object
@@ -1562,7 +1562,7 @@ Options:
           [default: 30]
 
       --session <PID|FILE>
-          The editor: its pid, or the file it has open (default: the only one)
+          The editor: its pid, or the file it has open (default: the only one, else the one with the file of the last --live edit)
 
       --json
           Print the editor's response as one JSON object

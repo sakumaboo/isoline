@@ -36,6 +36,9 @@ pub const CANVAS_BG: Color32 = Color32::from_rgb(0x08, 0x08, 0x08);
 pub const CANVAS_DOT: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x2c);
 pub const NODE_FILL: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
 pub const NODE_BORDER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
+/// A hovered node's border, and a node a wire is being dragged from or onto
+/// (#142): a lighter grey, so amber on the canvas always means selected.
+pub const NODE_HOVER: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 pub const PORT: Color32 = Color32::from_rgb(0x5a, 0x5a, 0x5a);
 
 /// The stripe on a block node's left edge.

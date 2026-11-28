@@ -28,8 +28,9 @@ $ isoline graph deps bricks.isoline out:albedo --depth 2
 $ isoline graph doc bricks.isoline worley            # what the editor's hover shows
 
 # 2. edit: preview the change as a diff, then make it
-$ isoline graph add bricks.isoline fbm --from mask --name detail --dry-run
-$ isoline graph add bricks.isoline fbm --from mask --name detail
+$ isoline graph add bricks.isoline fbm --name detail --dry-run
+$ isoline graph add bricks.isoline fbm --name detail   # writes `fbm(uv)`: defaults are left out
+$ isoline graph add bricks.isoline invert --from mask  # a float, into invert's float input
 $ isoline graph set bricks.isoline detail.octaves 6
 $ isoline graph set bricks.isoline detail.freq 'k * 2'   # or an expression
 $ isoline graph set-code bricks.isoline height 'mask * (0.8 + 0.2 * detail)'
@@ -75,7 +76,7 @@ being set or wired into, `from` the source, `node` the node acted on.
 
 | Command | Canvas action |
 |---|---|
-| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | add from the palette: an entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`) or a quick expression (`'(_ + 7) / 4'`). Without `--at` it goes in free space right of `--from`, or right of the graph. |
+| `add FILE ENTRY [--name N] [--at X,Y] [--from NODE[.OUT]]` | add from the palette: an entry by its listed name (`fbm`, `empty block`, `param float`, `out`, `multiply`, a `fn`) or a quick expression (`'(_ + 7) / 4'`). Without `--at` it goes in free space right of `--from`, or right of the graph. Only required inputs are written; an input left at its default stays out of the text. `--from` goes into the first input that takes its type as it is; when only a converting one fits (a float into `vec2 p`), the edit says so in a warning. Without `--name`, the node is named after the entry, with `_1`, `_2`, … when that name is taken or is a builtin's (`invert_1`). |
 | `rm FILE NODE…` | delete; readers get a literal or default. `uv@C` deletes a `uv` node. |
 | `rename FILE NODE TO` | rename, updating every reference |
 | `mv FILE NODE X,Y` | move, snapped to the grid |
@@ -126,7 +127,10 @@ $ isoline session gpu-reset                           # a new GPU device for the
 ```
 
 - A command picks its editor with `--session PID|FILE`; else, for `graph … --live`,
-  the editor that has FILE open; else the only one running.
+  the editor that has FILE open; else the only one running; else, with several
+  running, the one that has the file of the last `--live` edit open. When none does,
+  the error lists each editor with its `--session` value. MCP `session_*` tools follow
+  the same rule (their `session` argument is `--session`).
 - Nodes are named as in `isoline graph`.
 - `state`'s `bake` object describes the last preview bake (backend, time, where the
   time went, passes run and cached, the GPU adapter and its health), so an agent can
