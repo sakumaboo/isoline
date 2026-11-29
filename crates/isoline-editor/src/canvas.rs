@@ -1110,6 +1110,30 @@ struct LitPress {
 }
 
 /// The inline name editor of a node being renamed (#17).
+/// How an inline text field on the canvas ends this frame (#168).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldEnd {
+    /// Still being typed into.
+    Open,
+    /// Enter, or the field lost the keyboard (a click on the canvas,
+    /// another node or another pane): keep the text.
+    Commit,
+    /// Esc: drop the text, changing nothing.
+    Cancel,
+}
+
+/// [`FieldEnd`] for the field `resp` this frame.
+fn field_end(ui: &Ui, resp: &egui::Response) -> FieldEnd {
+    let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+    if esc {
+        FieldEnd::Cancel
+    } else if enter || !resp.has_focus() {
+        FieldEnd::Commit
+    } else {
+        FieldEnd::Open
+    }
+}
+
 struct Renaming {
     key: NodeKey,
     buf: String,
@@ -3503,8 +3527,8 @@ impl Canvas {
 
     /// The colour picker or doc editor opened from the node menu (#40),
     /// under the node. A pick sets `#[color]` (a drag is coalesced by the
-    /// app); the doc editor sets `#[doc]` on Enter (blank removes it) and
-    /// closes on Esc or when it loses the keyboard.
+    /// app); the doc editor sets `#[doc]` on Enter or when it loses the
+    /// keyboard (blank removes it), and closes unchanged on Esc (#168).
     fn attr_ui(
         &mut self,
         ui: &mut Ui,
@@ -3583,25 +3607,25 @@ impl Canvas {
                     resp.request_focus();
                     return;
                 }
-                let (enter, esc) =
-                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-                if esc || (!enter && !resp.has_focus()) {
-                    self.attr_edit = None;
-                } else if enter {
-                    if buf.trim() != n.doc.as_deref().unwrap_or("").trim() {
-                        out.attr = Some(AttrChange::Doc {
-                            stmt,
-                            text: buf.trim().to_string(),
-                        });
+                match field_end(ui, &resp) {
+                    FieldEnd::Open => {}
+                    FieldEnd::Cancel => self.attr_edit = None,
+                    FieldEnd::Commit => {
+                        if buf.trim() != n.doc.as_deref().unwrap_or("").trim() {
+                            out.attr = Some(AttrChange::Doc {
+                                stmt,
+                                text: buf.trim().to_string(),
+                            });
+                        }
+                        self.attr_edit = None;
                     }
-                    self.attr_edit = None;
                 }
             }
         }
     }
 
-    /// The inline name editor over a node's header (#17): Enter renames,
-    /// Esc or clicking elsewhere cancels.
+    /// The inline name editor over a node's header (#17): Enter or clicking
+    /// elsewhere renames, Esc cancels (#168).
     fn rename_ui(
         &mut self,
         ui: &mut Ui,
@@ -3637,17 +3661,20 @@ impl Canvas {
             }
             return;
         }
-        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-        if esc || (!enter && !resp.has_focus()) {
-            self.renaming = None;
-        } else if enter {
-            let to = rn.buf.trim().to_string();
-            if let Some(stmt) = nodes[i].stmt
-                && to != nodes[i].name
-            {
-                out.op = Some(NodeOp::Rename { stmt, to });
+        match field_end(ui, &resp) {
+            FieldEnd::Open => {}
+            FieldEnd::Cancel => self.renaming = None,
+            // Checked by the rename itself: a bad or builtin name is
+            // reported and the old one kept (#168).
+            FieldEnd::Commit => {
+                let to = rn.buf.trim().to_string();
+                if let Some(stmt) = nodes[i].stmt
+                    && to != nodes[i].name
+                {
+                    out.op = Some(NodeOp::Rename { stmt, to });
+                }
+                self.renaming = None;
             }
-            self.renaming = None;
         }
     }
 
@@ -5524,6 +5551,166 @@ out o = mix2
                     "{at}: inside the header"
                 );
             }
+        }
+    }
+
+    /// What happens to a field this frame, in [`run_fields`].
+    enum Act {
+        /// Nothing: the field keeps the keyboard.
+        Idle,
+        Key(egui::Key),
+        /// A click at this point: on the canvas, away from the field.
+        Click(Pos2),
+    }
+
+    /// Run the canvas's inline name and doc fields headlessly in `ctx`, an
+    /// idle frame and then one frame per act, with the nodes at a fixed
+    /// screen rectangle; each act's [`Output`] is returned.
+    fn run_fields(
+        ctx: &egui::Context,
+        c: &mut Canvas,
+        nodes: &[Node],
+        acts: &[Act],
+    ) -> Vec<Output> {
+        let screen = vec![Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 80.0)); nodes.len()];
+        let font = FontId::monospace(theme::FONT_SIZE);
+        let mut outs = Vec::new();
+        for act in [Act::Idle].iter().chain(acts) {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+                ..Default::default()
+            };
+            match act {
+                Act::Idle => {}
+                Act::Key(k) => input.events.push(egui::Event::Key {
+                    key: *k,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }),
+                Act::Click(at) => {
+                    input.events.push(egui::Event::PointerMoved(*at));
+                    for pressed in [true, false] {
+                        input.events.push(egui::Event::PointerButton {
+                            pos: *at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(input, |ui| {
+                c.rename_ui(ui, nodes, &screen, &font, &mut out);
+                c.attr_ui(ui, nodes, &screen, &font, &mut out);
+            });
+            full.textures_delta.clear();
+            outs.push(out);
+        }
+        // The idle frame lets a fresh field take the keyboard.
+        outs.remove(0);
+        outs
+    }
+
+    fn renamed_to(out: &Output) -> Option<(usize, &str)> {
+        match &out.op {
+            Some(NodeOp::Rename { stmt, to }) => Some((*stmt, to.as_str())),
+            _ => None,
+        }
+    }
+
+    /// #168: Enter and a click elsewhere both commit the name typed into a
+    /// node's title; Esc drops it.
+    #[test]
+    fn a_rename_commits_on_enter_or_click_away_and_esc_cancels() {
+        let nodes = nodes_of("let a = uv.x\nout o = a\n");
+        let a = nodes.iter().position(|n| n.name == "a").unwrap();
+        let nodes = vec![nodes[a].clone()];
+        let stmt = nodes[0].stmt.unwrap();
+        let away = pos2(700.0, 600.0);
+        for (act, want) in [
+            (Act::Key(Key::Enter), Some("bump")),
+            (Act::Click(away), Some("bump")),
+            (Act::Key(Key::Escape), None),
+        ] {
+            let (ctx, mut c) = (egui::Context::default(), Canvas::default());
+            c.start_rename(&nodes[0]);
+            let outs = run_fields(&ctx, &mut c, &nodes, &[Act::Idle]);
+            assert!(outs[0].op.is_none(), "nothing while typing");
+            assert!(c.renaming.is_some(), "the field stays open while focused");
+            c.renaming.as_mut().unwrap().buf = "  bump ".into();
+            let outs = run_fields(&ctx, &mut c, &nodes, &[Act::Idle, act]);
+            assert!(outs[0].op.is_none());
+            assert_eq!(renamed_to(&outs[1]), want.map(|w| (stmt, w)));
+            assert!(c.renaming.is_none(), "the field closes");
+        }
+    }
+
+    /// #168: a name the rename refuses (a builtin, say) is still handed to
+    /// it on a click away, so it reports why and keeps the old name; an
+    /// unchanged name asks for nothing.
+    #[test]
+    fn a_click_away_hands_any_new_name_to_the_rename() {
+        let src = "let a = uv.x\nout o = a\n";
+        let nodes = nodes_of(src);
+        let a = nodes.iter().position(|n| n.name == "a").unwrap();
+        let nodes = vec![nodes[a].clone()];
+        let away = pos2(20.0, 20.0);
+        let (ctx, mut c) = (egui::Context::default(), Canvas::default());
+        c.start_rename(&nodes[0]);
+        run_fields(&ctx, &mut c, &nodes, &[]);
+        c.renaming.as_mut().unwrap().buf = "fbm".into();
+        let outs = run_fields(&ctx, &mut c, &nodes, &[Act::Click(away)]);
+        let (stmt, to) = renamed_to(&outs[0]).expect("the rename is asked for");
+        let compiled = crate::doc::compile_at(src, 16);
+        let e = isoline_edit::refactor::rename(src, &compiled, stmt, to).unwrap_err();
+        assert!(e.contains("builtin"), "{e}");
+
+        c.start_rename(&nodes[0]);
+        run_fields(&ctx, &mut c, &nodes, &[]);
+        let outs = run_fields(&ctx, &mut c, &nodes, &[Act::Click(away)]);
+        assert!(outs[0].op.is_none(), "same name: no edit");
+        assert!(c.renaming.is_none());
+    }
+
+    /// #168: the doc editor sets `#[doc]` on Enter or a click away, and
+    /// changes nothing on Esc.
+    #[test]
+    fn the_doc_editor_commits_on_click_away_and_esc_cancels() {
+        let nodes = nodes_of("let a = uv.x\nout o = a\n");
+        let a = nodes.iter().position(|n| n.name == "a").unwrap();
+        let nodes = vec![nodes[a].clone()];
+        let stmt = nodes[0].stmt.unwrap();
+        for (act, want) in [
+            (Act::Key(Key::Enter), true),
+            (Act::Click(pos2(700.0, 600.0)), true),
+            (Act::Key(Key::Escape), false),
+        ] {
+            let (ctx, mut c) = (egui::Context::default(), Canvas::default());
+            c.open_attr(AttrEdit::Doc {
+                key: key(&nodes[0]),
+                buf: String::new(),
+                fresh: true,
+            });
+            run_fields(&ctx, &mut c, &nodes, &[]);
+            match c.attr_edit.as_mut() {
+                Some(AttrEdit::Doc { buf, .. }) => *buf = " the x ramp ".into(),
+                _ => panic!("the doc editor stays open"),
+            }
+            let outs = run_fields(&ctx, &mut c, &nodes, &[Act::Idle, act]);
+            assert!(outs[0].attr.is_none());
+            let got = match &outs[1].attr {
+                Some(AttrChange::Doc { stmt: s, text }) => {
+                    assert_eq!((*s, text.as_str()), (stmt, "the x ramp"));
+                    true
+                }
+                Some(_) => panic!("not a doc change"),
+                None => false,
+            };
+            assert_eq!(got, want);
+            assert!(c.attr_edit.is_none(), "the editor closes");
         }
     }
 
