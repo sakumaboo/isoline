@@ -129,7 +129,7 @@ pub struct Wired {
 }
 
 /// The row name a replaced literal is recorded under, for unwiring to put
-/// it back: an expression row by its place (`a`, `b`, …, which it keeps
+/// it back: an expression row by its place (`#1`, `#2`, …, which it keeps
 /// whether wired or not, #180), another by its name.
 fn record_name(n: &Node, input: usize) -> String {
     match &n.form {

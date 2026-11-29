@@ -849,6 +849,27 @@ impl App {
         }
     }
 
+    /// "edit in code" on a read-only chip (#173): the code cursor goes to
+    /// `expr` in statement `stmt`, or to the statement when it is not found.
+    fn edit_in_code(&mut self, stmt: usize, expr: &str) {
+        let Some(span) = self.doc.compiled.file.stmts.get(stmt).map(|s| s.span) else {
+            return;
+        };
+        let found = self
+            .doc
+            .text
+            .get(span.range())
+            .and_then(|t| t.find(expr))
+            .map(|off| span.start as usize + off);
+        match found {
+            Some(at) => {
+                self.jump = Some(doc::byte_to_char(&self.doc.text, at));
+                self.cursor = at;
+            }
+            None => self.select_stmt(stmt),
+        }
+    }
+
     fn select_stmt(&mut self, stmt: usize) {
         let file = &self.doc.compiled.file;
         if let Some(graph::Item::Error(e)) = graph::item(file, stmt) {
@@ -2531,6 +2552,9 @@ Ctrl+Shift+O (NORMAL): choose a file
         }
         if let Some(s) = out.select {
             self.select_stmt(s);
+        }
+        if let Some((s, expr)) = out.edit_code {
+            self.edit_in_code(s, &expr);
         }
         if out.transients {
             self.graph.set_transients(self.canvas.transients());

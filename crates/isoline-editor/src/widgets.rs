@@ -55,7 +55,7 @@ pub fn dragged(start: Lit, dx: f32, fine: bool) -> Option<String> {
             let q = quantum(v) / if fine { 10.0 } else { 1.0 };
             Some(format_float(v + dx as f64 * q, q))
         }
-        Lit::Color(..) | Lit::Vec2(..) => None,
+        Lit::Color(..) | Lit::Vec(..) => None,
     }
 }
 
@@ -73,7 +73,7 @@ pub fn nudged(lit: Lit, steps: f64, scale: f64) -> Option<String> {
             let q = quantum(v) * scale;
             Some(format_float(v + steps * q, q))
         }
-        Lit::Color(..) | Lit::Vec2(..) => None,
+        Lit::Color(..) | Lit::Vec(..) => None,
     }
 }
 
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(i(8, 1.0, 1.0), "9");
         assert_eq!(i(8, -1.0, 10.0), "-2");
         assert_eq!(i(8, 1.0, 0.1), "9", "an int steps by at least 1");
-        assert_eq!(nudged(Lit::Vec2([0.0; 2]), 1.0, 1.0), None);
+        assert_eq!(nudged(Lit::vector(&[0.0; 2]), 1.0, 1.0), None);
         assert_eq!(nudged(Lit::Color(Hex::default()), 1.0, 1.0), None);
         assert_eq!(nudge_scale(false, false), 1.0);
         assert_eq!(nudge_scale(true, false), 0.1);

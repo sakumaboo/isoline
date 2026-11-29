@@ -775,7 +775,11 @@ fn typed_value(p: &isoline_edit::graph::Port, value: &str) -> Result<String, Str
     let like = current.or(match p.ty {
         Some(isoline_core::Type::Int) => Some(Lit::Int(0)),
         Some(isoline_core::Type::Float) => Some(Lit::Float(0.0)),
-        Some(isoline_core::Type::Vec2) => Some(Lit::Vec2([0.0, 0.0])),
+        Some(isoline_core::Type::Vec2) => Some(Lit::vector(&[0.0; 2])),
+        Some(isoline_core::Type::Vec3) => Some(Lit::vector(&[0.0; 3])),
+        Some(isoline_core::Type::Vec4) if Hex::parse(value.trim()).is_none() => {
+            Some(Lit::vector(&[0.0; 4]))
+        }
         Some(isoline_core::Type::Color) if Hex::parse(value.trim()).is_some() => {
             Some(Lit::Color(Hex::default()))
         }

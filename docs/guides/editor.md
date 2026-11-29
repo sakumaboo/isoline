@@ -53,9 +53,10 @@ Every node shows all of its inputs and outputs:
 - **An expression node** is any other `let` (operators, nested calls, a chain of
   pipes). It has a row per use of a name in its value and a row per literal operand
   of its operators, all in source order, left to right. A value row is labelled by
-  its place (`a` first, `b` second, …). In `let expr = 1 - outline_1`, the rows are
-  `a = 1` and `outline_1`; in `x * x`, two `x` rows, each wired and unwired on its
-  own. Wiring, unwiring or editing a row leaves the others in place. Literals inside
+  its place (`#1` first, `#2` second, …), which no name can be, so it never looks
+  like an input it reads. In `let expr = 1 - outline_1`, the rows are `#1 = 1` and
+  `outline_1`; in `let b = a - 0.4`, `a` and `#2 = 0.4`; in `x * x`, two `x` rows,
+  each wired and unwired on its own. Wiring, unwiring or editing a row leaves the others in place. Literals inside
   a call stay hidden. A number's row includes a unary minus written on it, and edits
   keep the operator as written: dragging the `0.4` of `a - 0.4` past zero writes
   `a - -0.1`, never `a + 0.1`, so the row always shows the value in effect.
