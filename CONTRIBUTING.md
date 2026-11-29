@@ -56,8 +56,8 @@ $ isoline build examples/logo.isoline --size 64 --out out/logo64
 
 Then copy `out/logo512/logo_dark.png`, `logo_light.png` and `logo_icon.png` to
 `docs/img/logo-dark.png`, `logo-light.png` and `logo-icon.png`;
-`out/logo256/logo_dark.png` to `crates/isoline-editor/assets/icon.png` (the
-editor's window icon); and `out/logo64/logo_dark.png` to `docs/theme/favicon.png`
+`out/logo256/logo_icon.png` to `crates/isoline-editor/assets/icon.png` (the
+editor's window icon); and `out/logo64/logo_icon.png` to `docs/theme/favicon.png`
 (the docs site's favicon).
 
 ## Documentation
