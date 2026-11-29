@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 
 use isoline_lang::ast::{CallStyle, Expr, ExprKind, File, Stmt, StmtKind};
-use isoline_lang::builtins::{self, Dflt, Param};
+use isoline_lang::builtins::{self, Builtin};
 use isoline_lang::lexer::{Tok, lex};
 use isoline_lang::parser::parse;
 use isoline_lang::{Compiled, Span};
@@ -301,10 +301,13 @@ pub fn insertion(text: &str, target: &File, file: &File, clip: &str) -> usize {
     }
 }
 
+/// A builtin and the index of one of its parameters.
+type Arg = (&'static Builtin, usize);
+
 /// Where the reference at `at` sits in `e` (context `ctx`): the span to
 /// replace (a whole `name.output`), its context, and the builtin parameter
 /// it fills when it is a whole call argument.
-fn locate(e: &Expr, ctx: Ctx, at: Span) -> Option<(Span, Ctx, Option<&'static Param>)> {
+fn locate(e: &Expr, ctx: Ctx, at: Span) -> Option<(Span, Ctx, Option<Arg>)> {
     match &e.kind {
         ExprKind::Name(id) if id.span == at => Some((at, ctx, None)),
         ExprKind::Call { func, args, style } => {
@@ -322,12 +325,13 @@ fn locate(e: &Expr, ctx: Ctx, at: Span) -> Option<(Span, Ctx, Option<&'static Pa
                     _ => Ctx::Free,
                 };
                 if matches!(&a.value.kind, ExprKind::Name(id) if id.span == at) {
-                    let param = builtins::lookup(&func.name)
-                        .first()
-                        .and_then(|b| match &a.name {
-                            Some(n) => b.params.iter().find(|p| p.name == n.name),
-                            None => b.params.get(j),
-                        });
+                    let param = builtins::lookup(&func.name).first().and_then(|&b| {
+                        match &a.name {
+                            Some(n) => b.params.iter().position(|p| p.name == n.name),
+                            None => (j < b.params.len()).then_some(j),
+                        }
+                        .map(|k| (b, k))
+                    });
                     return Some((at, c, param));
                 }
                 if let Some(found) = locate(&a.value, c, at) {
@@ -366,16 +370,12 @@ fn top_exprs(s: &Stmt) -> Vec<&Expr> {
 }
 
 /// What may stand in for an unknown reference, best first: the parameter's
-/// default (or its typed placeholder), then a zero of each type.
-fn candidates(param: Option<&Param>) -> Vec<String> {
+/// default (or its typed placeholder, [`crate::palette::default_arg`]),
+/// then a zero of each type.
+fn candidates(param: Option<(&Builtin, usize)>) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    if let Some(p) = param {
-        v.push(match p.default {
-            Dflt::Required => crate::palette::placeholder(p.kind),
-            Dflt::Num(x) => crate::palette::number(x, p.kind),
-            Dflt::Uv => "uv".into(),
-            Dflt::Enum(s) => s.into(),
-        });
+    if let Some((b, j)) = param {
+        v.push(crate::palette::default_arg(b, j));
     }
     v.extend(
         [

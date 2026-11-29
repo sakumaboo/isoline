@@ -363,13 +363,16 @@ pub fn unique_name(file: &File, base: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A literal standing in for a required input of kind `k`.
+/// A literal standing in for a required input of kind `k`. Only a position
+/// takes `uv` ([`default_arg`], #174): any other `vec2` gets the centre,
+/// and a field a radial gradient.
 pub fn placeholder(k: Kind) -> String {
     match k {
         Kind::Float | Kind::Generic | Kind::FloatField | Kind::ConstFloat => "0.5".into(),
         Kind::ConstInt => "1".into(),
         Kind::Freq => "8".into(),
-        Kind::Vec2 | Kind::Field => "uv".into(),
+        Kind::Vec2 => "vec2(0.5, 0.5)".into(),
+        Kind::Field => "length(uv - 0.5)".into(),
         Kind::Vec3 => "vec3(0.5, 0.5, 0.5)".into(),
         Kind::Vec4 => "vec4(0.5, 0.5, 0.5, 1.0)".into(),
         Kind::Color => "#808080".into(),
@@ -379,6 +382,46 @@ pub fn placeholder(k: Kind) -> String {
         // A file next to the graph; a missing one is a diagnostic on it.
         Kind::Path(_) => "\"texture.png\"".into(),
         Kind::HexStr => "\"#ffffff\"".into(),
+    }
+}
+
+/// Whether parameter `j` of `b` is a position: the point it is evaluated
+/// at (`p`, or the `q` of `at`), the one input a new node takes `uv` into
+/// (#174).
+pub fn is_position(b: &Builtin, j: usize) -> bool {
+    let p = &b.params[j];
+    p.kind == Kind::Vec2 && (p.name == "p" || (b.name == "at" && p.name == "q"))
+}
+
+/// Visible defaults for required `vec2` inputs that are not positions
+/// (#174): endpoints and control points that draw inside the unit square,
+/// a cell count, a zero offset.
+const VEC2_DEFAULTS: [(&str, &str, &str); 8] = [
+    ("segment", "a", "vec2(0.2, 0.2)"),
+    ("segment", "b", "vec2(0.8, 0.8)"),
+    ("bezier", "a", "vec2(0.2, 0.8)"),
+    ("bezier", "b", "vec2(0.5, 0.2)"),
+    ("bezier", "c", "vec2(0.8, 0.8)"),
+    ("warp", "by", "vec2(0.0, 0.0)"),
+    ("repeat", "n", "vec2(4.0, 4.0)"),
+    ("cell_id", "n", "vec2(4.0, 4.0)"),
+];
+
+/// The value parameter `j` of `b` takes when a new node does not wire it:
+/// its documented default, `uv` for a position, else a visible placeholder
+/// for its kind. The one source of defaults for the palette, a node made
+/// from a wire, `graph add` and the unknown-reference fixes (#174).
+pub fn default_arg(b: &Builtin, j: usize) -> String {
+    let p = &b.params[j];
+    match p.default {
+        Dflt::Num(x) => number(x, p.kind),
+        Dflt::Enum(s) => s.into(),
+        Dflt::Uv => "uv".into(),
+        Dflt::Required if is_position(b, j) => "uv".into(),
+        Dflt::Required => VEC2_DEFAULTS
+            .iter()
+            .find(|(f, n, _)| *f == b.name && *n == p.name)
+            .map_or_else(|| placeholder(p.kind), |(_, _, v)| v.to_string()),
     }
 }
 
@@ -414,14 +457,26 @@ fn fn_placeholder(ty: Option<&str>) -> &'static str {
 /// The arguments of a call to `fn` `f`: each required parameter
 /// positionally with a placeholder of its type, except parameter `wire`,
 /// which takes `src` (by name once an optional parameter has been left
-/// out before it).
+/// out before it). Only the first `vec2` parameter, the position, takes
+/// `uv`; any later one gets the centre (#174).
 pub fn fn_args(f: &FnDef, wire: Option<(usize, &str)>) -> Vec<String> {
     let mut out = Vec::new();
     let mut named = false;
+    let ty = |j: usize| {
+        f.params[j]
+            .ty
+            .as_ref()
+            .map(|t| t.name.as_str())
+            .and_then(Type::from_name)
+    };
+    let position = (0..f.params.len()).find(|&j| ty(j) == Some(Type::Vec2));
     for (j, p) in f.params.iter().enumerate() {
         let wired = wire.filter(|&(w, _)| w == j).map(|(_, s)| s.to_string());
         let value = match (wired, &p.default) {
             (Some(w), _) => w,
+            (None, None) if ty(j) == Some(Type::Vec2) && position != Some(j) => {
+                "vec2(0.5, 0.5)".into()
+            }
             (None, None) => fn_placeholder(p.ty.as_ref().map(|t| t.name.as_str())).into(),
             (None, Some(_)) => {
                 named = true;
@@ -456,7 +511,7 @@ pub fn args(b: &Builtin, wire: Option<(usize, &str)>) -> Vec<(usize, String, boo
         let wired = wire.filter(|&(w, _)| w == j).map(|(_, s)| s.to_string());
         let value = match (p.default, wired) {
             (_, Some(w)) => w,
-            (Dflt::Required, None) => placeholder(p.kind),
+            (Dflt::Required, None) => default_arg(b, j),
             (Dflt::Uv, None) => "uv".into(),
             (Dflt::Num(_) | Dflt::Enum(_), None) => {
                 named = true;
@@ -1008,6 +1063,111 @@ let color = #ffffff
         clean(&r.text);
         assert_eq!(stmt(&r.text, &r.name), stmt(&r.text, "mask") + 1);
         assert!(r.text.contains(&format!("let {} = invert(mask", r.name)));
+    }
+
+    /// The inputs of node `name` in `text` wired from node `from`: bound to
+    /// it, not an expression chip that reads it (`length(uv - 0.5)`).
+    fn wired_from(text: &str, name: &str, from: &str) -> Vec<String> {
+        let c = compiled(text);
+        let g = crate::graph::build(text, &c);
+        let n = g.nodes.iter().position(|n| n.name == name).unwrap();
+        g.edges
+            .iter()
+            .filter(|e| e.to == n && g.nodes[e.from].name == from)
+            .map(|e| &g.nodes[n].inputs[e.input])
+            .filter(|p| p.binding == crate::graph::Binding::Wire)
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    /// #174: every builtin added with its defaults compiles, and only its
+    /// position input is wired to `uv`. Added from a port (here `uv`, then
+    /// a `vec2` node), exactly one input takes the wire, and still no other
+    /// input is wired to `uv`.
+    #[test]
+    fn every_builtin_wires_only_its_position_to_uv() {
+        let base = "let w = uv * 2.0
+out o = w.x
+";
+        let file = compiled(base).file;
+        let w = From {
+            src: Source {
+                name: "w".into(),
+                output: None,
+            },
+            ty: Some(Type::Vec2),
+        };
+        for b in CATALOGUE.iter().filter(|b| b.name != HEX) {
+            let positions: Vec<String> = (0..b.params.len())
+                .filter(|&j| is_position(b, j) || b.params[j].default == Dflt::Uv)
+                .map(|j| b.params[j].name.to_string())
+                .collect();
+            assert!(positions.len() <= 1, "{}: {positions:?}", b.name);
+            for from in [None, Some(uv()), Some(w.clone())] {
+                let Ok(r) = insert(base, &file, Entry::Builtin(b), (0, 0), from.as_ref()) else {
+                    assert!(from.is_some(), "{}", b.name);
+                    continue;
+                };
+                let c = compiled(&r.text);
+                if from.is_some() && c.has_errors() {
+                    // No input takes a vec2 (an sdf or colour input): the
+                    // canvas refuses the wire.
+                    continue;
+                }
+                assert!(
+                    !c.has_errors(),
+                    "{}
+{:?}",
+                    r.text,
+                    c.diagnostics
+                );
+                let into = r.into.clone();
+                let mut uvs = wired_from(&r.text, &r.name, "uv");
+                if let Some(f) = &from {
+                    let got = wired_from(&r.text, &r.name, &f.src.name);
+                    let got: Vec<String> = match f.src.name.as_str() {
+                        // A position also takes uv by default.
+                        "uv" => got
+                            .into_iter()
+                            .filter(|g| Some(g) == into.as_ref())
+                            .collect(),
+                        _ => got,
+                    };
+                    assert_eq!(
+                        got.len(),
+                        1,
+                        "{}: {got:?}
+{}",
+                        b.name,
+                        r.text
+                    );
+                    assert_eq!(Some(&got[0]), into.as_ref(), "{}", b.name);
+                    uvs.retain(|u| Some(u) != into.as_ref());
+                }
+                assert!(
+                    uvs.iter().all(|u| positions.contains(u)),
+                    "{}: {uvs:?} wired to uv
+{}",
+                    b.name,
+                    r.text
+                );
+            }
+        }
+    }
+
+    /// #174: a bezier draws a visible curve; a segment's ends are apart.
+    #[test]
+    fn bezier_and_segment_get_visible_defaults() {
+        let bz = builtins::lookup("bezier")[0];
+        assert_eq!(
+            call(bz, Some((0, "uv"))),
+            "bezier(uv, vec2(0.2, 0.8), vec2(0.5, 0.2), vec2(0.8, 0.8))"
+        );
+        let sg = builtins::lookup("segment")[0];
+        assert_eq!(
+            call(sg, None),
+            "segment(uv, vec2(0.2, 0.2), vec2(0.8, 0.8))"
+        );
     }
 
     #[test]

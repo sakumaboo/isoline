@@ -318,6 +318,18 @@ fn add_quick_expression_and_name() {
     assert!(err.contains("did you mean `fbm`?"), "{err}");
 }
 
+/// #174: `graph add` shares the palette's defaults: only a bezier's `p`
+/// takes uv; its control points draw a visible curve.
+#[test]
+fn add_bezier_wires_only_its_position() {
+    let f = copy("add-bezier", "bricks_blocks.isoline");
+    let after = edit(&f, &["add", "bezier", "--at", "880,200"]);
+    assert!(
+        after.contains("let bezier_1 = bezier(uv, vec2(0.2, 0.8), vec2(0.5, 0.2), vec2(0.8, 0.8))"),
+        "{after}"
+    );
+}
+
 #[test]
 fn rm_matches_the_editor_delete() {
     let f = copy("rm", "bricks_blocks.isoline");
