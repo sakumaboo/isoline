@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="img/logo-light.png">
+    <img src="img/logo-light.png" alt="The isoline logo: an i cut out of a rounded tile, laid along its diagonal" width="112" height="112">
+  </picture>
+</p>
+
 # isoline
 
 isoline makes procedural textures and signed distance fields (SDFs) from small text

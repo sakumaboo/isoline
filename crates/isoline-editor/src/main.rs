@@ -35,6 +35,10 @@ use isoline_edit::{
 
 use std::path::PathBuf;
 
+/// The window and taskbar icon: `examples/logo.isoline`'s `dark` output at
+/// 256 px (CONTRIBUTING.md says how to regenerate it).
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
 fn main() -> eframe::Result {
     // Delete the copies a reinstall moved aside (#157); never fails.
     isoline_cli::install::sweep_own();
@@ -58,7 +62,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("isoline")
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([800.0, 500.0]),
+            .with_min_inner_size([800.0, 500.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(ICON_PNG).expect("the embedded icon is a PNG"),
+            ),
         ..Default::default()
     };
     eframe::run_native(
@@ -66,4 +73,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, path)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_icon_is_a_256_px_png() {
+        let icon = eframe::icon_data::from_png_bytes(super::ICON_PNG).unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
 }

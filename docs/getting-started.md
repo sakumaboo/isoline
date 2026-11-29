@@ -202,4 +202,5 @@ these choices in `isoline.toml`, so that `isoline build` reproduces the export.
 - [The language reference](reference/language.md) specifies the language, and
   [Builtins](reference/builtins.md) lists every function.
 - The repository's [`examples/`](https://github.com/sakumaboo/isoline/tree/main/examples)
-  folder has more graphs to read and change.
+  folder has more graphs to read and change, among them `logo.isoline`, the isoline
+  logo: SDF shapes in a graph that sets `tile = false`.

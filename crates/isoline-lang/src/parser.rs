@@ -1542,7 +1542,9 @@ mod tests {
         // as before, with every statement found (one per statement keyword) and
         // no attributes. Block-form examples (`*_blocks.isoline`) are laid out
         // for the editor, so they have both; examples with `fn`s (#68) may
-        // have `#[doc]` and body `let`s.
+        // have `#[doc]` and body `let`s. A flat example may document its
+        // params with `#[doc]` and pick its `#[preview]` (the logo does), but
+        // carries no editor layout such as `#[pos]`.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
@@ -1562,8 +1564,16 @@ mod tests {
                 .count();
             assert_eq!(f.stmts.len(), keywords, "{}", path.display());
             for s in &f.stmts {
-                assert!(s.attrs.is_empty() && s.attr_groups.is_empty());
-                assert_eq!(s.full_span(), s.span);
+                let names: Vec<&str> = s.attrs.iter().map(|a| a.name.name.as_str()).collect();
+                assert!(
+                    names.iter().all(|n| ["doc", "preview"].contains(n)),
+                    "{}: {names:?}",
+                    path.display()
+                );
+                if s.attrs.is_empty() {
+                    assert!(s.attr_groups.is_empty());
+                    assert_eq!(s.full_span(), s.span);
+                }
                 assert!(src[s.span.range()].starts_with(s.kind.keyword()));
             }
         }
