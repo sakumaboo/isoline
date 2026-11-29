@@ -3079,7 +3079,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         let file = &self.doc.compiled.file;
         if let Some(q) = &a.expr {
             let r = quick::insert(&self.doc.text, file, q, a.at, from.as_ref());
-            return self.add_quick(r, from);
+            return self.add_quick(r, from, &a.share);
         }
         let param = matches!(a.entry, palette::Entry::Param(_));
         match palette::insert(&self.doc.text, file, a.entry, a.at, from.as_ref()) {
@@ -3088,8 +3088,10 @@ Ctrl+Shift+O (NORMAL): choose a file
                 let note = from
                     .map(|f| format!(" ← {}", f.src.text()))
                     .unwrap_or_default();
-                // Its own `uv` node, just left of it (#94).
+                // Its own `uv` node, just left of it (#94), or the one it
+                // was wired from (#169).
                 let text = instances::with_own(&r.text, &r.name);
+                let text = shared(text, &r.name, &a.share);
                 self.replace_text_labeled(text, Some(label.clone()));
                 if let Some(i) = self
                     .doc
@@ -3135,7 +3137,12 @@ Ctrl+Shift+O (NORMAL): choose a file
     /// Apply a quick expression inserted from the palette (#87): one undoable
     /// edit, labelled "added expr". Without a source, the node editor opens
     /// with the first placeholder selected.
-    fn add_quick(&mut self, r: Result<quick::Quick, String>, from: Option<palette::From>) {
+    fn add_quick(
+        &mut self,
+        r: Result<quick::Quick, String>,
+        from: Option<palette::From>,
+        share: &Option<(String, (i64, i64))>,
+    ) {
         let r = match r {
             Ok(r) => r,
             Err(e) => {
@@ -3149,7 +3156,7 @@ Ctrl+Shift+O (NORMAL): choose a file
             .unwrap_or_default();
         // Its own `uv` node, just left of it (#94): the attribute goes above
         // the statement, so the placeholder moves by what it adds.
-        let text = instances::with_own(&r.text, &r.name);
+        let text = shared(instances::with_own(&r.text, &r.name), &r.name, share);
         let grew = text.len() - r.text.len();
         let select = r.select.map(|s| s.start + grew..s.end + grew);
         self.replace_text_labeled(text, Some(label.clone()));
@@ -3316,8 +3323,17 @@ Ctrl+Shift+O (NORMAL): choose a file
                 })
             }
             canvas::NodeOp::Duplicate(items) => {
-                let items: Vec<_> = items.into_iter().map(|(s, at)| (s, Some(at))).collect();
-                refactor::duplicate(text, &compiled.file, &items).map(|d| {
+                let mut items: Vec<_> = items.into_iter().map(|(s, at)| (s, Some(at))).collect();
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|(s, _)| seen.insert(*s));
+                let selected = self.canvas.selected().cloned().collect();
+                let shares = instances::copy_shares(&self.graph, &compiled.file, &items, &selected);
+                refactor::duplicate(text, &compiled.file, &items).map(|mut d| {
+                    // A copy reads the `uv` node its original does, unless
+                    // that node was duplicated too (#169).
+                    for (k, value, at) in &shares {
+                        d.text = instances::share(&d.text, &d.names[*k], value, *at);
+                    }
                     let (label, note) = match items.as_slice() {
                         [(s, _)] => (
                             format!("duplicated {}", name(*s)),
@@ -4839,7 +4855,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click uv or texel in the list",
-                "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. Every uv / texel node belongs to the one node it feeds: Del on it disconnects it (an argument whose default is uv goes back to its default)",
+                "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. A uv / texel node moves only when selected, not with the nodes it feeds; nodes added or wired from it share it. Del on it disconnects every node it feeds (an argument whose default is uv goes back to its default)",
             ),
             (
                 "↑ / ↓ / Enter / Esc",
@@ -5563,6 +5579,15 @@ impl App {
             self.start_export();
         }
         self.agent_frame_end(&ctx);
+    }
+}
+
+/// [`instances::share`] for a node added from a `uv` / `texel` node's
+/// output (#169), when it was.
+fn shared(text: String, name: &str, share: &Option<(String, (i64, i64))>) -> String {
+    match share {
+        Some((value, at)) => instances::share(&text, name, value, *at),
+        None => text,
     }
 }
 

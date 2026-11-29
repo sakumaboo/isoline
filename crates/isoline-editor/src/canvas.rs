@@ -1201,6 +1201,9 @@ pub struct AddNode {
     /// A quick expression typed into the palette (#87): when set, it is
     /// inserted instead of `entry`.
     pub expr: Option<String>,
+    /// Wired from a `uv` / `texel` node (#169): the value's name and that
+    /// node's corner (canvas units), so the new node shares it.
+    pub share: Option<(String, (i64, i64))>,
 }
 
 /// A node operation from the context menu or a key, by statement index.
@@ -1300,16 +1303,23 @@ pub struct DropFiles {
 
 /// The [`Adopt`] for a wire from node `from` into node `to` (`rects` in
 /// canvas units): when `from` is a transient node (#97), it becomes `to`'s
-/// own instance where it stands.
+/// own instance where it stands; when it is another reader's `uv` node,
+/// `to` shares it (#169): its own lands exactly on it.
 pub fn adopt(nodes: &[Node], rects: &[Rect], from: usize, to: usize) -> Option<Adopt> {
-    let id = nodes.get(from)?.transient?;
+    let n = nodes.get(from)?;
     let owner = nodes.get(to)?.stmt?;
+    let (at, corner) = (rects.get(from)?.min, rects.get(to)?.min);
+    let (transient, at) = match (n.transient, &n.instance) {
+        (Some(id), _) => (Some(id), crate::instances::offset(at, corner)),
+        (None, Some(inst)) if inst.owner != to => (None, crate::instances::offset_to(at, corner)),
+        _ => return None,
+    };
     Some(Adopt {
-        transient: Some(id),
+        transient,
         change: crate::instances::Change::Set {
             owner,
-            name: nodes[from].name.clone(),
-            at: crate::instances::offset(rects.get(from)?.min, rects.get(to)?.min),
+            name: n.name.clone(),
+            at,
         },
     })
 }
@@ -1571,6 +1581,10 @@ impl Canvas {
             crate::thumbs::is_previewed(&ctx, n)
         });
         let mut rects = base.clone();
+        // `uv` nodes on one spot are one node (#169): selecting one selects
+        // its group, so it moves, deletes and highlights as one.
+        let first = crate::instances::shared(nodes, &base);
+        self.join_shared(nodes, &first);
         if self.fit && rect.is_positive() {
             let ctx = ui.ctx().clone();
             let framed = fit_rects(nodes, &rects, |n| crate::thumbs::is_previewed(&ctx, n));
@@ -1709,7 +1723,9 @@ impl Canvas {
                             if !shift {
                                 self.selection.clear();
                             }
-                            self.selection.insert(k);
+                            for j in crate::instances::group(&first, i) {
+                                self.selection.insert(key(&nodes[j]));
+                            }
                         }
                         Drag::Move {
                             keys: nodes
@@ -1748,10 +1764,10 @@ impl Canvas {
             _ => {}
         }
         if let Some(Drag::Move { keys, delta }) = &self.drag {
+            // Only the moved nodes: a `uv` node stays unless it is moved
+            // itself (#170).
             for (i, n) in nodes.iter().enumerate() {
-                // An instance comes along with its owner (#94).
-                let owner = n.instance.as_ref().map(|o| key(&nodes[o.owner]));
-                if keys.contains(&key(n)) || owner.is_some_and(|o| keys.contains(&o)) {
+                if keys.contains(&key(n)) {
                     rects[i] = base[i].translate(*delta);
                 }
             }
@@ -1979,9 +1995,14 @@ impl Canvas {
         } else if resp.clicked() {
             match hover {
                 Some(h) if shift => {
-                    let k = key(&nodes[h.node()]);
-                    if !self.selection.remove(&k) {
-                        self.selection.insert(k);
+                    let on = !self.selection.contains(&key(&nodes[h.node()]));
+                    for j in crate::instances::group(&first, h.node()) {
+                        let k = key(&nodes[j]);
+                        if on {
+                            self.selection.insert(k);
+                        } else {
+                            self.selection.remove(&k);
+                        }
                     }
                 }
                 Some(h) => {
@@ -2598,6 +2619,17 @@ impl Canvas {
             });
         }
         self.add_node_ui(ui, &resp, rect, nodes, &screen, hover, pointer, &mut out);
+        // From a `uv` node's output, the new node shares it (#169).
+        if let Some(a) = out.add.as_mut()
+            && let Some((i, _)) = a.from
+            && nodes.get(i).is_some_and(|n| n.instance.is_some())
+        {
+            let p = rects[i].min;
+            a.share = Some((
+                nodes[i].name.clone(),
+                (p.x.round() as i64, p.y.round() as i64),
+            ));
+        }
         self.clip_keys(ui, graph, &rects, rect, pointer, &mut out);
         self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
@@ -2695,6 +2727,7 @@ impl Canvas {
                             at: menu_at,
                             from: None,
                             expr: None,
+                            share: None,
                         });
                         ui.close();
                     }
@@ -2870,8 +2903,13 @@ impl Canvas {
                     ui.close();
                 }
                 if g.button(ui, format!("{:<17}Del", "delete")).clicked() {
-                    out.delete_implicit
-                        .extend(crate::instances::target(graph, i));
+                    // A shared node goes for every reader (#169).
+                    let first = crate::instances::shared(nodes, &rects);
+                    out.delete_implicit.extend(
+                        crate::instances::group(&first, i)
+                            .into_iter()
+                            .filter_map(|j| crate::instances::target(graph, j)),
+                    );
                     ui.close();
                 }
             }
@@ -3146,6 +3184,7 @@ impl Canvas {
                     at,
                     from: st.from,
                     expr: None,
+                    share: None,
                 });
                 self.palette = None;
             }
@@ -3155,6 +3194,7 @@ impl Canvas {
                     at,
                     from: st.from,
                     expr: Some(q),
+                    share: None,
                 });
                 self.palette = None;
             }
@@ -3231,6 +3271,22 @@ impl Canvas {
             self.lit_type = None;
             self.picker = None;
             self.palette = None;
+        }
+    }
+
+    /// Select every node of a shared `uv` node's group when one of them is
+    /// selected (#169): `first` is [`crate::instances::shared`]'s.
+    fn join_shared(&mut self, nodes: &[Node], first: &[usize]) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let shared = |i: usize| nodes[i].instance.is_some();
+        let on: HashSet<usize> = (0..nodes.len())
+            .filter(|&i| shared(i) && self.selection.contains(&key(&nodes[i])))
+            .map(|i| first[i])
+            .collect();
+        for i in (0..nodes.len()).filter(|&i| shared(i) && on.contains(&first[i])) {
+            self.selection.insert(key(&nodes[i]));
         }
     }
 
@@ -3411,7 +3467,9 @@ impl Canvas {
             )
         });
         if dup {
-            for &i in &picked {
+            // One copy of a shared node (#169).
+            let first = crate::instances::shared(nodes, rects);
+            for &i in picked.iter().filter(|&&i| first[i] == i) {
                 let at = rects[i].min + vec2(0.0, crate::instances::DUPLICATE_STEP);
                 self.add_transient(&nodes[i].name, at);
             }
@@ -4219,9 +4277,11 @@ impl Canvas {
 
     /// A finished move of `keys` by `delta`: snap each node to the grid. A
     /// transient `uv` node keeps the new place for the session; an instance
-    /// (#94) gets a new offset from its owner, unless it moved with it; the
+    /// (#94) gets a new offset from its owner, and one whose owner moved
+    /// without it gets the offset that keeps it where it is (#170); the
     /// rest are returned for the app to write as `#[pos]`, unless they did
-    /// not move.
+    /// not move. The owner of a moved instance is pinned where it is, so
+    /// auto-layout never carries a placed `uv` node away.
     fn release_move(
         &mut self,
         graph: &Graph,
@@ -4231,10 +4291,26 @@ impl Canvas {
     ) -> (Vec<(NodeKey, i64, i64)>, Vec<crate::instances::Change>) {
         let nodes = graph.nodes.as_slice();
         let snap = |p: Pos2| pos2(placement::snap(p.x) as f32, placement::snap(p.y) as f32);
+        let moving = |i: usize| keys.contains(&key(&nodes[i]));
+        // Unpinned owners of moved instances, pinned where they stand.
+        let pin: HashSet<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| moving(i))
+            .filter_map(|(_, n)| n.instance.as_ref().map(|o| o.owner))
+            .filter(|&o| {
+                o < nodes.len()
+                    && nodes[o].stmt.is_some()
+                    && !moving(o)
+                    && !self.pins.contains_key(&key(&nodes[o]))
+            })
+            .collect();
         // Where a node's corner ends up: snapped when it moved.
         let end = |i: usize| {
-            if keys.contains(&key(&nodes[i])) {
+            if moving(i) {
                 snap(base[i].min + delta)
+            } else if pin.contains(&i) {
+                snap(base[i].min)
             } else {
                 base[i].min
             }
@@ -4243,15 +4319,21 @@ impl Canvas {
         let mut inst = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
             let k = key(n);
-            if !keys.contains(&k) {
+            if let Some(o) = &n.instance {
+                if moving(i) {
+                    inst.extend(crate::instances::moved(graph, i, end(i), end(o.owner)));
+                } else if o.owner < nodes.len() && end(o.owner) != base[o.owner].min {
+                    inst.extend(crate::instances::moved(graph, i, base[i].min, end(o.owner)));
+                }
+                continue;
+            }
+            if !moving(i) && !pin.contains(&i) {
                 continue;
             }
             let snapped = end(i);
-            if let Some(o) = &n.instance {
-                inst.extend(crate::instances::moved(graph, i, snapped, end(o.owner)));
-            } else if n.stmt.is_none() {
+            if n.stmt.is_none() {
                 self.positions.insert(k, snapped);
-            } else if snapped != base[i].min {
+            } else if snapped != base[i].min || pin.contains(&i) {
                 place.push((k, snapped.x as i64, snapped.y as i64));
             }
         }
@@ -4751,10 +4833,47 @@ out o = plain
         let at = |n: &str| keys.iter().position(|k| k.name == n).unwrap();
         let (a, own) = (at("a"), at("uv@let a"));
         assert_eq!(base[own].min, pos2(40.0, 40.0));
-        // Moving the owner alone writes its `#[pos]`; the instance follows.
+        // #170: moving the owner alone writes its `#[pos]`, and its uv node
+        // stays where it is: a new offset.
         let (place, inst) = c.release_move(&g, &base, &keys[a..=a], vec2(40.0, 0.0));
         assert_eq!(place, [(keys[a].clone(), 240, 40)]);
-        assert!(inst.is_empty());
+        assert_eq!(
+            inst,
+            [crate::instances::Change::Set {
+                owner: 0,
+                name: "uv".into(),
+                at: (-200, 0)
+            }]
+        );
+        let t = crate::instances::apply(
+            &placement::set_positions(src, &isoline_lang::parser::parse(src).file, &[(0, 240, 40)]),
+            &inst,
+        );
+        let g2 = graph::build(&t, &crate::doc::compile_at(&t, 16));
+        let mut c2 = Canvas {
+            pins: pins(&isoline_lang::parser::parse(&t).file),
+            ..Canvas::default()
+        };
+        let moved = layout(&g2.nodes, &c2.pins, &mut c2.positions, 8.0);
+        let own2 = g2
+            .nodes
+            .iter()
+            .map(key)
+            .position(|k| k.name == "uv@let a")
+            .unwrap();
+        assert_eq!(moved[own2].min, base[own].min);
+        // The same for a reader without `#[uv]` (an auto node): it is
+        // written where it stood.
+        let bi = at("b");
+        let (_, inst) = c.release_move(&g, &base, &keys[bi..=bi], vec2(0.0, 40.0));
+        assert_eq!(
+            inst,
+            [crate::instances::Change::Set {
+                owner: 1,
+                name: "uv".into(),
+                at: (-160, -40)
+            }]
+        );
         // Moving both keeps the offset: only the owner's `#[pos]` changes.
         let both = [keys[a].clone(), keys[own].clone()];
         let (place, inst) = c.release_move(&g, &base, &both, vec2(40.0, 0.0));
@@ -4771,6 +4890,103 @@ out o = plain
                 at: (-160, -40)
             }]
         );
+    }
+
+    /// #169, #170: two readers whose `uv` nodes land on one spot share one
+    /// node: selecting either selects both, moving it moves the `uv` of
+    /// both, and deleting it disconnects both. An unpinned reader is pinned
+    /// when its `uv` node is placed, so auto-layout can't move it later.
+    #[test]
+    fn a_shared_uv_node_selects_moves_and_deletes_as_one() {
+        let src = "#[pos(200, 0), uv(-160, 0)]
+let a = fbm(uv)
+#[pos(200, 120), uv(-160, -120)]
+let b = worley(uv, freq=4)
+let c = uv.x
+out o = a + b + c
+";
+        let g = graph::build(src, &crate::doc::compile_at(src, 16));
+        let nodes = &g.nodes;
+        let mut c = Canvas {
+            pins: pins(&isoline_lang::parser::parse(src).file),
+            ..Canvas::default()
+        };
+        let base = layout(nodes, &c.pins, &mut c.positions, 8.0);
+        let keys: Vec<NodeKey> = nodes.iter().map(key).collect();
+        let at = |n: &str| keys.iter().position(|k| k.name == n).unwrap();
+        let (ua, ub, uc) = (at("uv@let a"), at("uv@let b"), at("uv@let c"));
+        let first = crate::instances::shared(nodes, &base);
+        assert_eq!(first[ua], first[ub]);
+        assert_ne!(first[ua], first[uc]);
+        assert_eq!(crate::instances::group(&first, ub), [ua, ub]);
+        // Selecting one selects its group, not the other uv.
+        c.selection.insert(keys[ub].clone());
+        c.join_shared(nodes, &first);
+        assert!(c.selection.contains(&keys[ua]) && !c.selection.contains(&keys[uc]));
+        // Moving it moves the uv of both readers, which stay put.
+        let picked: Vec<NodeKey> = c.selection.iter().cloned().collect();
+        let (place, inst) = c.release_move(&g, &base, &picked, vec2(0.0, 40.0));
+        assert!(place.is_empty());
+        let t = crate::instances::apply(src, &inst);
+        assert!(
+            t.starts_with(
+                "#[pos(200, 0), uv(-160, 40)]
+let a"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "#[pos(200, 120), uv(-160, -80)]
+let b"
+            ),
+            "{t}"
+        );
+        let g2 = graph::build(&t, &crate::doc::compile_at(&t, 16));
+        let mut c2 = Canvas {
+            pins: pins(&isoline_lang::parser::parse(&t).file),
+            ..Canvas::default()
+        };
+        let r2 = layout(&g2.nodes, &c2.pins, &mut c2.positions, 8.0);
+        let k2: Vec<NodeKey> = g2.nodes.iter().map(key).collect();
+        let at2 = |n: &str| k2.iter().position(|k| k.name == n).unwrap();
+        assert_eq!(r2[at2("uv@let a")].min, pos2(40.0, 40.0));
+        let f2 = crate::instances::shared(&g2.nodes, &r2);
+        assert_eq!(f2[at2("uv@let a")], f2[at2("uv@let b")]);
+        // Moving the unpinned reader `c`'s own uv pins `c` where it is.
+        let (place, inst) = c.release_move(&g, &base, &keys[uc..=uc], vec2(0.0, 40.0));
+        let ci = at("c");
+        let corner = |r: Rect| (placement::snap(r.min.x), placement::snap(r.min.y));
+        assert_eq!(
+            place,
+            [(keys[ci].clone(), corner(base[ci]).0, corner(base[ci]).1)]
+        );
+        assert_eq!(inst.len(), 1);
+        // Deleting it disconnects both readers, as one text.
+        let targets: Vec<_> = crate::instances::group(&first, ua)
+            .into_iter()
+            .filter_map(|j| crate::instances::target(&g, j))
+            .collect();
+        let t = crate::instances::delete(src, &targets).unwrap();
+        assert!(
+            t.starts_with(
+                "#[pos(200, 0)]
+let a = fbm()
+#[pos(200, 120)]
+let b = worley(freq=4)
+"
+            ),
+            "{t}"
+        );
+        let g3 = graph::build(&t, &crate::doc::compile_at(&t, 16));
+        let left: Vec<_> = g3
+            .nodes
+            .iter()
+            .filter(|n| n.instance.is_some())
+            .map(key)
+            .collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name, "uv@let c");
     }
 
     #[test]
