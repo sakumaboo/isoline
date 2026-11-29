@@ -51,9 +51,12 @@ Every node shows all of its inputs and outputs:
   parameter's default (dimmed; editing it writes `freq=8`, setting it back removes
   it), or a read-only chip for an expression argument.
 - **An expression node** is any other `let` (operators, nested calls, a chain of
-  pipes). It has a row per name its value reads, and a row per literal operand of
-  its operators (`a`, `b`, … in source order). In `let multiply = curl2 * vec2(0.5,
-  0.5)`, the rows are `curl2` and `a`. Literals inside a call stay hidden.
+  pipes). It has a row per use of a name in its value and a row per literal operand
+  of its operators, all in source order, left to right. A value row is labelled by
+  its place (`a` first, `b` second, …). In `let expr = 1 - outline_1`, the rows are
+  `a = 1` and `outline_1`; in `x * x`, two `x` rows, each wired and unwired on its
+  own. Wiring, unwiring or editing a row leaves the others in place. Literals inside
+  a call stay hidden.
 - **`param`, `out` and `uv` nodes** are compact: at most one input and one output.
 
 Wires are coloured by type. Wires from params and from `uv` are dashed and dimmer:

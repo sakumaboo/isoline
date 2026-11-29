@@ -8,9 +8,9 @@
 //!   (or a single pipe): one input row per parameter of the callee
 //!   ([`Form::Call`], [`crate::args`]), wired, holding a value widget or the
 //!   parameter's default, or a read-only expression chip;
-//! - **expression `let`** (#85): any other `let`: one input row per distinct
-//!   name its value reads, each wired to its source ([`Form::Expr`]), then a
-//!   value row per literal operand (#94);
+//! - **expression `let`** (#85): any other `let`: one input row per term of
+//!   its value, in source order ([`Form::Expr`], #179): each use of a name,
+//!   wired to its source (#180), and each literal operand, a value (#94);
 //! - **`param`**: a source, one output (and an input if it references other
 //!   params);
 //! - **`out`**: a sink, one input;
@@ -126,10 +126,10 @@ pub enum Form {
         func: String,
         slots: Vec<Option<usize>>,
     },
-    /// An expression `let` (#85): one row per distinct name its value
-    /// reads, `name` or `(block, output)` for `block.output`. Its inputs
-    /// past these are its literal operand rows (#94).
-    Expr(Vec<(String, Option<String>)>),
+    /// An expression `let` (#85): input `k` is term `rows[k]` of its value
+    /// ([`crate::args::terms`]), in source order: a use of a name, wired,
+    /// or a literal operand (#94, #179, #180).
+    Expr(Vec<usize>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -642,10 +642,12 @@ fn call_rows(
     rows
 }
 
-/// Make `node` an expression node (#85): one row per distinct name the
-/// value of `s` reads that resolves to a node (`source`), each wired to it,
-/// then one value row per literal operand of its operator tree (#94,
-/// [`crate::args::operands`]), labelled `a`, `b`, … in source order.
+/// Make `node` an expression node (#85): one row per term of the value of
+/// `s`, in source order ([`crate::args::terms`], #179): each use of a name
+/// that resolves to a node (`source`) is a row wired to it, even a second
+/// use of the same name (#180), and each literal operand of its operator
+/// tree a value row (#94). A value row is labelled by its place (`a` first,
+/// `b` second, …), so wiring or unwiring a row renames no other.
 fn expr_node(
     node: &mut Node,
     s: &Stmt,
@@ -661,34 +663,35 @@ fn expr_node(
             .map(|b| b.outputs.iter().map(|o| o.name.clone()).collect())
             .unwrap_or_default()
     };
-    let mut names = Vec::new();
-    crate::args::reads(&s.value, &outputs, &mut names);
     let mut rows = Vec::new();
-    for (name, output) in names {
-        let Some((from, out)) = source(&name, output.as_deref()) else {
-            continue;
+    for (at, term) in crate::args::terms(&s.value, &outputs).iter().enumerate() {
+        let port = match *term {
+            crate::args::Term::Read { name, output, .. } => {
+                let Some((from, out)) = source(name, output) else {
+                    continue;
+                };
+                let label = output.map_or(name.to_string(), |o| format!("{name}.{o}"));
+                let mut port = Port::new(label, None);
+                port.binding = Binding::Wire;
+                edges.push(Edge {
+                    from,
+                    out,
+                    to: 0,
+                    input: node.inputs.len(),
+                });
+                port
+            }
+            crate::args::Term::Lit(_, op) => {
+                let mut port = Port::new(
+                    crate::args::operand_label(node.inputs.len()),
+                    crate::args::operand_type(op.lit),
+                );
+                port.binding = Binding::Expr(text(op.lit.span));
+                port
+            }
         };
-        let label = output
-            .as_ref()
-            .map_or(name.clone(), |o| format!("{name}.{o}"));
-        let mut port = Port::new(label, None);
-        port.binding = Binding::Wire;
-        edges.push(Edge {
-            from,
-            out,
-            to: 0,
-            input: node.inputs.len(),
-        });
         node.inputs.push(port);
-        rows.push((name, output));
-    }
-    for (k, op) in crate::args::operands(&s.value).iter().enumerate() {
-        let mut port = Port::new(
-            crate::args::operand_label(k),
-            crate::args::operand_type(op.lit),
-        );
-        port.binding = Binding::Expr(text(op.lit.span));
-        node.inputs.push(port);
+        rows.push(at);
     }
     node.form = Form::Expr(rows);
 }
@@ -1760,7 +1763,8 @@ out o = height + soft + chain + n + d
         assert!(chn.has_rows() && !chn.per_port());
         let (d, dn) = find(&g, "d", Some(StmtKind::Let));
         assert_eq!(dn.op, "expression");
-        assert_eq!(dn.form, Form::Expr(vec![("add".into(), None)]));
+        assert_eq!(dn.form, Form::Expr(vec![0, 1, 2]));
+        assert_eq!(names(&dn.inputs), ["add", "b", "c"]);
         assert_eq!(into(d, 0), vec![add]);
         // `param` and `out` stay compact.
         let (_, o) = find(&g, "o", Some(StmtKind::Out));

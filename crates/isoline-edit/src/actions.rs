@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use isoline_lang::Compiled;
 use isoline_lang::ast::File;
 
-use crate::graph::{Binding, Edge, Form, Graph, Node, Port};
+use crate::graph::{Binding, Edge, Form, Graph, Node};
 use crate::{args, instances, literal, ports, refactor, wiring};
 
 /// A wiring edit requested from the canvas (graph indices).
@@ -129,11 +129,15 @@ pub struct Wired {
 }
 
 /// The row name a replaced literal is recorded under, for unwiring to put
-/// it back: an operand row by its source, another by its name.
-fn record_name(row: &args::Row, port: &Port, src: &ports::Source) -> String {
-    match row {
-        args::Row::Lit(_) => src.text(),
-        _ => port.name.clone(),
+/// it back: an expression row by its place (`a`, `b`, …, which it keeps
+/// whether wired or not, #180), another by its name.
+fn record_name(n: &Node, input: usize) -> String {
+    match &n.form {
+        Form::Expr(_) => args::operand_label(input),
+        _ => n
+            .inputs
+            .get(input)
+            .map_or_else(String::new, |p| p.name.clone()),
     }
 }
 
@@ -186,7 +190,7 @@ pub fn wire(
                 );
                 let target = port_name(to, input);
                 args::try_connect_row(text, compiled, &src, s, &row, types).map(|r| {
-                    let key = (name(to), record_name(&row, &nodes[to].inputs[input], &src));
+                    let key = (name(to), record_name(&nodes[to], input));
                     record = r.replaced.map(|lit| (key, lit));
                     let note = r
                         .moved
@@ -204,7 +208,7 @@ pub fn wire(
             match (nodes[node].stmt, args::row(&nodes[node], input), edge) {
                 (Some(s), Some(row), Some(e)) => {
                     let src = ports::source(nodes, e.from, e.out);
-                    let key = (name(node), nodes[node].inputs[input].name.clone());
+                    let key = (name(node), record_name(&nodes[node], input));
                     let ty = nodes[node].inputs[input].ty;
                     let recorded = replaced.get(&key).map(String::as_str);
                     args::disconnect_row(text, compiled, s, &row, &src, ty, recorded).map(
@@ -266,7 +270,7 @@ pub fn wire(
                             nodes[e.from].outputs.get(e.out).and_then(|p| p.ty),
                             nodes[to].inputs.get(to_input).and_then(|p| p.ty),
                         );
-                        let key = (name(node), nodes[node].inputs[input].name.clone());
+                        let key = (name(node), record_name(&nodes[node], input));
                         let old_ty = nodes[node].inputs[input].ty;
                         let recorded = replaced.get(&key).map(String::as_str);
                         let target = port_name(to, to_input);
@@ -281,8 +285,7 @@ pub fn wire(
                             (old_ty, recorded),
                         )
                         .map(|r| {
-                            let port = &nodes[to].inputs[to_input];
-                            let key = (name(to), record_name(&row, port, &src));
+                            let key = (name(to), record_name(&nodes[to], to_input));
                             record = r.replaced.map(|lit| (key, lit));
                             let note = r
                                 .moved
@@ -351,7 +354,7 @@ pub fn set_value(
         Some(p) if matches!(n.form, Form::Expr(_)) => (
             format!("set {}.{} = {lit}", n.name, p.name),
             match args::row(n, input) {
-                Some(args::Row::Lit(k)) => args::set_operand(text, file, stmt, k, lit),
+                Some(args::Row::Expr(at)) => args::set_term(text, file, stmt, at, lit),
                 _ => Err(format!("{}.{} is not a value", n.name, p.name)),
             },
         ),

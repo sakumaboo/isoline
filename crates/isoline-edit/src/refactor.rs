@@ -158,7 +158,7 @@ pub fn def_of(file: &File, name: &str) -> Option<usize> {
 }
 
 /// The outputs of block `name` (empty when it is not a block).
-fn outputs_of(file: &File, name: &str) -> Vec<String> {
+pub(crate) fn outputs_of(file: &File, name: &str) -> Vec<String> {
     def_of(file, name)
         .and_then(|i| file.stmts[i].block.as_deref())
         .map(|b| b.outputs.iter().map(|o| o.name.name.clone()).collect())
@@ -846,17 +846,19 @@ pub fn unplug_in(
     unplug_with(text, compiled, stmt, name, output, within, None)
 }
 
-/// [`unplug`], with `literal` in place of every reference (#94: the
-/// literal a wire into an expression's operand row replaced).
-pub fn unplug_as(
+/// [`unplug`] for the one reference at `at` (an expression node's row,
+/// #180), with `literal` in its place when given (#94: the literal a wire
+/// into that row replaced).
+pub fn unplug_one(
     text: &str,
     compiled: &Compiled,
     stmt: usize,
     name: &str,
     output: Option<&str>,
-    literal: &str,
+    at: Span,
+    literal: Option<&str>,
 ) -> Result<Unplugged, String> {
-    unplug_with(text, compiled, stmt, name, output, None, Some(literal))
+    unplug_with(text, compiled, stmt, name, output, Some(at), literal)
 }
 
 fn unplug_with(

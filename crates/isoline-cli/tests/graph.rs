@@ -427,6 +427,55 @@ fn wire_and_unwire_match_the_canvas() {
     }
 }
 
+/// `graph node --json`'s input rows of `name` in `f`, as `label` (wired)
+/// or `label = value`.
+fn rows(f: &Path, name: &str) -> Vec<String> {
+    let (code, out, err) = graph(&["node", p(f), name, "--json"]);
+    assert_eq!(code, 0, "{err}");
+    json(&out)["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let label = p["name"].as_str().unwrap();
+            match p["binding"]["kind"].as_str() {
+                Some("wire") => label.to_string(),
+                _ => format!("{label} = {}", p["binding"]["text"].as_str().unwrap_or("?")),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn expression_rows_are_per_use_and_in_source_order() {
+    // #179, #180: the CLI lists, wires and unwires an expression node's
+    // rows as the canvas does: in source order, one per use.
+    let d = std::env::temp_dir().join(format!("isoline-graph-test-{}-uses", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("uses.isoline");
+    let src = "let outline_1 = fbm(uv)\nlet expr = 1 - outline_1\nout o = expr\n";
+    std::fs::write(&f, src).unwrap();
+    assert_eq!(rows(&f, "expr"), ["a = 1", "outline_1"]);
+    let after = edit(&f, &["wire", "outline_1", "expr.a"]);
+    assert!(
+        after.contains("let expr = outline_1 - outline_1\n"),
+        "{after}"
+    );
+    assert_eq!(rows(&f, "expr"), ["outline_1", "outline_1"]);
+    // Two rows share the label: the name alone is ambiguous, the place is
+    // not.
+    let (code, _, err) = graph(&["unwire", p(&f), "expr.outline_1"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("by its place (`a`, `b`)"), "{err}");
+    let after = edit(&f, &["unwire", "expr.b"]);
+    assert!(after.contains("let expr = outline_1 - 0.0\n"), "{after}");
+    assert_eq!(rows(&f, "expr"), ["outline_1", "b = 0.0"]);
+    let after = edit(&f, &["unwire", "expr.outline_1"]);
+    assert!(after.contains("let expr = 0.0 - 0.0\n"), "{after}");
+    assert_eq!(rows(&f, "expr"), ["a = 0.0", "b = 0.0"]);
+}
+
 #[test]
 fn wire_refusals_write_nothing() {
     let f = copy("wire-refused", "bricks_blocks.isoline");
