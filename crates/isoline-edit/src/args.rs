@@ -698,6 +698,24 @@ pub struct Operand<'a> {
     pub neg: Option<isoline_lang::Span>,
 }
 
+impl Operand<'_> {
+    /// Whether the row's value carries the unary minus: a number directly
+    /// under one (`a + -0.4` shows `-0.4`, #171). Other literals (a colour,
+    /// a `vec2(…)`) never do, and wiring always replaces the literal alone.
+    pub fn signed(&self) -> bool {
+        self.neg.is_some() && matches!(self.lit.kind, ExprKind::Number { .. })
+    }
+
+    /// The span the row's value covers: the minus and the number when
+    /// [`Operand::signed`], else the literal.
+    pub fn value_span(&self) -> isoline_lang::Span {
+        match self.neg {
+            Some(n) if self.signed() => n,
+            _ => self.lit.span,
+        }
+    }
+}
+
 /// Whether `e` is a literal an operand row shows: a number, a colour, or a
 /// `vec2`/`vec3`/`vec4` call whose arguments are all positional numbers
 /// (signed or not).
@@ -727,8 +745,9 @@ pub fn is_operand_literal(e: &Expr) -> bool {
 /// The literal operands of `e`'s operator tree, in source order (#94,
 /// docs/guides/editor.md): the walk goes through binary operators, unary
 /// minus and parentheses, and a literal ([`is_operand_literal`]) it reaches
-/// is an operand (under a unary minus, the literal itself: `-0.0` has the
-/// operand `0.0`). Anything else ends the walk: names, calls (and pipes and
+/// is an operand (under a unary minus, the literal with the minus span:
+/// `-0.0` has the operand `0.0`, whose row reads `-0.0`,
+/// [`Operand::value_span`]). Anything else ends the walk: names, calls (and pipes and
 /// methods), swizzles and gradient stops, so the `5` in `fbm(p, 5) * 2.0`
 /// is not an operand.
 pub fn operands(e: &Expr) -> Vec<Operand<'_>> {
@@ -781,14 +800,14 @@ fn operand_at(file: &File, stmt: usize, k: usize) -> Result<Operand<'_>, String>
         .ok_or_else(|| "no such operand".to_string())
 }
 
-/// The edit that writes `with` in place of operand `op`. A negative literal
-/// written under a unary minus replaces the minus too (`-0.5` set to
-/// `-0.25` is `0.25`), so the text never reads `--0.25`.
+/// The edit that writes `with` in place of operand `op`'s value
+/// ([`Operand::value_span`]). The rule is the same on every drag frame
+/// (#171): the operator and the sign stay where they are written, so `a - 0.4`
+/// dragged to `-0.1` is `a - -0.1`, and the row then reads `-0.1`, the value
+/// it wrote. Nothing is folded into the operator (`a - -0.1` never becomes
+/// `a + 0.1`), so a drag across zero changes only the literal's sign.
 fn operand_edit(op: &Operand<'_>, with: &str) -> Edit {
-    match (op.neg, with.trim().strip_prefix('-')) {
-        (Some(n), Some(pos)) => (n.range(), pos.to_string()),
-        _ => (op.lit.span.range(), with.trim().to_string()),
-    }
+    (op.value_span().range(), with.trim().to_string())
 }
 
 /// A value widget on operand row `k` of the expression node at `stmt`
@@ -1469,8 +1488,19 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
     fn operands_of_the_operator_tree() {
         sound(OPS);
         assert_eq!(ops_of(OPS, "expr"), ["vec2(1.0, 0.0)", "vec2(0.0, 0.0)"]);
-        // Under a unary minus, the literal itself.
+        // Under a unary minus, the literal itself; the row's value is the
+        // number with its minus (#171).
         assert_eq!(ops_of(OPS, "negate"), ["0.0"]);
+        {
+            let c = compile(OPS);
+            let value = |name: &str, k: usize| {
+                let o = operands(&c.file.stmts[stmt(&c.file, name)].value)[k];
+                OPS[o.value_span().range()].to_string()
+            };
+            assert_eq!(value("negate", 0), "-0.0");
+            // A minus on something else is not part of a value.
+            assert_eq!(value("mixed", 1), "0.5");
+        }
         assert_eq!(ops_of(OPS, "multiply"), ["vec2(0.5, 0.5)"]);
         // Literals in a call (`5`) or under a swizzle (`#ff8800.r`) stay
         // hidden; those in parentheses do not.
@@ -1532,6 +1562,9 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         );
         sound(&t);
         let t = set_operand(OPS, &c.file, stmt(&c.file, "negate"), 0, "-0.25").unwrap();
+        assert!(t.contains("let negate = -0.25\n"), "{t}");
+        sound(&t);
+        let t = set_operand(OPS, &c.file, stmt(&c.file, "negate"), 0, "0.25").unwrap();
         assert!(t.contains("let negate = 0.25\n"), "{t}");
         sound(&t);
         let multiply = stmt(&c.file, "multiply");
@@ -1591,6 +1624,91 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
             let t = format!("let {name}1 = {value}\nout o = {name}1\n");
             let c = compile(&t);
             assert!(!c.has_errors(), "{t}\n{:?}", c.diagnostics);
+        }
+    }
+
+    /// The value operand row `k` of `let name` shows, as the graph builds
+    /// it, and the input it is.
+    fn row_value(src: &str, name: &str, k: usize) -> (f64, usize) {
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        let n = g.nodes.iter().find(|n| n.name == name).unwrap();
+        let at = terms_at(&c.file, stmt(&c.file, name))
+            .unwrap()
+            .iter()
+            .position(|t| matches!(t, Term::Lit(j, _) if *j == k))
+            .unwrap();
+        let input = (0..n.inputs.len())
+            .find(|&i| row(n, i) == Some(Row::Expr(at)))
+            .unwrap();
+        let crate::graph::Binding::Expr(t) = &n.inputs[input].binding else {
+            panic!("row {k} of {name} has no value");
+        };
+        match crate::literal::parse(t, Some(Type::Float)) {
+            Some(crate::literal::Lit::Float(v)) => (v, input),
+            other => panic!("{t}: {other:?}"),
+        }
+    }
+
+    /// #171: a drag writes `start + step·frame` into the row on every frame,
+    /// through the widget's path ([`crate::actions::set_value`]). Across
+    /// zero, for `-` and `+` with the literal on either side, the row reads
+    /// back what was written on every frame (so the value is monotonic), the
+    /// operator is never rewritten, and every frame compiles `fmt`-clean.
+    #[test]
+    fn dragging_an_operand_across_zero_is_monotonic() {
+        let cases = [
+            ("a - 0.4", 0, "a - ", -0.1),
+            ("a + 0.4", 0, "a + ", -0.1),
+            ("a + -0.4", 0, "a + ", 0.1),
+            ("a - -0.4", 0, "a - ", 0.1),
+            ("0.4 - a", 0, " - a", -0.1),
+            ("0.4 + a", 0, " + a", -0.1),
+            ("-0.4 + a", 0, " + a", 0.1),
+            ("-0.4 - a", 0, " - a", 0.1),
+            ("a * 2.0 - 0.4", 1, "a * 2.0 - ", -0.1),
+        ];
+        for (value, k, op, step) in cases {
+            let src = format!("let a = uv.x\nlet b = {value}\nout o = b\n");
+            let (start, _) = row_value(&src, "b", k);
+            let mut text = src.clone();
+            let mut seen = Vec::new();
+            for frame in 0..=8 {
+                let v = start + step * f64::from(frame);
+                let lit = format!("{v:.2}");
+                let c = compile(&text);
+                let g = crate::graph::build(&text, &c);
+                let n = g.nodes.iter().find(|n| n.name == "b").unwrap();
+                let (_, input) = row_value(&text, "b", k);
+                let (_, r) = crate::actions::set_value(&text, &c.file, n, input, &lit).unwrap();
+                text = r.unwrap();
+                sound(&text);
+                assert!(text.contains(op), "{value} frame {frame}:\n{text}");
+                let (got, _) = row_value(&text, "b", k);
+                assert!(
+                    (got - v).abs() < 1e-9,
+                    "{value} frame {frame}: wrote {lit}, read {got}\n{text}"
+                );
+                seen.push(got);
+            }
+            let rising = step > 0.0;
+            assert!(
+                seen.windows(2).all(|w| (w[1] > w[0]) == rising),
+                "{value}: {seen:?}"
+            );
+            assert_ne!(seen[0].signum(), seen[8].signum(), "{value}: {seen:?}");
+        }
+        // The rule: the operator stays as written and the literal takes the
+        // sign, never folded into the operator (`a + 0.1`).
+        let mut text = "let a = uv.x\nlet b = a - 0.4\nout o = b\n".to_string();
+        for (lit, want) in [
+            ("-0.1", "a - -0.1"),
+            ("-0.2", "a - -0.2"),
+            ("0.3", "a - 0.3"),
+        ] {
+            let c = compile(&text);
+            text = set_operand(&text, &c.file, 1, 0, lit).unwrap();
+            assert!(text.contains(&format!("let b = {want}\n")), "{text}");
         }
     }
 }

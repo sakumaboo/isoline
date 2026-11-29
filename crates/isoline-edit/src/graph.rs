@@ -686,7 +686,13 @@ fn expr_node(
                     crate::args::operand_label(node.inputs.len()),
                     crate::args::operand_type(op.lit),
                 );
-                port.binding = Binding::Expr(text(op.lit.span));
+                // A number under a unary minus shows its sign (#171).
+                let value = text(op.lit.span);
+                port.binding = Binding::Expr(if op.signed() {
+                    format!("-{}", value.trim())
+                } else {
+                    value
+                });
                 port
             }
         };

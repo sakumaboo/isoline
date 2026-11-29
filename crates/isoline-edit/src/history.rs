@@ -212,9 +212,58 @@ pub fn clamp_cursor(text: &str, cursor: usize) -> usize {
     c
 }
 
+/// Byte offset `at` of `old` carried to `new` across one local edit, such
+/// as a value widget rewriting a literal (#171): text before the changed
+/// run keeps its offset, text after it moves with it, and an offset inside
+/// it stays inside the new run. The changed run is what lies between the
+/// common prefix and the common suffix.
+pub fn map_cursor(old: &str, new: &str, at: usize) -> usize {
+    let at = clamp_cursor(old, at);
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let mut pre = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let room = o.len().min(n.len()) - pre;
+    let mut suf = (o.iter().rev().zip(n.iter().rev()))
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(o.len() - suf) {
+        suf -= 1;
+    }
+    let mapped = if at <= pre {
+        at
+    } else if at >= o.len() - suf {
+        at - (o.len() - suf) + (n.len() - suf)
+    } else {
+        at.min(n.len() - suf)
+    };
+    clamp_cursor(new, mapped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_cursor_follows_a_local_edit() {
+        let old = "let a = uv.x\nlet b = a - 0.4\nout o = b\n";
+        let new = "let a = uv.x\nlet b = a - -0.15\nout o = b\n";
+        let next = old.find("out").unwrap();
+        // After the edit: moves with the text. Before it: stays.
+        assert_eq!(map_cursor(old, new, next), new.find("out").unwrap());
+        assert_eq!(map_cursor(old, new, 4), 4);
+        assert_eq!(map_cursor(old, new, old.len()), new.len());
+        // Inside the edited literal: stays inside it.
+        let lit = old.find("0.4").unwrap();
+        let m = map_cursor(old, new, lit + 2);
+        assert!((lit..=new.find("\nout").unwrap()).contains(&m), "{m}");
+        // Shorter and longer edits, and multi-byte text around them.
+        assert_eq!(map_cursor("é 10 é", "é 9 é", 6), 5);
+        assert_eq!(map_cursor("é 9 é", "é 10 é", 5), 6);
+        assert_eq!(map_cursor("ab", "ab", 9), 2);
+    }
 
     fn snap(text: &str, cursor: usize) -> Snapshot {
         Snapshot {

@@ -56,7 +56,9 @@ Every node shows all of its inputs and outputs:
   its place (`a` first, `b` second, …). In `let expr = 1 - outline_1`, the rows are
   `a = 1` and `outline_1`; in `x * x`, two `x` rows, each wired and unwired on its
   own. Wiring, unwiring or editing a row leaves the others in place. Literals inside
-  a call stay hidden.
+  a call stay hidden. A number's row includes a unary minus written on it, and edits
+  keep the operator as written: dragging the `0.4` of `a - 0.4` past zero writes
+  `a - -0.1`, never `a + 0.1`, so the row always shows the value in effect.
 - **`param`, `out` and `uv` nodes** are compact: at most one input and one output.
 
 Wires are coloured by type. Wires from params and from `uv` are dashed and dimmer:

@@ -519,6 +519,36 @@ out o = t
         assert!(!before.same_structure(&gpu(&d)));
     }
 
+    /// #171: dragging an operand of `a - 0.4` across zero, frame by frame,
+    /// keeps the GPU program's structure (only the uniform buffer changes,
+    /// #138), and the value in effect falls with the drag.
+    #[test]
+    fn operand_drags_across_zero_keep_the_gpu_structure() {
+        let mut d = Document::with_text(
+            None,
+            "let a = uv.x\nlet b = a - 0.4\nout o = b\n".into(),
+            String::new(),
+            64,
+        );
+        let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
+        let before = gpu(&d);
+        let mut last = before.uniforms.clone();
+        for v in ["0.2", "0.0", "-0.2", "-0.4", "0.1"] {
+            let c = &d.compiled;
+            let g = isoline_edit::graph::build(&d.text, c);
+            let n = g.nodes.iter().find(|n| n.name == "b").unwrap();
+            let input = n.inputs.len() - 1;
+            let (_, r) = isoline_edit::actions::set_value(&d.text, &c.file, n, input, v).unwrap();
+            d.text = r.unwrap();
+            assert!(d.text.contains("let b = a - "), "{}", d.text);
+            d.changed();
+            let after = gpu(&d);
+            assert!(before.same_structure(&after), "{v}: {}", d.text);
+            assert_ne!(last, after.uniforms, "{v}");
+            last = after.uniforms;
+        }
+    }
+
     /// A document holding `src`, formatted.
     fn formatted(src: &str) -> Document {
         let text = isoline_lang::fmt::format(src).unwrap();
