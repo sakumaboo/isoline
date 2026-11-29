@@ -10,8 +10,13 @@
 //!   nothing is written until it is moved.
 //! - **New nodes** that read `uv` get the attribute when inserted
 //!   ([`give_new`]).
-//! - **Moving** an instance rewrites its offset; moving its consumer moves it
-//!   along.
+//! - **Moving** an instance rewrites its offset. Moving its consumer without
+//!   it leaves it where it is: the consumer's offset is rewritten (#170).
+//! - **Shared nodes** (#169): instances of one value whose corners land on
+//!   the same spot are drawn, selected, moved and deleted as one node with
+//!   several readers. A node added or wired from a `uv` node, or a
+//!   duplicated reader, joins it with [`share`]. Two readers whose nodes
+//!   only meet by chance are merged the same way.
 //! - **Deleting** an instance deletes it: the consumer's references to `uv`
 //!   are disconnected (an argument whose default is `uv` is dropped, another
 //!   reverts to its default or a typed placeholder, an expression operand
@@ -186,11 +191,7 @@ pub fn connect_new(
 /// block just inserted) its own instance of every implicit value it reads,
 /// at [`NEW_OFFSET`].
 pub fn give_new(file: &File, name: &str) -> Vec<Change> {
-    let Some(owner) = file
-        .stmts
-        .iter()
-        .rposition(|s| s.name.name == name && !matches!(s.kind, StmtKind::Set | StmtKind::Fn))
-    else {
+    let Some(owner) = item(file, name) else {
         return Vec::new();
     };
     let s = &file.stmts[owner];
@@ -203,6 +204,39 @@ pub fn give_new(file: &File, name: &str) -> Vec<Change> {
             at: NEW_OFFSET,
         })
         .collect()
+}
+
+/// The last `let`, `out`, block or other item named `name`: one just
+/// inserted.
+fn item(file: &File, name: &str) -> Option<usize> {
+    file.stmts
+        .iter()
+        .rposition(|s| s.name.name == name && !matches!(s.kind, StmtKind::Set | StmtKind::Fn))
+}
+
+/// `text` with the item `name` (one just inserted or duplicated, with a
+/// `#[pos]`) sharing the `value` node (`uv`, `texel`) whose top-left corner
+/// is at `at` on the canvas (#169): its own instance lands exactly there, so
+/// the canvas draws one node with both readers. Unchanged when the item
+/// does not read `value` or has no `#[pos]`.
+pub fn share(text: &str, name: &str, value: &str, at: (i64, i64)) -> String {
+    let file = parse(text).file;
+    let Some(owner) = item(&file, name) else {
+        return text.to_string();
+    };
+    let s = &file.stmts[owner];
+    let Some((x, y)) = placement::read_pos(s).filter(|_| reads(s, value)) else {
+        return text.to_string();
+    };
+    let at = (at.0 - x.round() as i64, at.1 - y.round() as i64);
+    apply(
+        text,
+        &[Change::Set {
+            owner,
+            name: value.into(),
+            at,
+        }],
+    )
 }
 
 /// `text` (just changed to insert the statement `name`) with [`give_new`]'s
@@ -425,6 +459,36 @@ out o = a + b
         h.record(snap(SRC), Some("deleted 2 input nodes".into()));
         assert_eq!(h.undo(snap(&t)).unwrap().state.text, SRC);
         assert!(!h.can_undo());
+    }
+
+    /// #169: a new reader joins a uv node by an offset that lands exactly
+    /// on that node's corner, whatever the grid.
+    #[test]
+    fn share_lands_on_the_given_corner() {
+        let src = "#[pos(200, 0), uv(-160, 0)]
+let a = fbm(uv)
+#[pos(305, 247)]
+let n = worley(uv)
+out o = a + n
+";
+        let t = share(src, "n", "uv", (40, 0));
+        assert!(
+            t.contains(
+                "#[pos(305, 247), uv(-265, -247)]
+let n"
+            ),
+            "{t}"
+        );
+        sound(&t);
+        // Again: the attribute is replaced, not added.
+        assert_eq!(share(&t, "n", "uv", (40, 0)), t);
+        // Not a reader, no position, no such item: unchanged.
+        assert_eq!(share(src, "n", "texel", (0, 0)), src);
+        let bare = "let n = worley(uv)
+out o = n
+";
+        assert_eq!(share(bare, "n", "uv", (0, 0)), bare);
+        assert_eq!(share(src, "zz", "uv", (0, 0)), src);
     }
 
     #[test]

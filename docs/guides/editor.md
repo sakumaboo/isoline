@@ -219,12 +219,24 @@ deleting.
 
 ## The `uv` nodes
 
-`uv` is the coordinate of the pixel being computed. Each node that reads `uv` has its
-own small `uv` node, so no wire runs across the whole canvas. Where it sits is stored
-on its reader as `#[uv(dx, dy)]`. Deleting a `uv` node disconnects it from its reader:
-an argument whose default is `uv` (such as `fbm`'s `p`) goes back to its default. To
-add one, pick `uv` or `texel` under **input** in the add-node list: the new node is
-kept only once you wire it.
+`uv` is the coordinate of the pixel being computed. Where a reader's `uv` node sits is
+stored on the reader as `#[uv(dx, dy)]`, measured from the reader's corner. A node
+that reads `uv` without that attribute gets a small `uv` node of its own, just left
+of it. The same goes for `texel`.
+
+- **Shared nodes.** Readers whose `uv` nodes land on the same spot share one node,
+  with a wire to each. A node you add from a `uv` node's output (its `+`, or a wire
+  dropped on empty canvas) shares that node. So does a node you wire it into, and a
+  node you duplicate without its `uv` node. Two readers whose `uv` nodes only meet by
+  chance are merged the same way: from then on they move and delete together.
+- **Moving.** A `uv` node moves only when it is selected. Dragging a reader leaves
+  its `uv` node where it is. Dragging a shared node moves it for all of its readers.
+  When you place a `uv` node, its reader is pinned with `#[pos]` if it isn't already,
+  so auto-layout never carries the `uv` node away.
+- **Deleting.** Deleting a `uv` node disconnects it from every reader it feeds. An
+  argument whose default is `uv` (such as `fbm`'s `p`) goes back to its default.
+- **Adding.** Pick `uv` or `texel` under **input** in the add-node list. The new node
+  is kept only once you wire it.
 
 ## The code pane
 

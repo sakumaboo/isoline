@@ -24,7 +24,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | right-click empty | menu: fit view, show / hide all previews, add a param (int, float, vec2/3/4, color) or an out |
 | `p` | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
 | click + on a port | add a node or an out wired from that output (hover the port); on a vec2 input, a uv or texel node of its own wired into it |
-| click uv or texel in the list | under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. Every uv / texel node belongs to the one node it feeds: Del on it disconnects it (an argument whose default is uv goes back to its default) |
+| click uv or texel in the list | under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. A uv / texel node moves only when selected, not with the nodes it feeds; nodes added or wired from it share it. Del on it disconnects every node it feeds (an argument whose default is uv goes back to its default) |
 | `↑` / `↓` / `Enter` / `Esc` | in the add-node list: type to filter, pick (or hover), insert, close; or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles |
 
 ## nodes

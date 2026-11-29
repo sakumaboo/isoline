@@ -20,17 +20,99 @@ pub fn offset(at: Pos2, owner: Pos2) -> (i64, i64) {
     snapped(at - owner)
 }
 
-/// An instance moved so its corner is at `at` while its owner's is at
-/// `owner`: the change to write, unless its offset is unchanged.
+/// A canvas point rounded to whole units, to compare corners.
+fn spot(p: Pos2) -> (i64, i64) {
+    (p.x.round() as i64, p.y.round() as i64)
+}
+
+/// Shared `uv` / `texel` nodes (#169, #170): instances of the same value
+/// whose corners land on the same spot are one node with several readers.
+/// For each node, the first instance of its group (itself when it shares
+/// with none, and for every node that is not an instance).
+pub fn shared(nodes: &[Node], rects: &[Rect]) -> Vec<usize> {
+    let mut first: std::collections::HashMap<(&str, (i64, i64)), usize> =
+        std::collections::HashMap::new();
+    (0..nodes.len())
+        .map(|i| match (&nodes[i].instance, rects.get(i)) {
+            (Some(_), Some(r)) => *first
+                .entry((nodes[i].name.as_str(), spot(r.min)))
+                .or_insert(i),
+            _ => i,
+        })
+        .collect()
+}
+
+/// The nodes of node `i`'s group in [`shared`]'s `first`: `i` alone unless
+/// it is a shared instance.
+pub fn group(first: &[usize], i: usize) -> Vec<usize> {
+    let f = first.get(i).copied().unwrap_or(i);
+    (0..first.len()).filter(|&j| first[j] == f).collect()
+}
+
+/// The exact offset (whole units, not snapped) that puts an instance's
+/// corner at `at` for an owner whose corner is at `owner`: a reader that
+/// joins a shared node lands exactly on it, wherever it is.
+pub fn offset_to(at: Pos2, owner: Pos2) -> (i64, i64) {
+    let (a, o) = (spot(at), spot(owner));
+    (a.0 - o.0, a.1 - o.1)
+}
+
+/// An instance whose corner is at `at` while its owner's is at `owner`:
+/// moved itself, or left in place while its owner moved (#170). The change
+/// to write, unless its offset is unchanged. The offset is exact, so the
+/// instances of a shared node (#169) moved to one snapped spot all land
+/// there, whatever their owners' corners.
 pub fn moved(g: &Graph, i: usize, at: Pos2, owner: Pos2) -> Option<Change> {
     let n = &g.nodes[i];
     let inst = n.instance.as_ref()?;
-    let new = offset(at, owner);
-    (new != snapped(Vec2::new(inst.offset.x, inst.offset.y))).then(|| Change::Set {
+    let new = offset_to(at, owner);
+    let old = (inst.offset.x.round() as i64, inst.offset.y.round() as i64);
+    (new != old).then(|| Change::Set {
         owner: g.nodes[inst.owner].stmt.unwrap_or_default(),
         name: n.name.clone(),
         at: new,
     })
+}
+
+/// For duplicating `items` (statement, corner for one without a `#[pos]`):
+/// each copy, by its index in `items`, that shares its original's `uv` /
+/// `texel` node, with the value's name and that node's corner on the canvas
+/// (#169). A node that is `selected` itself is duplicated along with its
+/// reader, so that copy keeps its own.
+pub fn copy_shares(
+    g: &Graph,
+    file: &isoline_lang::ast::File,
+    items: &[(usize, Option<(i64, i64)>)],
+    selected: &std::collections::HashSet<crate::canvas::NodeKey>,
+) -> Vec<(usize, String, (i64, i64))> {
+    let mut out = Vec::new();
+    for (k, &(s, at)) in items.iter().enumerate() {
+        let origin = file
+            .stmts
+            .get(s)
+            .and_then(placement::read_pos)
+            .map(|(x, y)| (x.round() as i64, y.round() as i64))
+            .or(at);
+        let Some((x, y)) = origin else {
+            continue;
+        };
+        for n in &g.nodes {
+            let Some(inst) = &n.instance else {
+                continue;
+            };
+            if g.nodes.get(inst.owner).and_then(|o| o.stmt) != Some(s)
+                || selected.contains(&crate::canvas::key(n))
+            {
+                continue;
+            }
+            let at = (
+                x + inst.offset.x.round() as i64,
+                y + inst.offset.y.round() as i64,
+            );
+            out.push((k, n.name.clone(), at));
+        }
+    }
+    out
 }
 
 /// Instance nodes follow their owners: each one's rectangle is its owner's
@@ -159,6 +241,139 @@ out o = a + b
         let m = moved(&g, ib, Pos2::new(40.0, 40.0), Pos2::new(200.0, 0.0)).unwrap();
         let t = apply(old, &[m]);
         assert!(t.contains("#[uv(-160, 40)]\nlet b"), "{t}");
+    }
+
+    /// Canvas rectangles of `text`'s graph, as the canvas lays it out.
+    fn laid_out(text: &str) -> (Graph, Vec<Rect>) {
+        let g = crate::graph::build(text, &compile(text));
+        let pins = crate::canvas::pins(&isoline_lang::parser::parse(text).file);
+        let mut positions = std::collections::HashMap::new();
+        let rects = crate::canvas::layout_with(&g.nodes, &pins, &mut positions, 8.0, &|_| false);
+        (g, rects)
+    }
+
+    /// The uv node of reader `owner`.
+    fn uv_of(g: &Graph, owner: &str) -> usize {
+        g.nodes
+            .iter()
+            .position(|n| {
+                n.instance
+                    .as_ref()
+                    .is_some_and(|i| g.nodes[i.owner].name == owner)
+            })
+            .unwrap_or_else(|| panic!("no uv for {owner}"))
+    }
+
+    /// #169: a node added from a uv node's output (the `+`, a wire dropped
+    /// on empty canvas, a quick expression) shares that uv node: no second
+    /// one appears.
+    #[test]
+    fn a_node_added_from_a_uv_node_shares_it() {
+        let (g, rects) = laid_out(SRC);
+        let ua = uv_of(&g, "a");
+        let corner = rects[ua].min;
+        assert_eq!(corner, Pos2::new(40.0, 0.0));
+        let from = crate::palette::From {
+            src: crate::ports::source(&g.nodes, ua, 0),
+            ty: g.nodes[ua].outputs[0].ty,
+        };
+        let file = compile(SRC).file;
+        let entry = crate::palette::Entry::Builtin(isoline_lang::builtins::lookup("worley")[0]);
+        let r = crate::palette::insert(SRC, &file, entry, (300, 260), Some(&from)).unwrap();
+        // As the app adds it: its own uv node, then joined to the one it
+        // came from.
+        let text = share(&with_own(&r.text, &r.name), &r.name, "uv", (40, 0));
+        sound(&text);
+        assert!(text.contains("#[pos(300, 260), uv(-260, -260)]"), "{text}");
+        let (g2, rects2) = laid_out(&text);
+        let (ua2, un) = (uv_of(&g2, "a"), uv_of(&g2, &r.name));
+        assert_eq!(rects2[un].min, corner);
+        let first = shared(&g2.nodes, &rects2);
+        assert_eq!(first[un], first[ua2]);
+        // Drawn as one node: the uv groups are a's (shared) and b's.
+        let groups: std::collections::HashSet<usize> = (0..g2.nodes.len())
+            .filter(|&i| g2.nodes[i].instance.is_some())
+            .map(|i| first[i])
+            .collect();
+        assert_eq!(groups.len(), 2);
+        // Without the share it would be a second node.
+        let (g3, rects3) = laid_out(&with_own(&r.text, &r.name));
+        let first3 = shared(&g3.nodes, &rects3);
+        assert_ne!(first3[uv_of(&g3, &r.name)], first3[uv_of(&g3, "a")]);
+        // A node that does not read uv, or has no `#[pos]`, is left alone.
+        assert_eq!(share(SRC, "o", "uv", (0, 0)), SRC);
+    }
+
+    /// #169: a wire dragged from a uv node into an existing node shares
+    /// that uv node too.
+    #[test]
+    fn wiring_a_uv_node_into_another_node_shares_it() {
+        let src = "#[pos(200, 0), uv(-160, 0)]
+let a = fbm(uv)
+#[pos(200, 200)]
+let b = worley(vec2(0.5, 0.5))
+out o = a + b
+";
+        let (g, rects) = laid_out(src);
+        let ua = uv_of(&g, "a");
+        let b = g.nodes.iter().position(|n| n.name == "b").unwrap();
+        let adopt = crate::canvas::adopt(&g.nodes, &rects, ua, b).unwrap();
+        assert_eq!(adopt.transient, None);
+        assert_eq!(
+            adopt.change,
+            Change::Set {
+                owner: 1,
+                name: "uv".into(),
+                at: (-160, -200)
+            }
+        );
+        // Its own reader takes nothing.
+        let a = g.nodes.iter().position(|n| n.name == "a").unwrap();
+        assert!(crate::canvas::adopt(&g.nodes, &rects, ua, a).is_none());
+        let row = crate::args::row(&g.nodes[b], 0).unwrap();
+        let types = (Some(isoline_core::Type::Vec2), g.nodes[b].inputs[0].ty);
+        let wired = crate::args::try_connect_row(
+            src,
+            &compile(src),
+            &crate::ports::source(&g.nodes, ua, 0),
+            1,
+            &row,
+            types,
+        )
+        .unwrap();
+        let text = apply(&wired.text, std::slice::from_ref(&adopt.change));
+        sound(&text);
+        let (g2, rects2) = laid_out(&text);
+        let first = shared(&g2.nodes, &rects2);
+        assert_eq!(first[uv_of(&g2, "b")], first[uv_of(&g2, "a")]);
+    }
+
+    /// #169: a duplicated reader reads the same uv node, unless that node
+    /// was selected and duplicated along with it.
+    #[test]
+    fn a_duplicate_shares_its_originals_uv_node() {
+        let (g, rects) = laid_out(SRC);
+        let file = compile(SRC).file;
+        let a = g.nodes.iter().position(|n| n.name == "a").unwrap();
+        let s = g.nodes[a].stmt.unwrap();
+        let items = [(s, Some((200, 0)))];
+        let none = std::collections::HashSet::new();
+        let shares = copy_shares(&g, &file, &items, &none);
+        assert_eq!(shares, [(0, "uv".to_string(), (40, 0))]);
+        let d = crate::refactor::duplicate(SRC, &file, &items).unwrap();
+        let text = share(&d.text, &d.names[0], "uv", shares[0].2);
+        sound(&text);
+        let (g2, rects2) = laid_out(&text);
+        let first = shared(&g2.nodes, &rects2);
+        assert_eq!(first[uv_of(&g2, &d.names[0])], first[uv_of(&g2, "a")]);
+        assert_eq!(
+            rects2[uv_of(&g2, &d.names[0])].min,
+            rects[uv_of(&g, "a")].min
+        );
+        // With its uv node selected too, the copy keeps a uv of its own.
+        let picked: std::collections::HashSet<_> =
+            [crate::canvas::key(&g.nodes[uv_of(&g, "a")])].into();
+        assert!(copy_shares(&g, &file, &items, &picked).is_empty());
     }
 
     #[test]
