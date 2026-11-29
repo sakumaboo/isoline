@@ -262,6 +262,10 @@ pub struct App {
     /// `(primary, secondary)`, without taking the keyboard: it mirrors the
     /// node editor's.
     mirror: Option<(usize, usize)>,
+    /// The text the code pane's selection was last placed in, when a value
+    /// widget has rewritten the buffer since: the pane carries its selection
+    /// through the edit on the next frame ([`history::map_cursor`], #171).
+    remap: Option<String>,
     /// The pane sizes, saved across runs (#48).
     layout: Layout,
     /// A File op run at the end of the frame (menu or shortcut).
@@ -391,6 +395,7 @@ impl App {
             param_typing: None,
             node_edit: None,
             mirror: None,
+            remap: None,
             layout: cc
                 .storage
                 .and_then(|s| s.get_string(layout::STORAGE_KEY))
@@ -2032,6 +2037,14 @@ impl App {
             let job = code_layout(text, &diags, swatch_space(ui), edit_cursor(ui, id, text));
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
+        if let Some(old) = self.remap.take()
+            && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id)
+            && let Some(r) = state.cursor.char_range()
+        {
+            let r = carry_selection(&old, &self.doc.text, r);
+            state.cursor.set_char_range(Some(r));
+            state.store(ui.ctx(), id);
+        }
         if let Some(ch) = self.jump.take() {
             let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
             state
@@ -3401,14 +3414,28 @@ Ctrl+Shift+O (NORMAL): choose a file
                 let before = self.snapshot();
                 self.literal_run
                     .edit(&mut self.history, before, label.clone(), down);
-                self.doc.text = new;
-                self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
-                self.doc.changed();
-                self.after_compile();
+                self.value_edit(new);
                 self.message = Some((format!("{label} · u to undo"), OK));
             }
             Ok(_) => {}
             Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// Put `new` in the buffer for a value widget's edit (a drag frame,
+    /// usually): the cursor and the code pane's selection move with the
+    /// text around the edit rather than staying at their offsets (#171).
+    fn value_edit(&mut self, new: String) {
+        let old = std::mem::replace(&mut self.doc.text, new);
+        self.cursor = history::map_cursor(&old, &self.doc.text, self.cursor);
+        if self.remap.is_none() {
+            self.remap = Some(old);
+        }
+        self.doc.changed();
+        self.after_compile();
+        // The node editor's cursor follows too, from the mapped one.
+        if let Some(ne) = &mut self.node_edit {
+            ne.sync_cursor = true;
         }
     }
 
@@ -3450,10 +3477,7 @@ Ctrl+Shift+O (NORMAL): choose a file
             let before = self.snapshot();
             self.literal_run
                 .edit(&mut self.history, before, label.clone(), down);
-            self.doc.text = new;
-            self.cursor = history::clamp_cursor(&self.doc.text, self.cursor);
-            self.doc.changed();
-            self.after_compile();
+            self.value_edit(new);
         } else {
             self.replace_text_labeled(new, Some(label.clone()));
         }
@@ -5338,6 +5362,16 @@ enum SwatchHost {
 
 /// The room left before each colour literal in a code field for its swatch
 /// (#50): a character and a half.
+/// The code pane's selection `r` in `old` carried to `new` across a value
+/// widget's edit ([`history::map_cursor`], #171).
+fn carry_selection(old: &str, new: &str, r: CCursorRange) -> CCursorRange {
+    let carry = |c: CCursor| {
+        let at = doc::char_to_byte(old, c.index.into());
+        CCursor::new(doc::byte_to_char(new, history::map_cursor(old, new, at)))
+    };
+    CCursorRange::two(carry(r.secondary), carry(r.primary))
+}
+
 fn swatch_space(ui: &Ui) -> f32 {
     (theme::char_width(ui) * 1.5).round()
 }
@@ -5827,6 +5861,33 @@ mod code_layout_tests {
 
     /// Each well-formed colour literal gets room for its swatch (#50); the
     /// text itself is laid out unchanged.
+    /// #171: a drag on `a - 0.4` across zero leaves the code pane's cursor
+    /// on the same line and column, frame after frame, whether it sits on
+    /// the next line or before the literal.
+    #[test]
+    fn value_drags_keep_the_code_cursor() {
+        let frames = ["a - 0.4", "a - 0.1", "a - -0.1", "a - -0.25", "a - 0.3"];
+        let text = |v: &str| {
+            format!(
+                "let a = uv.x
+let b = {v}
+out o = b
+"
+            )
+        };
+        let next = |t: &str| doc::byte_to_char(t, t.find("out").unwrap() + 2);
+        let before = |t: &str| doc::byte_to_char(t, t.find("a - ").unwrap());
+        let mut old = text(frames[0]);
+        let mut r = CCursorRange::two(CCursor::new(before(&old)), CCursor::new(next(&old)));
+        for v in &frames[1..] {
+            let new = text(v);
+            r = carry_selection(&old, &new, r);
+            assert_eq!(usize::from(r.primary.index), next(&new), "{v}");
+            assert_eq!(usize::from(r.secondary.index), before(&new), "{v}");
+            old = new;
+        }
+    }
+
     #[test]
     fn colour_literals_get_swatch_room() {
         let text = "param t = #fc8\nout o = gradient_map(uv.x, [0.0: #1a1c2c, 1.0: #fff]) * t\n";
