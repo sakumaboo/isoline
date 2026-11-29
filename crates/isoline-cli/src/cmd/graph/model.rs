@@ -179,10 +179,34 @@ pub fn find(g: &Graph, spec: &str) -> Result<usize, String> {
 }
 
 /// Node `node`'s input port `arg`, by name as the editor labels the row (an
-/// expression node's literal operand rows are `a`, `b`, …).
+/// expression node's literal operand rows are `a`, `b`, …). An expression
+/// node's row may also be named by its place, `a` first, `b` second, …,
+/// wired or not: that tells two uses of one name apart (#180).
 pub fn input(g: &Graph, node: usize, arg: &str) -> Result<usize, String> {
     let n = &g.nodes[node];
-    n.inputs.iter().position(|p| p.name == arg).ok_or_else(|| {
+    let named: Vec<usize> = (0..n.inputs.len())
+        .filter(|&k| n.inputs[k].name == arg)
+        .collect();
+    let expr = matches!(n.form, graph::Form::Expr(_));
+    let place = || (0..n.inputs.len()).find(|&k| isoline_edit::args::operand_label(k) == arg);
+    if let [k] = named[..] {
+        return Ok(k);
+    }
+    if expr && let Some(k) = place() {
+        return Ok(k);
+    }
+    if named.len() > 1 {
+        let places: Vec<String> = named
+            .iter()
+            .map(|&k| format!("`{}`", isoline_edit::args::operand_label(k)))
+            .collect();
+        return Err(format!(
+            "`{}` reads `{arg}` more than once: name the row by its place ({})",
+            display_name(n),
+            places.join(", ")
+        ));
+    }
+    Err({
         let names: Vec<&str> = n.inputs.iter().map(|p| p.name.as_str()).collect();
         if names.is_empty() {
             format!("`{}` has no input rows", display_name(n))

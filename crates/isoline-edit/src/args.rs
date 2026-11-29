@@ -23,14 +23,14 @@
 //!   parameter's default (the argument is removed), else the zero of its
 //!   type.
 //!
-//! An **expression node** is any other `let`. It has one input row per
-//! distinct name its value reads (`a`, `b.out`); connecting a source into a
-//! row replaces every reference to that name in the value
-//! ([`connect_name`]). Unplugging uses [`crate::refactor::unplug`]. After
-//! those, one value row per literal operand of its operator tree
-//! ([`operands`], #94): a widget edit rewrites the literal
-//! ([`set_operand`]); wiring replaces it with the source's name
-//! ([`connect_operand`]), and unwiring that name puts it back.
+//! An **expression node** is any other `let`. It has one input row per term
+//! of its value, in source order ([`terms`], #179): each use of a name (`a`,
+//! `b.out`; `x * x` has two rows, #180), and each literal operand of its
+//! operator tree ([`operands`], #94). Connecting a source into a row
+//! replaces only that term ([`connect_term`]); unwiring a name row turns
+//! only that use into a literal ([`crate::refactor::unplug_one`]): the one
+//! a wire into it replaced, else the zero of its type. A widget edit
+//! rewrites a literal ([`set_term`]). No edit moves or merges other rows.
 //!
 //! Every function returns the whole new text, formatted when the old text
 //! was `fmt`-clean ([`crate::ports::finish`]); the app records it as one
@@ -526,80 +526,144 @@ pub fn arg_span(text: &str, file: &File, stmt: usize, slot: usize) -> Option<iso
 
 // ---- expression nodes -----------------------------------------------------
 
-/// The distinct names `e` reads, in first-reference order: `name`, or
-/// `(block, output)` for `block.output` when `outputs(block)` lists it.
-pub fn reads(
-    e: &Expr,
-    outputs: &dyn Fn(&str) -> Vec<String>,
-    out: &mut Vec<(String, Option<String>)>,
-) {
-    let mut push = |x: (String, Option<String>)| {
-        if !out.contains(&x) {
-            out.push(x);
+/// One input row of an expression node (#179, #180): a use of a name, or a
+/// literal operand. Two uses of one name are two rows.
+#[derive(Clone, Copy, Debug)]
+pub enum Term<'a> {
+    /// A reference to `name`, or to `name.output` when the name's block
+    /// lists that output; `at` is the whole reference.
+    Read {
+        name: &'a str,
+        output: Option<&'a str>,
+        at: isoline_lang::Span,
+    },
+    /// Literal operand `k` ([`operands`]).
+    Lit(usize, Operand<'a>),
+}
+
+impl Term<'_> {
+    /// Where the row's text starts, for source order.
+    fn start(&self) -> usize {
+        match self {
+            Term::Read { at, .. } => at.start as usize,
+            Term::Lit(_, op) => op.neg.unwrap_or(op.lit.span).start as usize,
         }
-    };
-    match &e.kind {
-        ExprKind::Name(id) => push((id.name.clone(), None)),
-        ExprKind::Call {
-            func,
-            args,
-            style: CallStyle::Method { parens: false },
-        } if args.len() == 1
-            && matches!(&args[0].value.kind, ExprKind::Name(r)
-                if outputs(&r.name).contains(&func.name)) =>
-        {
-            let ExprKind::Name(r) = &args[0].value.kind else {
-                unreachable!()
-            };
-            push((r.name.clone(), Some(func.name.clone())));
-        }
-        ExprKind::Call { args, .. } => args.iter().for_each(|a| reads(&a.value, outputs, out)),
-        ExprKind::Neg(x) | ExprKind::Paren(x) => reads(x, outputs, out),
-        ExprKind::Swizzle { base, .. } => reads(base, outputs, out),
-        ExprKind::Binary { lhs, rhs, .. } => {
-            reads(lhs, outputs, out);
-            reads(rhs, outputs, out);
-        }
-        ExprKind::Stops(s) => s.iter().for_each(|(a, b)| {
-            reads(a, outputs, out);
-            reads(b, outputs, out);
-        }),
-        _ => {}
     }
 }
 
-/// Wire `src` into the row of the expression node at statement `to` that
-/// reads `name` (or `name.output`): every such reference in its value
-/// becomes `src`.
-pub fn connect_name(
+/// The rows of expression `e`, in source order (#179): every reference it
+/// reads (`outputs(block)` lists the outputs `block.output` may name) and
+/// every literal operand of its operator tree ([`operands`]), left to
+/// right. Each use is its own row, so `x * x` has two (#180).
+pub fn terms<'a>(e: &'a Expr, outputs: &dyn Fn(&str) -> Vec<String>) -> Vec<Term<'a>> {
+    /// `tree` is `Some` inside the operator tree, holding the span of a
+    /// unary minus directly around `e`.
+    fn walk<'a>(
+        e: &'a Expr,
+        tree: Option<Option<isoline_lang::Span>>,
+        outputs: &dyn Fn(&str) -> Vec<String>,
+        out: &mut Vec<Term<'a>>,
+        lits: &mut usize,
+    ) {
+        let inner = tree.map(|_| None);
+        match &e.kind {
+            _ if tree.is_some() && is_operand_literal(e) => {
+                let neg = tree.flatten();
+                out.push(Term::Lit(*lits, Operand { lit: e, neg }));
+                *lits += 1;
+            }
+            ExprKind::Name(id) => out.push(Term::Read {
+                name: &id.name,
+                output: None,
+                at: e.span,
+            }),
+            ExprKind::Call {
+                func,
+                args,
+                style: CallStyle::Method { parens: false },
+            } if args.len() == 1
+                && matches!(&args[0].value.kind, ExprKind::Name(r)
+                    if outputs(&r.name).contains(&func.name)) =>
+            {
+                let ExprKind::Name(r) = &args[0].value.kind else {
+                    unreachable!()
+                };
+                out.push(Term::Read {
+                    name: &r.name,
+                    output: Some(&func.name),
+                    at: e.span,
+                });
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    walk(&a.value, None, outputs, out, lits);
+                }
+            }
+            ExprKind::Neg(x) => walk(x, tree.map(|_| Some(e.span)), outputs, out, lits),
+            ExprKind::Paren(x) => walk(x, inner, outputs, out, lits),
+            ExprKind::Swizzle { base, .. } => walk(base, None, outputs, out, lits),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk(lhs, inner, outputs, out, lits);
+                walk(rhs, inner, outputs, out, lits);
+            }
+            ExprKind::Stops(s) => {
+                for (a, b) in s {
+                    walk(a, None, outputs, out, lits);
+                    walk(b, None, outputs, out, lits);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut out, mut lits) = (Vec::new(), 0);
+    walk(e, Some(None), outputs, &mut out, &mut lits);
+    out.sort_by_key(Term::start);
+    out
+}
+
+/// The rows of the expression `let` at statement `stmt` ([`terms`]).
+pub fn terms_at(file: &File, stmt: usize) -> Result<Vec<Term<'_>>, String> {
+    let s = file.stmts.get(stmt).ok_or("no such statement")?;
+    if s.kind != StmtKind::Let || call_of(s).is_some() {
+        return Err(format!("`{}` is not an expression node", s.name.name));
+    }
+    Ok(terms(&s.value, &|b| crate::refactor::outputs_of(file, b)))
+}
+
+/// Row `at` of the expression `let` at statement `stmt`.
+fn term_at(file: &File, stmt: usize, at: usize) -> Result<Term<'_>, String> {
+    terms_at(file, stmt)?
+        .get(at)
+        .copied()
+        .ok_or_else(|| "no such input".to_string())
+}
+
+/// Wire `src` into row `at` of the expression node at statement `to`
+/// (#180): only that use of a name, or that literal operand
+/// ([`connect_operand`]), becomes `src`. Every other row keeps its text, so
+/// the rows keep their order.
+pub fn connect_term(
     text: &str,
     file: &File,
     src: &Source,
     to: usize,
-    name: &str,
-    output: Option<&str>,
+    at: usize,
 ) -> Result<Rewrite, String> {
     let s = file.stmts.get(to).ok_or("no such statement")?;
+    let (name, output, span) = match term_at(file, to, at)? {
+        Term::Lit(k, _) => return connect_operand(text, file, src, to, k),
+        Term::Read { name, output, at } => (name, output, at),
+    };
     let read = output.map_or(name.to_string(), |o| format!("{name}.{o}"));
     let with = src.text();
     if with == read {
         return Err(format!("{}.{read} already takes {with}", s.name.name));
     }
-    let mut edits: Vec<Edit> = crate::refactor::refs(file, name)
+    let r = crate::refactor::refs(file, name)
         .into_iter()
-        .filter(|r| {
-            r.stmt == to
-                && match (output, &r.output) {
-                    (Some(o), Some((x, _))) => o == x,
-                    (None, _) => true,
-                    _ => false,
-                }
-        })
-        .map(|r| (r.span().range(), crate::refactor::wrap(&with, r.ctx)))
-        .collect();
-    if edits.is_empty() {
-        return Err(format!("`{}` does not read {read}", s.name.name));
-    }
+        .find(|r| r.stmt == to && span.start <= r.name.start && r.span().end <= span.end)
+        .ok_or_else(|| format!("`{}` does not read {read}", s.name.name))?;
+    let mut edits: Vec<Edit> = vec![(r.span().range(), crate::refactor::wrap(&with, r.ctx))];
     let moved = hoist(text, file, &src.name, to, &mut edits)?;
     Ok(Rewrite {
         text: finish(text, edits),
@@ -608,22 +672,20 @@ pub fn connect_name(
     })
 }
 
-/// [`connect_name`], then [`crate::ports::check_stmt_edit`].
-#[allow(clippy::too_many_arguments)]
-pub fn try_connect_name(
+/// A value widget on row `at` of the expression node at `stmt` changed to
+/// `lit`: its literal operand is rewritten ([`set_operand`]). A wired row
+/// has no value.
+pub fn set_term(
     text: &str,
-    compiled: &Compiled,
-    src: &Source,
-    to: usize,
-    name: &str,
-    output: Option<&str>,
-    types: (Option<Type>, Option<Type>),
-) -> Result<Rewrite, String> {
-    let r = connect_name(text, &compiled.file, src, to, name, output)?;
-    let s = &compiled.file.stmts[to];
-    crate::ports::check_stmt_edit(compiled, &r.text, &s.name.name, s.kind)
-        .map_err(|why| refusal(src, types, &why))?;
-    Ok(r)
+    file: &File,
+    stmt: usize,
+    at: usize,
+    lit: &str,
+) -> Result<String, String> {
+    match term_at(file, stmt, at)? {
+        Term::Lit(k, _) => set_operand(text, file, stmt, k, lit),
+        Term::Read { .. } => Err("a wired row has no value".into()),
+    }
 }
 
 // ---- literal operands of expression nodes (#94) ---------------------------
@@ -772,10 +834,9 @@ pub enum Row {
     Block(usize),
     /// Row `k` of a call node: parameter `k` of its function.
     Arg(usize),
-    /// The row of an expression node that reads `name` (or `name.output`).
-    Name(String, Option<String>),
-    /// Literal operand `k` of an expression node (#94), after its name rows.
-    Lit(usize),
+    /// Row `k` of an expression node: term `k` of its value in source order
+    /// ([`terms`]), a use of a name or a literal operand (#179, #180).
+    Expr(usize),
 }
 
 /// What input `input` of graph node `n` is, if it is a row.
@@ -784,11 +845,7 @@ pub fn row(n: &crate::graph::Node, input: usize) -> Option<Row> {
     match &n.form {
         Form::Block if input < n.inputs.len() => Some(Row::Block(input)),
         Form::Call { .. } if input < n.inputs.len() => Some(Row::Arg(input)),
-        Form::Expr(rows) if input < rows.len() => {
-            let (a, b) = &rows[input];
-            Some(Row::Name(a.clone(), b.clone()))
-        }
-        Form::Expr(rows) if input < n.inputs.len() => Some(Row::Lit(input - rows.len())),
+        Form::Expr(rows) => rows.get(input).copied().map(Row::Expr),
         _ => None,
     }
 }
@@ -806,9 +863,8 @@ pub fn try_connect_row(
     match row {
         Row::Block(k) => crate::ports::try_connect(text, compiled, src, to, *k, types),
         Row::Arg(k) => try_connect(text, compiled, src, to, *k, types),
-        Row::Name(n, o) => try_connect_name(text, compiled, src, to, n, o.as_deref(), types),
-        Row::Lit(k) => {
-            let r = connect_operand(text, &compiled.file, src, to, *k)?;
+        Row::Expr(at) => {
+            let r = connect_term(text, &compiled.file, src, to, *at)?;
             let s = &compiled.file.stmts[to];
             crate::ports::check_stmt_edit(compiled, &r.text, &s.name.name, s.kind)
                 .map_err(|why| refusal(src, types, &why))?;
@@ -864,17 +920,18 @@ pub fn disconnect_row(
             };
             Ok((disconnect(text, file, stmt, *k, &r)?, note))
         }
-        // An expression row: the literal a wire into an operand row
-        // replaced this session (#94), else the zero of the source's type.
-        Row::Name(..) => {
-            let (name, output) = (&src.name, src.output.as_deref());
-            let u = match recorded {
-                Some(l) => crate::refactor::unplug_as(text, compiled, stmt, name, output, l)?,
-                None => crate::refactor::unplug(text, compiled, stmt, name, output)?,
-            };
-            Ok((u.text, format!("= {}", u.literal)))
-        }
-        Row::Lit(_) => Err("a value row has no wire".into()),
+        // An expression row (#180): that one use becomes the literal a wire
+        // into the row replaced this session (#94), else the zero of the
+        // source's type. The other rows, even other uses of the same name,
+        // are untouched.
+        Row::Expr(at) => match term_at(file, stmt, *at)? {
+            Term::Read { name, output, at } => {
+                let u =
+                    crate::refactor::unplug_one(text, compiled, stmt, name, output, at, recorded)?;
+                Ok((u.text, format!("= {}", u.literal)))
+            }
+            Term::Lit(..) => Err("a value row has no wire".into()),
+        },
     }
 }
 
@@ -1169,40 +1226,217 @@ out o = e
                 Vec::new()
             }
         };
-        reads(&c.file.stmts[2].value, &outs, &mut out);
-        let want = [
-            ("a".to_string(), None),
-            ("b".to_string(), Some("o".to_string())),
-            ("b".to_string(), Some("p".to_string())),
-        ];
+        // One row per use, in source order: `a` twice (#180).
+        for t in terms(&c.file.stmts[2].value, &outs) {
+            match t {
+                Term::Read { name, output, .. } => out.push((name, output)),
+                Term::Lit(..) => panic!("no literal operands"),
+            }
+        }
+        let want = [("a", None), ("b", Some("o")), ("a", None), ("b", Some("p"))];
         assert_eq!(out, want);
-        // Connecting into the `a` row replaces every `a`.
+        // Connecting into the first `a` row replaces that `a` only.
         let k = Source {
             name: "uv".into(),
             output: None,
         };
-        let r = connect_name(src, &c.file, &k, 2, "a", None);
-        let r = r.unwrap();
+        let r = connect_term(src, &c.file, &k, 2, 0).unwrap();
         assert!(
-            r.text.contains("let e = (uv + b.o) * uv - b.p"),
+            r.text.contains("let e = (uv + b.o) * a - b.p"),
+            "{}",
+            r.text
+        );
+        let r = connect_term(src, &c.file, &k, 2, 2).unwrap();
+        assert!(
+            r.text.contains("let e = (a + b.o) * uv - b.p"),
             "{}",
             r.text
         );
         // Only `b.p` changes when its row is connected.
-        let r = connect_name(
-            src,
-            &c.file,
-            &Source {
-                name: "a".into(),
-                output: None,
-            },
-            2,
-            "b",
-            Some("p"),
-        )
-        .unwrap();
+        let a = Source {
+            name: "a".into(),
+            output: None,
+        };
+        let r = connect_term(src, &c.file, &a, 2, 3).unwrap();
         assert!(r.text.contains("let e = (a + b.o) * a - a"), "{}", r.text);
         sound(&r.text);
+        // A row already wired to the source is refused.
+        assert!(connect_term(src, &c.file, &a, 2, 0).is_err());
+    }
+
+    /// The rows of the expression node `name` in `src`'s graph, as
+    /// `label = value` for a value row and `label` for a wired one.
+    fn rows_of(src: &str, name: &str) -> Vec<String> {
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        let n = g.nodes.iter().find(|n| n.name == name).unwrap();
+        assert!(matches!(n.form, crate::graph::Form::Expr(_)), "{name}");
+        n.inputs
+            .iter()
+            .map(|p| match &p.binding {
+                crate::graph::Binding::Expr(v) => format!("{} = {v}", p.name),
+                _ => p.name.clone(),
+            })
+            .collect()
+    }
+
+    const ORDER: &str = "\
+let x = fbm(uv)
+let y = fbm(uv * 2.0)
+let lead = 1.0 - x
+let trail = x - 1.0
+let nested = x * (1.0 - y)
+let twice = x * x
+let call = mix(x, 1.0, 0.5) + 2.0 * y
+let named = smoothstep(x, e1=1.0, e0=y) - y
+out o = lead + trail + nested + twice + call + named
+";
+
+    #[test]
+    fn rows_follow_source_order() {
+        sound(ORDER);
+        // #179: a literal before a reference is listed first.
+        assert_eq!(rows_of(ORDER, "lead"), ["a = 1.0", "x"]);
+        assert_eq!(rows_of(ORDER, "trail"), ["x", "b = 1.0"]);
+        assert_eq!(rows_of(ORDER, "nested"), ["x", "b = 1.0", "y"]);
+        // #180: two uses of one name are two rows, on load too.
+        assert_eq!(rows_of(ORDER, "twice"), ["x", "x"]);
+        // Literals inside a call are not rows; its references are, in place.
+        assert_eq!(rows_of(ORDER, "call"), ["x", "b = 2.0", "y"]);
+        assert_eq!(rows_of(ORDER, "named"), ["x", "y", "y"]);
+        // Every row has its own edge, to its own input.
+        let c = compile(ORDER);
+        let g = crate::graph::build(ORDER, &c);
+        let t = g.nodes.iter().position(|n| n.name == "twice").unwrap();
+        let x = g.nodes.iter().position(|n| n.name == "x").unwrap();
+        let mut into: Vec<(usize, usize)> = g
+            .edges
+            .iter()
+            .filter(|e| e.to == t)
+            .map(|e| (e.input, e.from))
+            .collect();
+        into.sort();
+        assert_eq!(into, [(0, x), (1, x)]);
+    }
+
+    /// Apply wiring edit `w` to `src`, with `replaced` as the session's
+    /// record, keeping what it records.
+    fn wired(
+        src: &str,
+        w: crate::actions::Wire,
+        replaced: &mut crate::actions::Replaced,
+    ) -> String {
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        let r = crate::actions::wire(src, &c, &g, w, replaced).unwrap();
+        replaced.extend(r.record);
+        sound(&r.done.text);
+        r.done.text
+    }
+
+    fn node(src: &str, name: &str) -> usize {
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        g.nodes.iter().position(|n| n.name == name).unwrap()
+    }
+
+    #[test]
+    fn one_source_into_two_rows_and_back() {
+        use crate::actions::{Replaced, Wire};
+        let src = "let outline_1 = fbm(uv)\nlet expr = 1 - outline_1\nout o = expr\n";
+        sound(src);
+        assert_eq!(rows_of(src, "expr"), ["a = 1", "outline_1"]);
+        let mut rec = Replaced::new();
+        let (from, to) = (node(src, "outline_1"), node(src, "expr"));
+        // #180: wiring the source into `a` too keeps two rows.
+        let port = |input| Wire::Port {
+            from,
+            out: 0,
+            to,
+            input,
+        };
+        let both = wired(src, port(0), &mut rec);
+        assert!(
+            both.contains("let expr = outline_1 - outline_1\n"),
+            "{both}"
+        );
+        assert_eq!(rows_of(&both, "expr"), ["outline_1", "outline_1"]);
+        // Unwiring the first puts its literal back, leaving the second.
+        let un = |input| Wire::Disconnect { node: to, input };
+        let t = wired(&both, un(0), &mut rec.clone());
+        assert_eq!(t, src);
+        assert_eq!(rows_of(&t, "expr"), ["a = 1", "outline_1"]);
+        // Unwiring the second leaves the first; with nothing recorded for
+        // it, it becomes the zero of its type, in its place.
+        let t = wired(&both, un(1), &mut rec.clone());
+        assert!(t.contains("let expr = outline_1 - 0.0\n"), "{t}");
+        assert_eq!(rows_of(&t, "expr"), ["outline_1", "b = 0.0"]);
+        // Both, one after the other.
+        let t = wired(&wired(&both, un(1), &mut rec.clone()), un(0), &mut rec);
+        assert!(t.contains("let expr = 1 - 0.0\n"), "{t}");
+        assert_eq!(rows_of(&t, "expr"), ["a = 1", "b = 0.0"]);
+    }
+
+    #[test]
+    fn rows_keep_their_place_through_edits() {
+        use crate::actions::{Replaced, Wire};
+        let src = "\
+let x = fbm(uv)
+let y = fbm(uv * 3.0)
+let e = 2.0 * x * (1.0 - x) + 0.5
+out o = e
+";
+        sound(src);
+        let rows = ["a = 2.0", "x", "c = 1.0", "x", "e = 0.5"];
+        assert_eq!(rows_of(src, "e"), rows);
+        let (y, e) = (node(src, "y"), node(src, "e"));
+        // Wire `y` into each row in turn, then unwire it: only that row
+        // changes, every row stays in its place, and the text comes back.
+        for k in 0..rows.len() {
+            let mut rec = Replaced::new();
+            let w = Wire::Port {
+                from: y,
+                out: 0,
+                to: e,
+                input: k,
+            };
+            let on = wired(src, w, &mut rec);
+            let mut want = rows.map(String::from).to_vec();
+            want[k] = "y".into();
+            assert_eq!(rows_of(&on, "e"), want, "{on}");
+            let off = wired(&on, Wire::Disconnect { node: e, input: k }, &mut rec);
+            if rows[k].contains('=') {
+                assert_eq!(off, src, "row {k}");
+            } else {
+                // A name row unwired becomes a literal in its place.
+                let mut want = rows.map(String::from).to_vec();
+                want[k] = format!("{} = 0.0", operand_label(k));
+                assert_eq!(rows_of(&off, "e"), want, "{off}");
+            }
+        }
+        // A literal edit keeps the rows too.
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        let (_, t) = crate::actions::set_value(src, &c.file, &g.nodes[e], 2, "4.0").unwrap();
+        let t = t.unwrap();
+        assert!(t.contains("let e = 2.0 * x * (4.0 - x) + 0.5\n"), "{t}");
+        assert_eq!(
+            rows_of(&t, "e"),
+            ["a = 2.0", "x", "c = 4.0", "x", "e = 0.5"]
+        );
+        // A wired row has no value to set.
+        let (_, t) = crate::actions::set_value(src, &c.file, &g.nodes[e], 1, "4.0").unwrap();
+        assert!(t.is_err());
+        // Moving the wire from one `x` row onto a value row of the same
+        // node: the value row is wired and the old row unwired, in place.
+        let w = Wire::Move {
+            node: e,
+            input: 3,
+            to: e,
+            to_input: 0,
+        };
+        let t = wired(src, w, &mut Replaced::new());
+        assert!(t.contains("let e = x * x * (1.0 - 0.0) + 0.5\n"), "{t}");
     }
 
     const OPS: &str = "\
@@ -1314,10 +1548,11 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         let c = compile(OPS);
         let g = crate::graph::build(OPS, &c);
         let n = g.nodes.iter().find(|n| n.name == "multiply").unwrap();
-        // The name row first, then the literal's row.
+        // In source order: the name row, then the literal's row, labelled
+        // by its place.
         let labels: Vec<&str> = n.inputs.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(labels, ["curl2", "a"]);
-        assert_eq!(row(n, 1), Some(Row::Lit(0)));
+        assert_eq!(labels, ["curl2", "b"]);
+        assert_eq!(row(n, 1), Some(Row::Expr(1)));
         assert_eq!(n.inputs[1].ty, Some(Type::Vec2));
         assert_eq!(
             n.inputs[1].binding,
@@ -1330,14 +1565,14 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         let t = g.nodes.iter().find(|n| n.name == "tint").unwrap();
         assert_eq!(t.inputs[0].ty, Some(Type::Color));
         assert!(t.swatches.is_empty());
-        // Wire uv into `a`, then unwire it: the literal comes back.
+        // Wire uv into `b`, then unwire it: the literal comes back.
         let to = stmt(&c.file, "multiply");
         let types = (Some(Type::Vec2), Some(Type::Vec2));
-        let r = try_connect_row(OPS, &c, &uv(), to, &Row::Lit(0), types).unwrap();
+        let r = try_connect_row(OPS, &c, &uv(), to, &Row::Expr(1), types).unwrap();
         assert!(r.text.contains("let multiply = curl2 * uv\n"), "{}", r.text);
         sound(&r.text);
         let c2 = compile(&r.text);
-        let back = Row::Name("uv".into(), None);
+        let back = Row::Expr(1);
         let lit = r.replaced.as_deref();
         let (t, note) = disconnect_row(&r.text, &c2, to, &back, &uv(), None, lit).unwrap();
         assert_eq!(t, OPS);
@@ -1347,7 +1582,7 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         assert!(t.contains("let multiply = curl2 * vec2(0.0, 0.0)\n"), "{t}");
         sound(&t);
         // A value row has no wire to remove.
-        assert!(disconnect_row(OPS, &c, to, &Row::Lit(0), &uv(), None, None).is_err());
+        assert!(disconnect_row(OPS, &c, to, &Row::Expr(1), &uv(), None, None).is_err());
     }
 
     #[test]
