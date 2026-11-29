@@ -35,7 +35,8 @@ use isoline_edit::{
 
 use std::path::PathBuf;
 
-/// The window and taskbar icon: `examples/logo.isoline`'s `dark` output at
+/// The window and taskbar icon: `examples/logo.isoline`'s `icon` output (cream on
+/// transparent, so the black parts show the taskbar behind them) at
 /// 256 px (CONTRIBUTING.md says how to regenerate it).
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
