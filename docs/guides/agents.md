@@ -53,9 +53,10 @@ $ open out/bricks_detail.png
   means the `out`.
 - A node's own `uv` node is `uv@NODE` (`uv@height`).
 - A port is `NODE.PORT`: an input row by the label the canvas shows (a call's
-  parameter, a block input, an expression's name or literal operand `a`, `b`, …), or
-  an output by its name. An expression's row can also be named by its place (`a`,
-  `b`, …), which tells apart two uses of one name (`x * x`: `NODE.a`, `NODE.b`).
+  parameter, a block input, an expression's name or literal operand `#1`, `#2`, …),
+  or an output by its name. An expression's row can also be named by its place
+  (`#1`, `#2`, …), which tells apart two uses of one name (`x * x`: `NODE.#1`,
+  `NODE.#2`). A place never matches a name, so a port is never ambiguous.
 
 ### Queries
 

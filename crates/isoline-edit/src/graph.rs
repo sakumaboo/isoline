@@ -623,6 +623,8 @@ fn call_rows(
         rows[k].binding = if single && wired.len() == 1 {
             Binding::Wire
         } else if crate::ports::is_literal(v)
+            // A vector of numbers (#173): a drag field per component.
+            || matches!(widgets::parse(&vt, rows[k].ty), Some(widgets::Lit::Vec(..)))
             || (matches!(v.kind, ExprKind::Name(_)) && rows[k].options.contains(&vt.as_str()))
             || (matches!(v.kind, ExprKind::Str(_)) && rows[k].path.is_some())
         {
@@ -646,8 +648,9 @@ fn call_rows(
 /// `s`, in source order ([`crate::args::terms`], #179): each use of a name
 /// that resolves to a node (`source`) is a row wired to it, even a second
 /// use of the same name (#180), and each literal operand of its operator
-/// tree a value row (#94). A value row is labelled by its place (`a` first,
-/// `b` second, …), so wiring or unwiring a row renames no other.
+/// tree a value row (#94). A value row is labelled by its place (`#1` first,
+/// `#2` second, …, #187), so wiring or unwiring a row renames no other, and
+/// the label never clashes with a name the node reads.
 fn expr_node(
     node: &mut Node,
     s: &Stmt,
@@ -1770,7 +1773,7 @@ out o = height + soft + chain + n + d
         let (d, dn) = find(&g, "d", Some(StmtKind::Let));
         assert_eq!(dn.op, "expression");
         assert_eq!(dn.form, Form::Expr(vec![0, 1, 2]));
-        assert_eq!(names(&dn.inputs), ["add", "b", "c"]);
+        assert_eq!(names(&dn.inputs), ["add", "#2", "#3"]);
         assert_eq!(into(d, 0), vec![add]);
         // `param` and `out` stay compact.
         let (_, o) = find(&g, "o", Some(StmtKind::Out));
@@ -1790,6 +1793,52 @@ out o = height + soft + chain + n + d
         let (_, m) = find(&g, "m", Some(StmtKind::Let));
         assert_eq!(m.op, "fill");
         assert_eq!(m.inputs[0].binding, Binding::Wire);
+    }
+
+    /// #187: a literal row's label is its place, `#k`, which no name can
+    /// be: `b = a - 0.4` reads `a` and has a `#2` row, not two `a` rows.
+    #[test]
+    fn literal_row_labels_never_clash_with_input_names() {
+        let g = graph("let a = uv.x\nlet b = a - 0.4\nlet c = b * b + 2.0\nout o = c\n");
+        let (_, b) = find(&g, "b", Some(StmtKind::Let));
+        assert_eq!(names(&b.inputs), ["a", "#2"]);
+        assert_eq!(b.inputs[1].binding, Binding::Expr("0.4".into()));
+        let (_, c) = find(&g, "c", Some(StmtKind::Let));
+        assert_eq!(names(&c.inputs), ["b", "b", "#3"]);
+        for n in &g.nodes {
+            let reads: Vec<&str> = n
+                .inputs
+                .iter()
+                .filter(|p| p.binding == Binding::Wire)
+                .map(|p| p.name.as_str())
+                .collect();
+            for p in n.inputs.iter().filter(|p| p.binding != Binding::Wire) {
+                assert!(!reads.contains(&p.name.as_str()), "{}.{}", n.name, p.name);
+            }
+        }
+    }
+
+    /// #173: a vector literal argument is a value (a drag field per
+    /// component), not a read-only chip; a vector expression stays a chip.
+    #[test]
+    fn vector_literal_arguments_are_values() {
+        let g = graph(
+            "let bz = bezier(uv, vec2(0.2, 0.8), vec2(0.5, -0.2), c=vec2(0.8, 0.8))\n\
+             let bw = bezier(uv * 2.0, vec2(0.5), vec2(0.1, 0.1), vec2(0.9, 0.9))\nout o = bz + bw\n",
+        );
+        let (_, bz) = find(&g, "bz", Some(StmtKind::Let));
+        assert_eq!(names(&bz.inputs)[..4], ["p", "a", "b", "c"]);
+        assert_eq!(bz.inputs[1].binding, Binding::Expr("vec2(0.2, 0.8)".into()));
+        assert_eq!(
+            bz.inputs[2].binding,
+            Binding::Expr("vec2(0.5, -0.2)".into())
+        );
+        assert_eq!(bz.inputs[3].binding, Binding::Expr("vec2(0.8, 0.8)".into()));
+        let (_, bw) = find(&g, "bw", Some(StmtKind::Let));
+        assert_eq!(bw.inputs[0].binding, Binding::Chip("uv * 2.0".into()));
+        // A splat is not one number per component: it keeps its chip.
+        assert_eq!(bw.inputs[1].binding, Binding::Chip("vec2(0.5)".into()));
+        assert_eq!(bw.inputs[2].binding, Binding::Expr("vec2(0.1, 0.1)".into()));
     }
 
     #[test]

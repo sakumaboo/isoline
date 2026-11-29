@@ -456,8 +456,8 @@ fn expression_rows_are_per_use_and_in_source_order() {
     let f = d.join("uses.isoline");
     let src = "let outline_1 = fbm(uv)\nlet expr = 1 - outline_1\nout o = expr\n";
     std::fs::write(&f, src).unwrap();
-    assert_eq!(rows(&f, "expr"), ["a = 1", "outline_1"]);
-    let after = edit(&f, &["wire", "outline_1", "expr.a"]);
+    assert_eq!(rows(&f, "expr"), ["#1 = 1", "outline_1"]);
+    let after = edit(&f, &["wire", "outline_1", "expr.#1"]);
     assert!(
         after.contains("let expr = outline_1 - outline_1\n"),
         "{after}"
@@ -467,13 +467,34 @@ fn expression_rows_are_per_use_and_in_source_order() {
     // not.
     let (code, _, err) = graph(&["unwire", p(&f), "expr.outline_1"]);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("by its place (`a`, `b`)"), "{err}");
-    let after = edit(&f, &["unwire", "expr.b"]);
+    assert!(err.contains("by its place (`#1`, `#2`)"), "{err}");
+    let after = edit(&f, &["unwire", "expr.#2"]);
     assert!(after.contains("let expr = outline_1 - 0.0\n"), "{after}");
-    assert_eq!(rows(&f, "expr"), ["outline_1", "b = 0.0"]);
+    assert_eq!(rows(&f, "expr"), ["outline_1", "#2 = 0.0"]);
     let after = edit(&f, &["unwire", "expr.outline_1"]);
     assert!(after.contains("let expr = 0.0 - 0.0\n"), "{after}");
-    assert_eq!(rows(&f, "expr"), ["a = 0.0", "b = 0.0"]);
+    assert_eq!(rows(&f, "expr"), ["#1 = 0.0", "#2 = 0.0"]);
+}
+
+#[test]
+fn literal_rows_never_share_a_label_with_a_name() {
+    // #187: in `b = a - 0.4` the literal's row is `#2`, never a second `a`,
+    // and `b.a` and `b.#2` name one row each.
+    let d = std::env::temp_dir().join(format!("isoline-graph-test-{}-places", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("places.isoline");
+    let src = "let a = uv.x\nlet b = a - 0.4\nout o = b\n";
+    std::fs::write(&f, src).unwrap();
+    assert_eq!(rows(&f, "b"), ["a", "#2 = 0.4"]);
+    let after = edit(&f, &["wire", "a", "b.#2"]);
+    assert!(after.contains("let b = a - a\n"), "{after}");
+    assert_eq!(rows(&f, "b"), ["a", "a"]);
+    let after = edit(&f, &["unwire", "b.#1"]);
+    assert!(after.contains("let b = 0.0 - a\n"), "{after}");
+    assert_eq!(rows(&f, "b"), ["#1 = 0.0", "a"]);
+    let after = edit(&f, &["unwire", "b.a"]);
+    assert!(after.contains("let b = 0.0 - 0.0\n"), "{after}");
 }
 
 #[test]

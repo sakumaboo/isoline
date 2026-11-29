@@ -549,6 +549,61 @@ out o = t
         }
     }
 
+    /// #173: dragging one component of a vector literal, a bezier's
+    /// argument or an expression's operand, across zero too, rewrites only
+    /// that component and keeps the GPU program's structure (#138).
+    #[test]
+    fn vector_component_drags_keep_the_gpu_structure() {
+        let mut d = Document::with_text(
+            None,
+            "let bz = bezier(uv, vec2(0.2, 0.8), vec2(0.5, 0.2), vec2(0.8, 0.8))\n\
+             let m = uv * vec2(0.5, 0.5)\nout o = bz + m.x\n"
+                .into(),
+            String::new(),
+            64,
+        );
+        let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
+        let before = gpu(&d);
+        let mut last = before.uniforms.clone();
+        for (node, row, part, v) in [
+            ("bz", 1, 0, "0.1"),
+            ("bz", 1, 0, "-0.1"),
+            ("bz", 2, 1, "0.0"),
+            ("bz", 3, 1, "0.75"),
+            ("m", 1, 0, "-0.25"),
+            ("m", 1, 0, "0.3"),
+        ] {
+            let c = &d.compiled;
+            let g = isoline_edit::graph::build(&d.text, c);
+            let n = g.nodes.iter().find(|n| n.name == node).unwrap();
+            let (t, lit) = crate::canvas::slot_lit(n, row).unwrap();
+            assert!(
+                matches!(lit, crate::widgets::Lit::Vec(2, _)),
+                "{node}.{row}: {t}"
+            );
+            let (cur, _) = crate::canvas::field_lit(n, row, Some(part)).unwrap();
+            let with = crate::widgets::with_component(&t, part, v).unwrap();
+            let (_, r) = isoline_edit::actions::set_value(&d.text, &c.file, n, row, &with).unwrap();
+            let next = r.unwrap();
+            assert_eq!(
+                next.replacen(&with, &t, 1),
+                d.text,
+                "only {node}.{row} changes ({cur} → {v})"
+            );
+            d.text = next;
+            d.changed();
+            let after = gpu(&d);
+            assert!(before.same_structure(&after), "{node} {v}: {}", d.text);
+            assert_ne!(last, after.uniforms, "{node} {v}");
+            last = after.uniforms;
+        }
+        assert!(
+            d.text
+                .contains("bezier(uv, vec2(-0.1, 0.8), vec2(0.5, 0.0), vec2(0.8, 0.75))")
+        );
+        assert!(d.text.contains("let m = uv * vec2(0.3, 0.5)"), "{}", d.text);
+    }
+
     /// A document holding `src`, formatted.
     fn formatted(src: &str) -> Document {
         let text = isoline_lang::fmt::format(src).unwrap();

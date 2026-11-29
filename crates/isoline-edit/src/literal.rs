@@ -295,8 +295,19 @@ pub enum Lit {
     Float(f64),
     /// A colour literal, in any of its forms.
     Color(Hex),
-    /// `vec2(x, y)` with number components (#86): typed, not scrubbed.
-    Vec2([f64; 2]),
+    /// `vec2(x, y)`, `vec3(x, y, z)` or `vec4(x, y, z, w)` with a plain
+    /// number per component (#86, #173): its size and components (unused
+    /// ones 0). Its widget is a drag field per component ([`components`]).
+    Vec(usize, [f64; 4]),
+}
+
+impl Lit {
+    /// A `vec2`/`vec3`/`vec4` literal of `c` (2 to 4 components).
+    pub fn vector(c: &[f64]) -> Lit {
+        let mut v = [0.0; 4];
+        v[..c.len()].copy_from_slice(c);
+        Lit::Vec(c.len(), v)
+    }
 }
 
 /// A plain number literal (`3`, `-0.5`, `.25`): its value and whether it is
@@ -313,25 +324,68 @@ fn number(t: &str) -> Option<(f64, bool)> {
     Some((v, !digits.contains('.')))
 }
 
-/// The two components of `vec2(x, y)` (spaces allowed), each a plain number.
-fn vec2_parts(t: &str) -> Option<[f64; 2]> {
-    let inner = t.trim().strip_prefix("vec2")?.trim_start();
-    let inner = inner.strip_prefix('(')?.strip_suffix(')')?;
-    let (x, y) = inner.split_once(',')?;
-    Some([number(x.trim())?.0, number(y.trim())?.0])
+/// The components of vector literal `t` (`vec2(x, y)`, `vec3(…)` or
+/// `vec4(…)`, spaces allowed, one plain number per component: no splat), as
+/// the byte range of each component's text in `t` (a minus included) and
+/// its value (#173).
+pub fn components(t: &str) -> Option<Vec<(std::ops::Range<usize>, f64)>> {
+    let lead = t.len() - t.trim_start().len();
+    let body = t.trim();
+    let n = match body.get(..4)? {
+        "vec2" => 2,
+        "vec3" => 3,
+        "vec4" => 4,
+        _ => return None,
+    };
+    let rest = body[4..].trim_start();
+    let open = lead + body.len() - rest.len();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let mut out = Vec::new();
+    let mut at = open + 1;
+    for part in inner.split(',') {
+        let start = at + (part.len() - part.trim_start().len());
+        let v = number(part.trim())?.0;
+        out.push((start..start + part.trim().len(), v));
+        at += part.len() + 1;
+    }
+    (out.len() == n).then_some(out)
+}
+
+/// Vector literal `t` with component `j` written as `value` (#173): only
+/// that component's text changes, so a drag keeps the literal's form and
+/// the program's structure (its numbers are uniforms, #138). The component's
+/// text includes its minus, and the value replaces it whole (`-0.4` dragged
+/// past zero is `0.1`, the #171 rule): the field always reads back the value
+/// it wrote. `None` unless `t` is a vector literal with a component `j`.
+pub fn with_component(t: &str, j: usize, value: &str) -> Option<String> {
+    let (r, _) = components(t)?.into_iter().nth(j)?;
+    let mut out = t.to_string();
+    out.replace_range(r, value.trim());
+    Some(out)
+}
+
+/// The type of an `n`-component vector.
+fn vec_type(n: usize) -> Type {
+    match n {
+        2 => Type::Vec2,
+        3 => Type::Vec3,
+        _ => Type::Vec4,
+    }
 }
 
 /// The widget literal in `text` (a binding's source), for an input of type
 /// `ty`: a number for a `float`, `int` or untyped input, a colour literal
-/// for a `color`, `vec4` or untyped input, `vec2(x, y)` for a `vec2` or
-/// untyped input. `None` for anything else.
+/// for a `color`, `vec4` or untyped input, a `vec2`/`vec3`/`vec4` literal
+/// ([`components`]) for an input of its type or an untyped one. `None` for
+/// anything else.
 pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
     let t = text.trim();
-    if t.starts_with("vec2") {
-        if !matches!(ty, None | Some(Type::Vec2)) {
+    if t.starts_with("vec") {
+        let c: Vec<f64> = components(t)?.into_iter().map(|(_, v)| v).collect();
+        if ty.is_some_and(|ty| ty != vec_type(c.len())) {
             return None;
         }
-        return vec2_parts(t).map(Lit::Vec2);
+        return Some(Lit::vector(&c));
     }
     if t.starts_with('#') || parse_call(t).is_some() {
         if !matches!(ty, None | Some(Type::Color | Type::Vec4)) {
@@ -355,7 +409,10 @@ pub fn text(lit: Lit) -> String {
         Lit::Int(i) => i.to_string(),
         Lit::Float(v) => shortest(v),
         Lit::Color(h) => h.write(h.rgba),
-        Lit::Vec2([x, y]) => format!("vec2({}, {})", shortest(x), shortest(y)),
+        Lit::Vec(n, v) => {
+            let c: Vec<String> = v[..n].iter().map(|&x| shortest(x)).collect();
+            format!("vec{n}({})", c.join(", "))
+        }
     }
 }
 
@@ -397,8 +454,9 @@ pub fn format_float(v: f64, q: f64) -> String {
 
 /// The literal text for `typed`, checked against the kind of `like` (#86):
 /// an int takes a whole number, a float any finite number (written with a
-/// decimal point), a colour a hex literal (as typed), a `vec2` `vec2(x, y)`
-/// or `x, y`. `Err` says what was expected; nothing is committed then.
+/// decimal point), a colour a hex literal (as typed), a `vecN` `vecN(…)` or
+/// its components alone (`x, y`). `Err` says what was expected; nothing is
+/// committed then.
 pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
     let t = typed.trim();
     let num = |t: &str| {
@@ -422,8 +480,9 @@ pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
                 "`{t}` is not a colour (#rgb, #rgba, #rrggbb or #rrggbbaa, or a colour call such as rgb8(255, 136, 0))"
             )),
         },
-        Lit::Vec2(_) => {
-            let inner = match t.strip_prefix("vec2") {
+        Lit::Vec(n, _) => {
+            let name = format!("vec{n}");
+            let inner = match t.strip_prefix(name.as_str()) {
                 Some(r) => r
                     .trim()
                     .strip_prefix('(')
@@ -431,11 +490,16 @@ pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
                     .unwrap_or(""),
                 None => t,
             };
-            let bad = || format!("`{t}` is not a vec2: write vec2(x, y) or x, y");
-            let (x, y) = inner.split_once(',').ok_or_else(bad)?;
-            let x = num(x.trim()).map_err(|_| bad())?;
-            let y = num(y.trim()).map_err(|_| bad())?;
-            Ok(text(Lit::Vec2([x, y])))
+            let xs = ["x", "y", "z", "w"][..n].join(", ");
+            let bad = || format!("`{t}` is not a {name}: write {name}({xs}) or {xs}");
+            let c = inner
+                .split(',')
+                .map(|c| num(c.trim()).map_err(|_| bad()))
+                .collect::<Result<Vec<f64>, String>>()?;
+            if c.len() != n {
+                return Err(bad());
+            }
+            Ok(text(Lit::vector(&c)))
         }
     }
 }
@@ -693,10 +757,64 @@ mod tests {
         assert_eq!(parse("as_sdf(1.0)", Some(Sdf)), None);
         assert_eq!(
             parse("vec2(0.5, -1)", Some(Vec2)),
-            Some(Lit::Vec2([0.5, -1.0]))
+            Some(Lit::vector(&[0.5, -1.0]))
         );
-        assert_eq!(parse(" vec2( 2 ,3.5 ) ", None), Some(Lit::Vec2([2.0, 3.5])));
+        assert_eq!(
+            parse(" vec2( 2 ,3.5 ) ", None),
+            Some(Lit::vector(&[2.0, 3.5]))
+        );
         assert_eq!(parse("vec2(0.5, 0.5)", Some(Float)), None);
+        // #173: vec3 and vec4 literals too, each in its own type.
+        assert_eq!(
+            parse("vec3(0.1, -2, 3.0)", Some(Vec3)),
+            Some(Lit::vector(&[0.1, -2.0, 3.0]))
+        );
+        assert_eq!(
+            parse("vec4(1, 0, 0, 1)", None),
+            Some(Lit::vector(&[1.0, 0.0, 0.0, 1.0]))
+        );
+        assert_eq!(parse("vec3(0.1, 0.2, 0.3)", Some(Vec2)), None);
+        assert_eq!(parse("vec3(0.1, 0.2)", None), None, "too few");
+        assert_eq!(parse("vec4(0.5)", Some(Vec4)), None, "a splat");
+    }
+
+    /// #173: each component of a vector literal is its own field, and an
+    /// edit rewrites only that component's text, its minus included (#171).
+    #[test]
+    fn vector_components_are_edited_one_at_a_time() {
+        fn parts(t: &str) -> Vec<(&str, f64)> {
+            components(t)
+                .unwrap()
+                .into_iter()
+                .map(|(r, v)| (&t[r], v))
+                .collect()
+        }
+        assert_eq!(parts("vec2(0.2, 0.8)"), [("0.2", 0.2), ("0.8", 0.8)]);
+        assert_eq!(
+            parts(" vec3( -1 ,0.5,  2.0 ) "),
+            [("-1", -1.0), ("0.5", 0.5), ("2.0", 2.0)]
+        );
+        assert_eq!(parts("vec4(1, 0, 0, 1)").len(), 4);
+        for no in [
+            "vec2(0.5)",
+            "vec2(0.5, x)",
+            "vec3(1, 2)",
+            "vec5(1, 2)",
+            "uv * 2.0",
+        ] {
+            assert_eq!(components(no), None, "{no}");
+        }
+        let w = |t: &str, j, v| with_component(t, j, v).unwrap();
+        assert_eq!(w("vec2(0.2, 0.8)", 1, "0.85"), "vec2(0.2, 0.85)");
+        assert_eq!(
+            w("vec3(1, 2, 3)", 0, "1.5"),
+            "vec3(1.5, 2, 3)",
+            "others kept"
+        );
+        // Across zero, the sign is the component's own: no other text moves.
+        assert_eq!(w("vec2(0.1, 0.0)", 0, "-0.1"), "vec2(-0.1, 0.0)");
+        assert_eq!(w("vec2(-0.1, 0.0)", 0, "0.2"), "vec2(0.2, 0.0)");
+        assert_eq!(with_component("vec2(0.1, 0.2)", 2, "1.0"), None);
     }
 
     #[test]
@@ -755,20 +873,24 @@ mod tests {
             ("1 + 2", Lit::Float(0.0)),
             ("#ffcd7", Lit::Color(Hex::default())),
             ("red", Lit::Color(Hex::default())),
-            ("vec2(1)", Lit::Vec2([0.0; 2])),
-            ("vec2(1, x)", Lit::Vec2([0.0; 2])),
-            ("vec2 1, 2", Lit::Vec2([0.0; 2])),
-            ("0.5", Lit::Vec2([0.0; 2])),
+            ("vec2(1)", Lit::vector(&[0.0; 2])),
+            ("vec2(1, x)", Lit::vector(&[0.0; 2])),
+            ("vec2 1, 2", Lit::vector(&[0.0; 2])),
+            ("0.5", Lit::vector(&[0.0; 2])),
+            ("1, 2", Lit::vector(&[0.0; 3])),
         ] {
             assert!(checked(bad, like).is_err(), "{bad:?} is refused");
         }
         let hex = Lit::Color(Hex::parse("#abcdef").unwrap());
         assert_eq!(ok(" #FC8 ", hex), "#FC8");
         assert_eq!(ok("#10a0ff80", hex), "#10a0ff80");
-        let v = Lit::Vec2([0.0; 2]);
+        let v = Lit::vector(&[0.0; 2]);
         assert_eq!(ok("vec2(1, -0.5)", v), "vec2(1.0, -0.5)");
         assert_eq!(ok(" 0.25 ,2 ", v), "vec2(0.25, 2.0)");
-        assert_eq!(text(Lit::Vec2([0.5, 3.0])), "vec2(0.5, 3.0)");
+        assert_eq!(text(Lit::vector(&[0.5, 3.0])), "vec2(0.5, 3.0)");
+        let v3 = Lit::vector(&[0.0; 3]);
+        assert_eq!(ok("1, 2, 3", v3), "vec3(1.0, 2.0, 3.0)");
+        assert_eq!(ok("vec3(0, 0.5, -1)", v3), "vec3(0.0, 0.5, -1.0)");
         assert_eq!(
             text(Lit::Color(Hex::parse("#2b1d14").unwrap())),
             "#2b1d14".to_string()

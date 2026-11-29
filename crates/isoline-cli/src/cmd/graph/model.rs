@@ -179,9 +179,10 @@ pub fn find(g: &Graph, spec: &str) -> Result<usize, String> {
 }
 
 /// Node `node`'s input port `arg`, by name as the editor labels the row (an
-/// expression node's literal operand rows are `a`, `b`, …). An expression
-/// node's row may also be named by its place, `a` first, `b` second, …,
-/// wired or not: that tells two uses of one name apart (#180).
+/// expression node's literal operand rows by their place, `#1`, `#2`, …). An
+/// expression node's row may also be named by its place, wired or not: that
+/// tells two uses of one name apart (#180). A place starts with `#`, which
+/// no name does, so a name and a place never mean two rows (#187).
 pub fn input(g: &Graph, node: usize, arg: &str) -> Result<usize, String> {
     let n = &g.nodes[node];
     let named: Vec<usize> = (0..n.inputs.len())

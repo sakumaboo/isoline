@@ -768,13 +768,13 @@ pub fn operands(e: &Expr) -> Vec<Operand<'_>> {
     out
 }
 
-/// The label of operand row `k`: `a`, `b`, … `z`, then `a1`, `b1`, ….
+/// The label of an expression node's row `k` by its place (#187): `#1`
+/// first, `#2` second, …. A literal row is labelled so, and any row may be
+/// named so (`graph wire x expr.#2`). A name never starts with `#`, so the
+/// label never matches a name the node reads (`b = a - 0.4` has rows `a`
+/// and `#2`), and it reads as a place, not a reference.
 pub fn operand_label(k: usize) -> String {
-    let c = (b'a' + (k % 26) as u8) as char;
-    match k / 26 {
-        0 => c.to_string(),
-        n => format!("{c}{n}"),
-    }
+    format!("#{}", k + 1)
 }
 
 /// The type an operand row shows for `lit`.
@@ -1315,13 +1315,13 @@ out o = lead + trail + nested + twice + call + named
     fn rows_follow_source_order() {
         sound(ORDER);
         // #179: a literal before a reference is listed first.
-        assert_eq!(rows_of(ORDER, "lead"), ["a = 1.0", "x"]);
-        assert_eq!(rows_of(ORDER, "trail"), ["x", "b = 1.0"]);
-        assert_eq!(rows_of(ORDER, "nested"), ["x", "b = 1.0", "y"]);
+        assert_eq!(rows_of(ORDER, "lead"), ["#1 = 1.0", "x"]);
+        assert_eq!(rows_of(ORDER, "trail"), ["x", "#2 = 1.0"]);
+        assert_eq!(rows_of(ORDER, "nested"), ["x", "#2 = 1.0", "y"]);
         // #180: two uses of one name are two rows, on load too.
         assert_eq!(rows_of(ORDER, "twice"), ["x", "x"]);
         // Literals inside a call are not rows; its references are, in place.
-        assert_eq!(rows_of(ORDER, "call"), ["x", "b = 2.0", "y"]);
+        assert_eq!(rows_of(ORDER, "call"), ["x", "#2 = 2.0", "y"]);
         assert_eq!(rows_of(ORDER, "named"), ["x", "y", "y"]);
         // Every row has its own edge, to its own input.
         let c = compile(ORDER);
@@ -1364,7 +1364,7 @@ out o = lead + trail + nested + twice + call + named
         use crate::actions::{Replaced, Wire};
         let src = "let outline_1 = fbm(uv)\nlet expr = 1 - outline_1\nout o = expr\n";
         sound(src);
-        assert_eq!(rows_of(src, "expr"), ["a = 1", "outline_1"]);
+        assert_eq!(rows_of(src, "expr"), ["#1 = 1", "outline_1"]);
         let mut rec = Replaced::new();
         let (from, to) = (node(src, "outline_1"), node(src, "expr"));
         // #180: wiring the source into `a` too keeps two rows.
@@ -1384,16 +1384,16 @@ out o = lead + trail + nested + twice + call + named
         let un = |input| Wire::Disconnect { node: to, input };
         let t = wired(&both, un(0), &mut rec.clone());
         assert_eq!(t, src);
-        assert_eq!(rows_of(&t, "expr"), ["a = 1", "outline_1"]);
+        assert_eq!(rows_of(&t, "expr"), ["#1 = 1", "outline_1"]);
         // Unwiring the second leaves the first; with nothing recorded for
         // it, it becomes the zero of its type, in its place.
         let t = wired(&both, un(1), &mut rec.clone());
         assert!(t.contains("let expr = outline_1 - 0.0\n"), "{t}");
-        assert_eq!(rows_of(&t, "expr"), ["outline_1", "b = 0.0"]);
+        assert_eq!(rows_of(&t, "expr"), ["outline_1", "#2 = 0.0"]);
         // Both, one after the other.
         let t = wired(&wired(&both, un(1), &mut rec.clone()), un(0), &mut rec);
         assert!(t.contains("let expr = 1 - 0.0\n"), "{t}");
-        assert_eq!(rows_of(&t, "expr"), ["a = 1", "b = 0.0"]);
+        assert_eq!(rows_of(&t, "expr"), ["#1 = 1", "#2 = 0.0"]);
     }
 
     #[test]
@@ -1406,7 +1406,7 @@ let e = 2.0 * x * (1.0 - x) + 0.5
 out o = e
 ";
         sound(src);
-        let rows = ["a = 2.0", "x", "c = 1.0", "x", "e = 0.5"];
+        let rows = ["#1 = 2.0", "x", "#3 = 1.0", "x", "#5 = 0.5"];
         assert_eq!(rows_of(src, "e"), rows);
         let (y, e) = (node(src, "y"), node(src, "e"));
         // Wire `y` into each row in turn, then unwire it: only that row
@@ -1441,7 +1441,7 @@ out o = e
         assert!(t.contains("let e = 2.0 * x * (4.0 - x) + 0.5\n"), "{t}");
         assert_eq!(
             rows_of(&t, "e"),
-            ["a = 2.0", "x", "c = 4.0", "x", "e = 0.5"]
+            ["#1 = 2.0", "x", "#3 = 4.0", "x", "#5 = 0.5"]
         );
         // A wired row has no value to set.
         let (_, t) = crate::actions::set_value(src, &c.file, &g.nodes[e], 1, "4.0").unwrap();
@@ -1518,8 +1518,8 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         assert_eq!(ty("tint"), [Some(Type::Color), Some(Type::Float)]);
         assert_eq!(ty("mixed"), [Some(Type::Float); 2]);
         assert_eq!(ty("negate"), [Some(Type::Float)]);
-        assert_eq!([0, 1, 2].map(operand_label), ["a", "b", "c"]);
-        assert_eq!(operand_label(27), "b1");
+        assert_eq!([0, 1, 2].map(operand_label), ["#1", "#2", "#3"]);
+        assert_eq!(operand_label(27), "#28");
     }
 
     #[test]
@@ -1584,7 +1584,7 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         // In source order: the name row, then the literal's row, labelled
         // by its place.
         let labels: Vec<&str> = n.inputs.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(labels, ["curl2", "b"]);
+        assert_eq!(labels, ["curl2", "#2"]);
         assert_eq!(row(n, 1), Some(Row::Expr(1)));
         assert_eq!(n.inputs[1].ty, Some(Type::Vec2));
         assert_eq!(
@@ -1593,7 +1593,7 @@ out o = expr.x + negate + multiply.y + mixed + tint.r
         );
         let e = g.nodes.iter().find(|n| n.name == "negate").unwrap();
         let labels: Vec<&str> = e.inputs.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(labels, ["a"]);
+        assert_eq!(labels, ["#1"]);
         // A colour operand is a row with a swatch, not a strip swatch.
         let t = g.nodes.iter().find(|n| n.name == "tint").unwrap();
         assert_eq!(t.inputs[0].ty, Some(Type::Color));
