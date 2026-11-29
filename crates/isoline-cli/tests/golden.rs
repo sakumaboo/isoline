@@ -18,6 +18,9 @@
 //! that need test-only inputs live in `tests/passes/`: image inputs
 //! (`image()`, #70), as `tests/passes/image.isoline` reads the tiny textures
 //! in `tests/images/`.
+//!
+//! The seam test checks every example that tiles; one with `set tile = false`
+//! (`examples/logo.isoline`) has goldens but no seam check.
 
 use std::path::{Path, PathBuf};
 
@@ -52,7 +55,7 @@ fn golden_graph(graph: &str) -> (String, bool) {
     }
 }
 
-fn program(path: &Path) -> isoline_core::Staged {
+fn compiled(path: &Path) -> isoline_lang::Compiled {
     let src = std::fs::read_to_string(path).unwrap();
     let c = compile(
         &src,
@@ -64,7 +67,11 @@ fn program(path: &Path) -> isoline_core::Staged {
         },
     );
     assert!(!c.has_errors(), "{}: {:?}", path.display(), c.diagnostics);
-    c.staged.unwrap()
+    c
+}
+
+fn program(path: &Path) -> isoline_core::Staged {
+    compiled(path).staged.unwrap()
 }
 
 #[test]
@@ -153,8 +160,16 @@ fn pass_examples_have_passes() {
 
 #[test]
 fn examples_tile_seamlessly() {
+    let mut checked = 0;
     for path in examples() {
-        let p = program(&path);
+        let c = compiled(&path);
+        // A graph with `set tile = false` (the logo) makes no promise to tile.
+        // Tiling is a graph setting, so it covers all its outputs.
+        if !c.tile {
+            continue;
+        }
+        checked += 1;
+        let p = c.staged.unwrap();
         for (output, err) in isoline_cpu::seam_error_staged(&p, SIZE, SIZE) {
             // Normalised outputs; f32 rounding of `u + 1` is the only allowed difference.
             // SDF outputs from repeat() are exact; derivative outputs amplify rounding slightly.
@@ -165,4 +180,12 @@ fn examples_tile_seamlessly() {
             );
         }
     }
+    assert!(checked > 0, "no example tiles");
+}
+
+#[test]
+fn the_logo_does_not_tile() {
+    // The seam test skips graphs by their setting, not by name; the logo is one.
+    assert!(!compiled(&root().join("examples/logo.isoline")).tile);
+    assert!(compiled(&root().join("examples/cells.isoline")).tile);
 }

@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/logo-light.png">
+    <img src="docs/img/logo-light.png" alt="The isoline logo: an i cut out of a rounded tile, laid along its diagonal" width="112" height="112">
+  </picture>
+</p>
+
 # isoline
 
 isoline makes procedural textures and signed distance fields (SDFs) from small text
@@ -64,7 +72,8 @@ $ isoline build examples/cells.isoline --size 512 --backend cpu
 
 Open the same file in the editor with `isoline edit examples/cells.isoline`. The
 [`examples/`](examples) folder has more graphs: bricks, marble, shapes, outlines
-from a distance transform, and an eroded terrain.
+from a distance transform, an eroded terrain, and isoline's own logo
+(`logo.isoline`, a graph that turns tiling off).
 
 ![outline.isoline and terrain.isoline: islands outlined from their distance field, and a blurred, eroded terrain](docs/img/passes.png)
 

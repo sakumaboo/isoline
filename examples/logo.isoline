@@ -1,0 +1,58 @@
+// examples/logo.isoline — the isoline logo: an "i" cut out of a tile, laid along
+// the line from the top-left corner to the bottom-right one. Every feature is
+// centred on that line, so the mark is mirror-symmetric across it.
+//
+// A logo does not tile, so tiling is off. docs/img/logo-*.png and the editor's
+// window icon are baked from this file: CONTRIBUTING.md says how to regenerate them.
+set tile = false
+
+param margin = 0.05 in 0.0..0.15
+param corner = 0.08 in 0.0..0.2
+#[doc("Where the dot's centre sits along the diagonal (0 = top-left corner)")]
+param dot_at = 0.14 in 0.0..0.6
+param dot_r = 0.22 in 0.05..0.35
+#[doc("Where the horizon crosses the diagonal")]
+param horizon = 0.5 in 0.3..0.9
+#[doc("The horizon's width on the diagonal; it widens away from it")]
+param band = 0.1 in 0.02..0.25
+#[doc("Where the stem ring's centre line starts along the diagonal")]
+param stem_at = 1.0 in 0.7..1.3
+param ring_in = 0.25 in 0.1..0.4
+param ring_out = 0.4 in 0.15..0.5
+#[doc("How far the white circle inside the dot sits from the dot's centre, along the diagonal")]
+param seed_at = 0.04 in -0.2..0.2
+#[doc("The radius of the white circle inside the dot (0 = none)")]
+param seed_r = 0.07 in 0.0..0.25
+#[doc("Rounds the sharp inner corners where the cuts meet")]
+param soften = 0.02 in 0.0..0.08
+
+// the axis: unit steps along the diagonal, measured from the top-left corner
+let axis = vec2(0.70710678, 0.70710678)
+
+// the tile, with rounded corners
+let tile = box(uv - 0.5, 1.0 - 2.0 * (margin + corner)) |> round(corner)
+
+// the horizon: the gap between two large circles centred on the diagonal
+let sky = circle(uv - axis * (horizon - band * 0.5 - 2.0), r=2.0)
+let land = circle(uv - axis * (horizon + band * 0.5 + 2.0), r=2.0)
+
+// the i: the dot bites the top-left corner; the stem runs off the bottom-right one
+let tittle = circle(uv - axis * dot_at, r=dot_r)
+let stem = segment(uv, axis * stem_at, axis * 2.0)
+let ring = onion(stem - (ring_in + ring_out) * 0.5, w=ring_out - ring_in)
+// a white circle inside the dot, so the dot reads as a ring like the stem
+let seed = circle(uv - axis * (dot_at + seed_at), r=seed_r)
+
+let mark = smooth_intersect(tile, union(sky, land), k=soften)
+    |> smooth_subtract(tittle, k=soften)
+    |> smooth_subtract(ring, k=soften)
+    |> union(intersect(seed, tile))
+
+#[preview]
+let ink = fill(mark, soft=texel.x * 0.5)
+
+out mask = ink
+out dark = mix(#0b0b0c, #f4f1ea, ink)
+out light = mix(#f4f1ea, #1b1a17, ink)
+// cream on a transparent background, alpha = ink: for icons
+out icon = rgba8(244, 241, 234, ink * 255.0)

@@ -43,6 +43,23 @@ updated PNGs in your PR so reviewers can see the visual diff.
 
 Graphs in `examples/` must be formatted (`isoline fmt examples`); a test checks this.
 
+### The logo
+
+`examples/logo.isoline` is the logo. The images made from it are checked in, so
+regenerate them after changing it (the build names files `logo_<output>.png`):
+
+```console
+$ isoline build examples/logo.isoline --size 512 --out out/logo512
+$ isoline build examples/logo.isoline --size 256 --out out/logo256
+$ isoline build examples/logo.isoline --size 64 --out out/logo64
+```
+
+Then copy `out/logo512/logo_dark.png`, `logo_light.png` and `logo_icon.png` to
+`docs/img/logo-dark.png`, `logo-light.png` and `logo-icon.png`;
+`out/logo256/logo_dark.png` to `crates/isoline-editor/assets/icon.png` (the
+editor's window icon); and `out/logo64/logo_dark.png` to `docs/theme/favicon.png`
+(the docs site's favicon).
+
 ## Documentation
 
 The docs are Markdown in [`docs/`](docs/README.md), built into a site with
