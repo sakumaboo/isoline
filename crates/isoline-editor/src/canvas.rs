@@ -860,6 +860,42 @@ pub fn hit(nodes: &[Node], rects: &[Rect], p: Pos2, slop: f32) -> Option<Hit> {
     rects.iter().rposition(|r| r.contains(p)).map(Hit::Body)
 }
 
+/// Where node `n` at canvas rect `r` can be grabbed besides its box (#175):
+/// the column under it that holds its subtitle (`sub`, its laid-out screen
+/// size at zoom `z`, when drawn) and its thumbnail (when `thumb`), gaps
+/// included. `None` when it shows neither.
+pub fn grip(n: &Node, r: Rect, z: f32, sub: Option<Vec2>, thumb: bool) -> Option<Rect> {
+    let sub = sub.map(|s| {
+        let top = r.center_bottom() + vec2(0.0, (4.0 * z).max(SUBTITLE_MIN_GAP) / z);
+        Rect::from_min_size(pos2(top.x - s.x / z * 0.5, top.y), s / z)
+    });
+    let thumb = thumb.then(|| crate::thumbs::rect_for(n, r, 1.0));
+    let g = match (sub, thumb) {
+        (Some(a), Some(b)) => a.union(b),
+        (a, b) => a.or(b)?,
+    };
+    Some(g.with_min_y(r.bottom()))
+}
+
+/// What a press at canvas point `p` grabs: as [`hit`], except that where no
+/// box or port is, a node's [`grip`] (`grip(i, rects[i])`) counts as its body
+/// (#175), so its thumbnail and subtitle move it like its box. Boxes win
+/// over grips; later nodes win among grips.
+pub fn grab_hit(
+    nodes: &[Node],
+    rects: &[Rect],
+    p: Pos2,
+    slop: f32,
+    grip: &dyn Fn(usize, Rect) -> Option<Rect>,
+) -> Option<Hit> {
+    hit(nodes, rects, p, slop).or_else(|| {
+        (0..nodes.len().min(rects.len()))
+            .rev()
+            .find(|&i| grip(i, rects[i]).is_some_and(|g| g.contains(p)))
+            .map(Hit::Body)
+    })
+}
+
 /// What a dragged wire would be dropped on at `p`: as [`hit`], except that a
 /// node's input row counts as its input port ([`input_row`], #141); the
 /// header (and a compact node's body) is still the body, for the M5 rules.
@@ -1635,12 +1671,37 @@ impl Canvas {
         let pointer = ui.ctx().pointer_latest_pos();
         let port_font_1 = FontId::new(theme::FONT_SIZE - 1.0, FontFamily::Monospace);
         let pch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font_1, 'M'));
+        // What each node shows under its box, as drawn below: its subtitle's
+        // screen size and whether it has a thumbnail, so a press there grabs
+        // the node (#175).
+        let grip_z = self.view.zoom;
+        let grip_font = FontId::new((theme::FONT_SIZE - 2.0) * grip_z, FontFamily::Monospace);
+        let grip_parts: Vec<(Option<Vec2>, bool)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let sub = subtitles
+                    .get(i)
+                    .filter(|s| grip_z >= 0.5 && !s.is_empty())
+                    .map(|s| {
+                        ui.painter()
+                            .layout_no_wrap(s.clone(), grip_font.clone(), DIM)
+                            .size()
+                    });
+                (sub, crate::thumbs::is_previewed(&ctx, n))
+            })
+            .collect();
+        let grip_of = |i: usize, r: Rect| {
+            let (sub, thumb) = grip_parts.get(i).copied()?;
+            grip(&nodes[i], r, grip_z, sub, thumb)
+        };
         let hit_at = |view: &View, s: Pos2, rects: &[Rect]| {
-            hit(
+            grab_hit(
                 nodes,
                 rects,
                 view.to_canvas(origin, s),
                 PORT_R + 5.0 / view.zoom,
+                &grip_of,
             )
         };
         let drop_at = |view: &View, s: Pos2, rects: &[Rect]| {
@@ -4055,7 +4116,15 @@ impl Canvas {
                 }
                 Lit::Int(_) | Lit::Float(_) | Lit::Vec2(_) => {
                     let scrubs = !matches!(lit, Lit::Vec2(_));
-                    let resp = ui.interact(vis, id, Sense::click_and_drag());
+                    // A vec2 does not scrub, so it leaves drags to the
+                    // canvas: they move the node, like the colour swatch
+                    // and the enum and path fields (#175).
+                    let sense = if scrubs {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    };
+                    let resp = ui.interact(vis, id, sense);
                     let (pos, down, origin, fine) = ui.input(|i| {
                         (
                             i.pointer.interact_pos(),
@@ -5749,5 +5818,291 @@ out o = mix2
         assert_eq!(cut_start("abc", 1), "…");
         let name = file_name("C:/Users/x/Downloads/Frame 83.png");
         assert_eq!(cut_start(name, 10), "…me 83.png");
+    }
+
+    const GRAB: &str = "#[preview]\nlet a = fbm(uv, freq=3)\nlet b = a * 0.5\nout o = b\n";
+
+    /// A press on a node's thumbnail or subtitle grabs the node (#175);
+    /// boxes and ports still win, and the empty canvas is still empty.
+    #[test]
+    fn thumbnail_and_subtitle_grab_their_node() {
+        let c = crate::doc::compile_at(GRAB, 64);
+        let g = crate::graph::build(GRAB, &c);
+        let nodes = g.nodes.as_slice();
+        let a = nodes.iter().position(|n| n.name == "a").unwrap();
+        let b = nodes.iter().position(|n| n.name == "b").unwrap();
+        let rects = layout_with(nodes, &HashMap::new(), &mut HashMap::new(), 7.0, &|n| {
+            n.name == "a"
+        });
+        let slop = PORT_R + 5.0;
+        let sub = Some(vec2(30.0, 12.0));
+        let grip_of = |i: usize, r: Rect| grip(&nodes[i], r, 1.0, sub, i == a);
+        let no_grip = |_: usize, _: Rect| None;
+        let t = crate::thumbs::rect_for(&nodes[a], rects[a], 1.0);
+        // The bug: the thumbnail is outside the box, so it was empty canvas.
+        assert_eq!(hit(nodes, &rects, t.center(), slop), None);
+        assert_eq!(grab_hit(nodes, &rects, t.center(), slop, &no_grip), None);
+        assert_eq!(
+            grab_hit(nodes, &rects, t.center(), slop, &grip_of),
+            Some(Hit::Body(a))
+        );
+        // The subtitle, and the gap between it and the box.
+        let under = rects[a].center_bottom() + vec2(0.0, 2.0);
+        assert_eq!(
+            grab_hit(nodes, &rects, under, slop, &grip_of),
+            Some(Hit::Body(a))
+        );
+        // A node with only a subtitle is grabbed by it; with neither, not.
+        let below_b = rects[b].center_bottom() + vec2(0.0, 10.0);
+        assert_eq!(
+            grab_hit(nodes, &rects, below_b, slop, &grip_of),
+            Some(Hit::Body(b))
+        );
+        let bare = |i: usize, r: Rect| grip(&nodes[i], r, 1.0, None, i == a);
+        assert_eq!(grab_hit(nodes, &rects, below_b, slop, &bare), None);
+        assert_eq!(grip(&nodes[b], rects[b], 1.0, None, false), None);
+        // Away from every grip, the canvas is empty.
+        let far = t.right_bottom() + vec2(200.0, 200.0);
+        assert_eq!(grab_hit(nodes, &rects, far, slop, &grip_of), None);
+        // A box over another node's thumbnail wins.
+        let mut over = rects.clone();
+        over[b] = Rect::from_center_size(t.center(), vec2(20.0, 20.0));
+        assert_eq!(
+            grab_hit(nodes, &over, t.center(), slop, &grip_of),
+            Some(Hit::Body(b))
+        );
+    }
+
+    /// Drives [`Canvas::show`] headless (#175), with the thumbnails of its
+    /// source's `#[preview]` nodes shown.
+    struct Harness {
+        ctx: egui::Context,
+        canvas: Canvas,
+        graph: Graph,
+        subs: Vec<String>,
+        thumbs: crate::thumbs::Thumbs,
+        screen: Rect,
+        time: f64,
+        ch: f32,
+        /// The port font's advance, for [`widget_rect`].
+        pch: f32,
+    }
+
+    impl Harness {
+        fn new(src: &str) -> Harness {
+            let c = crate::doc::compile_at(src, 64);
+            let graph = crate::graph::build(src, &c);
+            let subs = graph.nodes.iter().map(|n| n.op.clone()).collect();
+            let mut canvas = Canvas::default();
+            canvas.sync(src, &c);
+            let mut thumbs = crate::thumbs::Thumbs::default();
+            thumbs.sync(true, &c);
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            canvas.view = View {
+                pan: vec2(40.0, 40.0),
+                zoom: 1.0,
+            };
+            let mut h = Harness {
+                ctx,
+                canvas,
+                graph,
+                subs,
+                thumbs,
+                screen: Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)),
+                time: 0.0,
+                ch: 7.0,
+                pch: 7.0,
+            };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Output {
+            self.time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.thumbs.upload(&self.ctx);
+            let mut out = Output::default();
+            let (mut ch, mut pch) = (self.ch, self.pch);
+            let (screen, graph, subs) = (self.screen, &self.graph, &self.subs);
+            let canvas = &mut self.canvas;
+            let mut full = self.ctx.run_ui(raw, |ui| {
+                ch = theme::char_width(ui);
+                let port_font = FontId::new(theme::FONT_SIZE - 1.0, FontFamily::Monospace);
+                pch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
+                let mut check = |_: usize, _: usize, _: usize, _: usize| Ok(());
+                let tip = |_: usize| None;
+                out = canvas.show(ui, screen, graph, subs, None, &mut check, &tip);
+            });
+            // No renderer takes the fonts' textures here.
+            full.textures_delta.clear();
+            (self.ch, self.pch) = (ch, pch);
+            out
+        }
+
+        fn button(&mut self, at: Pos2, pressed: bool) -> Output {
+            self.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ])
+        }
+
+        /// Press at `from`, move to `to` in steps, release: the last output.
+        fn drag(&mut self, from: Pos2, to: Pos2) -> Output {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.button(from, true);
+            for s in 1..=4 {
+                let p = from + (to - from) * (s as f32 / 4.0);
+                self.frame(vec![egui::Event::PointerMoved(p)]);
+            }
+            self.button(to, false)
+        }
+
+        fn index(&self, name: &str) -> usize {
+            self.graph
+                .nodes
+                .iter()
+                .position(|n| n.name == name)
+                .unwrap()
+        }
+
+        /// Node `name`'s index and the screen rect of its thumbnail.
+        fn thumb(&self, name: &str) -> (usize, Rect) {
+            let i = self.index(name);
+            let r = self
+                .canvas
+                .view
+                .rect_to_screen(self.screen.min, self.rect(i));
+            let z = self.canvas.view.zoom;
+            (i, crate::thumbs::rect_for(&self.graph.nodes[i], r, z))
+        }
+
+        /// Node `i`'s canvas rect.
+        fn rect(&self, i: usize) -> Rect {
+            let mut positions = self.canvas.positions.clone();
+            let rects = layout_with(
+                &self.graph.nodes,
+                &self.canvas.pins,
+                &mut positions,
+                self.ch,
+                &|n| crate::thumbs::is_previewed(&self.ctx, n),
+            );
+            rects[i]
+        }
+    }
+
+    #[test]
+    fn dragging_a_thumbnail_moves_its_node() {
+        let mut h = Harness::new(GRAB);
+        let (a, t) = h.thumb("a");
+        assert!(crate::thumbs::is_previewed(&h.ctx, &h.graph.nodes[a]));
+        let out = h.drag(t.center(), t.center() + vec2(60.0, 30.0));
+        let k = key(&h.graph.nodes[a]);
+        let moved: Vec<_> = out.place.iter().map(|(k, _, _)| k.clone()).collect();
+        assert_eq!(moved, std::slice::from_ref(&k), "only a moves");
+        assert!(h.canvas.selection.contains(&k), "and is selected");
+    }
+
+    #[test]
+    fn dragging_a_selected_thumbnail_moves_the_selection() {
+        let mut h = Harness::new(GRAB);
+        let (a, t) = h.thumb("a");
+        let b = h.index("b");
+        let (ka, kb) = (key(&h.graph.nodes[a]), key(&h.graph.nodes[b]));
+        h.canvas.selection = [ka.clone(), kb.clone()].into_iter().collect();
+        let out = h.drag(t.center(), t.center() + vec2(60.0, 30.0));
+        let moved: HashSet<_> = out.place.iter().map(|(k, _, _)| k.clone()).collect();
+        assert!(moved.contains(&ka) && moved.contains(&kb), "{moved:?}");
+    }
+
+    #[test]
+    fn a_click_on_a_thumbnail_selects_its_node() {
+        let mut h = Harness::new(GRAB);
+        let (a, t) = h.thumb("a");
+        // A wiggle under the drag threshold is still a click.
+        let out = h.drag(t.center(), t.center() + vec2(1.0, 1.0));
+        assert!(out.place.is_empty(), "no move");
+        let k = key(&h.graph.nodes[a]);
+        assert_eq!(h.canvas.selection, [k].into_iter().collect());
+        assert_eq!(out.select, h.graph.nodes[a].stmt);
+    }
+
+    #[test]
+    fn dragging_empty_canvas_still_draws_a_box() {
+        let mut h = Harness::new(GRAB);
+        let (_, t) = h.thumb("a");
+        let far = t.right_bottom() + vec2(150.0, 150.0);
+        h.frame(vec![egui::Event::PointerMoved(far)]);
+        h.button(far, true);
+        for s in 1..=3 {
+            let p = far + vec2(20.0 * s as f32, 20.0);
+            h.frame(vec![egui::Event::PointerMoved(p)]);
+        }
+        assert!(matches!(h.canvas.drag, Some(Drag::Select { .. })));
+        let out = h.button(far + vec2(60.0, 20.0), false);
+        assert!(out.place.is_empty());
+    }
+
+    #[test]
+    fn dragging_a_vec2_field_moves_its_node() {
+        // A vec2 field does not scrub (#175): a drag on it moves the node,
+        // and a click on it still types.
+        // An omitted vec2 argument shows its default in a field.
+        let mut h = Harness::new(
+            "fn f(n: float, off: vec2 = vec2(0.5, 0.25)) -> float = n + off.x\nlet a = f(1.0)\nout o = a\n",
+        );
+        let a = h.index("a");
+        let n = h.graph.nodes[a].clone();
+        let k = (0..n.inputs.len())
+            .find(|&k| {
+                n.inputs
+                    .get(k)
+                    .and_then(widget_lit)
+                    .is_some_and(|l| matches!(l, Lit::Vec2(_)))
+            })
+            .unwrap_or_else(|| panic!("a vec2 field: {:?}", n.inputs));
+        let field = |h: &Harness| {
+            let w = widget_rect(&n, h.rect(a), k, h.pch).unwrap();
+            h.canvas.view.rect_to_screen(h.screen.min, w).center()
+        };
+        let at = field(&h);
+        let out = h.drag(at, at + vec2(50.0, 40.0));
+        let moved: Vec<_> = out.place.iter().map(|(k, _, _)| k.clone()).collect();
+        assert_eq!(moved, [key(&n)]);
+        assert!(out.literal.is_none(), "the value is unchanged");
+        assert!(h.canvas.lit_type.is_none(), "and not typed into");
+        // A click on it still types.
+        let at = field(&h);
+        h.drag(at, at);
+        assert!(h.canvas.lit_type.is_some(), "a click types");
+    }
+
+    #[test]
+    fn dragging_an_enum_field_moves_its_node() {
+        // Click-only fields (enum, colour, path) leave drags to the canvas
+        // already (#175): a drag on one moves the node.
+        let mut h = Harness::new("let a = fbm(uv, freq=3)\nout o = a\n");
+        let a = h.index("a");
+        let n = h.graph.nodes[a].clone();
+        let k = (0..n.inputs.len())
+            .find(|&k| widget_choice(&n.inputs[k]).is_some())
+            .expect("an enum field");
+        let w = widget_rect(&n, h.rect(a), k, h.pch).unwrap();
+        let at = h.canvas.view.rect_to_screen(h.screen.min, w).center();
+        let out = h.drag(at, at + vec2(50.0, 40.0));
+        let moved: Vec<_> = out.place.iter().map(|(k, _, _)| k.clone()).collect();
+        assert_eq!(moved, [key(&n)]);
+        assert!(h.canvas.choosing.is_none(), "the list stays shut");
     }
 }
