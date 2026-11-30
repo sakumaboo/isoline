@@ -60,6 +60,20 @@ Then copy `out/logo512/logo_dark.png`, `logo_light.png` and `logo_icon.png` to
 editor's window icon); and `out/logo64/logo_icon.png` to `docs/theme/favicon.png`
 (the docs site's favicon).
 
+The Windows exe icon, `crates/isoline-editor/assets/isoline.ico`, packs the
+`icon` output at six sizes. The `build.rs` of `isoline-cli` and
+`isoline-editor` embeds it in `isoline.exe` and `isoline-editor.exe` (on
+Windows targets only; it needs a resource compiler, which the Visual Studio C++
+build tools include). Render the sizes, then pack them with the dev-only
+`pack_ico` example:
+
+```console
+$ for n in 16 24 32 48 64 256; do isoline build examples/logo.isoline --size $n --out out/ico$n; done
+$ cargo run -p isoline-editor --example pack_ico -- crates/isoline-editor/assets/isoline.ico out/ico{16,24,32,48,64,256}/logo_icon.png
+```
+
+A test checks that the icon's 256 px entry is the same image as `icon.png`.
+
 ## Documentation
 
 The docs are Markdown in [`docs/`](docs/README.md), built into a site with
