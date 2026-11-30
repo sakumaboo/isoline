@@ -55,7 +55,9 @@ jobs:
   # The docs as an mdBook site: build it, check its links, and deploy it to
   # GitHub Pages from `main` (the `pages` job). Relative links and anchors
   # must resolve; external links are checked too but may be flaky, so they
-  # don't fail the job. `cargo test` also checks the docs' snippets and
+  # don't fail the job (links into this repo are skipped: the offline check
+  # and the docs test already cover the files, and github.com throttles them).
+  # `cargo test` also checks the docs' snippets and
   # relative links (crates/isoline-cli/tests/docs.rs).
   docs:
     runs-on: ubuntu-latest
@@ -79,7 +81,7 @@ jobs:
         continue-on-error: true
         with:
           lycheeVersion: v0.24.2
-          args: --no-progress --max-retries 3 --scheme https --scheme http README.md CONTRIBUTING.md SECURITY.md 'docs/**/*.md'
+          args: --no-progress --max-retries 3 --scheme https --scheme http --exclude '^https://github.com/sakumaboo/isoline/(blob|tree)/' README.md CONTRIBUTING.md SECURITY.md 'docs/**/*.md'
           fail: true
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
