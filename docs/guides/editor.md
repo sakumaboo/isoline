@@ -253,7 +253,9 @@ again on a worker thread.
 - **Modes.** INSERT while you type; `Esc` goes back to NORMAL. In NORMAL, `i` or
   `Enter` edit, `a` after the cursor, `A` at the end of the line, `I` at its first
   non-blank, `o` / `O` on a new line below / above. ``Ctrl+` `` (or `Ctrl+~`)
-  toggles INSERT and NORMAL.
+  toggles the code pane like a terminal: it opens the pane in INSERT, and pressed
+  again it leaves INSERT and closes the pane. In a node editor it only pauses the
+  editor, which stays open. `Esc` leaves INSERT without closing anything.
 - **Completion.** In INSERT, typing a name opens a list of what may go there: builtins;
   the params, lets, blocks and block outputs defined above; inside a block body only
   its inputs, its lets and builtins; keywords at the start of a statement; attribute

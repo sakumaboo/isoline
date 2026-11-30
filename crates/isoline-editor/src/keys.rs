@@ -97,7 +97,8 @@ pub enum Replay {
     /// It starts with Escape: leave INSERT, then handle these as NORMAL.
     Leave(Vec<Event>),
     /// It starts with Ctrl+` (#44): back to NORMAL like Escape, but a node
-    /// editor stays open. Then handle these as NORMAL.
+    /// editor stays open and the code pane closes ([`toggle_off`]). Then
+    /// handle these as NORMAL.
     Toggle(Vec<Event>),
     /// Type `now` this frame and replay `later` next frame.
     Type { now: Vec<Event>, later: Vec<Event> },
@@ -185,6 +186,25 @@ pub fn is_toggle(e: &Event) -> bool {
             ..
         } if modifiers.command && !modifiers.alt
     )
+}
+
+/// What Ctrl+` does besides leaving INSERT (#194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleOff {
+    /// Typing in a node editor: it stays open, paused until `i` or Ctrl+`.
+    PauseNodeEditor,
+    /// Typing in the code pane: it closes, like a terminal toggle.
+    CloseCodePane,
+}
+
+/// Ctrl+` from INSERT toggles the field it was typing in: a node editor
+/// pauses and stays open, the code pane closes. Escape closes neither.
+pub fn toggle_off(node_editor_open: bool) -> ToggleOff {
+    if node_editor_open {
+        ToggleOff::PauseNodeEditor
+    } else {
+        ToggleOff::CloseCodePane
+    }
 }
 
 /// An undo or redo shortcut.
@@ -457,6 +477,14 @@ mod tests {
             Modifiers::COMMAND | Modifiers::ALT
         )));
         assert!(!is_toggle(&ctrl(Key::Z)));
+    }
+
+    /// #194: Ctrl+` from INSERT closes the code pane it was typing in, but
+    /// only pauses a node editor.
+    #[test]
+    fn toggle_off_closes_the_code_pane_but_pauses_a_node_editor() {
+        assert_eq!(toggle_off(false), ToggleOff::CloseCodePane);
+        assert_eq!(toggle_off(true), ToggleOff::PauseNodeEditor);
     }
 
     /// NORMAL as the editor has it, with Ctrl+` entering INSERT too.

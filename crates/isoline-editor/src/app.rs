@@ -32,7 +32,7 @@ use crate::help;
 use crate::highlight::{Class, classify_at};
 use crate::history::{self, History, Snapshot};
 use crate::instances;
-use crate::keys::{self, HistoryKey, Normal, Replay};
+use crate::keys::{self, HistoryKey, Normal, Replay, ToggleOff};
 use crate::layout::{self, Border, Layout};
 use crate::lines::{self, Clip};
 use crate::nodecode::{self, Kind, NODE_CODE_ID, Region};
@@ -1826,11 +1826,7 @@ impl App {
                     return;
                 }
                 Replay::Toggle(rest) => {
-                    // Like Escape, but a node editor stays open (#44).
-                    self.leave_insert(ctx);
-                    if let Some(ne) = &mut self.node_edit {
-                        ne.paused = true;
-                    }
+                    self.toggle_off(ctx);
                     ctx.input_mut(|i| i.events = rest);
                     return;
                 }
@@ -1863,6 +1859,25 @@ impl App {
         self.insert = false;
         self.history.end_typing();
         ctx.memory_mut(|m| m.surrender_focus(self.typing_id()));
+    }
+
+    /// Ctrl+` from INSERT (#44, #194): back to NORMAL like Escape. A node
+    /// editor stays open, paused; typing in the code pane closes the pane,
+    /// with the edit compiled now rather than after the debounce.
+    fn toggle_off(&mut self, ctx: &egui::Context) {
+        self.leave_insert(ctx);
+        match keys::toggle_off(self.node_edit.is_some()) {
+            ToggleOff::PauseNodeEditor => {
+                if let Some(ne) = &mut self.node_edit {
+                    ne.paused = true;
+                }
+            }
+            ToggleOff::CloseCodePane => {
+                self.complete.close();
+                self.code_open = false;
+                self.flush();
+            }
+        }
     }
 
     /// NORMAL mode: keys drive params, outputs and the preview. Handled in
@@ -5089,7 +5104,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Ctrl+` / Ctrl+~",
-                "toggle INSERT / NORMAL (opens the code pane; a node editor stays open)",
+                "toggle INSERT / NORMAL like a terminal: opens the code pane, and leaving INSERT closes it again; a node editor stays open, paused",
             ),
             (
                 "Ctrl+C / Ctrl+X",
