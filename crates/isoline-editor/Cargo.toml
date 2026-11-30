@@ -30,6 +30,10 @@ png = "0.18"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
+# The Windows exe icon (#192); `build.rs` only uses it for Windows targets.
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
 
