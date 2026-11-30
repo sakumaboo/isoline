@@ -2005,7 +2005,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isoline-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "embed-resource",
@@ -2025,14 +2025,14 @@ dependencies = [
 
 [[package]]
 name = "isoline-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "isoline-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "isoline-core",
  "isoline-io",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-edit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "isoline-core",
  "isoline-lang",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "eframe",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "isoline-core",
  "isoline-cpu",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "exr",
  "isoline-core",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-lang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "isoline-core",
  "libm",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "isoline-core",
  "isoline-edit",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "isoline-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "interprocess",
