@@ -49,7 +49,10 @@ Every node shows all of its inputs and outputs:
   parameter of the function (`a`, `b`, `t`), optional ones included. A row shows its
   argument: a wire, a value you can scrub or pick (enums are dropdowns), the
   parameter's default (dimmed; editing it writes `freq=8`, setting it back removes
-  it), or a read-only chip for an expression argument.
+  it), or a read-only chip for an expression argument. A shape (or field) input a
+  new node leaves unwired is an empty port with a muted `shape` (`field`) hint; the
+  text holds a placeholder circle (`as_sdf(length(uv - 0.5) - 0.25)`, or
+  `length(uv - 0.5)`) so it compiles, and wiring the input replaces it.
 - **An expression node** is any other `let` (operators, nested calls, a chain of
   pipes). It has a row per use of a name in its value and a row per literal operand
   of its operators, all in source order, left to right. A value row is labelled by
