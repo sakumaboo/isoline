@@ -279,6 +279,65 @@ pub fn dialog_frame() -> egui::Frame {
         .inner_margin(margin(PAD_DIALOG))
 }
 
+/// The space kept between a dialog's frame and each side of the window
+/// (#193).
+pub const DIALOG_MARGIN: f32 = GAP_L;
+
+/// How wide a dialog's contents may be, inside a frame padded by `pad`, for
+/// the frame to fit a window `window` wide with [`DIALOG_MARGIN`] each side
+/// (#193).
+pub fn dialog_room(window: f32, pad: f32) -> f32 {
+    (window - 2.0 * (pad + DIALOG_MARGIN + 1.0)).max(0.0)
+}
+
+/// Caps a dialog's contents at [`dialog_room`] for the current window, so
+/// long labels wrap instead of pushing the frame off screen (#193). Returns
+/// the cap.
+pub fn fit_dialog(ui: &mut Ui, pad: f32) -> f32 {
+    let room = dialog_room(ui.ctx().content_rect().width(), pad);
+    ui.set_max_width(room);
+    room
+}
+
+/// The fewest characters a [`key_row`]'s text column keeps; with less room
+/// the text goes under its key.
+const KEY_ROW_MIN_TEXT: f32 = 24.0;
+
+/// One row of a two-column list (the `?` help, the command palette): `key`
+/// in a column `key_w` wide, `text` wrapped in the rest, so a long text never
+/// widens the dialog and every row's text starts at the same x (#193). In a
+/// dialog too narrow for both columns, the text wraps under its key.
+pub fn key_row(ui: &mut Ui, key: egui::RichText, key_w: f32, text: egui::RichText) -> Rect {
+    let narrow = ui.available_width() - key_w < KEY_ROW_MIN_TEXT * char_width(ui);
+    let text = egui::Label::new(text).wrap();
+    let key = egui::Label::new(key).extend();
+    if narrow {
+        ui.vertical(|ui| {
+            ui.add(key);
+            ui.horizontal_top(|ui| {
+                ui.add_space(INDENT);
+                ui.vertical(|ui| ui.add(text));
+            });
+        })
+        .response
+        .rect
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(key_w, ROW_H),
+                egui::Layout::left_to_right(egui::Align::TOP),
+                |ui| {
+                    ui.set_min_width(key_w);
+                    ui.add(key);
+                },
+            );
+            ui.vertical(|ui| ui.add(text));
+        })
+        .response
+        .rect
+    }
+}
+
 /// The frame of a popup or overlay (the palette, the add-node list, node
 /// editors, toasts): as a dialog, with the tighter popup padding.
 pub fn popup_frame(stroke: Color32) -> egui::Frame {
@@ -373,6 +432,72 @@ pub fn hand_cursor(ctx: &egui::Context) {
 mod tests {
     use super::*;
     use isoline_core::Type;
+
+    #[test]
+    fn dialog_room_keeps_a_margin() {
+        assert_eq!(
+            dialog_room(700.0, PAD_DIALOG),
+            700.0 - 2.0 * (PAD_DIALOG + DIALOG_MARGIN + 1.0)
+        );
+        assert_eq!(dialog_room(10.0, PAD_DIALOG), 0.0);
+    }
+
+    /// Key rows in a column `w` wide: each row's rect, and the left edge of
+    /// each text (by its first word).
+    fn key_rows(w: f32, rows: &[(&str, &str)]) -> (Vec<Rect>, Vec<f32>) {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(2000.0, 2000.0))),
+            ..Default::default()
+        };
+        let mut rects = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.set_max_width(w);
+            let cw = char_width(ui);
+            for (k, t) in rows {
+                rects.push(key_row(
+                    ui,
+                    egui::RichText::new(*k),
+                    10.0 * cw,
+                    egui::RichText::new(*t),
+                ));
+            }
+        });
+        out.textures_delta.clear();
+        let mut xs = Vec::new();
+        for (_, t) in rows {
+            let first = t.split(' ').next().unwrap();
+            let x = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(s) if s.galley.text().starts_with(first) => Some(s.pos.x),
+                _ => None,
+            });
+            xs.push(x.expect("the text was drawn"));
+        }
+        (rects, xs)
+    }
+
+    #[test]
+    fn key_rows_wrap_their_text_in_its_own_column() {
+        let long = "alpha ".repeat(60);
+        let rows = [("a", "short"), ("abcdef", long.trim()), ("x / y", "beta")];
+        let (rects, xs) = key_rows(400.0, &rows);
+        for r in &rects {
+            assert!(r.width() <= 400.5, "{r:?}");
+        }
+        // Every text starts at the same x, past the key column.
+        assert!(xs.iter().all(|x| (x - xs[0]).abs() < 0.5), "{xs:?}");
+        assert!(xs[0] > rects[0].left() + 50.0, "{xs:?}");
+        // The long one wraps onto more rows than the short ones.
+        assert!(rects[1].height() > 2.0 * rects[0].height(), "{rects:?}");
+    }
+
+    #[test]
+    fn key_rows_put_the_text_under_the_key_when_too_narrow() {
+        let (rects, xs) = key_rows(150.0, &[("abcdef", "some words here")]);
+        assert!(rects[0].width() <= 150.5, "{rects:?}");
+        assert!(xs[0] < rects[0].left() + 50.0, "{xs:?}");
+    }
 
     #[test]
     fn only_click_only_widgets_get_the_hand() {

@@ -50,6 +50,11 @@ const CODE_ID: &str = "isoline-code";
 /// The Export dialog's content width, its label column and the room its
 /// folder field leaves for the Browse… button (#156).
 const EXPORT_W: f32 = 620.0;
+/// The command palette's width, on a window wide enough for it (#193).
+const PALETTE_W: f32 = 520.0;
+/// The palette's command column, in characters: the marker, `:` and the
+/// longest command.
+const PALETTE_KEY_COLS: f32 = 16.0;
 const EXPORT_LABEL_W: f32 = 64.0;
 const EXPORT_BROWSE_W: f32 = 84.0;
 /// The File menu's width: room for the longest entry, a gap and its
@@ -1534,6 +1539,7 @@ impl App {
             egui::Modal::new(Id::unique("isoline-disk-conflict"))
                 .frame(frame)
                 .show(ctx, |ui| {
+                    theme::fit_dialog(ui, theme::PAD_DIALOG);
                     ui.colored_label(WARNING, "changed on disk");
                     theme::rule(ui);
                     ui.colored_label(
@@ -1602,6 +1608,7 @@ impl App {
             let r = egui::Modal::new(Id::unique("isoline-save-warn"))
                 .frame(frame)
                 .show(ctx, |ui| {
+                    theme::fit_dialog(ui, theme::PAD_DIALOG);
                     ui.colored_label(WARNING, "newer on disk");
                     theme::rule(ui);
                     ui.colored_label(
@@ -4508,7 +4515,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 // A fixed width, so the dialog does not shift as its
                 // contents change.
                 // Narrower in a small window, so it never runs off screen.
-                let room = ctx.content_rect().width() - 2.0 * (theme::PAD_DIALOG + theme::GAP_L);
+                let room = theme::dialog_room(ctx.content_rect().width(), theme::PAD_DIALOG);
                 ui.set_width(EXPORT_W.min(room).max(EXPORT_LABEL_W * 4.0));
                 theme::dialog_title(ui, "export textures");
                 let export::Dialog {
@@ -4705,6 +4712,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         let r = egui::Modal::new(Id::unique("isoline-confirm"))
             .frame(theme::dialog_frame())
             .show(ctx, |ui| {
+                theme::fit_dialog(ui, theme::PAD_DIALOG);
                 theme::dialog_title(ui, "unsaved changes");
                 ui.colored_label(TEXT, format!("save {} before {what}?", self.doc.name()));
                 ui.add_space(theme::GAP_M);
@@ -4754,7 +4762,12 @@ Ctrl+Shift+O (NORMAL): choose a file
                 egui::Modal::new(Id::unique("palette"))
                     .frame(theme::popup_frame(ACCENT))
                     .show(ctx, |ui| {
-                        ui.set_width(520.0);
+                        // Narrower in a small window, so it never runs off
+                        // screen (#193).
+                        let room =
+                            theme::dialog_room(ui.ctx().content_rect().width(), theme::PAD_POPUP);
+                        ui.set_width(PALETTE_W.min(room));
+                        let cw = theme::char_width(ui);
                         ui.horizontal(|ui| {
                             ui.colored_label(ACCENT, ">");
                             let r = ui.add(
@@ -4779,12 +4792,18 @@ Ctrl+Shift+O (NORMAL): choose a file
                         let mut hovered = None;
                         for (i, (c, d)) in matches.iter().enumerate() {
                             let sel = i == *selected;
-                            let text = egui::RichText::new(format!(
-                                "{}:{c:<14} {d}",
-                                if sel { "▸" } else { " " }
-                            ))
-                            .color(if sel { ACCENT } else { TEXT });
-                            let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+                            let color = if sel { ACCENT } else { TEXT };
+                            // The command in one column, its description
+                            // wrapped in the next (#193).
+                            let row = theme::key_row(
+                                ui,
+                                egui::RichText::new(format!("{}:{c}", if sel { "▸" } else { " " }))
+                                    .color(color),
+                                PALETTE_KEY_COLS * cw,
+                                egui::RichText::new(*d).color(color),
+                            );
+                            let r =
+                                ui.interact(row, Id::unique(("palette-row", i)), Sense::click());
                             if r.clicked() {
                                 run = Some(c.to_string());
                             }
@@ -4818,24 +4837,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 let r = egui::Modal::new(Id::unique("help"))
                     .frame(theme::dialog_frame())
                     .show(ctx, |ui| {
-                        theme::dialog_title(ui, "isoline editor");
-                        let max_h = ui.ctx().content_rect().height() * 0.75;
-                        egui::ScrollArea::vertical()
-                            .max_height(max_h)
-                            .show(ui, |ui| {
-                                for (g, (group, rows)) in HELP.iter().enumerate() {
-                                    if g > 0 {
-                                        ui.add_space(theme::GAP_M);
-                                    }
-                                    ui.colored_label(DIM, *group);
-                                    for (k, d) in *rows {
-                                        ui.horizontal(|ui| {
-                                            ui.colored_label(ACCENT, format!("  {k:<30}"));
-                                            ui.colored_label(TEXT, *d);
-                                        });
-                                    }
-                                }
-                            });
+                        help_body(ui);
                         theme::rule(ui);
                         ui.colored_label(DIM, "Esc, ? or q to close");
                         ui.input(|i| {
@@ -4852,6 +4854,41 @@ Ctrl+Shift+O (NORMAL): choose a file
             _ => {}
         }
     }
+}
+
+/// The key column of the `?` help, in characters (two of indent).
+const HELP_KEY_COLS: f32 = 32.0;
+/// The widest the `?` help gets, in characters: on a wide window the longest
+/// rows wrap here rather than run the width of the screen (#193).
+const HELP_MAX_COLS: f32 = 140.0;
+
+/// The `?` help's title and rows: no wider than the window (less a margin)
+/// nor [`HELP_MAX_COLS`], the keys in one column and each description wrapped
+/// in its own (#193); the rows scroll past 75 % of the window's height.
+fn help_body(ui: &mut Ui) {
+    let cw = theme::char_width(ui);
+    let room = theme::dialog_room(ui.ctx().content_rect().width(), theme::PAD_DIALOG);
+    ui.set_max_width(room.min(HELP_MAX_COLS * cw));
+    theme::dialog_title(ui, "isoline editor");
+    let max_h = ui.ctx().content_rect().height() * 0.75;
+    egui::ScrollArea::vertical()
+        .max_height(max_h)
+        .show(ui, |ui| {
+            for (g, (group, rows)) in HELP.iter().enumerate() {
+                if g > 0 {
+                    ui.add_space(theme::GAP_M);
+                }
+                ui.colored_label(DIM, *group);
+                for (k, d) in *rows {
+                    theme::key_row(
+                        ui,
+                        egui::RichText::new(format!("  {k}")).color(ACCENT),
+                        HELP_KEY_COLS * cw,
+                        egui::RichText::new(*d).color(TEXT),
+                    );
+                }
+            }
+        });
 }
 
 /// The `?` help: groups of (keys or mouse action, what it does). Key names
@@ -5876,6 +5913,59 @@ mod help_tests {
             "docs/reference/editor-keys.md is stale: run \
              `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`"
         );
+    }
+}
+
+#[cfg(test)]
+mod help_modal_tests {
+    //! The `?` help fits the window it opens in (#193).
+    use super::{HELP_MAX_COLS, help_body};
+    use crate::theme;
+    use egui::{Id, Pos2, Rect, vec2};
+
+    /// The help modal's outer rect, and the char width, in a window `w`×`h`.
+    fn help_rect(w: f32, h: f32) -> (Rect, f32) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        let mut cw = 0.0;
+        // A few frames: the modal sizes itself, then centres.
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                cw = theme::char_width(ui);
+                egui::Modal::new(Id::unique("help-test"))
+                    .frame(theme::dialog_frame())
+                    .show(ui.ctx(), help_body);
+            });
+            out.textures_delta.clear();
+        }
+        let r = ctx
+            .memory(|m| m.area_rect(Id::unique("help-test")))
+            .expect("the modal was drawn");
+        (r, cw)
+    }
+
+    #[test]
+    fn help_fits_a_narrow_window() {
+        let (r, _) = help_rect(700.0, 900.0);
+        assert!(r.left() >= theme::DIALOG_MARGIN - 0.5, "{r:?}");
+        assert!(r.right() <= 700.0 - theme::DIALOG_MARGIN + 0.5, "{r:?}");
+        assert!(r.height() <= 900.0, "{r:?}");
+    }
+
+    #[test]
+    fn help_is_capped_on_a_wide_window() {
+        let (r, cw) = help_rect(2560.0, 1440.0);
+        // The frame's padding and stroke, and room for the scroll bar.
+        let pads = 2.0 * (theme::PAD_DIALOG + 1.0) + theme::GAP_M;
+        assert!(r.width() <= HELP_MAX_COLS * cw + pads + 0.5, "{r:?}");
+        // The cap, not the window, sets the width: the longest rows wrap.
+        assert!(r.width() >= HELP_MAX_COLS * cw * 0.9, "{r:?}");
+        assert!(r.left() > 0.0 && r.right() < 2560.0, "{r:?}");
     }
 }
 
