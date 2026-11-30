@@ -53,6 +53,11 @@ pub enum Binding {
     /// (`uv + offset`): a read-only chip, with an edge from every name it
     /// reads (#85).
     Chip(String),
+    /// A required shape or field input that nothing feeds yet (#191): the
+    /// expression placeholder a new node writes so the file compiles
+    /// ([`crate::palette::stand_in`]), as source text. Drawn as an empty
+    /// port; wiring into it replaces the text as for any argument.
+    Placeholder(String),
     /// Nothing: an unconnected block input (E0220), or a plain node's input.
     None,
 }
@@ -606,6 +611,13 @@ fn call_rows(
         };
         let v = &arg.value;
         let vt = text(v.span);
+        // A new node's stand-in for an unwired shape or field input
+        // (#191): an empty port, with no edge (or `uv` node) for the `uv`
+        // it reads.
+        if ps[k].placeholder == Some(vt.as_str()) {
+            rows[k].binding = Binding::Placeholder(vt);
+            continue;
+        }
         let mut names = Vec::new();
         refs(v, blocks, &mut names);
         let single = match &v.kind {
