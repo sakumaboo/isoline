@@ -189,21 +189,49 @@ pub fn connect_new(
 
 /// The changes that give the statement named `name` (a `let`, `out` or
 /// block just inserted) its own instance of every implicit value it reads,
-/// at [`NEW_OFFSET`].
-pub fn give_new(file: &File, name: &str) -> Vec<Change> {
+/// at [`NEW_OFFSET`]. A `uv` read only by the placeholders of unwired shape
+/// or field inputs (`text` is the source) gets none: the graph draws those
+/// inputs as empty ports, with no `uv` node (#191).
+pub fn give_new(file: &File, text: &str, name: &str) -> Vec<Change> {
     let Some(owner) = item(file, name) else {
         return Vec::new();
     };
     let s = &file.stmts[owner];
     IMPLICIT
         .iter()
-        .filter(|(n, _)| reads(s, n) && !s.attrs.iter().any(|a| a.name.name == *n))
+        .filter(|(n, _)| reads_beyond_stand_ins(s, text, n))
+        .filter(|(n, _)| !s.attrs.iter().any(|a| a.name.name == *n))
         .map(|(n, _)| Change::Set {
             owner,
             name: n.to_string(),
             at: NEW_OFFSET,
         })
         .collect()
+}
+
+/// Whether statement `s` reads implicit value `name` ([`reads`]) outside
+/// every call argument that is exactly an expression placeholder
+/// ([`crate::palette::stand_in`]).
+fn reads_beyond_stand_ins(s: &Stmt, text: &str, name: &str) -> bool {
+    if s.block.is_some() || s.kind == StmtKind::Fn {
+        return reads(s, name);
+    }
+    let stand_in = |e: &isoline_lang::ast::Expr| {
+        let t = text.get(e.span.range()).unwrap_or_default();
+        t == crate::palette::SDF_PLACEHOLDER || t == crate::palette::FIELD_PLACEHOLDER
+    };
+    let mut skip = Vec::new();
+    let mut uses = Vec::new();
+    s.value.walk(&mut |x| match &x.kind {
+        ExprKind::Call { args, .. } => skip.extend(
+            args.iter()
+                .filter(|a| stand_in(&a.value))
+                .map(|a| a.value.span.range()),
+        ),
+        ExprKind::Name(id) if id.name == name => uses.push(x.span.start as usize),
+        _ => {}
+    });
+    uses.iter().any(|u| !skip.iter().any(|r| r.contains(u)))
 }
 
 /// The last `let`, `out`, block or other item named `name`: one just
@@ -243,7 +271,7 @@ pub fn share(text: &str, name: &str, value: &str, at: (i64, i64)) -> String {
 /// instances. The attributes go above the statement, so a byte range inside
 /// it moves by the growth in length.
 pub fn with_own(text: &str, name: &str) -> String {
-    apply(text, &give_new(&parse(text).file, name))
+    apply(text, &give_new(&parse(text).file, text, name))
 }
 
 /// The instance node `i` deletes as: its owner's statement and the
@@ -495,7 +523,7 @@ out o = n
     fn new_nodes_get_their_own_uv() {
         let src = "#[pos(0, 0)]\nlet k = 2.0\n#[pos(200, 0)]\nlet fbm1 = fbm(uv, freq=k)\n#[pos(200, 120)]\nlet e = k * 2.0\n";
         let f = parse(src).file;
-        let c = give_new(&f, "fbm1");
+        let c = give_new(&f, src, "fbm1");
         assert_eq!(
             c,
             [Change::Set {
@@ -509,13 +537,13 @@ out o = n
         sound(&t);
         // Nothing for a node that reads no implicit value, or one already
         // given an instance.
-        assert!(give_new(&f, "e").is_empty());
-        assert!(give_new(&parse(&t).file, "fbm1").is_empty());
+        assert!(give_new(&f, src, "e").is_empty());
+        assert!(give_new(&parse(&t).file, &t, "fbm1").is_empty());
         assert_eq!(with_own(src, "fbm1"), t);
         // Without `#[pos]`, the attribute goes on its own line.
         let t = apply(
             "let n = uv.x\n",
-            &give_new(&parse("let n = uv.x\n").file, "n"),
+            &give_new(&parse("let n = uv.x\n").file, "let n = uv.x\n", "n"),
         );
         assert_eq!(t, "#[uv(-160, 0)]\nlet n = uv.x\n");
     }

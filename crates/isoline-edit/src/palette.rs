@@ -363,6 +363,27 @@ pub fn unique_name(file: &File, base: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The stand-in a new node writes into a required shape input (`sdf` or
+/// `sdf field`) it does not wire: a circle, so the file compiles and the
+/// preview shows something. The graph reads it back as an empty port
+/// ([`stand_in`], #191).
+pub const SDF_PLACEHOLDER: &str = "as_sdf(length(uv - 0.5) - 0.25)";
+/// The stand-in for a required field input (a generic float field): a
+/// radial gradient, read back as an empty port like [`SDF_PLACEHOLDER`].
+pub const FIELD_PLACEHOLDER: &str = "length(uv - 0.5)";
+
+/// The expression placeholder of kind `k`, if its placeholder is an
+/// expression rather than a value a widget edits: the graph shows an
+/// argument with exactly this text as an empty port, not as a read-only
+/// chip (`Binding::Placeholder`, #191).
+pub fn stand_in(k: Kind) -> Option<&'static str> {
+    match k {
+        Kind::Sdf | Kind::SdfField => Some(SDF_PLACEHOLDER),
+        Kind::Field => Some(FIELD_PLACEHOLDER),
+        _ => None,
+    }
+}
+
 /// A literal standing in for a required input of kind `k`. Only a position
 /// takes `uv` ([`default_arg`], #174): any other `vec2` gets the centre,
 /// and a field a radial gradient.
@@ -372,11 +393,10 @@ pub fn placeholder(k: Kind) -> String {
         Kind::ConstInt => "1".into(),
         Kind::Freq => "8".into(),
         Kind::Vec2 => "vec2(0.5, 0.5)".into(),
-        Kind::Field => "length(uv - 0.5)".into(),
         Kind::Vec3 => "vec3(0.5, 0.5, 0.5)".into(),
         Kind::Vec4 => "vec4(0.5, 0.5, 0.5, 1.0)".into(),
         Kind::Color => "#808080".into(),
-        Kind::Sdf | Kind::SdfField => "as_sdf(length(uv - 0.5) - 0.25)".into(),
+        Kind::Sdf | Kind::SdfField | Kind::Field => stand_in(k).unwrap_or_default().into(),
         Kind::Stops => "[0.0: #000000, 1.0: #ffffff]".into(),
         Kind::Enum(opts) => opts.first().copied().unwrap_or("0").into(),
         // A file next to the graph; a missing one is a diagnostic on it.
@@ -449,7 +469,7 @@ fn fn_placeholder(ty: Option<&str>) -> &'static str {
         Some(Type::Vec3) => "vec3(0.5, 0.5, 0.5)",
         Some(Type::Vec4) => "vec4(0.5, 0.5, 0.5, 1.0)",
         Some(Type::Color) => "#808080",
-        Some(Type::Sdf) => "as_sdf(length(uv - 0.5) - 0.25)",
+        Some(Type::Sdf) => SDF_PLACEHOLDER,
         _ => "0.5",
     }
 }
@@ -1577,5 +1597,89 @@ out o = w.x
         assert!(stmt(&r.text, "g_1") > stmt(&r.text, "g"));
         // A stale index is refused.
         assert!(insert(src, &c.file, Entry::Fn(0), (0, 0), None).is_err());
+    }
+
+    /// The bindings of node `name`'s inputs in `text`'s graph, and how many
+    /// edges arrive at it.
+    fn bindings(text: &str, name: &str) -> (Vec<crate::graph::Binding>, usize) {
+        let g = crate::graph::build(text, &compiled(text));
+        let n = g.nodes.iter().position(|n| n.name == name).unwrap();
+        let rows = g.nodes[n].inputs.iter().map(|p| p.binding.clone());
+        (rows.collect(), g.edges.iter().filter(|e| e.to == n).count())
+    }
+
+    /// #191: a new node's unwired shape inputs hold the shape placeholder,
+    /// which the graph shows as empty ports: no chip, no `uv` node or edge,
+    /// and no `#[uv]` attribute. Wiring one replaces it as usual.
+    #[test]
+    fn new_shape_inputs_are_empty_ports() {
+        use crate::graph::Binding::{Placeholder, Wire};
+        let base = "let c = circle(uv, 0.2)\nout o = fill(c)\n";
+        let file = compiled(base).file;
+        let r = insert(base, &file, builtin("union"), (0, 0), None).unwrap();
+        let text = crate::instances::with_own(&r.text, &r.name);
+        clean(&text);
+        let ph = || Placeholder(SDF_PLACEHOLDER.into());
+        assert!(text.contains(&format!("union({SDF_PLACEHOLDER}, {SDF_PLACEHOLDER})")));
+        assert!(!text.contains("uv(-160"), "no uv instance: {text}");
+        assert_eq!(bindings(&text, &r.name), (vec![ph(), ph()], 0));
+        let g = crate::graph::build(&text, &compiled(&text));
+        let uvs = g.nodes.iter().filter(|n| n.name == "uv").count();
+        assert_eq!(uvs, 1, "only `c`'s own uv node");
+        // Wiring `c` into `b` replaces its placeholder; `a` stays empty.
+        let f = compiled(&text).file;
+        let to = f.stmts.iter().position(|s| s.name.name == r.name).unwrap();
+        let src = Source {
+            name: "c".into(),
+            output: None,
+        };
+        let w = crate::args::connect(&text, &f, &src, to, 1).unwrap();
+        clean(&w.text);
+        assert_eq!(bindings(&w.text, &r.name), (vec![ph(), Wire], 1));
+        // A node made from a wire has one placeholder, too.
+        let from = From {
+            src,
+            ty: Some(Type::Sdf),
+        };
+        let r = insert(base, &file, builtin("union"), (0, 0), Some(&from)).unwrap();
+        assert_eq!(bindings(&r.text, &r.name), (vec![Wire, ph()], 1));
+    }
+
+    /// #191: a field input's placeholder is an empty port too; the same text
+    /// written by hand into an input of another kind, or any other shape
+    /// expression, is still a chip.
+    #[test]
+    fn only_exact_placeholders_are_empty() {
+        use crate::graph::Binding::{Chip, Expr, Placeholder};
+        let file = compiled("out o = 1\n").file;
+        let r = insert("out o = 1\n", &file, builtin("warp"), (0, 0), None).unwrap();
+        let text = crate::instances::with_own(&r.text, &r.name);
+        clean(&text);
+        assert!(!text.contains("uv(-160"), "no uv instance: {text}");
+        let by = Expr("vec2(0.0, 0.0)".into());
+        let ph = Placeholder(FIELD_PLACEHOLDER.into());
+        assert_eq!(bindings(&text, &r.name), (vec![ph, by], 0));
+        // A float input (`as_sdf`'s `x`) is not a field: a chip, wired
+        // from its `uv` node.
+        let src = format!("let s = as_sdf({FIELD_PLACEHOLDER})\nout o = fill(s)\n");
+        let (rows, edges) = bindings(&src, "s");
+        assert_eq!(rows, [Chip(FIELD_PLACEHOLDER.into())]);
+        assert_eq!(edges, 1);
+        // A different circle is the user's own expression.
+        let own = "as_sdf(length(uv - 0.5) - 0.3)";
+        let src = format!("let u = union({own}, {SDF_PLACEHOLDER})\nout o = fill(u)\n");
+        let (rows, edges) = bindings(&src, "u");
+        assert_eq!(
+            rows,
+            [Chip(own.into()), Placeholder(SDF_PLACEHOLDER.into())]
+        );
+        assert_eq!(edges, 1);
+        // `fn` parameters of type `sdf` get the shape placeholder.
+        let src = "fn g(s: sdf, k: float) -> sdf = s\nout o = 1\n";
+        let c = compiled(src);
+        let r = insert(src, &c.file, Entry::Fn(0), (0, 0), None).unwrap();
+        clean(&r.text);
+        let (rows, _) = bindings(&r.text, &r.name);
+        assert_eq!(rows[0], Placeholder(SDF_PLACEHOLDER.into()));
     }
 }
