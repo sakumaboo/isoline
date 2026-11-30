@@ -77,7 +77,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | `↑` / `↓` / `Tab` / `Enter` / `Esc` | in the completion list: move, accept (a builtin writes its call with the required arguments), close it (INSERT stays) |
 | `a` / `A` / `I` | INSERT after the cursor / at the end of the line / at its first non-blank |
 | `o` / `O` | open a line below / above, with the same indent, in INSERT |
-| `` Ctrl+` `` / `Ctrl+~` | toggle INSERT / NORMAL (opens the code pane; a node editor stays open) |
+| `` Ctrl+` `` / `Ctrl+~` | toggle INSERT / NORMAL like a terminal: opens the code pane, and leaving INSERT closes it again; a node editor stays open, paused |
 | `Ctrl+C` / `Ctrl+X` | in INSERT with nothing selected: copy / cut the whole line |
 | `Ctrl+V` | after a line copy or cut: paste the line above the cursor's line |
 | `Ctrl+Shift+O` | NORMAL, cursor in a path string: choose its file |
