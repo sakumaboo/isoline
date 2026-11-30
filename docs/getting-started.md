@@ -21,7 +21,7 @@ the editor. Check that the first one runs:
 
 ```console
 $ isoline --version
-isoline 0.1.0
+isoline 0.2.0
 ```
 
 ### Update
