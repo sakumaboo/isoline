@@ -57,6 +57,7 @@ fn binding(g: &Graph, i: usize, k: usize) -> Value {
         Binding::Expr(t) => json!({ "kind": "value", "text": t, "from": from }),
         Binding::Default(t) => json!({ "kind": "default", "text": t }),
         Binding::Chip(t) => json!({ "kind": "expr", "text": t, "from": from }),
+        Binding::Placeholder(t) => json!({ "kind": "placeholder", "text": t }),
         Binding::None if from.is_empty() => json!({ "kind": "none" }),
         Binding::None => json!({ "kind": "wire", "from": from }),
     }
@@ -238,6 +239,7 @@ fn ports(m: &Model, i: usize) -> Vec<String> {
             Binding::Expr(t) if from.is_empty() => format!("= {t}"),
             Binding::Expr(t) | Binding::Chip(t) => format!("= {t}  ← {}", from.join(", ")),
             Binding::Default(t) => format!("= {t}  (default)"),
+            Binding::Placeholder(t) => format!("(unconnected: placeholder {t})"),
             Binding::None if from.is_empty() => "(unconnected)".into(),
             Binding::None => format!("← {}", from.join(", ")),
         };

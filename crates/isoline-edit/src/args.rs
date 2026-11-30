@@ -57,6 +57,10 @@ pub struct Param {
     pub options: &'static [&'static str],
     /// A path parameter's file extensions (#99).
     pub exts: Option<&'static [&'static str]>,
+    /// A required shape (or field) input's expression placeholder
+    /// ([`crate::palette::stand_in`]): an argument with exactly this text
+    /// is an empty port (#191).
+    pub placeholder: Option<&'static str>,
 }
 
 /// The type a builtin parameter of kind `k` shows on its port.
@@ -100,6 +104,10 @@ fn builtin_params(b: &builtins::Builtin) -> Vec<Param> {
                 Kind::Path(e) => Some(e),
                 _ => None,
             },
+            placeholder: match p.default {
+                Dflt::Required => crate::palette::stand_in(p.kind),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -128,6 +136,11 @@ pub fn params(file: &File, src: &str, func: &str, args: &[Arg]) -> Option<Vec<Pa
                     .map(|t| t.trim().to_string()),
                 options: &[],
                 exts: None,
+                // `fn_args` gives a required `sdf` parameter the shape
+                // placeholder too.
+                placeholder: (p.default.is_none()
+                    && p.ty.as_ref().and_then(|t| Type::from_name(&t.name)) == Some(Type::Sdf))
+                .then_some(crate::palette::SDF_PLACEHOLDER),
             })
             .collect();
         return bind(&ps, args).map(|_| ps);

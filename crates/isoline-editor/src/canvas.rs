@@ -362,13 +362,26 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// The binding text shown after an input's name, e.g. ` = 0.004`: a block
-/// input's expression, an argument's chip or an omitted argument's default.
+/// input's expression, an argument's chip or an omitted argument's default;
+/// for a new node's unwired shape or field input, only a muted hint of what
+/// it takes ([`placeholder_hint`], #191).
 pub fn binding_label(p: &Port) -> Option<String> {
     match &p.binding {
         Binding::Expr(t) | Binding::Chip(t) | Binding::Default(t) => {
             Some(format!(" = {}", cut(t, BINDING_CHARS)))
         }
+        Binding::Placeholder(_) => Some(format!(" {}", placeholder_hint(p))),
         _ => None,
+    }
+}
+
+/// What an empty placeholder input takes (#191): `shape` for an `sdf`
+/// input, `field` for a generic field.
+pub fn placeholder_hint(p: &Port) -> &'static str {
+    if p.ty == Some(isoline_core::Type::Sdf) {
+        "shape"
+    } else {
+        "field"
     }
 }
 
@@ -1144,6 +1157,11 @@ pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
 {CHIP_HINT}",
                     ty(p),
                     from.join(", ")
+                ),
+                Binding::Placeholder(t) => format!(
+                    "{name}: {} · not connected: wire a {} in (stand-in: {t})",
+                    ty(p),
+                    placeholder_hint(p)
                 ),
                 Binding::None if n.is_block() => format!("{name}: {} · not connected", ty(p)),
                 Binding::None if n.has_rows() => format!("{name}: {} · required", ty(p)),
@@ -2622,6 +2640,8 @@ impl Canvas {
                     } else if let Some(b) = binding_label(p) {
                         let c = if matches!(p.binding, Binding::Default(_)) {
                             DIM.gamma_multiply(0.7)
+                        } else if matches!(p.binding, Binding::Placeholder(_)) {
+                            DIM.gamma_multiply(0.5)
                         } else {
                             DIM
                         };
@@ -5602,6 +5622,36 @@ out o = mix2
             "in: float ← mix2.m"
         );
         assert_eq!(port_tip(&g, Hit::Body(o)), None);
+    }
+
+    /// #191: a new node's unwired shape and field inputs are empty ports
+    /// with a muted hint, not read-only chips, and take no widget.
+    #[test]
+    fn placeholder_inputs_show_a_hint_not_a_chip() {
+        use isoline_edit::palette::{FIELD_PLACEHOLDER, SDF_PLACEHOLDER};
+        let src = format!(
+            "let c = circle(uv, 0.2)\nlet u = union(c, {SDF_PLACEHOLDER})\nlet w = warp({FIELD_PLACEHOLDER}, vec2(0.0, 0.0))\nout o = fill(u) * w\n"
+        );
+        let g = graph::build(&src, &crate::doc::compile_at(&src, 16));
+        let idx = |n: &str| g.nodes.iter().position(|x| x.name == n).unwrap();
+        let (u, w) = (idx("u"), idx("w"));
+        let (b, f) = (&g.nodes[u].inputs[1], &g.nodes[w].inputs[0]);
+        assert!(matches!(b.binding, Binding::Placeholder(_)));
+        assert_eq!(binding_label(b).as_deref(), Some(" shape"));
+        assert_eq!(binding_label(f).as_deref(), Some(" field"));
+        assert!(widget_lit(b).is_none() && widget_lit(f).is_none());
+        assert_eq!(
+            port_tip(&g, Hit::Input(u, 1)).unwrap(),
+            format!("b: sdf · not connected: wire a shape in (stand-in: {SDF_PLACEHOLDER})")
+        );
+        // Only `c` reads `uv` for real: one `uv` node, and no edge into a
+        // placeholder row.
+        assert_eq!(g.nodes.iter().filter(|n| n.name == "uv").count(), 1);
+        assert!(
+            !g.edges
+                .iter()
+                .any(|e| (e.to, e.input) == (u, 1) || e.to == w)
+        );
     }
 
     /// Every colour literal without its own input widget gets a swatch in the

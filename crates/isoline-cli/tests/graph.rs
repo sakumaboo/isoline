@@ -330,6 +330,38 @@ fn add_bezier_wires_only_its_position() {
     );
 }
 
+/// #191: `graph add union` writes the shape placeholder into both inputs,
+/// with no `#[uv]`; `show` reports them as placeholders, with no `uv` node
+/// or wire.
+#[test]
+fn add_union_leaves_placeholder_inputs() {
+    let f = copy("add-union", "bricks_blocks.isoline");
+    let ph = palette::SDF_PLACEHOLDER;
+    let after = edit(&f, &["add", "union", "--at", "880,200"]);
+    assert!(
+        after.contains(&format!("let union_1 = union({ph}, {ph})")),
+        "{after}"
+    );
+    assert!(!after.contains("uv(-160"), "{after}");
+    let (code, out, err) = graph(&["show", p(&f), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    let nodes = v["nodes"].as_array().unwrap();
+    let u = nodes.iter().find(|x| x["name"] == "union_1").unwrap();
+    let want = serde_json::json!({ "kind": "placeholder", "text": ph });
+    assert_eq!(u["inputs"][0]["binding"], want);
+    assert_eq!(u["inputs"][1]["binding"], want);
+    let wires = v["wires"].as_array().unwrap();
+    assert!(!wires.iter().any(|w| w["to"] == "union_1"), "{out}");
+    assert!(!nodes.iter().any(|n| n["name"] == "uv@union_1"), "{out}");
+    let (code, out, err) = graph(&["node", p(&f), "union_1"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("(unconnected: placeholder {ph})")),
+        "{out}"
+    );
+}
+
 #[test]
 fn rm_matches_the_editor_delete() {
     let f = copy("rm", "bricks_blocks.isoline");
