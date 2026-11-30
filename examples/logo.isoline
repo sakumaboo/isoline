@@ -4,6 +4,10 @@
 //
 // A logo does not tile, so tiling is off. docs/img/logo-*.png and the editor's
 // window icon are baked from this file: CONTRIBUTING.md says how to regenerate them.
+//
+// The cream is a raised plate with a bevelled edge, lit from the top-left along
+// the diagonal and casting a soft shadow towards the bottom-right, so the light
+// keeps the mirror symmetry.
 set tile = false
 
 param margin = 0.05 in 0.0..0.15
@@ -48,11 +52,33 @@ let mark = smooth_intersect(tile, union(sky, land), k=soften)
     |> smooth_subtract(ring, k=soften)
     |> union(intersect(seed, tile))
 
+// the plate's lighting: the bevel's width, how strongly it catches the light,
+// and how far the shadow falls
+param bevel = 0.02 in 0.005..0.15
+param relief = 1.2 in 0.0..1.5
+param drop = 0.02 in 0.0..0.06
+
 #[preview]
 let ink = fill(mark, soft=texel.x * 0.5)
 
+// the plate's height: 0 at the edge, 1 a bevel's width inside
+let h = smoothstep(0.0 - mark, 0.0, bevel)
+// its slope towards the light, by a finite difference one pixel wide, so the
+// bevel looks the same at every size
+let e = texel.x
+let slope = (h.at(uv + axis * e) - h.at(uv - axis * e)) / (2.0 * e) * bevel * relief
+let lit = clamp(slope, 0.0, 1.0)
+let dim = clamp(0.0 - slope, 0.0, 1.0)
+// a faint fall-off across the face, brighter top-left
+let along = (uv.x + uv.y) * 0.5
+let face = mix(#fbf9f4, #e6e1d6, along)
+let plate = mix(mix(face, #a79f90, dim), #ffffff, lit)
+// a soft shadow under the plate
+let shadow = fill(mark.at(uv - axis * drop), soft=drop * 1.5) * (1.0 - ink)
+
 out mask = ink
-out dark = mix(#0b0b0c, #f4f1ea, ink)
-out light = mix(#f4f1ea, #1b1a17, ink)
-// cream on a transparent background, alpha = ink: for icons
-out icon = rgba8(244, 241, 234, ink * 255.0)
+out dark = mix(mix(#0b0b0c, #000000, shadow), plate, ink)
+out light = mix(mix(#f4f1ea, #b8b2a6, shadow * 0.7), mix(mix(#26241f, #0e0d0b, dim), #57534a, lit), ink)
+// the plate on a transparent background with a soft black shadow: for icons
+let icon_rgb = mix(#000000, plate, ink)
+out icon = rgba8(255.0 * icon_rgb.r, 255.0 * icon_rgb.g, 255.0 * icon_rgb.b, 255.0 * max(ink, shadow * 0.45))
