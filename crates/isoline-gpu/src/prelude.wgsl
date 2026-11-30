@@ -13,6 +13,15 @@ fn i_fract(x: f32) -> f32 { return x - floor(x); }
 fn i_mod(a: f32, b: f32) -> f32 { return a - b * floor(a / b); }
 fn i_step(edge: f32, x: f32) -> f32 { return select(0.0, 1.0, x >= edge); }
 fn i_sign(x: f32) -> f32 { return select(select(0.0, -1.0, x < 0.0), 1.0, x > 0.0); }
+// WGSL leaves atan2(0, 0) undefined (WARP returns NaN); libm's atan2f gives
+// +-0 or +-pi by the zeros' signs.
+fn i_atan2(y: f32, x: f32) -> f32 {
+    if (y == 0.0 && x == 0.0) {
+        let a = select(0.0, 3.14159265358979, (bitcast<u32>(x) >> 31u) != 0u);
+        return select(a, -a, (bitcast<u32>(y) >> 31u) != 0u);
+    }
+    return atan2(y, x);
+}
 
 // ---- noise -----------------------------------------------------------------
 
