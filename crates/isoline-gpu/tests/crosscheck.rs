@@ -242,6 +242,21 @@ fn bricks_blocks_example_agrees() {
 }
 
 #[test]
+fn atan2_at_the_origin_agrees() {
+    let Some(g) = gpu() else { return };
+    // atan2(0, 0), which WGSL leaves undefined (WARP gives NaN), with both
+    // zeros' signs as libm reads them. `z` is an exact zero at run time.
+    let src = "
+        let z = floor(uv * 0.5)
+        out a = vec4(atan2(z.y, z.x), atan2(-z.y, z.x), atan2(z.y, -z.x), atan2(-z.y, -z.x))
+    ";
+    let p = program(src, 61, 53);
+    for (name, d) in compare(g, &p, 61, 53) {
+        assert!(d <= 1e-5, "`{name}` differs by {d}");
+    }
+}
+
+#[test]
 fn shapes_and_scatter_agree() {
     let Some(g) = gpu() else { return };
     // Raw distances (not masks), over points inside, outside and on the

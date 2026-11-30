@@ -383,7 +383,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     BinOp::Min => write!(s, "i_min(r{a}, r{b})"),
                     BinOp::Max => write!(s, "i_max(r{a}, r{b})"),
                     BinOp::Pow => write!(s, "pow(r{a}, r{b})"),
-                    BinOp::Atan2 => write!(s, "atan2(r{a}, r{b})"),
+                    BinOp::Atan2 => write!(s, "i_atan2(r{a}, r{b})"),
                     BinOp::Mod => write!(s, "i_mod(r{a}, r{b})"),
                     BinOp::Step => write!(s, "i_step(r{a}, r{b})"),
                 };

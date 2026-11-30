@@ -29,6 +29,8 @@ impl Server {
     pub fn start(session: Session, core: Core) -> std::io::Result<Server> {
         if let Some(d) = session.path.parent() {
             crate::dir::create(d)?;
+            #[cfg(unix)]
+            crate::dir::create_socket_dir(d, std::path::Path::new(&session.endpoint))?;
         }
         #[cfg(not(windows))]
         let _ = std::fs::remove_file(&session.endpoint);
