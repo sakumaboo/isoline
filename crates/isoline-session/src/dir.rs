@@ -132,8 +132,7 @@ pub fn new_session(d: &Path, file: Option<&Path>) -> Session {
     #[cfg(windows)]
     let endpoint = format!("isoline-{pid}-{}", &token[..8]);
     #[cfg(not(windows))]
-    let endpoint = d
-        .join(format!("{pid}-{}.sock", &token[..8]))
+    let endpoint = socket_path(d, &format!("{pid}-{}.sock", &token[..8]))
         .to_string_lossy()
         .into_owned();
     Session {
@@ -147,6 +146,61 @@ pub fn new_session(d: &Path, file: Option<&Path>) -> Session {
             .map_or(0, |d| d.as_secs()),
         path: d.join(format!("{pid}.json")),
     }
+}
+
+/// The longest Unix socket path used, in bytes. `sun_path` holds 104 bytes
+/// on macOS and the BSDs and 108 on Linux, including the closing nul.
+#[cfg(not(windows))]
+const MAX_SOCKET_PATH: usize = 100;
+
+/// Where the socket `name` of a session in `d` goes: in `d` when the path
+/// fits in `sun_path`, else (a long `ISOLINE_SESSION_DIR` or `HOME`, or
+/// macOS's long temp dirs) in a short directory `/tmp/isoline-<hash of d>`,
+/// which [`create_socket_dir`] makes the user's own.
+#[cfg(not(windows))]
+pub fn socket_path(d: &Path, name: &str) -> PathBuf {
+    let p = d.join(name);
+    if p.as_os_str().len() <= MAX_SOCKET_PATH {
+        return p;
+    }
+    // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in d.as_os_str().as_encoded_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    PathBuf::from(format!("/tmp/isoline-{:016x}", h)).join(name)
+}
+
+/// Make sure the directory of a socket in `sock`, outside the session
+/// directory `d`, is the user's alone: created `0700`, or already a real
+/// directory (not a link) with the owner of `d` and no access for others.
+/// Anything else is an error rather than a socket another user can reach.
+#[cfg(unix)]
+pub fn create_socket_dir(d: &Path, sock: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let Some(parent) = sock.parent() else {
+        return Ok(());
+    };
+    if parent == d {
+        return Ok(());
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = std::fs::symlink_metadata(parent)?;
+    let owner = std::fs::metadata(d)?.uid();
+    if !m.is_dir() || m.uid() != owner || m.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory of this user: remove it so the editor can listen",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The marker of an editor whose external access is off: written by
@@ -436,6 +490,36 @@ mod tests {
         s.path = d.join(format!("{pid}.json"));
         s.write().unwrap();
         s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_session_dirs_put_sockets_somewhere_short() {
+        let short = Path::new("/run/user/1000/isoline");
+        assert_eq!(socket_path(short, "1-ab.sock"), short.join("1-ab.sock"));
+        // Like macOS's temp dir plus a test's own folders.
+        let long = Path::new(
+            "/var/folders/xy/abcdefghijklmnopqrstuvwxyz012/T/isoline-cli-mcp-12345-session/sessions",
+        );
+        let p = socket_path(long, "12345-abcdef01.sock");
+        assert!(p.as_os_str().len() <= MAX_SOCKET_PATH, "{}", p.display());
+        assert!(p.starts_with("/tmp"), "{}", p.display());
+        assert_eq!(p, socket_path(long, "12345-abcdef01.sock"));
+        assert_ne!(
+            p.parent(),
+            socket_path(&long.join("other"), "12345-abcdef01.sock").parent()
+        );
+        // The short directory is made the user's own, and a session can
+        // listen there.
+        let d = temp(&"long".repeat(30));
+        create(&d).unwrap();
+        let s = new_session(&d, None);
+        assert!(s.endpoint.len() <= MAX_SOCKET_PATH, "{}", s.endpoint);
+        create_socket_dir(&d, Path::new(&s.endpoint)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(Path::new(&s.endpoint).parent().unwrap()).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

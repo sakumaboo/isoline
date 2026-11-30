@@ -120,11 +120,12 @@ mod tests {
     #[test]
     fn dropped_files_become_image_nodes() {
         let f = parse("let rock = 1.0\nout o = rock\n").file;
+        // Forward slashes, so the paths split on Unix too.
         let files = [
-            PathBuf::from(r"C:\g\art\rock.png"),
-            PathBuf::from(r"C:\g\notes.txt"),
-            PathBuf::from(r"D:\scans\Rock.PNG"),
-            PathBuf::from(r"C:\g\fbm.exr"),
+            PathBuf::from("C:/g/art/rock.png"),
+            PathBuf::from("C:/g/notes.txt"),
+            PathBuf::from("D:/scans/Rock.PNG"),
+            PathBuf::from("C:/g/fbm.exr"),
         ];
         let (clip, skipped) = image_clip(&f, &files, &["png", "exr"], Some("C:/g"));
         assert_eq!(skipped, ["notes.txt"]);
