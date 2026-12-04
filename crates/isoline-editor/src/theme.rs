@@ -290,13 +290,21 @@ pub fn dialog_room(window: f32, pad: f32) -> f32 {
     (window - 2.0 * (pad + DIALOG_MARGIN + 1.0)).max(0.0)
 }
 
-/// Caps a dialog's contents at [`dialog_room`] for the current window, so
-/// long labels wrap instead of pushing the frame off screen (#193). Returns
-/// the cap.
-pub fn fit_dialog(ui: &mut Ui, pad: f32) -> f32 {
+/// The characters a dialog needs for `lines` on one row each, with one to
+/// spare: the width to pass [`fit_dialog`] (#203).
+pub fn line_cols(lines: &[&str]) -> f32 {
+    lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 + 1.0
+}
+
+/// Caps a dialog's contents at `cols` characters, or at [`dialog_room`] on a
+/// window too narrow for that, so long labels wrap instead of pushing the
+/// frame off screen (#193) and a small dialog stays small on a wide window
+/// rather than stretching to the cap (#203). Returns the cap.
+pub fn fit_dialog(ui: &mut Ui, pad: f32, cols: f32) -> f32 {
     let room = dialog_room(ui.ctx().content_rect().width(), pad);
-    ui.set_max_width(room);
-    room
+    let w = room.min(cols * char_width(ui));
+    ui.set_max_width(w);
+    w
 }
 
 /// The fewest characters a [`key_row`]'s text column keeps; with less room
