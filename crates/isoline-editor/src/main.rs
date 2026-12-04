@@ -4,6 +4,7 @@
 mod app;
 mod bakeinfo;
 mod canvas;
+mod coderename;
 mod colorpick;
 mod commands;
 mod complete;

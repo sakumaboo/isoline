@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use isoline_edit::complete::{self, Ctx, Kind};
 use isoline_edit::literal::{self, Hex};
 use isoline_edit::{graph, help, refactor};
-use isoline_lang::ast::{File, StmtKind};
+use isoline_lang::ast::StmtKind;
 use isoline_lang::builtins;
 use isoline_lang::lexer::{Tok, lex};
 use isoline_lang::{Severity, Span};
@@ -296,18 +296,6 @@ pub fn hover(s: &Server, p: HoverParams) -> Result<Option<Hover>, Failure> {
 
 /// The top-level item named at byte `at`: its own name, or a reference to
 /// it (`help::definition`).
-fn symbol_at(file: &File, text: &str, at: usize) -> Option<usize> {
-    file.stmts
-        .iter()
-        .position(|s| {
-            s.kind != StmtKind::Set
-                && !s.name.name.is_empty()
-                && s.name.span.start as usize <= at
-                && at <= s.name.span.end as usize
-        })
-        .or_else(|| help::definition(file, text, at))
-}
-
 pub fn definition(
     s: &Server,
     p: GotoDefinitionParams,
@@ -315,58 +303,17 @@ pub fn definition(
     let uri = p.text_document_position_params.text_document.uri.clone();
     let (doc, at) = at(s, &p.text_document_position_params)?;
     let file = &doc.compiled.file;
-    Ok(symbol_at(file, &doc.text, at).map(|i| {
+    Ok(refactor::symbol_at(file, &doc.text, at).map(|i| {
         let range = Lines::new(&doc.text).span(file.stmts[i].name.span);
         GotoDefinitionResponse::Scalar(Location::new(uri, range))
     }))
-}
-
-/// The calls of `fn` `name` (`name(…)`, `x.name`, `x |> name`), outside
-/// attributes, by token.
-fn fn_calls(file: &File, text: &str, name: &str) -> Vec<Span> {
-    let toks = lex(text).tokens;
-    let in_attr = |sp: Span| {
-        file.stmts
-            .iter()
-            .flat_map(|s| s.attr_groups.iter())
-            .any(|g| g.start <= sp.start && sp.end <= g.end)
-    };
-    toks.iter()
-        .enumerate()
-        .filter(|(k, t)| {
-            t.tok == Tok::Ident
-                && text.get(t.span.range()) == Some(name)
-                && (toks.get(k + 1).is_some_and(|n| n.tok == Tok::LParen)
-                    || k.checked_sub(1)
-                        .is_some_and(|j| matches!(toks[j].tok, Tok::Dot | Tok::Pipe)))
-                && !in_attr(t.span)
-        })
-        .map(|(_, t)| t.span)
-        .collect()
-}
-
-/// Every reference to statement `i` (its definition not included).
-fn references_of(file: &File, text: &str, i: usize) -> Vec<Span> {
-    let s = &file.stmts[i];
-    match s.kind {
-        StmtKind::Fn => fn_calls(file, text, &s.name.name)
-            .into_iter()
-            .filter(|sp| *sp != s.name.span)
-            .collect(),
-        // An `out` is not referenced; a `set` has no name to refer to.
-        StmtKind::Out | StmtKind::Set => Vec::new(),
-        _ => refactor::refs(file, &s.name.name)
-            .into_iter()
-            .map(|r| r.name)
-            .collect(),
-    }
 }
 
 pub fn references(s: &Server, p: ReferenceParams) -> Result<Option<Vec<Location>>, Failure> {
     let uri = p.text_document_position.text_document.uri.clone();
     let (doc, at) = at(s, &p.text_document_position)?;
     let file = &doc.compiled.file;
-    let Some(i) = symbol_at(file, &doc.text, at) else {
+    let Some(i) = refactor::symbol_at(file, &doc.text, at) else {
         return Ok(None);
     };
     let lines = Lines::new(&doc.text);
@@ -374,7 +321,7 @@ pub fn references(s: &Server, p: ReferenceParams) -> Result<Option<Vec<Location>
     if p.context.include_declaration {
         spans.push(file.stmts[i].name.span);
     }
-    spans.extend(references_of(file, &doc.text, i));
+    spans.extend(refactor::references_of(file, &doc.text, i));
     Ok(Some(
         spans
             .into_iter()
@@ -391,7 +338,7 @@ pub fn prepare_rename(
 ) -> Result<Option<PrepareRenameResponse>, Failure> {
     let (doc, at) = at(s, &p)?;
     let file = &doc.compiled.file;
-    match symbol_at(file, &doc.text, at) {
+    match refactor::symbol_at(file, &doc.text, at) {
         Some(i) => {
             let name = &file.stmts[i].name;
             Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
@@ -433,70 +380,15 @@ pub fn diff(old: &str, new: &str) -> TextEdit {
     )
 }
 
-/// Rename `fn` statement `i` to `new`: its name and every call, refused for
-/// a name that is not free or when the compile gains errors.
-fn rename_fn(doc: &Doc, i: usize, new: &str) -> Result<String, String> {
-    use isoline_edit::palette::{KEYWORDS, RESERVED};
-    let file = &doc.compiled.file;
-    let s = &file.stmts[i];
-    let valid = new
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && new.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let why = if !valid {
-        Some("is not a valid name")
-    } else if KEYWORDS.contains(&new) {
-        Some("is a keyword")
-    } else if RESERVED.contains(&new) {
-        Some("is a builtin value")
-    } else if !builtins::lookup(new).is_empty() {
-        Some("is a builtin function")
-    } else if file
-        .stmts
-        .iter()
-        .any(|t| t.kind != StmtKind::Out && t.kind != StmtKind::Set && t.name.name == new)
-    {
-        Some("is already defined")
-    } else {
-        None
-    };
-    if let Some(why) = why {
-        return Err(format!("can't rename to `{new}`: it {why}"));
-    }
-    let mut spans = vec![s.name.span];
-    spans.extend(fn_calls(file, &doc.text, &s.name.name));
-    spans.sort();
-    spans.dedup();
-    let mut out = doc.text.clone();
-    for sp in spans.iter().rev() {
-        out.replace_range(sp.range(), new);
-    }
-    let after = refactor::compile(&out);
-    if after.error_count() > refactor::compile(&doc.text).error_count() {
-        let first = after
-            .diagnostics
-            .iter()
-            .find(|d| d.is_error())
-            .map_or(String::new(), |d| d.message.clone());
-        return Err(format!("can't rename to `{new}`: {first}"));
-    }
-    Ok(out)
-}
-
 pub fn rename(s: &Server, p: RenameParams) -> Result<Option<WorkspaceEdit>, Failure> {
     let uri = p.text_document_position.text_document.uri.clone();
     let (doc, at) = at(s, &p.text_document_position)?;
     let file = &doc.compiled.file;
-    let Some(i) = symbol_at(file, &doc.text, at) else {
+    let Some(i) = refactor::symbol_at(file, &doc.text, at) else {
         return Err(failed("nothing to rename here"));
     };
-    let new = if file.stmts[i].kind == StmtKind::Fn {
-        rename_fn(doc, i, &p.new_name)
-    } else {
-        refactor::rename(&doc.text, &doc.compiled, i, &p.new_name)
-    }
-    .map_err(failed)?;
+    // The same rename as the canvas and the editor's F2 (#172).
+    let new = refactor::rename(&doc.text, &doc.compiled, i, &p.new_name).map_err(failed)?;
     let edit = diff(&doc.text, &new);
     Ok(Some(WorkspaceEdit::new(HashMap::from([(uri, vec![edit])]))))
 }
