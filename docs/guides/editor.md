@@ -210,7 +210,8 @@ switching windows keeps it open.
 
 From the keyboard or a node's right-click menu:
 
-- **Rename** (`F2`): updates every reference.
+- **Rename** (`F2`): updates every reference. `F2` in the code pane renames the name
+  under the code cursor the same way.
 - **Duplicate** (`Ctrl+D`) and **delete** (`Del`) act on the selection. Deleting a
   node resets the inputs wired to it.
 - **Copy, cut, paste** (`Ctrl+C`, `Ctrl+X`, `Ctrl+V` on the canvas): the selection goes
@@ -291,6 +292,12 @@ again on a worker thread.
   call, a hint above the cursor shows the parameters, with the current one
   highlighted.
 - **Go to definition**: `gd` in NORMAL.
+- **Rename** (`F2`, in INSERT or NORMAL): with the cursor on a `param`, `let`, `block`,
+  `out` or `fn` name, at its definition or at any use, a small field opens over the
+  name with it selected. `Enter` renames it and every reference as one undo step;
+  `Esc` cancels. It is the same rename as the canvas's `F2` and the language server's,
+  so keywords, builtin names and names already in use are refused with the reason.
+  In NORMAL with nodes selected on the canvas, `F2` renames the selected node instead.
 - **Line clipboard.** In INSERT with nothing selected, `Ctrl+C` copies the whole line
   and `Ctrl+X` cuts it; `Ctrl+V` of that text pastes it above the cursor's line, as
   in VS Code.

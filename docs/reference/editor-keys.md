@@ -76,6 +76,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | `i` / `Enter` | edit text (INSERT); Enter on a selected node opens its editor |
 | `Esc` | back to NORMAL |
 | `gd` | go to the definition of the name under the cursor (a fn, param, let or block) |
+| `F2` | rename the param, let, block, out or fn under the cursor (at its definition or any use) and every reference; Enter renames (one undo step), Esc cancels. In NORMAL with nodes selected, F2 renames the selected node |
 | `Ctrl+Space` | in INSERT: list completions here (the list also opens as you type a name) |
 | `↑` / `↓` / `Tab` / `Enter` / `Esc` | in the completion list: move, accept (a builtin writes its call with the required arguments), close it (INSERT stays) |
 | `a` / `A` / `I` | INSERT after the cursor / at the end of the line / at its first non-blank |

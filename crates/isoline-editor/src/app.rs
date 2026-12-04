@@ -21,6 +21,7 @@ use isoline_lang::paths::{self, Mode};
 use crate::bakeinfo;
 use crate::canvas::{self, Canvas, Expand, NodeKey, Wire};
 use crate::clip;
+use crate::coderename::{self, CodeRename};
 use crate::colorpick;
 use crate::commands::{self, Command, PALETTE, PreviewBackend};
 use crate::complete;
@@ -47,6 +48,8 @@ mod agent;
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const CODE_ID: &str = "isoline-code";
+/// The code pane's F2 rename field (#172).
+const CODE_RENAME_ID: &str = "isoline-code-rename";
 /// The Export dialog's content width, its label column and the room its
 /// folder field leaves for the Browse… button (#156).
 const EXPORT_W: f32 = 620.0;
@@ -261,6 +264,8 @@ pub struct App {
     param_picker: Option<(usize, bool)>,
     /// A params-pane value being typed into (#86).
     param_typing: Option<ParamTyping>,
+    /// The code pane's F2 rename field while it is open (#172).
+    code_rename: Option<CodeRename>,
     /// The code editor open on a node (#15).
     node_edit: Option<NodeEdit>,
     /// Give the code pane this selection on the next frame, as file bytes
@@ -398,6 +403,7 @@ impl App {
             code_picker: None,
             param_picker: None,
             param_typing: None,
+            code_rename: None,
             node_edit: None,
             mirror: None,
             remap: None,
@@ -854,6 +860,110 @@ impl App {
         }
     }
 
+    /// Whether F2 in NORMAL is the code pane's (#172): the pane is open, no
+    /// node is selected on the canvas, and the code cursor is on a name. Else
+    /// the canvas renames its selection, or the node under the code cursor.
+    fn code_f2(&self) -> bool {
+        self.code_open
+            && self.node_edit.is_none()
+            && self.canvas.selected().next().is_none()
+            && refactor::symbol_at(&self.doc.compiled.file, &self.doc.text, self.cursor).is_some()
+    }
+
+    /// F2 in the code pane (#172): open the rename field on the name under
+    /// the code cursor; `insert` says the pane was in INSERT.
+    fn start_code_rename(&mut self, insert: bool) {
+        self.flush();
+        if self.graph.stale || !self.canvas.parse_ok() {
+            self.message = Some(("fix the parse error first".into(), WARNING));
+            return;
+        }
+        self.complete.close();
+        match coderename::start(&self.doc.text, &self.doc.compiled, self.cursor, insert) {
+            Ok(r) => self.code_rename = Some(r),
+            Err(e) => self.message = Some((e, WARNING)),
+        }
+    }
+
+    /// The rename field closed (#172): Enter renames through the canvas's
+    /// rename, as one undo step, and keeps the cursor on its occurrence; Esc
+    /// (`to` is `None`) changes nothing. The pane goes back to the mode it
+    /// was in.
+    fn end_code_rename(&mut self, r: CodeRename, to: Option<String>) {
+        let mut cursor = history::clamp_cursor(&self.doc.text, r.cursor);
+        if let Some(to) = to.filter(|t| *t != r.name) {
+            let same = self
+                .doc
+                .compiled
+                .file
+                .stmts
+                .get(r.stmt)
+                .map(|s| &s.name.name)
+                == Some(&r.name);
+            if !same {
+                self.message = Some(("the file changed: press F2 again".into(), WARNING));
+            } else {
+                let old = self.doc.text.clone();
+                let before = coderename::spans(&old, &self.doc.compiled, r.stmt);
+                self.node_op(canvas::NodeOp::Rename { stmt: r.stmt, to });
+                if self.doc.text != old {
+                    cursor = coderename::cursor_after(
+                        &before,
+                        &self.doc.text,
+                        &self.doc.compiled,
+                        r.stmt,
+                        r.cursor,
+                    );
+                }
+            }
+        }
+        self.cursor = cursor;
+        self.jump = Some(doc::byte_to_char(&self.doc.text, cursor));
+        self.insert = r.insert;
+    }
+
+    /// Draw the F2 rename field over its name in the code pane (#172).
+    fn code_rename_field(&mut self, ui: &mut Ui, out: &egui::text_edit::TextEditOutput) {
+        let Some(r) = self.code_rename.as_mut() else {
+            return;
+        };
+        let at = doc::byte_to_char(&self.doc.text, r.at.min(self.doc.text.len()));
+        let pos = out.galley_pos + out.galley.pos_from_cursor(CCursor::new(at)).min.to_vec2();
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let cols = r.buf.chars().count().max(r.name.chars().count()) + 4;
+        let margin = vec2(2.0, 0.0);
+        let field = Rect::from_min_size(
+            pos - margin,
+            vec2(cols as f32 * theme::char_width(ui), row_h) + margin * 2.0,
+        );
+        let id = Id::unique(CODE_RENAME_ID);
+        let resp = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut r.buf)
+                .id(id)
+                .font(font)
+                .margin(margin),
+        );
+        if std::mem::take(&mut r.fresh) {
+            resp.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(r.buf.chars().count()),
+            )));
+            state.store(ui.ctx(), id);
+            return;
+        }
+        let to = match canvas::field_end(ui, &resp) {
+            canvas::FieldEnd::Open => return,
+            canvas::FieldEnd::Cancel => None,
+            canvas::FieldEnd::Commit => Some(r.buf.trim().to_string()),
+        };
+        let r = self.code_rename.take().expect("open");
+        self.end_code_rename(r, to);
+    }
+
     /// "edit in code" on a read-only chip (#173): the code cursor goes to
     /// `expr` in statement `stmt`, or to the statement when it is not found.
     fn edit_in_code(&mut self, stmt: usize, expr: &str) {
@@ -1198,6 +1308,7 @@ impl App {
     /// Replace the buffer with `doc` (a new or opened file).
     fn load(&mut self, doc: Document) {
         self.doc = doc;
+        self.code_rename = None;
         self.agent.set_file(self.doc.path.as_deref());
         self.disk = Watch::new(self.doc.path.as_deref(), self.doc.saved_text());
         self.disk_conflict = None;
@@ -1787,6 +1898,7 @@ impl App {
         if !matches!(self.overlay, Overlay::None)
             || self.canvas.wants_keys()
             || self.param_typing.is_some()
+            || self.code_rename.is_some()
             || colorpick::has_keyboard(ctx)
         {
             return;
@@ -1849,6 +1961,11 @@ impl App {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
             }
+        }
+        // F2 in the code pane renames the name under the cursor (#172).
+        if self.node_edit.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            self.start_code_rename(true);
+            return;
         }
         // Undo / redo, consumed here before the code pane's TextEdit runs,
         // so its private undoer never touches the buffer.
@@ -1946,6 +2063,8 @@ impl App {
                         Some(i) if self.node_edit.is_none() => self.open_node_edit(i, Expand::Code),
                         _ => self.insert_mode(),
                     },
+                    // With nodes selected, F2 is the canvas's (#17).
+                    Key::F2 if self.code_f2() => self.start_code_rename(false),
                     _ => return Normal::Keep,
                 }
             }
@@ -1965,7 +2084,8 @@ impl App {
                 None => return Normal::Keep,
             },
         }
-        if self.insert || matches!(self.overlay, Overlay::Command(_)) {
+        if self.insert || self.code_rename.is_some() || matches!(self.overlay, Overlay::Command(_))
+        {
             Normal::Insert
         } else {
             Normal::Done
@@ -2233,6 +2353,7 @@ impl App {
                         self.complete.close();
                     }
                     self.code_swatches(ui, &out);
+                    self.code_rename_field(ui, &out);
                     // Inline diagnostics at the end of each offending line.
                     paint_diags(ui, &out, &self.doc.text, &diags);
                     agent::paint_code_marks(ui, &out, &self.doc.text, &self.code_marks());
@@ -2557,6 +2678,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         };
         self.canvas.keys = !self.insert
             && self.node_edit.is_none()
+            && self.code_rename.is_none()
             && matches!(self.overlay, Overlay::None)
             && !colorpick::has_keyboard(ui.ctx());
         self.canvas.colours = colorpick::palette(&self.doc.text);
@@ -5120,6 +5242,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "go to the definition of the name under the cursor (a fn, param, let or block)",
             ),
             (
+                "F2",
+                "rename the param, let, block, out or fn under the cursor (at its definition or any use) and every reference; Enter renames (one undo step), Esc cancels. In NORMAL with nodes selected, F2 renames the selected node",
+            ),
+            (
                 "Ctrl+Space",
                 "in INSERT: list completions here (the list also opens as you type a name)",
             ),
@@ -5674,6 +5800,9 @@ impl App {
         self.graph_canvas(ui, graph_r);
         if self.code_open {
             theme::pane(ui, code, &name, &lines, insert, |ui| self.code_pane(ui));
+        } else {
+            // Hiding the pane cancels its F2 field (#172).
+            self.code_rename = None;
         }
         // A vim `a A I o O` is for the field that took the keyboard this frame.
         self.enter = None;

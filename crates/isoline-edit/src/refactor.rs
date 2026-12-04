@@ -9,9 +9,11 @@
 //!   one output: `let name = <tail>`, with each input replaced by its binding
 //!   (parenthesised where precedence needs it). Users of `name.out` become
 //!   `name`.
-//! - **rename** (#17): the definition and every top-level reference; refused
-//!   for a taken, keyword, builtin or swizzle name, or when a scratch compile
-//!   gains errors.
+//! - **rename** (#17): the definition and every top-level reference (every
+//!   call, for a `fn`); refused for a taken, keyword, builtin or swizzle
+//!   name, or when a scratch compile gains errors. The canvas, the code
+//!   pane's F2 (#172) and the LSP all rename through it, finding the name
+//!   under a cursor with [`symbol_at`].
 //! - **duplicate** (#17): a copy with a fresh name (`mask2`) and a `#[pos]`
 //!   two grid cells away, right after the original.
 //! - **delete** (#17): the item with its attribute lines; inputs wired to it
@@ -36,6 +38,7 @@ use isoline_lang::ast::{
     Arg, CallStyle, Expr, ExprKind, File, Stmt, StmtKind, TailKind, is_swizzle,
 };
 use isoline_lang::builtins::{self, Kind};
+use isoline_lang::lexer::{Tok, lex};
 use isoline_lang::{Compiled, Options, Span};
 
 use crate::wiring::{Edit, apply};
@@ -506,12 +509,68 @@ fn is_ident(s: &str) -> bool {
         && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
 }
 
+/// The statement named at byte `at` of `text` (#17, #172): the one whose
+/// name is there, or the one a reference there names (a `fn` call, a param,
+/// `let` or block). A `set` has no name to rename.
+pub fn symbol_at(file: &File, text: &str, at: usize) -> Option<usize> {
+    file.stmts
+        .iter()
+        .position(|s| {
+            s.kind != StmtKind::Set
+                && !s.name.name.is_empty()
+                && s.name.span.start as usize <= at
+                && at <= s.name.span.end as usize
+        })
+        .or_else(|| crate::help::definition(file, text, at))
+}
+
+/// The calls of `fn` `name` (`name(…)`, `x.name`, `x |> name`), outside
+/// attributes, by token.
+pub fn fn_calls(file: &File, text: &str, name: &str) -> Vec<Span> {
+    let toks = lex(text).tokens;
+    let in_attr = |sp: Span| {
+        file.stmts
+            .iter()
+            .flat_map(|s| s.attr_groups.iter())
+            .any(|g| g.start <= sp.start && sp.end <= g.end)
+    };
+    toks.iter()
+        .enumerate()
+        .filter(|(k, t)| {
+            t.tok == Tok::Ident
+                && text.get(t.span.range()) == Some(name)
+                && (toks.get(k + 1).is_some_and(|n| n.tok == Tok::LParen)
+                    || k.checked_sub(1)
+                        .is_some_and(|j| matches!(toks[j].tok, Tok::Dot | Tok::Pipe)))
+                && !in_attr(t.span)
+        })
+        .map(|(_, t)| t.span)
+        .collect()
+}
+
+/// Every reference to statement `i`, its definition not included.
+pub fn references_of(file: &File, text: &str, i: usize) -> Vec<Span> {
+    let s = &file.stmts[i];
+    match s.kind {
+        StmtKind::Fn => fn_calls(file, text, &s.name.name)
+            .into_iter()
+            .filter(|sp| *sp != s.name.span)
+            .collect(),
+        // An `out` is not referenced; a `set` has no name to refer to.
+        StmtKind::Out | StmtKind::Set => Vec::new(),
+        _ => refs(file, &s.name.name)
+            .into_iter()
+            .map(|r| r.name)
+            .collect(),
+    }
+}
+
 /// Rename the item at statement `stmt` to `new` (#17): its definition and
-/// every top-level reference to it (bare, `name.out`, in input bindings).
-/// Names inside block bodies are a closed scope, so an input or body `let`
-/// that shares the old name is left alone. An `out` has no references. The
-/// checker has the last word: the edit is refused if a scratch compile has
-/// more errors than before.
+/// every top-level reference to it (bare, `name.out`, in input bindings; for
+/// a `fn`, every call). Names inside block bodies are a closed scope, so an
+/// input or body `let` that shares the old name is left alone. An `out` has
+/// no references. The checker has the last word: the edit is refused if a
+/// scratch compile has more errors than before.
 pub fn rename(text: &str, compiled: &Compiled, stmt: usize, new: &str) -> Result<String, String> {
     let file = &compiled.file;
     let s = file.stmts.get(stmt).ok_or("no such statement")?;
@@ -550,10 +609,8 @@ pub fn rename(text: &str, compiled: &Compiled, stmt: usize, new: &str) -> Result
         return Err(format!("can't rename to `{new}`: it is already defined"));
     }
     let mut edits: Vec<Edit> = vec![(s.name.span.range(), new.to_string())];
-    if !is_out {
-        for r in refs(file, old) {
-            edits.push((r.name.range(), new.to_string()));
-        }
+    for r in references_of(file, text, stmt) {
+        edits.push((r.range(), new.to_string()));
     }
     let out = tidy(text, apply(text, edits));
     let before = compile(text).error_count();
@@ -1151,6 +1208,54 @@ out o = w
         let out = rename(BRICKS, &c, o, "hh").unwrap();
         assert!(out.contains("out hh = height\n"), "{out}");
         assert!(out.contains("let height = mask"), "{out}");
+    }
+
+    /// The statement F2 renames with the cursor at each `|` (#172).
+    #[test]
+    fn symbol_at_finds_definitions_and_references() {
+        let src = "param f = 4
+fn ring(p: vec2, r: float) -> sdf = circle(p, r)
+block t(f: int = f) -> (height: float, coast: float) {
+    let h = ridged(uv, freq=f)
+    (height: h, coast: h * 0.5)
+}
+let w = t.coast + ring(uv, 0.3) |> fill
+out o = w
+";
+        let c = compile(src);
+        let f = &c.file;
+        let at = |needle: &str, k: usize| src.find(needle).unwrap() + k;
+        let name = |i: Option<usize>| i.map(|i| f.stmts[i].name.name.as_str());
+        // On a definition, at either end of its name.
+        assert_eq!(name(symbol_at(f, src, at("param f", 6))), Some("f"));
+        assert_eq!(name(symbol_at(f, src, at("fn ring", 7))), Some("ring"));
+        assert_eq!(name(symbol_at(f, src, at("block t", 6))), Some("t"));
+        assert_eq!(name(symbol_at(f, src, at("let w", 4))), Some("w"));
+        assert_eq!(name(symbol_at(f, src, at("out o", 4))), Some("o"));
+        // On a reference: a binding, a selection, a call, a value.
+        assert_eq!(name(symbol_at(f, src, at("= f)", 2))), Some("f"));
+        assert_eq!(name(symbol_at(f, src, at("t.coast", 0))), Some("t"));
+        assert_eq!(name(symbol_at(f, src, at("ring(uv", 2))), Some("ring"));
+        assert_eq!(name(symbol_at(f, src, at("o = w", 4))), Some("w"));
+        // Not on a name of this file: a builtin, a number, a keyword.
+        assert_eq!(symbol_at(f, src, at("ridged", 1)), None);
+        assert_eq!(symbol_at(f, src, at("0.3", 1)), None);
+    }
+
+    #[test]
+    fn rename_a_fn_renames_its_calls() {
+        let src = "fn ring(p: vec2, r: float) -> sdf = circle(p, r)
+let one = ring(uv, 0.3) |> fill
+let two = uv |> ring(0.2) |> fill
+out o = one + two
+";
+        let out = renamed(src, "ring", "disc").unwrap();
+        assert_eq!(out, src.replace("ring", "disc"));
+        clean(&out);
+        let e = renamed(src, "ring", "two").unwrap_err();
+        assert!(e.contains("already defined"), "{e}");
+        let e = renamed(src, "ring", "circle").unwrap_err();
+        assert!(e.contains("builtin function"), "{e}");
     }
 
     #[test]
