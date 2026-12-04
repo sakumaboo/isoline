@@ -1534,9 +1534,10 @@ pub struct Canvas {
     pins: HashMap<NodeKey, Pos2>,
     parse_ok: bool,
     selection: HashSet<NodeKey>,
-    /// Whether Shift and Ctrl were held at the last primary press.
+    /// Whether Shift, Ctrl and Alt were held at the last primary press.
     press_shift: bool,
     press_ctrl: bool,
+    press_alt: bool,
     drag: Option<Drag>,
     /// The node the context menu was opened on.
     menu: Option<usize>,
@@ -1605,6 +1606,7 @@ impl Default for Canvas {
             selection: HashSet::new(),
             press_shift: false,
             press_ctrl: false,
+            press_alt: false,
             drag: None,
             menu: None,
             menu_input: None,
@@ -1867,8 +1869,12 @@ impl Canvas {
         if let Some(m) = press_mods {
             self.press_shift = m.shift;
             self.press_ctrl = m.command;
+            self.press_alt = m.alt;
         }
         let shift = self.press_shift || ui.input(|i| i.modifiers.shift);
+        // Alt held: a click on a wire disconnects it (#206).
+        let alt_now = ui.input(|i| i.modifiers.alt);
+        let alt = self.press_alt || alt_now;
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(pointer);
             let under = press.and_then(|p| hit_at(&self.view, p, &rects));
@@ -2194,6 +2200,12 @@ impl Canvas {
         }
         if resp.clicked()
             && let Some(w) = wire_hover
+            && alt
+        {
+            // Alt+click (#206): what Del does to a selected wire.
+            out.wire = Some(remove_wire(nodes, &graph.edges[w]));
+        } else if resp.clicked()
+            && let Some(w) = wire_hover
         {
             self.wire_sel = Some(wire_key(nodes, &graph.edges[w]));
             if !shift {
@@ -2356,7 +2368,10 @@ impl Canvas {
                 // highlighted, they are drawn at full strength, still dashed.
                 let dashed = crate::graph::secondary(nodes, e);
                 let ty = f.outputs.get(e.out).and_then(|p| p.ty);
-                let stroke = if picked_wire {
+                let stroke = if hovered_wire && alt_now {
+                    // Alt+click would disconnect it (#206).
+                    Stroke::new(2.5, ERROR)
+                } else if picked_wire {
                     Stroke::new(2.5, ACCENT)
                 } else if hovered_wire {
                     Stroke::new(2.0, theme::type_color(ty))
@@ -2854,6 +2869,7 @@ impl Canvas {
             ));
         }
         self.clip_keys(ui, graph, &rects, rect, pointer, &mut out);
+        self.select_all_key(ui, nodes, &mut out);
         self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
         self.attr_ui(ui, nodes, &screen, &name_font, &mut out);
@@ -3597,6 +3613,26 @@ impl Canvas {
                 };
             }
         }
+    }
+
+    /// Ctrl+A on the canvas selects every node (#167). The code pane, the
+    /// command line, a node editor or any text field with the keyboard keeps
+    /// it for its own select-all.
+    fn select_all_key(&mut self, ui: &mut Ui, nodes: &[Node], out: &mut Output) {
+        if !self.keys || self.wants_keys() || out.op.is_some() {
+            return;
+        }
+        let typing = ui.ctx().egui_wants_keyboard_input()
+            || ui.ctx().memory(|m| {
+                m.focused().is_some_and(|f| {
+                    f == Id::unique("isoline-code") || f == Id::unique("isoline-cmdline")
+                })
+            });
+        if typing || !ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            return;
+        }
+        self.wire_sel = None;
+        self.selection = nodes.iter().map(key).collect();
     }
 
     /// F2 renames, Ctrl+D duplicates and Del deletes the selected nodes (or
@@ -6157,6 +6193,12 @@ out o = mix2
         ch: f32,
         /// The port font's advance, for [`widget_rect`].
         pch: f32,
+        /// The modifiers held through each frame.
+        mods: Modifiers,
+        /// The widget given the keyboard before the canvas runs, each frame.
+        focus: Option<Id>,
+        /// What the last frame painted.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Harness {
@@ -6184,6 +6226,9 @@ out o = mix2
                 time: 0.0,
                 ch: 7.0,
                 pch: 7.0,
+                mods: Modifiers::NONE,
+                focus: None,
+                shapes: Vec::new(),
             };
             h.frame(vec![]);
             h.frame(vec![]);
@@ -6192,6 +6237,8 @@ out o = mix2
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Output {
             self.time += 1.0 / 60.0;
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(self.mods));
             let raw = egui::RawInput {
                 screen_rect: Some(self.screen),
                 time: Some(self.time),
@@ -6201,9 +6248,12 @@ out o = mix2
             self.thumbs.upload(&self.ctx);
             let mut out = Output::default();
             let (mut ch, mut pch) = (self.ch, self.pch);
-            let (screen, graph, subs) = (self.screen, &self.graph, &self.subs);
+            let (screen, graph, subs, focus) = (self.screen, &self.graph, &self.subs, self.focus);
             let canvas = &mut self.canvas;
             let mut full = self.ctx.run_ui(raw, |ui| {
+                if let Some(id) = focus {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
                 ch = theme::char_width(ui);
                 let port_font = FontId::new(theme::FONT_SIZE - 1.0, FontFamily::Monospace);
                 pch = ui.ctx().fonts_mut(|f| f.glyph_width(&port_font, 'M'));
@@ -6213,8 +6263,77 @@ out o = mix2
             });
             // No renderer takes the fonts' textures here.
             full.textures_delta.clear();
+            self.shapes = full.shapes;
             (self.ch, self.pch) = (ch, pch);
             out
+        }
+
+        /// A primary click at `at` with `mods` held, over three frames:
+        /// the release frame's output.
+        fn click_with(&mut self, at: Pos2, mods: Modifiers) -> Output {
+            self.mods = mods;
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            let mut out = Output::default();
+            for pressed in [true, false] {
+                out = self.frame(vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: mods,
+                    },
+                ]);
+            }
+            self.mods = Modifiers::NONE;
+            out
+        }
+
+        /// A key pressed with `mods`, in one frame.
+        fn key_with(&mut self, key: Key, mods: Modifiers) -> Output {
+            self.mods = mods;
+            let out = self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }]);
+            self.mods = Modifiers::NONE;
+            out
+        }
+
+        /// The screen point halfway along wire `ei`.
+        fn wire_mid(&self, ei: usize) -> Pos2 {
+            let e = &self.graph.edges[ei];
+            let z = self.canvas.view.zoom;
+            let r = |i: usize| {
+                self.canvas
+                    .view
+                    .rect_to_screen(self.screen.min, self.rect(i))
+            };
+            let a = out_port(&self.graph.nodes[e.from], r(e.from), e.out, z);
+            let b = in_port(&self.graph.nodes[e.to], r(e.to), e.input, z);
+            let pts = wire_points(a, b, z);
+            pts[pts.len() / 2]
+        }
+
+        /// The edge from node `from` to node `to`.
+        fn edge(&self, from: &str, to: &str) -> usize {
+            let (f, t) = (self.index(from), self.index(to));
+            self.graph
+                .edges
+                .iter()
+                .position(|e| e.from == f && e.to == t)
+                .unwrap()
+        }
+
+        /// Whether the last frame painted a solid wire in `color`.
+        fn painted_wire(&self, color: Color32) -> bool {
+            self.shapes.iter().any(|c| {
+                matches!(&c.shape, Shape::CubicBezier(b)
+                    if b.stroke.color == egui::epaint::ColorMode::Solid(color))
+            })
         }
 
         fn button(&mut self, at: Pos2, pressed: bool) -> Output {
@@ -6270,6 +6389,90 @@ out o = mix2
                 &|n| crate::thumbs::is_previewed(&self.ctx, n),
             );
             rects[i]
+        }
+    }
+
+    const WIRED: &str = "let a = uv.x\nlet b = a * 0.5\nlet c = b + a\nout o = c\n";
+
+    /// #206: Alt+click on a wire asks for exactly what Del on the selected
+    /// wire does, and leaves no wire selected; a plain click only selects.
+    #[test]
+    fn alt_click_on_a_wire_disconnects_it_as_del_does() {
+        let mut h = Harness::new(WIRED);
+        let ei = h.edge("a", "b");
+        let at = h.wire_mid(ei);
+        let want = remove_wire(&h.graph.nodes, &h.graph.edges[ei]);
+
+        let out = h.click_with(at, Modifiers::NONE);
+        assert_eq!(out.wire, None, "a plain click disconnects nothing");
+        let picked = wire_key(&h.graph.nodes, &h.graph.edges[ei]);
+        assert_eq!(h.canvas.wire_sel.as_ref(), Some(&picked), "it selects");
+        h.canvas.keys = true;
+        let del = h.key_with(Key::Delete, Modifiers::NONE);
+        assert_eq!(del.wire, Some(want));
+
+        let mut h = Harness::new(WIRED);
+        let out = h.click_with(at, Modifiers::ALT);
+        assert_eq!(out.wire, Some(want), "Alt+click is Del on the wire");
+        assert_eq!(out.op, None);
+        assert!(h.canvas.wire_sel.is_none(), "no wire left selected");
+        assert!(h.canvas.selection.is_empty(), "no node picked");
+    }
+
+    /// #206: with Alt held, the wire under the pointer is drawn in the
+    /// error colour; without, it is not.
+    #[test]
+    fn holding_alt_paints_the_hovered_wire_red() {
+        let mut h = Harness::new(WIRED);
+        let at = h.wire_mid(h.edge("a", "b"));
+        h.frame(vec![egui::Event::PointerMoved(at)]);
+        h.frame(vec![]);
+        assert!(!h.painted_wire(ERROR), "no Alt, no red wire");
+        h.mods = Modifiers::ALT;
+        h.frame(vec![]);
+        assert!(h.painted_wire(ERROR), "Alt held over a wire");
+        h.frame(vec![egui::Event::PointerMoved(pos2(990.0, 790.0))]);
+        assert!(!h.painted_wire(ERROR), "Alt held away from every wire");
+    }
+
+    /// #167: Ctrl+A on the canvas selects every node and drops a selected
+    /// wire; the selection is then what Del acts on.
+    #[test]
+    fn ctrl_a_selects_every_node() {
+        let mut h = Harness::new(WIRED);
+        h.canvas.keys = true;
+        h.canvas.wire_sel = Some(wire_key(&h.graph.nodes, &h.graph.edges[0]));
+        h.key_with(Key::A, Modifiers::COMMAND);
+        let all: HashSet<NodeKey> = h.graph.nodes.iter().map(key).collect();
+        assert_eq!(h.canvas.selection, all);
+        assert!(h.canvas.wire_sel.is_none());
+        let out = h.key_with(Key::Delete, Modifiers::NONE);
+        let mut deleted = match out.op {
+            Some(NodeOp::Delete(stmts)) => stmts,
+            op => panic!("Del after Ctrl+A: {op:?}"),
+        };
+        deleted.sort();
+        let mut stmts: Vec<usize> = h.graph.nodes.iter().filter_map(|n| n.stmt).collect();
+        stmts.sort();
+        assert_eq!(deleted, stmts, "every statement");
+    }
+
+    /// #167: the code pane, the command line or any focused text field
+    /// keeps Ctrl+A, as do the code pane's INSERT mode and an open node
+    /// editor (no canvas keys then).
+    #[test]
+    fn ctrl_a_leaves_a_focused_text_alone() {
+        for (focus, keys) in [
+            (Some(Id::unique("isoline-code")), true),
+            (Some(Id::unique("isoline-cmdline")), true),
+            (Some(Id::unique("some text field")), true),
+            (None, false),
+        ] {
+            let mut h = Harness::new(WIRED);
+            h.canvas.keys = keys;
+            h.focus = focus;
+            h.key_with(Key::A, Modifiers::COMMAND);
+            assert!(h.canvas.selection.is_empty(), "{focus:?} keys={keys}");
         }
     }
 
