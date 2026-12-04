@@ -111,7 +111,10 @@ feeds it.
   input that converts it fits (a float into `vec2 p`), the status line says so.
 - Dropping an output's wire on empty canvas opens the same list there.
 - A new node writes only its required inputs (`fbm(uv)`), so the others show as dimmed
-  defaults. It is named after the entry, with `_1`, `_2`, … when that name is taken.
+  defaults. A centred shape whose `p` is `uv` also writes `center=vec2(0.5, 0.5)`, so
+  the whole shape shows in the middle of the texture; wired into other coordinates,
+  it keeps its origin. It is named after the entry, with `_1`, `_2`, … when that name
+  is taken.
   A builtin's name always counts as taken, so the `let` does not hide the function it
   calls: the first `invert` node is `invert_1`.
 - A `+` on an unwired `vec2` input offers `uv` and `texel`.

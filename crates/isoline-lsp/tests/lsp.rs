@@ -351,6 +351,19 @@ fn completion_lists_builtins_and_names_with_snippets() {
     assert_eq!(r["items"], json!([]));
 }
 
+/// #178: a shape's `center` is offered where an argument name may go.
+#[test]
+fn completion_offers_a_shapes_center() {
+    let mut c = Client::start();
+    let r = c.at(
+        "textDocument/completion",
+        "out o = circle(uv, ce|",
+        json!({}),
+    );
+    let items = r["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["label"] == "center="), "{items:?}");
+}
+
 #[test]
 fn completion_without_snippets_is_plain_text() {
     let mut c = Client::with(json!({}));
@@ -421,6 +434,10 @@ fn hover_shows_the_help_tooltip() {
             .unwrap()
             .contains("uv: vec2")
     );
+    // A shape's signature shows its optional `center` (#178).
+    let r = c.at("textDocument/hover", "out o = cir|cle(uv)\n", json!({}));
+    let v = r["contents"]["value"].as_str().unwrap();
+    assert!(v.contains("center: vec2"), "{v}");
     // Nothing on a number.
     let r = c.at("textDocument/hover", "let a = 1|2\n", json!({}));
     assert_eq!(r, Value::Null);

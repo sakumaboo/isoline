@@ -738,6 +738,15 @@ mod tests {
         );
     }
 
+    /// #178: a shape's `center` is an ordinary named argument.
+    #[test]
+    fn center_argument() {
+        assert_eq!(
+            fmt("out o=circle(uv,0.2,center = vec2(0.5,0.5))"),
+            "out o = circle(uv, 0.2, center=vec2(0.5, 0.5))\n"
+        );
+    }
+
     #[test]
     fn comments_are_preserved() {
         let src = "// header\n\nlet a = 1 // one\n// about b\nlet bb = 2\nlet c = f(1, // inside\n  2)\n// tail\n";

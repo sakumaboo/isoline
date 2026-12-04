@@ -445,11 +445,22 @@ pub fn default_arg(b: &Builtin, j: usize) -> String {
     }
 }
 
-/// A default number as source: an integer for integer kinds, else a float
-/// literal (`4` for a frequency, `0.5` for a gain).
+/// A default number as source: an integer for integer kinds, a vector
+/// literal for vector kinds, so its row shows a vector widget (#178:
+/// `vec2(0.0, 0.0)` for a shape's `center`), else a float literal (`4` for
+/// a frequency, `0.5` for a gain).
 pub fn number(v: f64, k: Kind) -> String {
     let int = matches!(k, Kind::ConstInt | Kind::Freq) && v.fract() == 0.0;
-    if int {
+    let n = match k {
+        Kind::Vec2 => 2,
+        Kind::Vec3 => 3,
+        Kind::Vec4 => 4,
+        _ => 0,
+    };
+    if n > 0 {
+        let x = number(v, Kind::Float);
+        format!("vec{n}({})", vec![x; n].join(", "))
+    } else if int {
         format!("{}", v as i64)
     } else {
         let mut s = format!("{v}");
@@ -512,10 +523,22 @@ pub fn fn_args(f: &FnDef, wire: Option<(usize, &str)>) -> Vec<String> {
     out
 }
 
+/// Where a new centred shape node is centred when its position is `uv`
+/// (#178): the middle of the texture, so the whole shape shows straight
+/// away. The builtin's own default, the origin, would show a quarter of it
+/// in the corner.
+pub const NEW_CENTER: &str = "vec2(0.5, 0.5)";
+
+/// Whether parameter `j` of `b` is a centred shape's `center` (#178).
+pub fn is_center(b: &Builtin, j: usize) -> bool {
+    b.category == Category::SdfPrimitive && b.params[j].name == "center"
+}
+
 /// The call `b(…)` an insertion writes, with input `wire` taking `src`.
 /// Required inputs (and leading `uv` inputs) are positional; an input with
 /// a number or option default is left out (#142), as the editor's "setting
-/// it back removes it", so the node shows it as a dimmed default.
+/// it back removes it", so the node shows it as a dimmed default; except a
+/// shape's `center` when its position takes `uv`, which is [`NEW_CENTER`].
 pub fn call(b: &Builtin, wire: Option<(usize, &str)>) -> String {
     let args: Vec<String> = args(b, wire).into_iter().map(|(_, a, _)| a).collect();
     format!("{}({})", b.name, args.join(", "))
@@ -527,18 +550,21 @@ pub fn call(b: &Builtin, wire: Option<(usize, &str)>) -> String {
 pub fn args(b: &Builtin, wire: Option<(usize, &str)>) -> Vec<(usize, String, bool)> {
     let mut args = Vec::new();
     let mut named = false;
+    let mut at_uv = false;
     for (j, p) in b.params.iter().enumerate() {
         let wired = wire.filter(|&(w, _)| w == j).map(|(_, s)| s.to_string());
         let value = match (p.default, wired) {
             (_, Some(w)) => w,
             (Dflt::Required, None) => default_arg(b, j),
             (Dflt::Uv, None) => "uv".into(),
+            (Dflt::Num(_), None) if at_uv && is_center(b, j) => NEW_CENTER.into(),
             (Dflt::Num(_) | Dflt::Enum(_), None) => {
                 named = true;
                 continue;
             }
         };
         named |= !matches!(p.default, Dflt::Required | Dflt::Uv);
+        at_uv |= is_position(b, j) && value == "uv";
         args.push(if named {
             (j, format!("{}={value}", p.name), true)
         } else {
@@ -1188,6 +1214,35 @@ out o = w.x
             call(sg, None),
             "segment(uv, vec2(0.2, 0.2), vec2(0.8, 0.8))"
         );
+    }
+
+    /// #178: a new centred shape at `uv` is centred in the texture, so the
+    /// whole shape shows; wired into anything else (a cell's local
+    /// coordinates) it keeps the builtin's origin. `segment` and `bezier`
+    /// take their points explicitly and have no `center`.
+    #[test]
+    fn new_centred_shapes_sit_in_the_middle() {
+        for name in ["circle", "box", "ngon", "ellipse", "arc", "star", "heart"] {
+            let b = builtins::lookup(name)[0];
+            let at_uv = format!("{name}(uv, center=vec2(0.5, 0.5))");
+            assert_eq!(call(b, None), at_uv);
+            assert_eq!(call(b, Some((0, "uv"))), at_uv);
+            assert_eq!(call(b, Some((0, "cell"))), format!("{name}(cell)"));
+            let src = format!("out o = {at_uv}\n");
+            assert!(!compiled(&src).has_errors(), "{src}");
+        }
+        // A wire into another input keeps `p` at `uv`, and the centre.
+        let circle = builtins::lookup("circle")[0];
+        assert_eq!(
+            call(circle, Some((1, "r"))),
+            "circle(uv, r=r, center=vec2(0.5, 0.5))"
+        );
+        for name in ["segment", "bezier"] {
+            let b = builtins::lookup(name)[0];
+            assert!(b.params.iter().all(|p| p.name != "center"), "{name}");
+        }
+        // Completion writes only the required arguments.
+        assert_eq!(crate::complete::call_text(circle, false).0, "circle(uv)");
     }
 
     #[test]

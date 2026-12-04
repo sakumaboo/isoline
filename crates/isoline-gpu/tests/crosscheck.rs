@@ -268,6 +268,8 @@ fn shapes_and_scatter_agree() {
         out bezier  = vec3(bezier(p, vec2(-0.4, 0.2), vec2(0.0, -0.5), vec2(0.4, 0.3), 0.02), bezier(p, vec2(-0.3, -0.1), vec2(0.0, 0.0), vec2(0.3, 0.1), 0.02), bezier(p, vec2(-0.3, -0.3), vec2(0.5, 0.0), vec2(-0.3, 0.3), 0.0))
         out star    = vec3(star(p, 0.4, 5, 0.5), star(p, 0.3, 6, 0.7), star(p, 0.45, 3, 0.3))
         out heart   = heart(p, 0.3)
+        out centred = vec4(circle(uv, 0.2, center=vec2(0.4, 0.6)), box(p, vec2(0.3, 0.2), center=vec2(0.1, -0.1)), ngon(uv, 0.3, 5, center=vec2(0.5, 0.5)), ellipse(p, 0.3, 0.2, center=vec2(-0.1, 0.05)))
+        out centred2 = vec3(arc(uv, 0.3, 2.0, 0.04, center=vec2(0.5, 0.45)), star(uv, 0.3, 5, 0.5, center=vec2(0.55, 0.5)), heart(uv, 0.25, center=vec2(0.5, 0.5)))
         out scatter = vec3(star(uv, 0.03) |> scatter(density=7, rotation=3.0), heart(uv, 0.02) |> scatter(density=5, jitter=0.5, seed=4), ellipse(uv, 0.03, 0.01) |> scatter(density=6, rotation=pi))
     ";
     let p = program(src, 61, 53);

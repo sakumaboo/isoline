@@ -202,6 +202,20 @@ fn puv() -> Param {
     p("p", Kind::Vec2, Uv)
 }
 
+/// The `center` of a centred shape (#178): the point of `p` the shape is
+/// centred on, subtracted from `p` first. The default keeps the origin.
+fn center() -> Param {
+    num("center", Kind::Vec2, 0.0)
+}
+
+/// `p - center` for a centred shape: argument 0 less argument `i`. With
+/// the default the subtraction folds away, so the program is unchanged.
+fn centred(lw: &mut Lowerer, c: &TCall, i: usize) -> V {
+    let p = lw.arg(c, 0);
+    let o = lw.arg(c, i);
+    lw.vzip(p, o, |lw, x, y| lw.sub(x, y))
+}
+
 const BASIS: &[&str] = &["perlin", "value", "simplex", "worley"];
 const SPACES: &[&str] = &["auto", "srgb", "linear"];
 const BLUR_KINDS: &[&str] = &["gaussian", "box"];
@@ -1495,11 +1509,11 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "circle",
             SdfPrimitive,
-            "Circle of radius `r` centred at the origin of `p` (e.g. `circle(uv - 0.5, 0.3)`).",
-            vec![req("p", K::Vec2), num("r", K::Float, 0.25)],
+            "Circle of radius `r` centred at `center` (e.g. `circle(uv, 0.3, center=vec2(0.5, 0.5))`).",
+            vec![req("p", K::Vec2), num("r", K::Float, 0.25), center()],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 2);
                 let r = lw.argf(c, 1);
                 let l = lw.length2(p.x(), p.y());
                 V::scalar(lw.sub(l, r))
@@ -1508,11 +1522,11 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "box",
             SdfPrimitive,
-            "Axis-aligned box of full extent `size` centred at the origin of `p`.",
-            vec![req("p", K::Vec2), num("size", K::Vec2, 0.5)],
+            "Axis-aligned box of full extent `size` centred at `center`.",
+            vec![req("p", K::Vec2), num("size", K::Vec2, 0.5), center()],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 2);
                 let s = lw.arg(c, 1);
                 let hx = lw.mulc(s.x(), 0.5);
                 let hy = lw.mulc(s.y(), 0.5);
@@ -1545,15 +1559,16 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "ngon",
             SdfPrimitive,
-            "Regular polygon with `n` sides and circumradius `r`, centred at the origin of `p`.",
+            "Regular polygon with `n` sides and circumradius `r`, centred at `center`.",
             vec![
                 req("p", K::Vec2),
                 num("r", K::Float, 0.25),
                 num("n", K::ConstInt, 6.0),
+                center(),
             ],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 3);
                 let r = lw.argf(c, 1);
                 let n = lw.konst(c, 2).unwrap_or(6.0).max(3.0);
                 let an = std::f64::consts::PI / n;
@@ -1584,15 +1599,16 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "ellipse",
             SdfPrimitive,
-            "Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at the origin of `p`. Exact distance: the nearest point is found by six trig-free iterations.",
+            "Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at `center`. Exact distance: the nearest point is found by six trig-free iterations.",
             vec![
                 req("p", K::Vec2),
                 num("rx", K::Float, 0.3),
                 num("ry", K::Float, 0.2),
+                center(),
             ],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 3);
                 let rx = lw.argf(c, 1);
                 let ry = lw.argf(c, 2);
                 V::scalar(ellipse_sdf(lw, p.x(), p.y(), rx, ry))
@@ -1601,16 +1617,17 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "arc",
             SdfPrimitive,
-            "Arc of the circle of radius `r` centred at the origin of `p`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.",
+            "Arc of the circle of radius `r` centred at `center`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.",
             vec![
                 req("p", K::Vec2),
                 num("r", K::Float, 0.25),
                 num("angle", K::Float, 2.0),
                 num("width", K::Float, 0.02),
+                center(),
             ],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 4);
                 let r = lw.argf(c, 1);
                 let a = lw.argf(c, 2);
                 let w = lw.argf(c, 3);
@@ -1666,16 +1683,17 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "star",
             SdfPrimitive,
-            "Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at the origin of `p`. Exact distance.",
+            "Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at `center`. Exact distance.",
             vec![
                 req("p", K::Vec2),
                 num("r", K::Float, 0.25),
                 num("points", K::ConstInt, 5.0),
                 num("inner", K::Float, 0.5),
+                center(),
             ],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 4);
                 let r = lw.argf(c, 1);
                 let n = lw.konst(c, 2).unwrap_or(5.0).max(2.0);
                 let inner = lw.argf(c, 3);
@@ -1685,11 +1703,11 @@ fn catalogue() -> Vec<Builtin> {
         b(
             "heart",
             SdfPrimitive,
-            "Upright heart about `2r` tall, centred at the origin of `p`. Exact distance (Inigo Quilez's heart).",
-            vec![req("p", K::Vec2), num("r", K::Float, 0.25)],
+            "Upright heart about `2r` tall, centred at `center`. Exact distance (Inigo Quilez's heart).",
+            vec![req("p", K::Vec2), num("r", K::Float, 0.25), center()],
             sdf,
             |lw, c| {
-                let p = lw.arg(c, 0);
+                let p = centred(lw, c, 2);
                 let r = lw.argf(c, 1);
                 // The unit heart has its tip at the origin, y up, and is
                 // 1.1036 tall: flip y, centre it, scale it to 2r.

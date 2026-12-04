@@ -118,7 +118,10 @@ fn redefinition_and_args() {
     assert_eq!(codes("out o = circle(uv, r=0.1, r=0.2)"), ["E0205"]);
     assert_eq!(codes("out o = circle(r=0.1, uv)"), ["E0210", "E0204"]);
     assert_eq!(codes("out o = circle()"), ["E0204"]);
-    assert_eq!(codes("out o = circle(uv, 0.1, 3)"), ["E0206"]);
+    assert_eq!(
+        codes("out o = circle(uv, 0.1, vec2(0.0, 0.0), 3)"),
+        ["E0206"]
+    );
 }
 
 #[test]
