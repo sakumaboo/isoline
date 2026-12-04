@@ -3865,15 +3865,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         // A horizontal row is at least a control tall (`interact_size`).
         let tabs_h = theme::row_height(ui).max(theme::ROW_H) + theme::GAP_S;
         let avail = ui.available_rect_before_wrap();
-        // The picture at the preview's aspect, as large as fits above the
-        // tabs, centred across and from the top: letterboxed, never
-        // stretched (#148).
-        let room = Rect::from_min_size(
-            avail.min,
-            vec2(avail.width(), avail.height() - tabs_h).max(vec2(16.0, 16.0)),
-        );
-        let fit = crate::thumbs::fit(room, self.doc.size);
-        let img = Rect::from_min_size(pos2(fit.left(), avail.top()), fit.size());
+        let (square, img) = preview_rects(avail, tabs_h, self.doc.size);
         let p = ui.painter_at(avail);
         p.rect_filled(img, CornerRadius::ZERO, theme::PANEL);
         if self.no_outputs() {
@@ -3937,7 +3929,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         // Output tabs: [1]height [2]normal …
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                pos2(avail.left(), img.bottom() + theme::GAP_S),
+                pos2(avail.left(), square.bottom() + theme::GAP_S),
                 vec2(avail.width(), tabs_h - theme::GAP_S),
             )),
             |ui| {
@@ -6145,6 +6137,56 @@ mod help_tests {
             have == want,
             "docs/reference/editor-keys.md is stale: run \
              `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`"
+        );
+    }
+}
+
+/// The preview pane's layout (#148): the square the picture had before
+/// non-square sizes (as large as fits above the output tabs, centred across,
+/// at the top), and the picture at the preview's aspect, centred in that
+/// square: letterboxed, never stretched. The tabs go under the square, so
+/// they stay put whatever the aspect, and a square picture is the square.
+fn preview_rects(avail: Rect, tabs_h: f32, size: (u32, u32)) -> (Rect, Rect) {
+    let side = avail.width().min(avail.height() - tabs_h).max(16.0);
+    let square = Rect::from_min_size(
+        pos2(avail.center().x - side / 2.0, avail.top()),
+        vec2(side, side),
+    );
+    let img = if size.0 == size.1 {
+        square
+    } else {
+        crate::thumbs::fit(square, size)
+    };
+    (square, img)
+}
+
+#[cfg(test)]
+mod preview_rects_tests {
+    use super::*;
+
+    /// A square preview fills the square as before; 2:1 and 1:2 are
+    /// centred in it both ways; the square (and so the tabs) is the same
+    /// for every aspect.
+    #[test]
+    fn non_square_previews_are_centred_in_the_square() {
+        let avail = Rect::from_min_size(pos2(0.0, 10.0), vec2(300.0, 230.0));
+        let (sq, img) = preview_rects(avail, 30.0, (512, 512));
+        assert_eq!(
+            sq,
+            Rect::from_min_size(pos2(50.0, 10.0), vec2(200.0, 200.0))
+        );
+        assert_eq!(img, sq);
+        let (sq2, wide) = preview_rects(avail, 30.0, (512, 256));
+        assert_eq!(sq2, sq);
+        assert_eq!(
+            wide,
+            Rect::from_min_size(pos2(50.0, 60.0), vec2(200.0, 100.0))
+        );
+        let (sq3, tall) = preview_rects(avail, 30.0, (256, 512));
+        assert_eq!(sq3, sq);
+        assert_eq!(
+            tall,
+            Rect::from_min_size(pos2(100.0, 10.0), vec2(100.0, 200.0))
         );
     }
 }
