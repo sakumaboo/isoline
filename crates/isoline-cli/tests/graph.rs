@@ -94,6 +94,15 @@ fn node(g: &Graph, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no node {name}"))
 }
 
+/// The statement of `out` `name`.
+fn out_stmt(g: &Graph, name: &str) -> usize {
+    g.nodes
+        .iter()
+        .find(|n| n.name == name && n.kind == Some(isoline_lang::ast::StmtKind::Out))
+        .and_then(|n| n.stmt)
+        .unwrap_or_else(|| panic!("no out {name}"))
+}
+
 fn stmt(g: &Graph, name: &str) -> usize {
     g.nodes[node(g, name)].stmt.unwrap()
 }
@@ -655,6 +664,48 @@ fn dup_promote_inline_collapse_preview_match_the_menu() {
         placement::set_preview(t, &c.file, stmt(g, "shape"), &PreviewAttr::On(None))
     });
     assert!(t.contains("preview"), "{t}");
+    // An `out`'s export toggle and size (#152, #215), as its eye and size
+    // field write them.
+    let t = check(&["export", "orm", "--off"], &|t, c, g| {
+        placement::set_export(t, &c.file, out_stmt(g, "orm"), false)
+    });
+    assert!(t.contains("export(false)"), "{t}");
+    check(&["export", "orm"], &|t, c, g| {
+        placement::set_export(t, &c.file, out_stmt(g, "orm"), true)
+    });
+    let t = check(&["size", "albedo", "2048x1024"], &|t, c, g| {
+        placement::set_size(t, &c.file, out_stmt(g, "albedo"), Some((2048, 1024)))
+    });
+    assert!(t.contains("size(2048, 1024)"), "{t}");
+    let t = check(&["size", "albedo", "512"], &|t, c, g| {
+        placement::set_size(t, &c.file, out_stmt(g, "albedo"), Some((512, 512)))
+    });
+    assert!(t.contains("size(512)"), "{t}");
+    let t = check(&["size", "albedo", "--off"], &|t, c, g| {
+        placement::set_size(t, &c.file, out_stmt(g, "albedo"), None)
+    });
+    assert!(!t.contains("size("), "{t}");
+    // Only an `out` has them.
+    let (code, _, err) = graph(&["export", p(&f), "mask", "--off"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("only an `out`"), "{err}");
+    let (code, _, _) = graph(&["size", p(&f), "albedo"]);
+    assert_eq!(code, 2, "a size or --off");
+    // The same edits in `graph apply`.
+    let ops = r#"[{"op": "export", "node": "orm", "on": false},
+                  {"op": "size", "node": "albedo", "size": [256, 128]},
+                  {"op": "size", "node": "normal", "size": 64}]"#;
+    let (code, _, err) = graph_in(&["apply", p(&f), "-"], Some(ops));
+    assert_eq!(code, 0, "{err}");
+    let t = read(&f);
+    assert!(
+        t.contains("export(false)") && t.contains("size(256, 128)") && t.contains("size(64)"),
+        "{t}"
+    );
+    let undo = r#"[{"op": "size", "node": "albedo", "on": false}]"#;
+    let (code, _, err) = graph_in(&["apply", p(&f), "-"], Some(undo));
+    assert_eq!(code, 0, "{err}");
+    assert!(!read(&f).contains("size(256, 128)"));
 }
 
 #[test]

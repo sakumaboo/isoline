@@ -323,6 +323,33 @@ pub enum GraphCmd {
         #[command(flatten)]
         out: EditOut,
     },
+    /// Export an output, or with --off make it preview-only (#[export(false)])
+    Export {
+        /// The graph file (.isoline); with --live, the editor that has it open
+        file: PathBuf,
+        /// The `out` to export
+        node: String,
+        /// Make it preview-only: build, F5 and Export skip it
+        #[arg(long)]
+        off: bool,
+        #[command(flatten)]
+        out: EditOut,
+    },
+    /// Give an output its own export size (#[size(W, H)]); --off goes back to the bake size
+    Size {
+        /// The graph file (.isoline); with --live, the editor that has it open
+        file: PathBuf,
+        /// The `out` to size
+        node: String,
+        /// N or WxH
+        #[arg(value_parser = crate::parse_size, required_unless_present = "off")]
+        size: Option<(u32, u32)>,
+        /// Use the bake size instead
+        #[arg(long, conflicts_with = "size")]
+        off: bool,
+        #[command(flatten)]
+        out: EditOut,
+    },
     /// Apply a list of edits, all or nothing: inline JSON, a JSON file, or
     /// `-` for stdin
     Apply {
@@ -526,6 +553,33 @@ pub fn run(args: &GraphArgs) -> u8 {
                 node: node.clone(),
                 output: output.clone(),
                 on: !off,
+            },
+        ),
+        G::Export {
+            file,
+            node,
+            off,
+            out,
+        } => one(
+            file,
+            out,
+            Edit::Export {
+                node: node.clone(),
+                on: !off,
+            },
+        ),
+        G::Size {
+            file,
+            node,
+            size,
+            off,
+            out,
+        } => one(
+            file,
+            out,
+            Edit::Size {
+                node: node.clone(),
+                size: if *off { None } else { *size },
             },
         ),
         G::Apply {

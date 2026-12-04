@@ -353,14 +353,32 @@ preview reloads it.
 
 ### Bake and export
 
+- **Export settings on outputs** (#152, #215). Each `out` node has an eye and a
+  size in its header, and so does each preview tab.
+  - The eye says whether the output is exported. Clicking it writes
+    `#[export(false)]` (preview-only: shown in the editor, skipped by F5, Export
+    and `isoline build`) or removes it. A preview-only output's tab and name are
+    dimmed.
+  - The size is the output's own (`512²`, `2048×1024`), or `auto` for the bake
+    size. Clicking it on the node (or **export size…** in the node's menu) opens a
+    small editor: `auto`, the presets 256 to 4096, or a typed `N` or `WxH` with
+    Enter. It writes `#[size(W, H)]`.
+
+  The node menu also has **make preview-only** / **export**. See
+  [Per-output export](tiling-and-outputs.md#per-output-export-preview-only-outputs-and-sizes).
 - `F5` or `:bake [N]` bakes every output to disk through the same code as
   `isoline build GRAPH`, so the files are the same bytes. It uses the nearest
   `isoline.toml` above the graph: a graph with a target there is baked as that
   target (its folder, size, params and file names), and `:bake N` overrides the
-  size. It bakes the saved file, so save first.
+  size. It bakes the saved file, so save first. Preview-only outputs are skipped,
+  and outputs with a size of their own keep it.
 - `Ctrl+Shift+E`, File → Export… or `:export` opens the export dialog: a folder
-  (empty means the graph's folder), the size, the backend, and per output a
-  checkbox, PNG or EXR, the bit depth and the file name. The size is a width and a
+  (empty means the graph's folder), the size, the **scale** (×¼, ×½, ×1, ×2, ×4 or a
+  typed factor such as `3` or `1/3`, applied to every output's size), the backend,
+  and per output a checkbox, PNG or EXR, the bit depth, its own size (empty for the
+  dialog's size), the size it is written at after the scale, and the file name.
+  The checkboxes and sizes start from the graph's `#[export]` and `#[size]`, or
+  from the target in `isoline.toml` where it overrides them. The size is a width and a
   height: the presets 256 to 4096 set the longer side, the aspect presets (1:1, 2:1,
   1:2, 4:3, 3:4, 16:9, 9:16) keep the longer side, and with **lock** on, typing one
   side sets the other at the locked aspect. Typing `WxH` in either field sets both.
@@ -370,7 +388,9 @@ preview reloads it.
   graph's `[[target]]` in the nearest `isoline.toml` (or a new one next to the
   graph), so `isoline build` reproduces the export. An existing target is updated in
   place, keeping its layout and comments, and the dialog starts from it next time.
-  Only what differs from the file's `[defaults]` is written into the target.
+  Only what differs from the file's `[defaults]` is written into the target, and
+  `only` and an output's `size` only where they differ from the graph. The scale
+  is not remembered.
 
 ## The preview
 

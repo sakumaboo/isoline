@@ -349,6 +349,16 @@ fn completion_lists_builtins_and_names_with_snippets() {
     // Nothing inside a comment.
     let r = c.at("textDocument/completion", "// fb|\n", json!({}));
     assert_eq!(r["items"], json!([]));
+    // An `out`'s export settings are attributes (#152, #215).
+    let r = c.at("textDocument/completion", "#[|\nout o = uv.x\n", json!({}));
+    let items = r["items"].as_array().unwrap();
+    for (name, says) in [("export", "preview-only"), ("size", "export size")] {
+        let item = items
+            .iter()
+            .find(|i| i["label"] == name)
+            .unwrap_or_else(|| panic!("{name}: {items:?}"));
+        assert!(item.to_string().contains(says), "{item}");
+    }
 }
 
 /// #178: a shape's `center` is offered where an argument name may go.

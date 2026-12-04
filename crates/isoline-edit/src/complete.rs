@@ -443,7 +443,7 @@ pub const KEYWORDS: [(&str, &str); 7] = [
 ];
 
 /// The attributes (docs/reference/language.md): name, what it inserts, help.
-pub const ATTRS: [(&str, &str, &str); 5] = [
+pub const ATTRS: [(&str, &str, &str); 7] = [
     (
         "pos",
         "pos(0, 0)",
@@ -468,6 +468,18 @@ pub const ATTRS: [(&str, &str, &str); 5] = [
         "doc",
         "doc(\"\")",
         "doc(\"…\")\nA description, shown in the node's help tooltip.",
+    ),
+    (
+        "export",
+        "export(false)",
+        "export(false)
+On an `out`: preview-only. It shows in the editor, but build, F5 and Export skip it.",
+    ),
+    (
+        "size",
+        "size(1024)",
+        "size(N), size(W, H)
+On an `out`: its own export size, instead of the bake size.",
     ),
 ];
 
@@ -1365,7 +1377,18 @@ mod tests {
         );
         assert_eq!(list("param a = 1\nl|", "")[0].name, "let");
         let v = list("#[|", "");
-        assert_eq!(names(&v), ["pos", "preview", "collapsed", "color", "doc"]);
+        assert_eq!(
+            names(&v),
+            [
+                "pos",
+                "preview",
+                "collapsed",
+                "color",
+                "doc",
+                "export",
+                "size"
+            ]
+        );
         // A block's outputs after its name and a dot; builtins after
         // anything else (method calls).
         let src = BLOCKS.replace("terrain.height.at(uv + warp)", "terrain.|");

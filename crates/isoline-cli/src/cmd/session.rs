@@ -568,6 +568,27 @@ fn state_text(v: &Value) -> String {
         },
         list(&v["canvas"]["on_screen"])
     );
+    // What build, F5 and Export write (#152, #215).
+    if let Some(ex) = v["preview"]["exports"].as_array().filter(|a| !a.is_empty()) {
+        let parts: Vec<String> = ex
+            .iter()
+            .map(|o| {
+                let mut t = o["output"].as_str().unwrap_or("?").to_string();
+                if let (Some(w), Some(h)) = (o["size"][0].as_u64(), o["size"][1].as_u64()) {
+                    t += &format!(" {w}×{h}");
+                }
+                if o["export"] == false {
+                    t += " (preview-only)";
+                }
+                t
+            })
+            .collect();
+        s += &format!(
+            "exports: {}
+",
+            parts.join(", ")
+        );
+    }
     let b = &v["bake"];
     if b.is_object() {
         s += &format!(
@@ -714,5 +735,26 @@ mod tests {
         );
         let old = serde_json::json!({"preview": {"output": "height"}});
         assert!(state_text(&old).contains("preview: height  on screen"));
+    }
+
+    /// Each output's export settings (#152, #215).
+    #[test]
+    fn state_text_says_what_is_exported() {
+        let v = serde_json::json!({
+            "preview": {"output": "height", "exports": [
+                {"output": "height", "export": true, "size": null},
+                {"output": "albedo", "export": true, "size": [2048, 1024]},
+                {"output": "debug", "export": false, "size": null},
+            ]},
+            "canvas": {"on_screen": []},
+        });
+        assert!(
+            state_text(&v).contains(
+                "exports: height, albedo 2048×1024, debug (preview-only)
+"
+            ),
+            "{}",
+            state_text(&v)
+        );
     }
 }

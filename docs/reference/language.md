@@ -336,8 +336,11 @@ Here `terrain.at(uv + warp)` or `out h = terrain` would be E0216, and
 
 `#[a, b(…), …]` attaches editor metadata to the top-level item that follows it.
 Several groups may be stacked. An argument is an expression or a string; colour
-literals work (`#[color(#ffb000)]`). Attributes never change what a graph computes:
-removing them all gives the same program, and an attribute problem is a warning,
+literals work (`#[color(#ffb000)]`). Attributes never change what a graph computes
+at a given size: removing them all gives the same program. Two of them, `export`
+and `size` on an `out`, say which outputs are written and at what size
+([Per-output export](../guides/tiling-and-outputs.md#per-output-export-preview-only-outputs-and-sizes)).
+An attribute problem is a warning,
 never an error that stops a bake (a syntax error inside `#[...]` is still a parse
 error). Because `#[pos]` is in the source, moving a node on the canvas is a one-line
 diff.
@@ -349,6 +352,8 @@ diff.
 | `collapsed` | none | Draw the node folded to its header. |
 | `color(#hex)` | one colour literal | Tint the node's header. |
 | `doc("…")` | one string | A description, shown in the node's tooltip and in hover help. |
+| `export`, `export(false)` | none, `true` or `false` | On an `out`: `export(false)` makes it preview-only, shown in the editor but skipped by `build`, F5 and Export (#152). |
+| `size(N)`, `size(W, H)` | one or two whole numbers in 1..=16384 | On an `out`: its own export size instead of the bake size (#215). |
 | `uv(dx, dy)`, `texel(dx, dy)`, `pi(dx, dy)`, `tau(dx, dy)` | two number literals, possibly negated | Where the item's own `uv` (or `texel`, `pi`, `tau`) node sits, relative to the item's node. The default is `(-160, 0)`, each further one 60 lower. Ignored when the item does not read that value. |
 
 - Any attribute may appear on any item; the editor ignores those that mean nothing

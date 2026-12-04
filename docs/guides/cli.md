@@ -89,6 +89,18 @@ the name as you gave it and `:` written as `-` (`bricks_blocks_mask.png`,
 the same pixels as an `out` of the same value. A name that matches nothing is a
 usage error, E0901 (exit 2), which lists the valid names.
 
+Without `--only`, `build` skips the outputs the graph marks preview-only
+(`#[export(false)]`); `--only` bakes them when named.
+
+### Sizes and the multiplier
+
+`--size` is the bake size; an output with its own `#[size(W, H)]` keeps that size.
+`--scale F` multiplies every output's size, so `--scale 0.25` gives quick previews
+and `--scale 2` final bakes from one graph. Outputs that share a size share a bake.
+The `artifact` JSON events give each file's `width` and `height`. See
+[Per-output export](tiling-and-outputs.md#per-output-export-preview-only-outputs-and-sizes)
+for the rules.
+
 ### Params
 
 `--param NAME=VALUE` overrides a param for one run; repeat it for several.
@@ -187,7 +199,9 @@ params = { rows = 10, gap = 0.02 }
   (`offset = [0.1, 0.0]`), or a string in `--param` syntax (`tint = "#ffcd75"`,
   `offset = "0.1,0.0"`). Anything else is a usage error naming the param.
 - `only` picks outputs, as `--only` does; `[target.outputs.NAME]` sets an output's
-  `format`, `bits` and `file`.
+  `format`, `bits`, `file` and `size` (`size = 512` or `size = "2048x1024"`).
+  Both override the graph's `#[export]` and `#[size]` (see
+  [Per-output export](tiling-and-outputs.md#per-output-export-preview-only-outputs-and-sizes)).
 - Dotted keys work too: `outputs.height.format = "exr"` is the same as the table
   above. The editor's File → Export… writes targets this way when you tick
   **Remember settings**.

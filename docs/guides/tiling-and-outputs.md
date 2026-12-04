@@ -76,8 +76,61 @@ choice (`uv * vec2(2.0, 1.0)`), accepting slightly non-square cells.
 There is no `aspect` implicit value. `texel.y / texel.x` already gives it, and a
 new implicit name would be reserved in every graph, breaking those that already
 use `aspect` as a param or node name. Because it comes from `texel`, the recipe
-also follows a pass's own grid, and will follow an output's own size if outputs
-get one.
+also follows a pass's own grid, and an output's own size (below).
+
+## Per-output export: preview-only outputs and sizes
+
+Two attributes on an `out` say how it is exported. They live in the graph, so a
+graph without a manifest keeps them:
+
+```isoline
+#[size(2048, 1024)]
+out albedo = mix(#2b1d14, #c47a52, fbm(uv, freq=4))
+#[size(512)]
+out roughness = fbm(uv, freq=8)
+#[export(false)]
+out debug_mask = step(0.5, fbm(uv, freq=4))
+```
+
+- **`#[export(false)]`** makes an output preview-only. It shows in the editor's
+  preview tabs and on its node, but `isoline build`, F5 and Export skip it, and
+  `check --seams` does not measure it. `#[export]` and `#[export(true)]` are the
+  default. When every output is preview-only, `build` writes nothing and says so.
+- **`#[size(N)]` or `#[size(W, H)]`** is the output's own size. An output without
+  one is baked at the bake size (`--size`, the target's `size`, the export
+  dialog's size).
+- **`--scale F`** (and the export dialog's ×¼ ×½ ×1 ×2 ×4, or a typed factor)
+  multiplies every output's size, its own or the bake size, keeping their ratios:
+  ×¼ for quick previews and ×2 for final bakes from the same graph. Sides are
+  rounded and kept in 1..=16384.
+
+They are two attributes rather than one: each is set and cleared on its own (the
+eye on a node writes only `export`, its size field only `size`), and `size`
+reads like `--size`.
+
+**Precedence**, highest first:
+
+| Setting | 1 | 2 | 3 |
+|---|---|---|---|
+| Which outputs | `--only` | the target's `only` | the graph's `#[export]` |
+| An output's size | `[target.outputs.NAME] size` | the graph's `#[size]` | the bake size |
+
+`--only` or `only` names exactly what is baked, preview-only outputs included.
+`--size` changes the bake size only, so outputs with a size of their own keep it;
+`--scale` applies after all of these.
+
+**What a size means.** Each output is its own texture:
+
+- `uv` is still 0..1 on each axis, and **`texel` follows the output's own size**:
+  `(1/W, 1/H)` of that output. Finite differences step one of its texels.
+- **Outputs that share a size share one bake**, so a graph whose outputs all use
+  the bake size costs what it always did. Each further size is a compile and a
+  bake of the outputs at that size.
+- **Passes keep their `res`.** An `auto` pass is baked at the size of the outputs
+  reading it; a `res=N` pass stays N². An output at another size reads a pass
+  through `.at(uv)` or its value, which resamples it, as on a non-square texture.
+- **Tiling** is per output: `check --seams` measures each exported output at its
+  own size (others at `--size`, 256² by default) and reports that size.
 
 ## Outputs and file formats
 

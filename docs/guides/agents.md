@@ -91,6 +91,8 @@ being set or wired into, `from` the source, `node` the node acted on.
 | `materialise FILE NODE` / `dematerialise FILE NODE` | turn a `let` into a `pass` / a `pass` into a plain `let` |
 | `collapse FILE NODE [--off]` | set or clear `#[collapsed]` |
 | `preview FILE NODE [--output O] [--off]` | set or clear `#[preview]` |
+| `export FILE OUT [--off]` | export an `out`, or make it preview-only (`#[export(false)]`) |
+| `size FILE OUT N\|WxH` / `size FILE OUT --off` | give an `out` its own export size (`#[size(W, H)]`), or back to the bake size |
 | `apply FILE EDITS` | several edits in order, all or nothing: EDITS is the JSON list itself, a file holding it, or `-` for stdin |
 
 - `--dry-run` prints a unified diff instead of writing.

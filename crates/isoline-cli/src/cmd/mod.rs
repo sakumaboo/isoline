@@ -124,6 +124,24 @@ pub fn load_with_extra(
     ))
 }
 
+/// The compile options for a graph at `path` baked at `size`.
+pub fn options(
+    path: Option<&Path>,
+    args: &CompileArgs,
+    size: (u32, u32),
+    extra_params: &[(String, Vec<f64>)],
+) -> Options {
+    let mut params = extra_params.to_vec();
+    params.extend(args.params.iter().cloned());
+    Options {
+        width: size.0,
+        height: size.1,
+        params,
+        seed: args.seed.unwrap_or(0),
+        images: crate::images_for(path),
+    }
+}
+
 /// [`load_with_extra`] for source text already in hand (the editor's
 /// buffer, for `check --live`): `path` is where image paths are relative to.
 #[allow(clippy::too_many_arguments)]
@@ -137,15 +155,7 @@ pub fn compile_src(
     extra_params: &[(String, Vec<f64>)],
     select: impl FnOnce(&str, &[BlockInfo]) -> Vec<ExtraOutput>,
 ) -> (Loaded, Option<Extra>) {
-    let mut params = extra_params.to_vec();
-    params.extend(args.params.iter().cloned());
-    let opts = Options {
-        width: size.0,
-        height: size.1,
-        params,
-        seed: args.seed.unwrap_or(0),
-        images: crate::images_for(path),
-    };
+    let opts = options(path, args, size, extra_params);
     let (compiled, extra) = compile_with_extra_outputs(src, &opts, size, |b| select(src, b));
     for d in &compiled.diagnostics {
         term.diagnostic(d, &display, src);

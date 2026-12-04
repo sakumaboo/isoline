@@ -128,6 +128,8 @@ pub struct OutputSettings {
     pub bits: Option<u8>,
     /// File name (relative to the output directory).
     pub file: Option<String>,
+    /// The output's size, over the graph's `#[size]` (#215).
+    pub size: Option<Size>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

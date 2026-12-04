@@ -198,6 +198,9 @@ pub struct Node {
     /// The multi-pass builtins the statement calls (`blur`, …): the node's
     /// multi-pass badge (#79, #163, [`crate::passes::multipass_calls`]).
     pub multipass: Vec<String>,
+    /// An `out`'s export settings (`#[export]`, `#[size]`, #152, #215);
+    /// `None` on every other node.
+    pub out: Option<isoline_lang::outputs::OutSettings>,
 }
 
 /// A colour literal or colour constructor call (#98) in a node's statement,
@@ -764,6 +767,7 @@ fn implicit_node(name: &str, ty: Type, instance: Option<crate::instances::Instan
         transient: None,
         pass: None,
         multipass: Vec::new(),
+        out: None,
     }
 }
 
@@ -895,6 +899,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 transient: None,
                 pass: None,
                 multipass: Vec::new(),
+                out: None,
                 broken: Some(Broken {
                     kind: e.kind,
                     text: {
@@ -943,6 +948,7 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             transient: None,
             pass: None,
             multipass: Vec::new(),
+            out: (s.kind == StmtKind::Out).then(|| isoline_lang::outputs::of_stmt(s)),
         };
         let mut edges: Vec<Edge> = Vec::new();
         match s.kind {

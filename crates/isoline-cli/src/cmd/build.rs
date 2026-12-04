@@ -12,7 +12,7 @@ use isoline_io::{Format, encode, output_file_name, validate_bits};
 use serde_json::json;
 
 use isoline_lang::ast::{self, StmtKind};
-use isoline_lang::{BlockInfo, ExtraOutput, ExtraTarget};
+use isoline_lang::{BlockInfo, ExtraOutput, ExtraTarget, outputs};
 
 use super::{collect_graphs, display_path, load_with_extra, stamp};
 use crate::term::{MessageFormat, Term, fmt_ms};
@@ -53,9 +53,13 @@ impl Backend {
 pub struct BuildArgs {
     /// Graph files or directories (default: every target in the nearest isoline.toml)
     pub paths: Vec<PathBuf>,
-    /// Output size: N or WxH
+    /// Output size: N or WxH (outputs with their own `#[size]` keep it)
     #[arg(long, value_parser = crate::parse_size)]
     pub size: Option<(u32, u32)>,
+    /// Multiply every output's size by this, keeping their ratios: 0.25,
+    /// 0.5, 2, 4, or any factor such as 1/3 (default 1)
+    #[arg(long, value_parser = parse_scale)]
+    pub scale: Option<f64>,
     /// Output directory (default: the manifest's out_dir, or ./out)
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -95,6 +99,25 @@ pub struct BuildArgs {
     pub message_format: MessageFormat,
 }
 
+/// `--scale`: a positive factor, as a number (`0.5`, `2`) or a fraction
+/// (`1/4`), at most 16.
+pub fn parse_scale(s: &str) -> Result<f64, String> {
+    let t = s.trim().trim_start_matches(['x', 'X', '×']);
+    let v = match t.split_once('/') {
+        Some((a, b)) => a
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .zip(b.trim().parse::<f64>().ok())
+            .map(|(a, b)| a / b),
+        None => t.parse::<f64>().ok(),
+    };
+    v.filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0)
+        .ok_or_else(|| {
+            format!("invalid scale `{s}` (expected a factor such as 0.5, 2 or 1/4, up to 16)")
+        })
+}
+
 /// `--tile`: `N` or `NxM`, each 1..=16.
 pub fn parse_tile(s: &str) -> Result<(u32, u32), String> {
     let (n, m) =
@@ -120,13 +143,18 @@ pub struct OutputSpec {
     pub format: Option<Format>,
     pub bits: Option<u8>,
     pub file: Option<String>,
+    /// Its size, over the graph's `#[size]` (#215).
+    pub size: Option<(u32, u32)>,
 }
 
 /// One graph to bake, with all settings resolved.
 #[derive(Clone, Debug)]
 pub struct Target {
     pub graph: PathBuf,
+    /// The bake size: of every output without a size of its own.
     pub size: (u32, u32),
+    /// The export multiplier, applied to every output's size (#215).
+    pub scale: f64,
     pub out_dir: PathBuf,
     pub backend: Backend,
     pub format: Format,
@@ -191,6 +219,7 @@ pub fn resolve_targets(
             .or(mt.and_then(|t| t.size).map(|s| s.get()))
             .or(defaults.size.map(|s| s.get()))
             .unwrap_or((1024, 1024)),
+        scale: args.scale.unwrap_or(1.0),
         out_dir: args
             .out
             .clone()
@@ -227,6 +256,7 @@ pub fn resolve_targets(
                                 format: fmt(&o.format),
                                 bits: o.bits,
                                 file: o.file.clone(),
+                                size: o.size.map(|s| s.get()),
                             },
                         )
                     })
@@ -457,6 +487,42 @@ struct Stats {
     fresh: usize,
 }
 
+/// One program `build_one` bakes, and its size.
+struct Bake {
+    program: Staged,
+    gpu: Staged,
+    size: (u32, u32),
+}
+
+/// `graph` compiled for a bake of `size` (an output's own size, #215):
+/// `texel` is compiled in. Diagnostics were already printed at the bake
+/// size.
+fn compile_at(
+    graph: &Path,
+    args: &CompileArgs,
+    size: (u32, u32),
+    params: &[(String, Vec<f64>)],
+) -> Result<(Staged, Staged), String> {
+    let src = std::fs::read_to_string(graph).map_err(|e| e.to_string())?;
+    staged_at(&src, Some(graph), args, size, params)
+}
+
+/// [`compile_at`] for source text in hand (`check --live`).
+pub fn staged_at(
+    src: &str,
+    graph: Option<&Path>,
+    args: &CompileArgs,
+    size: (u32, u32),
+    params: &[(String, Vec<f64>)],
+) -> Result<(Staged, Staged), String> {
+    let c = isoline_lang::compile(src, &super::options(graph, args, size, params));
+    let errors = c.error_count();
+    match (c.staged, c.gpu_staged) {
+        (Some(p), Some(g)) => Ok((p, g)),
+        _ => Err(format!("{errors} error(s), not baked")),
+    }
+}
+
 /// One file a target produces.
 struct Planned {
     /// Index of the program (in `build_one`'s bakes) that makes it.
@@ -628,8 +694,10 @@ fn build_one(
             only.push(n);
         }
     }
+    // The bake size, times the multiplier (#215).
+    let base = outputs::scaled(t.size, t.scale);
     // Names that are not `out`s are lowered as a second program (#100).
-    let loaded = load_with_extra(term, &t.graph, &args, t.size, &t.params, |src, blocks| {
+    let loaded = load_with_extra(term, &t.graph, &args, base, &t.params, |src, blocks| {
         if only.is_empty() {
             return Vec::new();
         }
@@ -699,31 +767,97 @@ fn build_one(
             }
         }
     }
-    let outs: Vec<&str> = outs.iter().map(String::as_str).collect();
-    // The programs to bake: the graph's outs (all, or those asked for), then
-    // the other values asked for.
-    let mut bakes: Vec<(Staged, Staged)> = Vec::new();
+    // Without `--only` (or the manifest's `only`), the graph's exported
+    // outs: all but the preview-only ones (`#[export(false)]`, #152).
+    let settings = outputs::out_settings(&l.compiled.file);
     if only.is_empty() {
-        bakes.push((program.clone(), gpu_program.clone()));
-    } else {
-        if !outs.is_empty() {
-            bakes.push((
-                program.select_outputs(&outs),
-                gpu_program.select_outputs(&outs),
-            ));
-        }
-        if let Some(x) = extra.as_ref().filter(|_| !values.is_empty()) {
-            bakes.push((
-                x.program.select_outputs(&values),
-                x.gpu_program.select_outputs(&values),
-            ));
+        let skipped = |n: &str| settings.iter().any(|o| o.name == n && !o.export);
+        outs = program
+            .main
+            .outputs
+            .iter()
+            .map(|o| o.name.clone())
+            .filter(|n| !skipped(n))
+            .collect();
+        if outs.is_empty() && !program.main.outputs.is_empty() {
+            term.verb(
+                "skipped",
+                format!(
+                    "{}   every output is preview-only (`#[export(false)]`); nothing to export",
+                    l.display
+                ),
+            );
+            return 0;
         }
     }
+    // Each output's size (#215): the manifest's, else its `#[size]`, else
+    // the bake size; times the multiplier.
+    let out_size = |name: &str| {
+        t.outputs
+            .get(name)
+            .and_then(|s| s.size)
+            .or_else(|| settings.iter().find(|o| o.name == name)?.size)
+            .map_or(base, |s| outputs::scaled(s, t.scale))
+    };
+    let outs: Vec<&str> = outs.iter().map(String::as_str).collect();
+    // The programs to bake: the graph's outs, one bake per size (`texel`
+    // follows the size, so each size is its own compile), then the other
+    // values asked for, at the bake size.
+    let groups = outputs::by_size(outs.iter().copied(), out_size);
+    let mut bakes: Vec<Bake> = Vec::new();
+    for (size, names) in groups {
+        let at = if size == base {
+            (program.clone(), gpu_program.clone())
+        } else {
+            match compile_at(&t.graph, &args, size, &t.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    term.verb(
+                        "error",
+                        format!("{}: at {}×{}: {e}", l.display, size.0, size.1),
+                    );
+                    return EXIT_DIAGNOSTICS;
+                }
+            }
+        };
+        let all =
+            at.0.main
+                .outputs
+                .iter()
+                .map(|o| o.name.as_str())
+                .eq(names.iter().copied());
+        bakes.push(if all {
+            Bake {
+                program: at.0,
+                gpu: at.1,
+                size,
+            }
+        } else {
+            Bake {
+                program: at.0.select_outputs(&names),
+                gpu: at.1.select_outputs(&names),
+                size,
+            }
+        });
+    }
+    if let Some(x) = extra.as_ref().filter(|_| !values.is_empty()) {
+        bakes.push(Bake {
+            program: x.program.select_outputs(&values),
+            gpu: x.gpu_program.select_outputs(&values),
+            size: base,
+        });
+    }
+    // In the order asked for (or the graph's), whatever bake makes them.
+    let order: Vec<&str> = outs.iter().chain(&values).copied().collect();
+    let rank = |n: &str| order.iter().position(|o| *o == n).unwrap_or(usize::MAX);
     let outputs = || {
-        bakes
+        let mut v: Vec<(usize, &isoline_core::Output)> = bakes
             .iter()
             .enumerate()
-            .flat_map(|(i, (p, _))| p.main.outputs.iter().map(move |o| (i, o)))
+            .flat_map(|(i, b)| b.program.main.outputs.iter().map(move |o| (i, o)))
+            .collect();
+        v.sort_by_key(|(_, o)| rank(&o.name));
+        v
     };
     // Validate encodings before spending time baking.
     for (_, o) in outputs() {
@@ -740,10 +874,10 @@ fn build_one(
         format!(
             "{}   {} outputs · {}  {}",
             l.display,
-            outputs().count(),
+            outputs().len(),
             bakes
                 .iter()
-                .map(|(p, _)| ops_summary(p))
+                .map(|b| ops_summary(&b.program))
                 .collect::<Vec<_>>()
                 .join(" + "),
             term.dim(&format!("({})", fmt_ms(tc.elapsed())))
@@ -755,6 +889,7 @@ fn build_one(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "graph".into());
     let plan: Vec<Planned> = outputs()
+        .into_iter()
         .map(|(bake, o)| {
             let (format, bits) = encoding_for(t, &o.name);
             let file = t
@@ -777,12 +912,12 @@ fn build_one(
     let key = {
         let mut h = stamp::Fnv::new();
         h.write(env!("CARGO_PKG_VERSION").as_bytes());
-        for (p, _) in &bakes {
-            h.write(p.to_string().as_bytes());
+        for b in &bakes {
+            h.write(b.program.to_string().as_bytes())
+                .write(&b.size.0.to_le_bytes())
+                .write(&b.size.1.to_le_bytes());
         }
-        h.write(&t.size.0.to_le_bytes())
-            .write(&t.size.1.to_le_bytes())
-            .write(format!("{:?}", t.backend).as_bytes());
+        h.write(format!("{:?}", t.backend).as_bytes());
         for p in &plan {
             h.write(p.output.as_bytes())
                 .write(p.path.to_string_lossy().as_bytes())
@@ -802,11 +937,12 @@ fn build_one(
     if !t.force && stamp::is_fresh(&stamp_path, key, &files) {
         stats.fresh += 1;
         for p in &plan {
+            let size = bakes[p.bake].size;
             term.emit(json!({
                 "type": "artifact", "graph": l.display, "output": p.output,
                 "path": display_path(&p.path), "format": p.format.ext(),
                 "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, p.ty)),
-                "width": t.size.0, "height": t.size.1, "fresh": true,
+                "width": size.0, "height": size.1, "fresh": true,
             }));
         }
         term.verb(
@@ -821,8 +957,8 @@ fn build_one(
     let tb = Instant::now();
     let mut baked = Vec::new();
     let mut backend_name = "cpu";
-    for (program, gpu_program) in &bakes {
-        match baker.bake(term, program, gpu_program, t.size, t.backend) {
+    for b in &bakes {
+        match baker.bake(term, &b.program, &b.gpu, b.size, t.backend) {
             Ok((b, name)) => {
                 baked.push(b);
                 backend_name = name;
@@ -836,9 +972,12 @@ fn build_one(
     term.verb(
         "baked",
         format!(
-            "{graph_name}   {backend_name} · {}×{}  {}",
-            t.size.0,
-            t.size.1,
+            "{graph_name}   {backend_name} · {}  {}",
+            bakes
+                .iter()
+                .map(|b| format!("{}×{}", b.size.0, b.size.1))
+                .collect::<Vec<_>>()
+                .join(" + "),
             term.dim(&format!("({})", fmt_ms(tb.elapsed())))
         ),
     );
@@ -869,7 +1008,7 @@ fn build_one(
         term.emit(json!({
             "type": "artifact", "graph": l.display, "output": o.name, "path": shown,
             "format": p.format.ext(), "bits": p.bits.unwrap_or_else(|| isoline_io::default_bits(p.format, o.ty)),
-            "width": t.size.0, "height": t.size.1, "backend": backend_name, "fresh": false,
+            "width": baked.width, "height": baked.height, "backend": backend_name, "fresh": false,
         }));
         paths.push(shown);
         if let (Some(tiled_file), Some(tile)) = (&p.tiled, t.tile) {

@@ -35,6 +35,52 @@ fn live_source(file: Option<&Path>, live: &Live) -> Result<Source, Failed> {
     })
 }
 
+/// Each exported output's seam error, measured at its own `#[size]` or else
+/// at `size` (#215): `(output, size, error)` in output order. Preview-only
+/// outputs (`#[export(false)]`, #152) are skipped.
+fn seams_by_size(
+    src: &Source,
+    c: &isoline_lang::Compiled,
+    staged: &isoline_core::Staged,
+    args: &CompileArgs,
+    size: (u32, u32),
+) -> Vec<(String, (u32, u32), f32)> {
+    let settings = isoline_lang::outputs::out_settings(&c.file);
+    let setting = |n: &str| settings.iter().find(|o| o.name == n);
+    let exported = staged
+        .main
+        .outputs
+        .iter()
+        .map(|o| o.name.as_str())
+        .filter(|n| setting(n).is_none_or(|s| s.export));
+    let groups = isoline_lang::outputs::by_size(exported, |n| {
+        setting(n).and_then(|s| s.size).unwrap_or(size)
+    });
+    let text = match (&src.live, &src.path) {
+        (Some((text, _)), _) => Some(text.clone()),
+        (None, Some(p)) => std::fs::read_to_string(p).ok(),
+        (None, None) => None,
+    };
+    let mut out = Vec::new();
+    for (at, names) in groups {
+        let program = if at == size {
+            Some(staged.select_outputs(&names))
+        } else {
+            text.as_deref()
+                .and_then(|t| super::build::staged_at(t, src.path.as_deref(), args, at, &[]).ok())
+                .map(|(p, _)| p.select_outputs(&names))
+        };
+        if let Some(p) = program {
+            for (name, e) in isoline_cpu::seam_error_staged(&p, at.0, at.1) {
+                out.push((name, at, e));
+            }
+        }
+    }
+    let rank = |n: &str| staged.main.outputs.iter().position(|o| o.name == n);
+    out.sort_by_key(|(n, ..)| rank(n));
+    out
+}
+
 pub fn run(
     paths: &[PathBuf],
     args: &CompileArgs,
@@ -122,10 +168,12 @@ pub fn run(
                 if seams.is_some()
                     && let Some(p) = &c.staged
                 {
-                    for (output, e) in isoline_cpu::seam_error_staged(p, size.0, size.1) {
+                    for (output, at, e) in seams_by_size(src, c, p, args, size) {
                         let ok = e <= SEAM_TOLERANCE;
-                        seam_json
-                            .push(json!({"output": output, "max_discontinuity": e, "tiles": ok}));
+                        seam_json.push(json!({
+                            "output": output, "max_discontinuity": e, "tiles": ok,
+                            "size": [at.0, at.1],
+                        }));
                         if !ok {
                             seam_count += 1;
                             let hint = if c.tile {
@@ -143,7 +191,16 @@ pub fn run(
                 term.emit(json!({
                     "type": "checked", "file": l.display, "live": src.live.is_some(),
                     "errors": c.error_count(), "warnings": c.warning_count(),
-                    "outputs": c.outputs.iter().map(|(n, t)| json!({"name": n, "type": t.name()})).collect::<Vec<_>>(),
+                    "outputs": c.outputs.iter().map(|(n, t)| {
+                        let s = isoline_lang::outputs::out_settings(&c.file)
+                            .into_iter()
+                            .find(|o| &o.name == n);
+                        json!({
+                            "name": n, "type": t.name(),
+                            "export": s.as_ref().is_none_or(|s| s.export),
+                            "size": s.and_then(|s| s.size).map(|(w, h)| [w, h]),
+                        })
+                    }).collect::<Vec<_>>(),
                     "seams": seam_json,
                     "size": seams.map(|(w, h)| [w, h]),
                 }));

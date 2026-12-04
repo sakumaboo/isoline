@@ -441,6 +441,150 @@ out_dir = \"out\"
     }
 }
 
+/// #152, #215: a preview-only output is skipped, each output bakes at its
+/// own `#[size]`, `--scale` multiplies every size, and `--only` and the
+/// manifest override the graph.
+#[test]
+fn build_per_output_export_and_size() {
+    let dir = scratch("per-output");
+    let g = dir.join("mix.isoline");
+    std::fs::write(
+        &g,
+        "#[size(64, 32)]
+out wide = fbm(uv, freq=3)
+out plain = uv.x
+#[export(false)]
+out debug = uv.y
+",
+    )
+    .unwrap();
+    let built = |args: &[&str], out: &str| {
+        let (code, stdout, err) = run(bin()
+            .arg("build")
+            .arg(&g)
+            .args(["--backend", "cpu", "--size", "16", "--out"])
+            .arg(dir.join(out))
+            .args(args));
+        assert_eq!(code, 0, "{err}");
+        let mut got: Vec<(String, (u32, u32))> = std::fs::read_dir(dir.join(out))
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                let name = p.file_name()?.to_str()?.strip_suffix(".png")?.to_string();
+                Some((name, png_size(&p)))
+            })
+            .collect();
+        got.sort();
+        (got, stdout)
+    };
+    let s = |n: &str, w, h| (n.to_string(), (w, h));
+    // The graph: `debug` is preview-only, `wide` has its own size.
+    let (got, _) = built(&[], "a");
+    assert_eq!(got, [s("mix_plain", 16, 16), s("mix_wide", 64, 32)]);
+    // The multiplier keeps the ratios.
+    let (got, _) = built(&["--scale", "0.5"], "b");
+    assert_eq!(got, [s("mix_plain", 8, 8), s("mix_wide", 32, 16)]);
+    let (got, _) = built(&["--scale", "2"], "c");
+    assert_eq!(got, [s("mix_plain", 32, 32), s("mix_wide", 128, 64)]);
+    // `--only` names a preview-only output too.
+    let (got, _) = built(&["--only", "debug,wide"], "d");
+    assert_eq!(got, [s("mix_debug", 16, 16), s("mix_wide", 64, 32)]);
+    // JSON reports each output's own size.
+    let (_, out) = built(&["--message-format", "json", "--force"], "a");
+    let sizes: Vec<(String, u64, u64)> = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "artifact")
+        .map(|v| {
+            (
+                v["output"].as_str().unwrap().to_string(),
+                v["width"].as_u64().unwrap(),
+                v["height"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [("wide".to_string(), 64, 32), ("plain".to_string(), 16, 16)]
+    );
+    // A bad factor is a usage error.
+    let (code, _, err) = run(bin().arg("build").arg(&g).args(["--scale", "0"]));
+    assert_eq!(code, 2, "{err}");
+
+    // The manifest overrides the graph: its `only`, and a per-output size.
+    std::fs::write(
+        dir.join("isoline.toml"),
+        "[[target]]
+graph = \"mix.isoline\"
+size = 16
+backend = \"cpu\"
+out_dir = \"m\"
+only = [\"plain\", \"debug\"]
+
+[target.outputs.plain]
+size = \"8x4\"
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().arg("build").current_dir(&dir));
+    assert_eq!(code, 0, "{err}");
+    let m = |n: &str| dir.join(format!("m/mix_{n}.png"));
+    assert_eq!(png_size(&m("plain")), (8, 4));
+    assert_eq!(png_size(&m("debug")), (16, 16));
+    assert!(!m("wide").exists());
+    // `--scale` applies to the manifest's sizes as well.
+    let (code, _, err) = run(bin()
+        .args(["build", "--force", "--scale", "4"])
+        .current_dir(&dir));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(png_size(&m("plain")), (32, 16));
+    assert_eq!(png_size(&m("debug")), (64, 64));
+
+    // Every output preview-only: nothing to export, and no error.
+    let only = dir.join("previews.isoline");
+    std::fs::write(&only, "#[export(false)]\nout a = uv.x\n").unwrap();
+    let (code, _, err) = run(bin()
+        .arg("build")
+        .arg(&only)
+        .args(["--backend", "cpu", "--size", "8", "--out"])
+        .arg(dir.join("none")));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("preview-only"), "{err}");
+    assert!(!dir.join("none/previews_a.png").exists());
+}
+
+/// #152, #215: `check --seams` skips preview-only outputs and measures each
+/// output at its own size.
+#[test]
+fn check_seams_per_output() {
+    let dir = scratch("seams-per-output");
+    let g = dir.join("s.isoline");
+    std::fs::write(
+        &g,
+        "#[size(64, 32)]
+out wide = fbm(uv, freq=3)
+#[export(false)]
+out ramp = uv.x
+",
+    )
+    .unwrap();
+    let (code, out, err) = run(bin()
+        .args(["check", "--seams", "--message-format", "json"])
+        .arg(&g));
+    assert_eq!(code, 0, "the preview-only ramp is not checked: {err}");
+    let v: serde_json::Value = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "checked")
+        .unwrap();
+    let seams = v["seams"].as_array().unwrap();
+    assert_eq!(seams.len(), 1, "{v}");
+    assert_eq!(seams[0]["output"], "wide");
+    assert_eq!(seams[0]["size"], serde_json::json!([64, 32]));
+    assert_eq!(v["outputs"][1]["export"], false);
+    assert_eq!(v["outputs"][0]["size"], serde_json::json!([64, 32]));
+}
+
 #[test]
 fn ir_and_nodes() {
     let (code, out, _) = run(bin()

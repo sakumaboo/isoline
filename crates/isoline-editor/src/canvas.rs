@@ -507,10 +507,100 @@ pub fn port_rows(n: &Node) -> usize {
 /// badge's slot and the error dot's place (#163), so the badge never sits on
 /// the name.
 fn title_right(n: &Node) -> f32 {
+    if let Some(o) = &n.out {
+        // An `out`'s size readout and export eye (#152, #215).
+        let readout = size_readout(o).chars().count() as f32 * SIZE_CH;
+        return BADGE_GAP + readout + BADGE_GAP + EYE_W + eye_right(n);
+    }
     if n.multipass.is_empty() {
         PAD
     } else {
         BADGE_GAP + BADGE_W + BADGE_RIGHT
+    }
+}
+
+/// The export eye's width and height on an `out` node's header (#152).
+const EYE_W: f32 = 16.0;
+const EYE_H: f32 = 10.0;
+/// The canvas units per character the size readout is given (#215): the
+/// subtitle font's advance, rounded up.
+const SIZE_CH: f32 = 7.0;
+
+/// An `out`'s size readout (#215): its own size (`512²`, `2048×1024`), or
+/// `auto` for the bake size, as a pass's `res=auto`.
+pub fn size_readout(o: &isoline_lang::outputs::OutSettings) -> String {
+    match o.size {
+        Some((w, h)) if w == h => format!("{w}²"),
+        Some((w, h)) => format!("{w}×{h}"),
+        None => "auto".into(),
+    }
+}
+
+/// Canvas units from a node's right edge to its eye's: the multi-pass
+/// badge's place, or left of the badge when it has one.
+fn eye_right(n: &Node) -> f32 {
+    if n.multipass.is_empty() {
+        BADGE_RIGHT
+    } else {
+        BADGE_RIGHT + BADGE_W + BADGE_GAP
+    }
+}
+
+/// Where an `out` node's export eye goes on its screen rect `r` at zoom
+/// `z` (#152): in the title band. `None` on other nodes.
+pub fn eye_rect(n: &Node, r: Rect, z: f32) -> Option<Rect> {
+    n.out.as_ref()?;
+    let cy = r.top() + title_band(n) * 0.5 * z;
+    let right = r.right() - eye_right(n) * z;
+    Some(Rect::from_min_max(
+        pos2(right - EYE_W * z, cy - EYE_H * 0.5 * z),
+        pos2(right, cy + EYE_H * 0.5 * z),
+    ))
+}
+
+/// Where its size readout goes (#215): left of the eye, as tall as the
+/// band's text.
+pub fn size_rect(n: &Node, r: Rect, z: f32) -> Option<Rect> {
+    let e = eye_rect(n, r, z)?;
+    let w = size_readout(n.out.as_ref()?).chars().count() as f32 * SIZE_CH * z;
+    let right = e.left() - BADGE_GAP * z;
+    Some(Rect::from_min_max(
+        pos2(right - w, e.center().y - 7.0 * z),
+        pos2(right, e.center().y + 7.0 * z),
+    ))
+}
+
+/// The export eye in `b` (#152): open when the output is exported, shut
+/// and struck through when it is preview-only.
+pub(crate) fn draw_eye(painter: &egui::Painter, b: Rect, on: bool, hot: bool, z: f32) {
+    let c = match (on, hot) {
+        (_, true) => ACCENT,
+        (true, false) => OK,
+        (false, false) => DIM,
+    };
+    let w = (1.2 * z).max(1.0);
+    let (cx, cy) = (b.center().x, b.center().y);
+    let (hw, hh) = (b.width() * 0.5, b.height() * 0.5);
+    // An almond: two arcs meeting at the corners.
+    let arc = |sign: f32| -> Vec<Pos2> {
+        (0..=12)
+            .map(|k| {
+                let t = k as f32 / 12.0;
+                let x = -1.0 + 2.0 * t;
+                pos2(cx + x * hw, cy + sign * hh * (1.0 - x * x))
+            })
+            .collect()
+    };
+    let mut almond = arc(-1.0);
+    almond.extend(arc(1.0).into_iter().rev().skip(1));
+    painter.add(egui::Shape::closed_line(almond, Stroke::new(w, c)));
+    if on {
+        painter.circle_filled(b.center(), hh * 0.55, c);
+    } else {
+        painter.line_segment(
+            [pos2(cx - hw * 0.8, cy + hh), pos2(cx + hw * 0.8, cy - hh)],
+            Stroke::new(w, c),
+        );
     }
 }
 
@@ -1356,6 +1446,62 @@ enum AttrEdit {
         /// Focus the field on the next frame.
         fresh: bool,
     },
+    /// An `out`'s export size (#215), from its size readout or its menu:
+    /// presets and a field under the node.
+    Size {
+        key: NodeKey,
+        buf: String,
+        fresh: bool,
+    },
+}
+
+/// The size presets on an `out` node (#215): the square sizes; `auto` is
+/// the bake size, and anything else is typed.
+pub const SIZE_PRESETS: [u32; 5] = [256, 512, 1024, 2048, 4096];
+
+/// A size as its field shows it: `512`, or `2048x1024`.
+fn size_field((w, h): (u32, u32)) -> String {
+    if w == h {
+        w.to_string()
+    } else {
+        format!("{w}x{h}")
+    }
+}
+
+/// One of an `out` node's header controls (#152, #215).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutControl {
+    Eye,
+    Size,
+}
+
+/// The `out` header control at screen point `p`, on the topmost node there.
+pub fn out_control_at(
+    nodes: &[Node],
+    rects: &[Rect],
+    view: View,
+    origin: Pos2,
+    p: Pos2,
+) -> Option<(usize, OutControl)> {
+    let z = view.zoom;
+    if z * theme::FONT_SIZE < 4.0 {
+        return None;
+    }
+    for (i, (n, &r)) in nodes.iter().zip(rects).enumerate().rev() {
+        let r = view.rect_to_screen(origin, r);
+        if let Some(e) = eye_rect(n, r, z)
+            && e.expand(2.0 * z).contains(p)
+        {
+            return Some((i, OutControl::Eye));
+        }
+        if size_rect(n, r, z).is_some_and(|s| s.contains(p)) {
+            return Some((i, OutControl::Size));
+        }
+        if r.contains(p) {
+            return None;
+        }
+    }
+    None
 }
 
 /// The tint a node gets when "set colour…" opens on a node without one.
@@ -1415,6 +1561,13 @@ pub enum NodeOp {
     Delete(Vec<usize>),
     /// Turn `#[collapsed]` on or off (#17).
     Collapse { stmt: usize, on: bool },
+    /// Export an `out`, or make it preview-only (`#[export(false)]`, #152).
+    Export { stmt: usize, on: bool },
+    /// An `out`'s own size (`#[size]`, #215); `None` is the bake size.
+    Size {
+        stmt: usize,
+        size: Option<(u32, u32)>,
+    },
     /// Copy items to the clipboard as isoline text, each with its node's
     /// top-left corner (snapped) for one without a `#[pos]` (#105).
     Copy(Vec<(usize, (i64, i64))>),
@@ -2208,7 +2361,29 @@ impl Canvas {
         if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
             self.wire_sel = None;
         }
-        if resp.clicked()
+        // An `out`'s eye or size readout (#152, #215), over the node's
+        // selection.
+        let control = pointer
+            .filter(|_| resp.clicked() && !graph.stale && !graph.recovered)
+            .and_then(|p| out_control_at(nodes, &rects, self.view, origin, p));
+        if let Some((i, c)) = control {
+            let n = &nodes[i];
+            if let (Some(stmt), Some(o)) = (n.stmt, &n.out) {
+                match c {
+                    OutControl::Eye => {
+                        out.op = Some(NodeOp::Export {
+                            stmt,
+                            on: !o.export,
+                        });
+                    }
+                    OutControl::Size => self.open_attr(AttrEdit::Size {
+                        key: key(n),
+                        buf: o.size.map(size_field).unwrap_or_default(),
+                        fresh: true,
+                    }),
+                }
+            }
+        } else if resp.clicked()
             && let Some(w) = wire_hover
             && alt
         {
@@ -2461,6 +2636,10 @@ impl Canvas {
         let mut marks: Vec<NodeMark> = Vec::new();
         // The pass badge under the pointer, for its tooltip.
         let mut badge_tip: Option<(usize, Pos2)> = None;
+        // An `out`'s eye or size readout under the pointer (#152, #215).
+        let mut out_tip: Option<(usize, OutControl, Pos2)> = None;
+        // A parse error: the controls do not write.
+        let live_off = graph.stale || graph.recovered;
         for (i, n) in nodes.iter().enumerate() {
             let r = screen[i];
             if !r.expand(40.0 * z).intersects(rect) {
@@ -2542,7 +2721,14 @@ impl Canvas {
                     Align2::LEFT_CENTER,
                     fit_name(&n.name, title_room(n, r, z), name_ch).as_ref(),
                     name_font.clone(),
-                    if picked[i] { ACCENT } else { TEXT },
+                    if picked[i] {
+                        ACCENT
+                    } else if n.out.as_ref().is_some_and(|o| !o.export) {
+                        // Preview-only (#152).
+                        DIM
+                    } else {
+                        TEXT
+                    },
                 );
             }
             if n.error {
@@ -2562,6 +2748,38 @@ impl Canvas {
                 draw_badge(&painter, b, z);
                 if pointer.is_some_and(|p| b.expand(2.0).contains(p)) {
                     badge_tip = Some((i, pointer.unwrap_or(b.center())));
+                }
+            }
+            // An `out`'s size readout and export eye (#152, #215).
+            if text_ok
+                && let (Some(o), Some(e), Some(sr)) =
+                    (&n.out, eye_rect(n, r, z), size_rect(n, r, z))
+            {
+                let free = self.drag.is_none() && !live_off;
+                let on_eye = free && pointer.is_some_and(|p| e.expand(2.0 * z).contains(p));
+                let on_size = free && pointer.is_some_and(|p| sr.contains(p));
+                draw_eye(&painter, e, o.export, on_eye, z);
+                let color = if on_size {
+                    ACCENT
+                } else if o.size.is_some() && o.export {
+                    TEXT
+                } else {
+                    DIM
+                };
+                painter.text(
+                    sr.right_center(),
+                    Align2::RIGHT_CENTER,
+                    size_readout(o),
+                    sub_font.clone(),
+                    color,
+                );
+                if let Some(p) = pointer.filter(|_| on_eye || on_size) {
+                    let c = if on_eye {
+                        OutControl::Eye
+                    } else {
+                        OutControl::Size
+                    };
+                    out_tip = Some((i, c, p));
                 }
             }
             if n.has_rows() && !n.collapsed {
@@ -2791,6 +3009,26 @@ impl Canvas {
             let tip = isoline_edit::passes::badge_tip(&n.multipass, n.pass.as_deref());
             draw_tip(ui, p, tip, "isoline-badge-tip");
         }
+        if let Some((i, c, p)) = out_tip
+            && !popup
+            && let Some(o) = &nodes[i].out
+        {
+            let tip = match (c, o.export, o.size) {
+                (OutControl::Eye, true, _) => {
+                    "exported by build, F5 and Export · click: preview-only".to_string()
+                }
+                (OutControl::Eye, false, _) => {
+                    "preview-only: build, F5 and Export skip it · click: export".to_string()
+                }
+                (OutControl::Size, _, Some((w, h))) => {
+                    format!("exported at {w}×{h} · click to change")
+                }
+                (OutControl::Size, _, None) => {
+                    "exported at the bake size · click to give it its own".to_string()
+                }
+            };
+            draw_tip(ui, p, tip, "isoline-out-tip");
+        }
         // On a path row (#99) the row's own hint (the whole path) shows
         // instead of the node's help.
         let on_path = pointer
@@ -2806,6 +3044,7 @@ impl Canvas {
             && !popup
             && !on_path
             && badge_tip.is_none()
+            && out_tip.is_none()
             && self.attr_edit.is_none()
             && !ui.input(|i| i.pointer.any_down())
         {
@@ -2883,6 +3122,7 @@ impl Canvas {
         self.node_keys(ui, graph, &rects, selected, &mut out);
         self.rename_ui(ui, nodes, &screen, &name_font, &mut out);
         self.attr_ui(ui, nodes, &screen, &name_font, &mut out);
+        self.size_ui(ui, nodes, &screen, &mut out);
         let mut info = format!("graph · {} nodes · {:.0}%", nodes.len(), z * 100.0);
         let n_picked = picked.iter().filter(|&&p| p).count();
         if n_picked > 0 {
@@ -3103,6 +3343,32 @@ impl Canvas {
                         fresh: true,
                     });
                     ui.close();
+                }
+                // An `out`'s export settings (#152, #215).
+                if whole
+                    && !many
+                    && let Some(o) = &n.out
+                {
+                    let label = if o.export {
+                        "make preview-only"
+                    } else {
+                        "export"
+                    };
+                    if g.button(ui, label).clicked() {
+                        out.op = Some(NodeOp::Export {
+                            stmt: s,
+                            on: !o.export,
+                        });
+                        ui.close();
+                    }
+                    if g.button(ui, "export size…").clicked() {
+                        self.open_attr(AttrEdit::Size {
+                            key: key(n),
+                            buf: o.size.map(size_field).unwrap_or_default(),
+                            fresh: true,
+                        });
+                        ui.close();
+                    }
                 }
                 if whole
                     && g
@@ -3795,7 +4061,9 @@ impl Canvas {
             return;
         };
         let k = match edit {
-            AttrEdit::Color { key, .. } | AttrEdit::Doc { key, .. } => key.clone(),
+            AttrEdit::Color { key, .. }
+            | AttrEdit::Doc { key, .. }
+            | AttrEdit::Size { key, .. } => key.clone(),
         };
         let Some(i) = nodes.iter().position(|n| key(n) == k) else {
             self.attr_edit = None;
@@ -3875,6 +4143,90 @@ impl Canvas {
                     }
                 }
             }
+            // Drawn by `size_ui`.
+            AttrEdit::Size { .. } => {}
+        }
+    }
+
+    /// An `out`'s size editor (#215): `auto` and the presets set it at a
+    /// click; the field takes `N` or `WxH` (empty is `auto`) on Enter. Esc
+    /// or a press outside closes it unchanged.
+    fn size_ui(&mut self, ui: &mut Ui, nodes: &[Node], screen: &[Rect], out: &mut Output) {
+        let Some(AttrEdit::Size { key: k, buf, fresh }) = self.attr_edit.as_mut() else {
+            return;
+        };
+        let Some(i) = nodes.iter().position(|n| key(n) == *k) else {
+            self.attr_edit = None;
+            return;
+        };
+        let (n, r) = (&nodes[i], screen[i]);
+        let (Some(stmt), Some(o)) = (n.stmt, &n.out) else {
+            self.attr_edit = None;
+            return;
+        };
+        let now = o.size;
+        let at = r.left_bottom() + vec2(0.0, 20.0 * self.view.zoom);
+        let mut pick: Option<Option<(u32, u32)>> = None;
+        let shown = egui::Area::new(Id::unique("isoline-size-edit-area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(DIM, format!("{} · export size", n.name));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(now.is_none(), "auto").clicked() {
+                            pick = Some(None);
+                        }
+                        for p in SIZE_PRESETS {
+                            if ui
+                                .selectable_label(now == Some((p, p)), p.to_string())
+                                .clicked()
+                            {
+                                pick = Some(Some((p, p)));
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .hint_text("N or WxH · Enter sets, Esc cancels")
+                            .desired_width(240.0),
+                    )
+                })
+            });
+        let field = shown.inner.inner;
+        if std::mem::take(fresh) {
+            field.request_focus();
+            return;
+        }
+        let (enter, esc, pressed) = ui.input(|i| {
+            (
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+                i.pointer
+                    .any_pressed()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten(),
+            )
+        });
+        let want = if let Some(p) = pick {
+            Some(p)
+        } else if enter {
+            match buf.trim() {
+                "" => Some(None),
+                t => isoline_io::manifest::parse_size(t).ok().map(Some),
+            }
+        } else {
+            None
+        };
+        if let Some(size) = want {
+            if size != now {
+                out.op = Some(NodeOp::Size { stmt, size });
+            }
+            self.attr_edit = None;
+        } else if esc || pressed.is_some_and(|p| !shown.response.rect.contains(p)) {
+            self.attr_edit = None;
         }
     }
 
@@ -6456,6 +6808,144 @@ out o = r.x + s.x
         assert_eq!(out.op, None);
         assert!(h.canvas.wire_sel.is_none(), "no wire left selected");
         assert!(h.canvas.selection.is_empty(), "no node picked");
+    }
+
+    /// #152, #215: an `out` node's eye toggles its export and its size
+    /// readout opens the size editor, without picking the node; a preset or
+    /// a typed size sets the size, Esc leaves it.
+    #[test]
+    fn out_eye_and_size_field() {
+        let src = "let a = uv.x\n#[size(64, 32)]\nout wide = a\n#[export(false)]\nout debug = a\n";
+        let mut h = Harness::new(src);
+        let at = |h: &Harness, name: &str| {
+            let i = h.index(name);
+            let r = h.canvas.view.rect_to_screen(h.screen.min, h.rect(i));
+            let n = &h.graph.nodes[i];
+            let z = h.canvas.view.zoom;
+            (
+                n.stmt.unwrap(),
+                eye_rect(n, r, z).unwrap(),
+                size_rect(n, r, z).unwrap(),
+            )
+        };
+        let readout = |h: &Harness, name: &str| {
+            size_readout(h.graph.nodes[h.index(name)].out.as_ref().unwrap())
+        };
+        assert_eq!(readout(&h, "wide"), "64×32");
+        assert_eq!(readout(&h, "debug"), "auto");
+        // The whole name fits left of the readout.
+        let i = h.index("debug");
+        let r = h.canvas.view.rect_to_screen(h.screen.min, h.rect(i));
+        let (_, _, size) = at(&h, "debug");
+        let name_end = r.left() + (STRIPE + PAD) * 1.0 + "debug".len() as f32 * h.ch;
+        assert!(name_end < size.left(), "{name_end} {size:?}");
+
+        // The eye: exported → preview-only, and back.
+        let (wide, eye, _) = at(&h, "wide");
+        let out = h.click_with(eye.center(), Modifiers::NONE);
+        assert_eq!(
+            out.op,
+            Some(NodeOp::Export {
+                stmt: wide,
+                on: false
+            })
+        );
+        assert!(
+            h.canvas.selection.is_empty(),
+            "the eye does not pick the node"
+        );
+        let (debug, eye, _) = at(&h, "debug");
+        let out = h.click_with(eye.center(), Modifiers::NONE);
+        assert_eq!(
+            out.op,
+            Some(NodeOp::Export {
+                stmt: debug,
+                on: true
+            })
+        );
+
+        // The readout opens the editor with the size in its field.
+        let (_, _, size) = at(&h, "wide");
+        let out = h.click_with(size.center(), Modifiers::NONE);
+        assert_eq!(out.op, None);
+        assert!(h.canvas.selection.is_empty());
+        match &h.canvas.attr_edit {
+            Some(AttrEdit::Size { buf, .. }) => assert_eq!(buf, "64x32"),
+            _ => panic!("no size editor"),
+        }
+        // A typed size, on Enter.
+        h.frame(vec![]);
+        if let Some(AttrEdit::Size { buf, .. }) = h.canvas.attr_edit.as_mut() {
+            *buf = "2048x1024".into();
+        }
+        let out = h.key_with(Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            out.op,
+            Some(NodeOp::Size {
+                stmt: wide,
+                size: Some((2048, 1024)),
+            })
+        );
+        assert!(h.canvas.attr_edit.is_none(), "Enter closes it");
+        // Empty is the bake size.
+        h.click_with(size.center(), Modifiers::NONE);
+        h.frame(vec![]);
+        if let Some(AttrEdit::Size { buf, .. }) = h.canvas.attr_edit.as_mut() {
+            buf.clear();
+        }
+        let out = h.key_with(Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            out.op,
+            Some(NodeOp::Size {
+                stmt: wide,
+                size: None
+            })
+        );
+        // Esc: unchanged.
+        h.click_with(size.center(), Modifiers::NONE);
+        h.frame(vec![]);
+        let out = h.key_with(Key::Escape, Modifiers::NONE);
+        assert_eq!(out.op, None);
+        assert!(h.canvas.attr_edit.is_none());
+        // A typo does nothing on Enter, and the field stays open.
+        h.click_with(size.center(), Modifiers::NONE);
+        h.frame(vec![]);
+        if let Some(AttrEdit::Size { buf, .. }) = h.canvas.attr_edit.as_mut() {
+            *buf = "big".into();
+        }
+        let out = h.key_with(Key::Enter, Modifiers::NONE);
+        assert_eq!(out.op, None);
+    }
+
+    /// #215: a preset in the size editor sets the size at a click.
+    #[test]
+    fn out_size_presets() {
+        let mut h = Harness::new("let a = uv.x\nout o = a\n");
+        let i = h.index("o");
+        let r = h.canvas.view.rect_to_screen(h.screen.min, h.rect(i));
+        let n = &h.graph.nodes[i];
+        let stmt = n.stmt.unwrap();
+        let size = size_rect(n, r, 1.0).unwrap();
+        h.click_with(size.center(), Modifiers::NONE);
+        h.frame(vec![]);
+        // The `1024` preset's label, as the editor laid it out.
+        let at = h
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == "1024" => Some(t.pos + t.galley.size() / 2.0),
+                _ => None,
+            })
+            .expect("the 1024 preset is drawn");
+        let out = h.click_with(at, Modifiers::NONE);
+        assert_eq!(
+            out.op,
+            Some(NodeOp::Size {
+                stmt,
+                size: Some((1024, 1024)),
+            })
+        );
+        assert!(h.canvas.attr_edit.is_none());
     }
 
     /// #206: with Alt held, the wire under the pointer is drawn in the
