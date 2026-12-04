@@ -131,7 +131,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | `:e FILE` / `:e! FILE` | open (! discards changes) |
 | `:q` / `:q!` / `:wq` / `:x` | quit |
 | `:fmt` | format the graph (also done on save) |
-| `:size N` | preview size |
+| `:size N\|WxH\|W:H` | preview size: square, W×H, or an aspect at the longer side |
 | `:backend cpu\|gpu\|auto` | preview backend (auto: GPU if available) |
 | `:tile 1\|2\|3` | tile view |
 | `:cancel` | stop a long preview bake between passes (or click ✕ by `pass 3/7` in the status line); the last image stays |

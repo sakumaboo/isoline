@@ -336,7 +336,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> App {
         theme::apply(&cc.egui_ctx);
-        let size = 512;
+        let size = export::preview_size_for(path.as_deref(), (512, 512));
         let (doc, message) = match path {
             Some(p) => match Document::open(&p, size) {
                 Ok(d) => (d, None),
@@ -1060,11 +1060,15 @@ impl App {
             }
             Command::Bake(size) => self.bake(size),
             Command::Export => self.open_export(ctx),
-            Command::Size(n) => {
-                self.doc.set_size(n);
+            Command::Size(s) => {
+                let size = s.resolve(self.doc.size);
+                self.doc.set_size(size);
                 self.pending = None;
                 self.after_compile();
-                self.message = Some((format!("preview {n}²"), DIM));
+                self.message = Some((
+                    format!("preview {}", crate::commands::size_label(size)),
+                    DIM,
+                ));
             }
             Command::Backend(b) => {
                 self.backend = b;
@@ -1335,7 +1339,7 @@ impl App {
     }
 
     fn open_path(&mut self, path: &std::path::Path) {
-        match Document::open(path, self.doc.size) {
+        match Document::open(path, export::preview_size_for(Some(path), self.doc.size)) {
             Ok(d) => {
                 self.load(d);
                 self.message = Some((format!("opened {}", path.display()), DIM));
@@ -3861,11 +3865,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         // A horizontal row is at least a control tall (`interact_size`).
         let tabs_h = theme::row_height(ui).max(theme::ROW_H) + theme::GAP_S;
         let avail = ui.available_rect_before_wrap();
-        let side = (avail.width()).min(avail.height() - tabs_h).max(16.0);
-        let img = Rect::from_min_size(
-            pos2(avail.center().x - side / 2.0, avail.top()),
-            vec2(side, side),
-        );
+        let (square, img) = preview_rects(avail, tabs_h, self.doc.size);
         let p = ui.painter_at(avail);
         p.rect_filled(img, CornerRadius::ZERO, theme::PANEL);
         if self.no_outputs() {
@@ -3929,7 +3929,7 @@ Ctrl+Shift+O (NORMAL): choose a file
         // Output tabs: [1]height [2]normal …
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                pos2(avail.left(), img.bottom() + theme::GAP_S),
+                pos2(avail.left(), square.bottom() + theme::GAP_S),
                 vec2(avail.width(), tabs_h - theme::GAP_S),
             )),
             |ui| {
@@ -4395,7 +4395,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 None => ui.colored_label(DIM, self.backend.name()),
             };
             sep(ui);
-            ui.colored_label(TEXT, format!("{}²", self.doc.size));
+            ui.colored_label(TEXT, crate::commands::size_label(self.doc.size));
             sep(ui);
             ui.colored_label(
                 DIM,
@@ -4651,7 +4651,8 @@ Ctrl+Shift+O (NORMAL): choose a file
         if !input.is_empty() {
             ctx.input_mut(|i| i.events.extend(input));
         }
-        let size_error = d.parse_size().err();
+        // The settings follow the fields; an error shows by them.
+        let _ = d.parse_size();
         let mut action = d.action.take();
         let mut browse = false;
         let untitled = self.doc.path.is_none();
@@ -4669,7 +4670,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                 theme::dialog_title(ui, "export textures");
                 let export::Dialog {
                     settings: s,
-                    size_text,
+                    size: sz,
                     stem,
                     graph_dir,
                     remember_at,
@@ -4703,24 +4704,62 @@ Ctrl+Shift+O (NORMAL): choose a file
                             }
                         });
                         ui.end_row();
+                        // The size (#148): presets for the longer side,
+                        // aspect presets and the lock, then width × height.
                         ui.colored_label(DIM, "size");
                         ui.horizontal(|ui| {
                             for n in export::SIZES {
-                                let on = size_text.trim() == n.to_string();
-                                if ui.selectable_label(on, n.to_string()).clicked() {
-                                    *size_text = n.to_string();
-                                    s.size = (n, n);
+                                if ui.selectable_label(sz.long() == Some(n), n.to_string()).clicked() {
+                                    sz.set_long(n);
                                 }
                             }
-                            let r = ui.add(
-                                egui::TextEdit::singleline(size_text)
-                                    .hint_text("N or WxH")
-                                    .desired_width(90.0),
-                            );
-                            text_ids.push(r.id);
-                            if let Some(e) = &size_error {
-                                ui.colored_label(ERROR, e);
+                        });
+                        ui.end_row();
+                        ui.colored_label(DIM, "aspect");
+                        ui.horizontal(|ui| {
+                            let shown = sz.shown_aspect();
+                            for (a, b) in export::ASPECTS {
+                                if ui
+                                    .selectable_label(shown == Some((a, b)), format!("{a}:{b}"))
+                                    .clicked()
+                                {
+                                    sz.set_aspect((a, b));
+                                }
                             }
+                            let mut lock = sz.lock;
+                            if ui
+                                .checkbox(&mut lock, "lock")
+                                .on_hover_text("typing one side sets the other at this aspect")
+                                .changed()
+                            {
+                                sz.set_lock(lock);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            let w = ui.add(
+                                egui::TextEdit::singleline(&mut sz.width)
+                                    .hint_text("width")
+                                    .desired_width(56.0),
+                            );
+                            if w.changed() {
+                                sz.width_edited();
+                            }
+                            ui.colored_label(DIM, "×");
+                            let h = ui.add(
+                                egui::TextEdit::singleline(&mut sz.height)
+                                    .hint_text("height")
+                                    .desired_width(56.0),
+                            );
+                            if h.changed() {
+                                sz.height_edited();
+                            }
+                            text_ids.extend([w.id, h.id]);
+                            match sz.get() {
+                                Err(e) => ui.colored_label(ERROR, e),
+                                Ok(size) => ui.colored_label(DIM, export::size_summary(size)),
+                            };
                         });
                         ui.end_row();
                         ui.colored_label(DIM, "backend");
@@ -5365,7 +5404,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (":e FILE / :e! FILE", "open (! discards changes)"),
             (":q / :q! / :wq / :x", "quit"),
             (":fmt", "format the graph (also done on save)"),
-            (":size N", "preview size"),
+            (
+                ":size N|WxH|W:H",
+                "preview size: square, W×H, or an aspect at the longer side",
+            ),
             (
                 ":backend cpu|gpu|auto",
                 "preview backend (auto: GPU if available)",
@@ -5813,7 +5855,12 @@ impl App {
                 .get(self.output)
                 .map_or(String::new(), |(n, _)| n.clone())
         };
-        let info = format!("{}² · tile {}×{}", self.doc.size, self.tile, self.tile);
+        let info = format!(
+            "{} · tile {}×{}",
+            crate::commands::size_label(self.doc.size),
+            self.tile,
+            self.tile
+        );
         theme::pane(
             ui,
             preview_r,
@@ -6013,6 +6060,7 @@ mod help_tests {
             let line = c
                 .replace(" [FILE]", "")
                 .replace(" [N]", "")
+                .replace("N|WxH|W:H", "N")
                 .replace("FILE", "a.isoline")
                 .replace(" N", " 512")
                 .replace("cpu|gpu|auto", "cpu")
@@ -6089,6 +6137,56 @@ mod help_tests {
             have == want,
             "docs/reference/editor-keys.md is stale: run \
              `ISOLINE_BLESS=1 cargo test -p isoline-editor editor_keys_doc`"
+        );
+    }
+}
+
+/// The preview pane's layout (#148): the square the picture had before
+/// non-square sizes (as large as fits above the output tabs, centred across,
+/// at the top), and the picture at the preview's aspect, centred in that
+/// square: letterboxed, never stretched. The tabs go under the square, so
+/// they stay put whatever the aspect, and a square picture is the square.
+fn preview_rects(avail: Rect, tabs_h: f32, size: (u32, u32)) -> (Rect, Rect) {
+    let side = avail.width().min(avail.height() - tabs_h).max(16.0);
+    let square = Rect::from_min_size(
+        pos2(avail.center().x - side / 2.0, avail.top()),
+        vec2(side, side),
+    );
+    let img = if size.0 == size.1 {
+        square
+    } else {
+        crate::thumbs::fit(square, size)
+    };
+    (square, img)
+}
+
+#[cfg(test)]
+mod preview_rects_tests {
+    use super::*;
+
+    /// A square preview fills the square as before; 2:1 and 1:2 are
+    /// centred in it both ways; the square (and so the tabs) is the same
+    /// for every aspect.
+    #[test]
+    fn non_square_previews_are_centred_in_the_square() {
+        let avail = Rect::from_min_size(pos2(0.0, 10.0), vec2(300.0, 230.0));
+        let (sq, img) = preview_rects(avail, 30.0, (512, 512));
+        assert_eq!(
+            sq,
+            Rect::from_min_size(pos2(50.0, 10.0), vec2(200.0, 200.0))
+        );
+        assert_eq!(img, sq);
+        let (sq2, wide) = preview_rects(avail, 30.0, (512, 256));
+        assert_eq!(sq2, sq);
+        assert_eq!(
+            wide,
+            Rect::from_min_size(pos2(50.0, 60.0), vec2(200.0, 100.0))
+        );
+        let (sq3, tall) = preview_rects(avail, 30.0, (256, 512));
+        assert_eq!(sq3, sq);
+        assert_eq!(
+            tall,
+            Rect::from_min_size(pos2(100.0, 10.0), vec2(100.0, 200.0))
         );
     }
 }

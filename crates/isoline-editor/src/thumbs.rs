@@ -4,7 +4,9 @@
 //! block marked `#[preview]`, and the value of every plain `let`, vector or
 //! colour param and `out` marked `#[preview]` (#86), is lowered as an output
 //! of one extra program, sharing the parse and check of the main compile
-//! ([`isoline_lang::compile_with_extra_outputs`]), at [`SIZE`]². The preview
+//! ([`isoline_lang::compile_with_extra_outputs`]), at [`size_for`] the
+//! preview's size: [`SIZE`] on the longer side, so a 2:1 preview has 2:1
+//! thumbnails (#148), drawn letterboxed in a square frame. The preview
 //! worker bakes it right after the main preview (throttled while a slider
 //! drags), and the canvas draws each result under its node. The last good
 //! thumbnails stay up through bake and compile errors.
@@ -27,7 +29,7 @@ use isoline_lang::{BlockInfo, Compiled, Extra, ExtraOutput, ExtraTarget, Options
 use crate::graph::Node;
 use crate::theme::{NODE_BORDER, NODE_FILL};
 
-/// Bake resolution of a thumbnail, in pixels per side.
+/// Bake resolution of a thumbnail, in pixels on its longer side.
 pub const SIZE: u32 = 128;
 /// Side of a thumbnail on the canvas at 100% zoom, in canvas units.
 pub const SHOWN: f32 = 96.0;
@@ -135,20 +137,47 @@ pub fn marked(file: &File) -> Vec<(String, ExtraTarget)> {
         .collect()
 }
 
-/// Compile `text` for a `size`² preview, plus the thumbnail program of
+/// The bake size of the thumbnails of a `(W, H)` preview: the preview's
+/// aspect, with [`SIZE`] pixels on the longer side (at least one on the
+/// shorter).
+pub fn size_for((w, h): (u32, u32)) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    let short = |a: u32, b: u32| {
+        ((u64::from(SIZE) * u64::from(a) + u64::from(b) / 2) / u64::from(b)).max(1) as u32
+    };
+    if w >= h {
+        (SIZE, short(h, w))
+    } else {
+        (short(w, h), SIZE)
+    }
+}
+
+/// Where an image of aspect `w:h` goes in the frame `r`: as large as fits,
+/// centred, so a non-square picture is letterboxed, never stretched (#148).
+pub fn fit(r: Rect, (w, h): (u32, u32)) -> Rect {
+    let a = w.max(1) as f32 / h.max(1) as f32;
+    let size = if r.width() / r.height().max(f32::MIN_POSITIVE) > a {
+        vec2(r.height() * a, r.height())
+    } else {
+        vec2(r.width(), r.width() / a)
+    };
+    Rect::from_center_size(r.center(), size)
+}
+
+/// Compile `text` for a `size` (W, H) preview, plus the thumbnail program of
 /// every item marked `#[preview]` ([`select`], [`marked`]); with `on` false
 /// (thumbnails hidden, #86) there is no thumbnail program, so nothing is
 /// baked. `images` says where `image()` reads files from (the graph's
 /// folder); thumbnails of values that read an image show it (#70).
 pub fn compile(
     text: &str,
-    size: u32,
+    size: (u32, u32),
     on: bool,
     images: isoline_lang::Images,
 ) -> (Compiled, Option<Extra>) {
     let opts = Options {
-        width: size,
-        height: size,
+        width: size.0,
+        height: size.1,
         images,
         ..Options::default()
     };
@@ -158,7 +187,7 @@ pub fn compile(
     } else {
         Vec::new()
     };
-    isoline_lang::compile_with_extra_outputs(text, &opts, (SIZE, SIZE), |blocks| {
+    isoline_lang::compile_with_extra_outputs(text, &opts, size_for(size), |blocks| {
         if !on {
             return Vec::new();
         }
@@ -192,6 +221,8 @@ struct Shown {
     previewed: HashMap<String, usize>,
     /// All thumbnails hidden (#86): none is drawn.
     hidden: bool,
+    /// The size of the last thumbnail bake, for its aspect.
+    size: (u32, u32),
 }
 
 fn id() -> Id {
@@ -240,6 +271,8 @@ pub struct Thumbs {
     hidden: bool,
     /// A finished bake waiting to be uploaded.
     pending: Option<Baked>,
+    /// The size of the uploaded bake (their aspect is the preview's).
+    size: (u32, u32),
     /// The last bake, for `session snapshot node` (#104).
     pub last: Option<Baked>,
     /// Time of the last thumbnail bake.
@@ -296,6 +329,7 @@ impl Thumbs {
                 wrap_mode: egui::TextureWrapMode::ClampToEdge,
                 mipmap_mode: None,
             };
+            self.size = (baked.width, baked.height);
             for o in &baked.outputs {
                 let image = ColorImage::from_rgba_unmultiplied(
                     [baked.width as usize, baked.height as usize],
@@ -320,6 +354,7 @@ impl Thumbs {
                     .collect(),
                 previewed: self.previewed.clone(),
                 hidden: self.hidden,
+                size: self.size,
             };
             ctx.data_mut(|d| d.insert_temp(id(), Arc::new(shown)));
             self.dirty = false;
@@ -390,7 +425,14 @@ pub fn draw(ctx: &Context, painter: &Painter, n: &Node, r: Rect, z: f32) {
     // poke out past the border.
     if let Some(&tex) = s.textures.get(&k) {
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        painter.add(RectShape::filled(t, radius, Color32::WHITE).with_texture(tex, uv));
+        // A non-square bake keeps its aspect inside the square frame; a
+        // square one fills it, rounded with the frame.
+        let (img, radius) = if s.size.0 == s.size.1 {
+            (t, radius)
+        } else {
+            (fit(t, s.size), CornerRadius::ZERO)
+        };
+        painter.add(RectShape::filled(img, radius, Color32::WHITE).with_texture(tex, uv));
     }
     painter.rect_stroke(
         t,
@@ -416,7 +458,7 @@ mod tests {
 
     #[test]
     fn selects_the_first_output_of_preview_blocks_only() {
-        let (c, extra) = compile(SRC, 64, true, Default::default());
+        let (c, extra) = compile(SRC, (64, 64), true, Default::default());
         assert!(!c.has_errors());
         assert_eq!(
             select(&c.blocks),
@@ -445,21 +487,21 @@ mod tests {
 
         // A multi-output block shows its first output.
         let src = "#[preview]\nblock two() -> (lo: float, dir: vec2) {\n    (lo: uv.x, dir: uv)\n}\nout o = two.lo\n";
-        let (c, extra) = compile(src, 16, true, Default::default());
+        let (c, extra) = compile(src, (16, 16), true, Default::default());
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].target, block_output("two", "lo"));
         assert_eq!(extra.unwrap().program.main.outputs[0].ty, Type::Float);
 
         // `#[preview(dir)]` shows that output instead.
         let named = src.replace("#[preview]", "#[preview(dir)]");
-        let (c, extra) = compile(&named, 16, true, Default::default());
+        let (c, extra) = compile(&named, (16, 16), true, Default::default());
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert_eq!(select(&c.blocks)[0].target, block_output("two", "dir"));
         assert_eq!(extra.unwrap().program.main.outputs[0].ty, Type::Vec2);
 
         // No `#[preview]`: no thumbnail program.
         let off = SRC.replace(", preview]", "]");
-        let (c, extra) = compile(&off, 16, true, Default::default());
+        let (c, extra) = compile(&off, (16, 16), true, Default::default());
         assert!(!c.has_errors() && extra.is_none());
     }
 
@@ -493,12 +535,12 @@ mod tests {
             .unwrap();
         text = set_preview(&text, &file, o, &PreviewAttr::On(None));
         assert_eq!(isoline_lang::fmt::format(&text).unwrap(), text);
-        let (c, extra) = compile(&text, 16, true, Default::default());
+        let (c, extra) = compile(&text, (16, 16), true, Default::default());
         assert!(c.diagnostics.is_empty(), "{text}\n{:?}", c.diagnostics);
         // The main program is the one without attributes.
         assert_eq!(
             c.program,
-            compile(&src, 16, true, Default::default()).0.program
+            compile(&src, (16, 16), true, Default::default()).0.program
         );
         // `wave` the let and `wave` the out are told apart.
         let mut want: Vec<_> = wanted(&c).into_keys().collect();
@@ -523,13 +565,15 @@ mod tests {
             ]
         );
         // Hidden: nothing to bake, the same main program.
-        let (h, none) = compile(&text, 16, false, Default::default());
+        let (h, none) = compile(&text, (16, 16), false, Default::default());
         assert!(none.is_none());
         assert_eq!(h.program, c.program);
         // Turned off again: the attribute goes and the text is as before.
         let file = isoline_lang::parser::parse(&text).file;
         let back = set_preview(&text, &file, 3, &PreviewAttr::Off);
-        assert!(!wanted(&compile(&back, 16, true, Default::default()).0).contains_key("wave"));
+        assert!(
+            !wanted(&compile(&back, (16, 16), true, Default::default()).0).contains_key("wave")
+        );
     }
 
     /// Values that read passes have thumbnails (#79): a `pass` item marked
@@ -544,7 +588,7 @@ pass p = fbm(uv, freq=3) with res=32
 let b = blur(p, 0.05) * 0.5
 out o = b + p
 ";
-        let (c, extra) = compile(src, 64, true, Default::default());
+        let (c, extra) = compile(src, (64, 64), true, Default::default());
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         let mut want: Vec<_> = wanted(&c).into_keys().collect();
         want.sort();
@@ -651,9 +695,47 @@ out o = t.a
         );
     }
 
+    /// Thumbnails take the preview's aspect (#148): [`SIZE`] on the longer
+    /// side, the thumbnail program compiled for that size, and drawn
+    /// letterboxed in the node's square frame.
+    #[test]
+    fn thumbnails_follow_the_preview_aspect() {
+        assert_eq!(size_for((512, 512)), (SIZE, SIZE));
+        assert_eq!(size_for((1024, 512)), (SIZE, SIZE / 2));
+        assert_eq!(size_for((256, 512)), (SIZE / 2, SIZE));
+        assert_eq!(size_for((4096, 1)), (SIZE, 1));
+        assert_eq!(size_for((0, 0)), (SIZE, SIZE));
+        let src = "#[preview]
+let t = texel
+out o = uv.x
+";
+        let (c, extra) = compile(src, (512, 256), true, Default::default());
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let (w, h) = size_for((512, 256));
+        let thumb = isoline_cpu::bake_staged(&extra.unwrap().program, w, h);
+        let t = thumb.output_planes(&thumb.outputs[0]);
+        assert_eq!((t[0][0], t[1][0]), (1.0 / w as f32, 1.0 / h as f32));
+        let frame = Rect::from_min_size(pos2(10.0, 20.0), vec2(96.0, 96.0));
+        assert_eq!(
+            fit(frame, (2, 1)),
+            Rect::from_min_size(pos2(10.0, 44.0), vec2(96.0, 48.0))
+        );
+        assert_eq!(
+            fit(frame, (1, 2)),
+            Rect::from_min_size(pos2(34.0, 20.0), vec2(48.0, 96.0))
+        );
+        assert_eq!(fit(frame, (7, 7)), frame);
+        // A wide pane letterboxes a 2:1 picture by height.
+        let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0));
+        assert_eq!(
+            fit(pane, (2, 1)),
+            Rect::from_min_size(pos2(100.0, 0.0), vec2(200.0, 100.0))
+        );
+    }
+
     #[test]
     fn thumbnail_bakes_match_the_block_output() {
-        let (_, extra) = compile(SRC, 64, true, Default::default());
+        let (_, extra) = compile(SRC, (64, 64), true, Default::default());
         let thumb = isoline_cpu::bake_staged(&extra.unwrap().program, 16, 16);
         let flat = format!("{SRC}\nout probe = mask\n");
         let c = isoline_lang::compile(

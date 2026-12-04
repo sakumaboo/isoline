@@ -168,6 +168,11 @@ Options:
       --seams
           Also measure tiling seams numerically (exit 1 if an output does not tile)
 
+      --size <SIZE>
+          With --seams: the size to measure at, N or WxH (non-square works)
+
+          [default: 256]
+
       --live
           Check the running editor's buffer (unsaved edits included) instead of files
 

@@ -370,6 +370,77 @@ fn check_seams() {
     assert!(err.contains("output `a` jumps by"), "{err}");
 }
 
+/// #148: `check --seams --size WxH` measures seams at a non-square size,
+/// and says the size in JSON; `--size` needs `--seams`.
+#[test]
+fn check_seams_non_square() {
+    let dir = scratch("seams-wide");
+    let g = dir.join("wide.isoline");
+    std::fs::write(
+        &g,
+        "pass p = fbm(uv, freq=3) with res=auto
+out a = blur(p, 0.05)
+",
+    )
+    .unwrap();
+    let (code, out, err) = run(bin()
+        .args([
+            "check",
+            "--seams",
+            "--size",
+            "96x48",
+            "--message-format",
+            "json",
+        ])
+        .arg(&g));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\"size\":[96,48]") && out.contains("\"tiles\":true"),
+        "{out}"
+    );
+    std::fs::write(
+        &g,
+        "out a = uv.y
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().args(["check", "--seams", "--size", "32x64"]).arg(&g));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("output `a` jumps by"), "{err}");
+    let (code, _, _) = run(bin().args(["check", "--size", "32x64"]).arg(&g));
+    assert_eq!(code, 2, "--size without --seams");
+}
+
+/// #148: a manifest target's non-square `size` bakes W×H files.
+#[test]
+fn build_non_square_target() {
+    let dir = scratch("wide-target");
+    std::fs::write(
+        dir.join("wide.isoline"),
+        "out a = fbm(uv, freq=3)
+out c = vec3(uv.x, uv.y, 0.5)
+",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("isoline.toml"),
+        "[[target]]
+graph = \"wide.isoline\"
+size = \"64x32\"
+backend = \"cpu\"
+out_dir = \"out\"
+",
+    )
+    .unwrap();
+    let (code, _, err) = run(bin().arg("build").current_dir(&dir));
+    assert_eq!(code, 0, "{err}");
+    for name in ["a", "c"] {
+        let png = std::fs::read(dir.join(format!("out/wide_{name}.png"))).unwrap();
+        let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((dim(16), dim(20)), (64, 32), "{name}");
+    }
+}
+
 #[test]
 fn ir_and_nodes() {
     let (code, out, _) = run(bin()

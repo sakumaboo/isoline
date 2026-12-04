@@ -12,8 +12,13 @@ use isoline_cli::cmd::build::{self, Backend, BuildArgs, OutputSpec, Target};
 use isoline_core::Type;
 use isoline_io::{Format, MANIFEST_NAME, Manifest, default_bits, output_file_name};
 
-/// The size presets; any other size is typed (`N` or `WxH`).
+/// The size presets: the longer side, at the dialog's aspect (at 1:1, the
+/// square sizes). Any other size is typed.
 pub const SIZES: [u32; 5] = [256, 512, 1024, 2048, 4096];
+/// The aspect presets, W:H (#148).
+pub const ASPECTS: [(u32, u32); 7] = [(1, 1), (2, 1), (1, 2), (4, 3), (3, 4), (16, 9), (9, 16)];
+/// The largest side `isoline build` takes.
+const MAX_SIDE: u32 = 16384;
 /// The backends, in the dialog's order.
 pub const BACKENDS: [Backend; 3] = [Backend::Cpu, Backend::Gpu, Backend::Auto];
 pub const FORMATS: [Format; 2] = [Format::Png, Format::Exr];
@@ -96,10 +101,15 @@ pub struct Settings {
 impl Settings {
     /// The defaults: the graph's folder, the preview size, the editor's
     /// backend, every output as a PNG at the CLI's bit depth.
-    pub fn fresh(stem: &str, outputs: &[(String, Type)], size: u32, backend: Backend) -> Settings {
+    pub fn fresh(
+        stem: &str,
+        outputs: &[(String, Type)],
+        size: (u32, u32),
+        backend: Backend,
+    ) -> Settings {
         Settings {
             folder: String::new(),
-            size: (size, size),
+            size,
             backend,
             rows: outputs.iter().map(|(n, t)| Row::new(stem, n, *t)).collect(),
             remember: false,
@@ -314,6 +324,23 @@ pub fn find_manifest(graph: &Path) -> Option<PathBuf> {
 /// `isoline.toml` next to the graph.
 pub fn remember_path(graph: &Path) -> PathBuf {
     find_manifest(graph).unwrap_or_else(|| absolute(&graph_dir(graph)).join(MANIFEST_NAME))
+}
+
+/// The bake size of `graph`'s target in its `isoline.toml`, if it has one.
+pub fn target_size(graph: &Path) -> Option<(u32, u32)> {
+    let g = absolute(graph);
+    let m = Manifest::load(&find_manifest(&g)?).ok()?;
+    existing_target(&m, &g).map(|t| t.size)
+}
+
+/// The preview size for opening `graph` with the preview at `now`: a
+/// non-square target in the manifest gives its aspect, at the preview's
+/// longer side (#148); otherwise the preview stays as it is.
+pub fn preview_size_for(graph: Option<&Path>, now: (u32, u32)) -> (u32, u32) {
+    match graph.and_then(target_size) {
+        Some((w, h)) if w != h => at_aspect(now.0.max(now.1), reduce((w, h))),
+        _ => now,
+    }
 }
 
 /// The graph's target in `m`, resolved by the CLI (defaults merged in).
@@ -777,11 +804,177 @@ pub fn key_action(key: Key, focus: Focus) -> Option<Action> {
     }
 }
 
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a.max(1) } else { gcd(b, a % b) }
+}
+
+/// `w:h` in lowest terms (each at least 1).
+pub fn reduce((w, h): (u32, u32)) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    let g = gcd(w, h);
+    (w / g, h / g)
+}
+
+/// The size with `long` pixels on the longer side at aspect `a:b`, the
+/// shorter side rounded (each side 1..=16384).
+pub fn at_aspect(long: u32, (a, b): (u32, u32)) -> (u32, u32) {
+    let long = long.clamp(1, MAX_SIDE);
+    let (a, b) = (u64::from(a.max(1)), u64::from(b.max(1)));
+    let side =
+        |x: u64, y: u64| ((u64::from(long) * x + y / 2) / y).clamp(1, MAX_SIDE.into()) as u32;
+    if a >= b {
+        (long, side(b, a))
+    } else {
+        (side(a, b), long)
+    }
+}
+
+/// `2:1` for a size in small terms, else the ratio to one (`1.78:1`).
+pub fn aspect_label(size: (u32, u32)) -> String {
+    let (a, b) = reduce(size);
+    if a <= 32 && b <= 32 {
+        format!("{a}:{b}")
+    } else {
+        format!("{:.2}:1", f64::from(size.0) / f64::from(size.1.max(1)))
+    }
+}
+
+/// What a size comes to: `2048 × 1024 · 2:1 · 2.1 MP` (#148).
+pub fn size_summary(size: (u32, u32)) -> String {
+    let px = u64::from(size.0) * u64::from(size.1);
+    let count = if px >= 100_000 {
+        format!("{:.1} MP", px as f64 / 1e6)
+    } else {
+        format!("{px} px")
+    };
+    format!("{} × {} · {} · {count}", size.0, size.1, aspect_label(size))
+}
+
+/// The dialog's width and height fields, with an aspect lock (#148).
+/// Typing `WxH` in either field sets both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SizeFields {
+    pub width: String,
+    pub height: String,
+    /// While on, typing one side sets the other at [`Self::aspect`].
+    pub lock: bool,
+    /// The locked aspect, W:H in lowest terms.
+    pub aspect: (u32, u32),
+}
+
+impl SizeFields {
+    pub fn new(size: (u32, u32)) -> SizeFields {
+        SizeFields {
+            width: size.0.to_string(),
+            height: size.1.to_string(),
+            lock: true,
+            aspect: reduce(size),
+        }
+    }
+
+    fn put(&mut self, (w, h): (u32, u32)) {
+        self.width = w.to_string();
+        self.height = h.to_string();
+    }
+
+    /// The size the fields hold; `Err` names the field at fault.
+    pub fn get(&self) -> Result<(u32, u32), String> {
+        let side = |name: &str, t: &str| match isoline_io::manifest::parse_size(t.trim()) {
+            Ok((w, h)) if w == h => Ok(w),
+            Ok(_) => Err(format!("{name}: one number")),
+            Err(_) => Err(format!("{name}: 1 to {MAX_SIDE} pixels")),
+        };
+        Ok((side("width", &self.width)?, side("height", &self.height)?))
+    }
+
+    /// `WxH` typed into one field: both sides, and the lock's aspect.
+    fn pair(&mut self, text: &str) -> bool {
+        match isoline_io::manifest::parse_size(text.trim()) {
+            Ok((w, h)) if text.contains(['x', 'X', '×']) => {
+                self.put((w, h));
+                self.aspect = reduce((w, h));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The width field was typed into: with the lock on, the height follows.
+    pub fn width_edited(&mut self) {
+        let text = self.width.clone();
+        if self.pair(&text) || !self.lock {
+            return;
+        }
+        if let Ok(w) = text.trim().parse::<u32>()
+            && (1..=MAX_SIDE).contains(&w)
+        {
+            let (a, b) = self.aspect;
+            let h = (u64::from(w) * u64::from(b) + u64::from(a) / 2) / u64::from(a);
+            self.height = h.clamp(1, MAX_SIDE.into()).to_string();
+        }
+    }
+
+    /// The height field was typed into: with the lock on, the width follows.
+    pub fn height_edited(&mut self) {
+        let text = self.height.clone();
+        if self.pair(&text) || !self.lock {
+            return;
+        }
+        if let Ok(h) = text.trim().parse::<u32>()
+            && (1..=MAX_SIDE).contains(&h)
+        {
+            let (a, b) = self.aspect;
+            let w = (u64::from(h) * u64::from(a) + u64::from(b) / 2) / u64::from(b);
+            self.width = w.clamp(1, MAX_SIDE.into()).to_string();
+        }
+    }
+
+    /// The aspect a size preset keeps: the lock's, else the fields'.
+    fn current_aspect(&self) -> (u32, u32) {
+        match (self.lock, self.get()) {
+            (false, Ok(s)) => reduce(s),
+            _ => self.aspect,
+        }
+    }
+
+    /// A size preset: `n` on the longer side at the current aspect.
+    pub fn set_long(&mut self, n: u32) {
+        let a = self.current_aspect();
+        self.put(at_aspect(n, a));
+    }
+
+    /// An aspect preset: keeps the longer side, and locks the aspect.
+    pub fn set_aspect(&mut self, a: (u32, u32)) {
+        let long = self.get().map_or(1024, |(w, h)| w.max(h));
+        self.aspect = reduce(a);
+        self.lock = true;
+        self.put(at_aspect(long, self.aspect));
+    }
+
+    /// Turning the lock on locks the fields' aspect.
+    pub fn set_lock(&mut self, on: bool) {
+        self.lock = on;
+        if on && let Ok(s) = self.get() {
+            self.aspect = reduce(s);
+        }
+    }
+
+    /// The size preset showing as chosen: the longer side.
+    pub fn long(&self) -> Option<u32> {
+        self.get().ok().map(|(w, h)| w.max(h))
+    }
+
+    /// The aspect preset showing as chosen.
+    pub fn shown_aspect(&self) -> Option<(u32, u32)> {
+        self.get().ok().map(reduce)
+    }
+}
+
 /// The dialog while it is open.
 pub struct Dialog {
     pub settings: Settings,
-    /// The size field's text (`N` or `WxH`).
-    pub size_text: String,
+    /// The width and height fields.
+    pub size: SizeFields,
     /// The graph's file stem (`untitled` before it is saved).
     pub stem: String,
     /// The folder an empty folder field means.
@@ -820,7 +1013,7 @@ impl Dialog {
             None => (None, Vec::new()),
         };
         Dialog {
-            size_text: size_text(settings.size),
+            size: SizeFields::new(settings.size),
             settings,
             stem,
             graph_dir: graph.map(|g| absolute(&graph_dir(g))),
@@ -833,10 +1026,9 @@ impl Dialog {
         }
     }
 
-    /// Read the size field; `Err` names the problem.
+    /// Read the size fields; `Err` names the problem.
     pub fn parse_size(&mut self) -> Result<(), String> {
-        let s = isoline_io::manifest::parse_size(self.size_text.trim())?;
-        self.settings.size = s;
+        self.settings.size = self.size.get()?;
         Ok(())
     }
 }
@@ -855,7 +1047,7 @@ mod tests {
 
     #[test]
     fn defaults_follow_the_cli() {
-        let s = Settings::fresh("cells", &outs(), 512, Backend::Auto);
+        let s = Settings::fresh("cells", &outs(), (512, 512), Backend::Auto);
         assert_eq!(s.size, (512, 512));
         assert_eq!(s.folder, "");
         let files: Vec<&str> = s.rows.iter().map(|r| r.file.as_str()).collect();
@@ -873,7 +1065,7 @@ mod tests {
 
     #[test]
     fn format_changes_carry_bits_and_names() {
-        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Auto);
+        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Auto);
         let r = &mut s.rows[0];
         r.set_format("cells", Format::Exr);
         assert_eq!((r.file.as_str(), r.bits), ("cells_height.exr", 32));
@@ -892,7 +1084,7 @@ mod tests {
 
     #[test]
     fn dialog_maps_onto_build_options() {
-        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
         s.size = (2048, 1024);
         s.rows[1].on = false;
         s.rows[0].set_format("cells", Format::Exr);
@@ -941,7 +1133,7 @@ mod tests {
 
     #[test]
     fn check_catches_empty_and_clashing_names() {
-        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
         assert!(s.check().is_ok());
         s.rows[1].file = "CELLS_height.png".into();
         assert!(s.check().unwrap_err().contains("both written"));
@@ -957,7 +1149,7 @@ mod tests {
 
     #[test]
     fn sync_keeps_rows_and_adds_new_outputs() {
-        let mut s = Settings::fresh("cells", &outs(), 512, Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
         s.rows[0].on = false;
         s.sync(
             "cells",
@@ -1007,7 +1199,7 @@ mod tests {
 
     #[test]
     fn remember_creates_a_target() {
-        let mut s = Settings::fresh("cells", &outs(), 1024, Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), (1024, 1024), Backend::Cpu);
         s.rows[0].set_format("cells", Format::Exr);
         s.rows[0].bits = 16;
         s.rows[1].on = false;
@@ -1072,7 +1264,7 @@ size  = 64
   [target.outputs.albedo]
   file = \"o.png\"
 ";
-        let mut s = Settings::fresh("cells", &outs(), 2048, Backend::Gpu);
+        let mut s = Settings::fresh("cells", &outs(), (2048, 2048), Backend::Gpu);
         s.size = (2048, 512);
         let (out, m) = remembered(text, &s);
         assert!(out.starts_with("# my project\n[project]"), "{out}");
@@ -1179,7 +1371,7 @@ outputs.albedo.file = \"a.png\"
 
     #[test]
     fn remember_rejects_a_broken_manifest() {
-        let s = Settings::fresh("cells", &outs(), 64, Backend::Cpu);
+        let s = Settings::fresh("cells", &outs(), (64, 64), Backend::Cpu);
         let dir = absolute(Path::new("proj"));
         let g = dir.join("cells.isoline");
         assert!(remember("[[target]\n", &dir, &g, &s, &dir).is_err());
@@ -1280,7 +1472,7 @@ outputs.albedo.file = \"a.png\"
         let root = temp("starter");
         let graph = root.join("starter.isoline");
         std::fs::write(&graph, crate::doc::STARTER).unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
         s.size = (96, 48);
         s.rows[0].set_format("starter", Format::Exr); // height: exr 32
         s.rows[1].on = false; // normal
@@ -1325,7 +1517,7 @@ outputs.albedo.file = \"a.png\"
             ],
         );
         // Everything at the defaults.
-        let s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        let s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
         export_matches_cli(
             &root.join("c"),
             &graph,
@@ -1350,7 +1542,7 @@ outputs.albedo.file = \"a.png\"
         assert!(!root.join("passes/images").exists());
         for name in ["blur", "image"] {
             let graph = root.join(format!("passes/{name}.isoline"));
-            let s = Settings::fresh(name, &outputs_of(&graph), 64, Backend::Cpu);
+            let s = Settings::fresh(name, &outputs_of(&graph), (64, 64), Backend::Cpu);
             export_matches_cli(
                 &root.join(name),
                 &graph,
@@ -1372,7 +1564,7 @@ outputs.albedo.file = \"a.png\"
         // A manifest above the graph, with a seed default the export uses.
         let manifest = root.join(MANIFEST_NAME);
         std::fs::write(&manifest, "[defaults]\nseed = 7\n").unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), 64, Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
         s.folder = "../tex".into();
         s.size = (80, 40);
         s.remember = true;
@@ -1447,7 +1639,7 @@ outputs.albedo.file = \"a.png\"
         // A file where the folder should be.
         let blocker = root.join("blocked");
         std::fs::write(&blocker, "").unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), 32, Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), (32, 32), Backend::Cpu);
         s.folder = "blocked".into();
         s.remember = true;
         let o = run(&Job::new(&graph, s));
@@ -1462,5 +1654,92 @@ outputs.albedo.file = \"a.png\"
             o.log()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The size fields (#148): the lock keeps the aspect as either side is
+    /// typed, size presets set the longer side at the aspect, aspect
+    /// presets keep the longer side, and `WxH` typed in a field sets both.
+    #[test]
+    fn size_fields_keep_the_aspect() {
+        let mut f = SizeFields::new((1024, 1024));
+        assert!(f.lock);
+        assert_eq!(f.get(), Ok((1024, 1024)));
+        f.set_aspect((2, 1));
+        assert_eq!(f.get(), Ok((1024, 512)));
+        assert_eq!(f.shown_aspect(), Some((2, 1)));
+        f.set_long(2048);
+        assert_eq!(f.get(), Ok((2048, 1024)));
+        f.width = "300".into();
+        f.width_edited();
+        assert_eq!(f.get(), Ok((300, 150)));
+        f.height = "400".into();
+        f.height_edited();
+        assert_eq!(f.get(), Ok((800, 400)));
+        f.set_aspect((9, 16));
+        assert_eq!(f.get(), Ok((450, 800)));
+        f.set_aspect((16, 9));
+        assert_eq!(f.get(), Ok((800, 450)));
+        // Unlocked, a side is typed alone, and presets keep what it gives.
+        f.set_lock(false);
+        f.height = "200".into();
+        f.height_edited();
+        assert_eq!(f.get(), Ok((800, 200)));
+        f.set_long(1024);
+        assert_eq!(f.get(), Ok((1024, 256)));
+        // Locking takes the fields' aspect.
+        f.set_lock(true);
+        assert_eq!(f.aspect, (4, 1));
+        f.width = "64".into();
+        f.width_edited();
+        assert_eq!(f.get(), Ok((64, 16)));
+        // `WxH` in either field.
+        f.height = "2048x1024".into();
+        f.height_edited();
+        assert_eq!((f.get(), f.aspect), (Ok((2048, 1024)), (2, 1)));
+        // Errors name the field; the other side is left alone.
+        f.width = "0".into();
+        f.width_edited();
+        assert_eq!(f.height, "1024");
+        assert!(f.get().unwrap_err().starts_with("width"));
+        f.width = "20000".into();
+        assert!(f.get().is_err());
+        // The square presets are still square at 1:1.
+        let mut sq = SizeFields::new((512, 512));
+        for n in SIZES {
+            sq.set_long(n);
+            assert_eq!(sq.get(), Ok((n, n)));
+        }
+        // The dialog reads the fields into its settings.
+        let mut d = Dialog::new(
+            Settings::fresh("cells", &outs(), (512, 256), Backend::Cpu),
+            "cells".into(),
+            None,
+        );
+        assert_eq!(
+            (d.size.width.as_str(), d.size.height.as_str()),
+            ("512", "256")
+        );
+        d.size.set_long(2048);
+        d.parse_size().unwrap();
+        assert_eq!(d.settings.size, (2048, 1024));
+        assert_eq!(
+            d.settings
+                .build_args(Path::new("cells.isoline"), Path::new("out"), None)
+                .size,
+            Some((2048, 1024))
+        );
+    }
+
+    #[test]
+    fn aspects_and_pixel_counts() {
+        assert_eq!(reduce((1920, 1080)), (16, 9));
+        assert_eq!(reduce((0, 5)), (1, 5));
+        assert_eq!(at_aspect(1024, (4, 3)), (1024, 768));
+        assert_eq!(at_aspect(1024, (3, 4)), (768, 1024));
+        assert_eq!(at_aspect(99999, (1, 1)), (16384, 16384));
+        assert_eq!(aspect_label((2048, 1024)), "2:1");
+        assert_eq!(aspect_label((1000, 333)), "3.00:1");
+        assert_eq!(size_summary((2048, 1024)), "2048 × 1024 · 2:1 · 2.1 MP");
+        assert_eq!(size_summary((64, 32)), "64 × 32 · 2:1 · 2048 px");
     }
 }
