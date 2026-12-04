@@ -143,9 +143,11 @@ pub enum Action {
     Quick(String),
 }
 
-/// Whether row 0 is the quick-expression entry: the query is one (#87).
+/// Whether row 0 is the quick-expression entry: the query is one (#87),
+/// other than a lone operator symbol, which lists its operator nodes first
+/// (#166).
 pub fn quick_row(query: &str) -> bool {
-    crate::quick::is_expr(query)
+    crate::quick::is_expr(query) && operator(query).is_empty()
 }
 
 /// What Enter (or a click) on row `selected` does. With a quick-expression
@@ -567,6 +569,15 @@ mod tests {
         let items = items();
         let fbm = visible(&items, "fbm", None);
         assert!(!quick_row("fbm") && !quick_row("smooth_union"));
+        // A lone operator symbol lists its operator first (#166), with no
+        // quick-expression row; with an operand it is a quick expression.
+        for sym in ["+", "-", "*", "/", "%", " - "] {
+            assert!(!quick_row(sym), "{sym}");
+            let m = visible(&items, sym, None);
+            assert_eq!(items[m[0]].group, EXPR_GROUP, "{sym}");
+            assert!(matches!(pick(sym, None, 0, &m), Action::Choose(i) if i == m[0]));
+        }
+        assert!(quick_row("*2") && quick_row("_ + 1"));
         assert!(matches!(pick("fbm", None, 0, &fbm), Action::Choose(i) if i == fbm[0]));
         let t = "let add = uv.x\n\nout o = add\n";
         let add = From {
@@ -596,7 +607,8 @@ mod tests {
     }
 
     /// #97: `image` has its own category; "input" holds only the implicit
-    /// values, `uv` then `texel`, and comes last.
+    /// values, `uv` then `texel`, and comes last but for "constant", `pi`
+    /// then `tau` (#177).
     #[test]
     fn image_and_input_categories() {
         let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
@@ -615,7 +627,12 @@ mod tests {
         };
         assert_eq!(group("image"), ["image"]);
         assert_eq!(group(INPUT_GROUP), ["uv", "texel"]);
-        assert_eq!(items.last().map(|it| it.group), Some(INPUT_GROUP));
+        assert_eq!(group(CONSTANT_GROUP), ["pi", "tau"]);
+        let groups: Vec<&str> = items.iter().rev().take(4).map(|it| it.group).collect();
+        assert_eq!(
+            groups,
+            [CONSTANT_GROUP, CONSTANT_GROUP, INPUT_GROUP, INPUT_GROUP]
+        );
         let uv = items.iter().position(|it| it.name == "uv").unwrap();
         assert!(matches!(items[uv].entry, Entry::Input("uv")));
         assert!(!items[uv].entry.takes_wire());
@@ -629,13 +646,19 @@ mod tests {
                     .all(|&i| !matches!(items[i].entry, Entry::Input(_)))
             );
         }
-        // One opened on a vec2 input lists them, `uv` first; on any other
-        // input, none.
-        let into = visible_into(&items, "", Some(Type::Vec2));
-        let into: Vec<&str> = into.iter().map(|&i| items[i].name.as_str()).collect();
-        assert_eq!(into, ["uv", "texel"]);
+        // One opened on an input lists those of its type: `uv` first on a
+        // vec2 input, `pi` first on a float one (#177); on any other, none.
+        let into = |ty| -> Vec<&str> {
+            visible_into(&items, "", Some(ty))
+                .iter()
+                .map(|&i| items[i].name.as_str())
+                .collect()
+        };
+        assert_eq!(into(Type::Vec2), ["uv", "texel"]);
+        assert_eq!(into(Type::Float), ["pi", "tau"]);
         assert_eq!(visible_into(&items, "tex", Some(Type::Vec2)).len(), 1);
-        assert!(visible_into(&items, "", Some(Type::Float)).is_empty());
+        assert!(into(Type::Int).is_empty() && into(Type::Color).is_empty());
+        assert!(visible_into(&items, "", None).is_empty());
         // No statement of their own: the canvas places them.
         let f = compiled("out o = 1").file;
         assert!(insert("out o = 1", &f, items[uv].entry, (0, 0), None).is_err());

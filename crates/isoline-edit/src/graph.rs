@@ -34,10 +34,24 @@ use isoline_core::Type;
 use isoline_lang::ast::{CallStyle, ErrorItem, Expr, ExprKind, File, Stmt, StmtKind};
 use isoline_lang::{BlockInfo, Compiled, Span};
 
+use crate::instances::DUPLICATE_STEP;
 use crate::literal as widgets;
 
-/// Implicit values shown as source nodes when referenced.
-pub const IMPLICIT: [(&str, Type); 2] = [("uv", Type::Vec2), ("texel", Type::Vec2)];
+/// Implicit values shown as source nodes when referenced: the inputs `uv`
+/// and `texel`, and the constants `pi` and `tau` (#177). A constant
+/// expression of `pi` and `tau` given as a value (`tau / 4`) is a value
+/// field instead ([`crate::literal::constant`]).
+pub const IMPLICIT: [(&str, Type); 4] = [
+    ("uv", Type::Vec2),
+    ("texel", Type::Vec2),
+    ("pi", Type::Float),
+    ("tau", Type::Float),
+];
+
+/// The type of implicit value `name` ([`IMPLICIT`]).
+pub fn implicit_type(name: &str) -> Option<Type> {
+    IMPLICIT.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+}
 
 /// What feeds an input port.
 #[derive(Clone, Debug, PartialEq)]
@@ -628,13 +642,21 @@ fn call_rows(
             } => names.len() == 1 && names[0].1.is_some(),
             _ => false,
         };
-        let wired: Vec<(usize, usize)> = names
-            .iter()
-            .filter_map(|(n, o)| source(n, o.as_deref()))
-            .collect();
+        // A constant expression (`tau / 4`, #177) is a value field showing
+        // its result, with no `pi` or `tau` node or edge.
+        let constant = !single && widgets::constant(&vt).is_some();
+        let wired: Vec<(usize, usize)> = if constant {
+            Vec::new()
+        } else {
+            names
+                .iter()
+                .filter_map(|(n, o)| source(n, o.as_deref()))
+                .collect()
+        };
         rows[k].binding = if single && wired.len() == 1 {
             Binding::Wire
-        } else if crate::ports::is_literal(v)
+        } else if constant
+            || crate::ports::is_literal(v)
             // A vector of numbers (#173): a drag field per component.
             || matches!(widgets::parse(&vt, rows[k].ty), Some(widgets::Lit::Vec(..)))
             || (matches!(v.kind, ExprKind::Name(_)) && rows[k].options.contains(&vt.as_str()))
@@ -801,7 +823,12 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
             let (nx, ny) = crate::instances::NEW_OFFSET;
             let ((dx, dy), auto) = match offset {
                 Some(o) => (o, false),
-                None => ((nx as f64, ny as f64), true),
+                // Below the statement's other implicit nodes, so `uv` and
+                // `tau` without offsets do not sit on top of each other.
+                None => {
+                    let below = here.borrow().len() as f64 * f64::from(DUPLICATE_STEP);
+                    ((nx as f64, ny as f64 + below), true)
+                }
             };
             let i = *here.borrow_mut().entry(iname).or_insert_with(|| {
                 make(Some(crate::instances::Instance {
@@ -1012,6 +1039,10 @@ pub fn build(src: &str, compiled: &Compiled) -> Graph {
                 node.op = op_of(&s.value);
                 let mut names = Vec::new();
                 refs(&s.value, &blocks, &mut names);
+                // A param's value is a constant: `pi` in it is no wire.
+                if kind == StmtKind::Param {
+                    names.retain(|(n, _)| implicit_type(n).is_none());
+                }
                 for (name, output) in &names {
                     if let Some((from, out)) =
                         source(&mut g.nodes, &by_name, name, output.as_deref())
@@ -1139,7 +1170,12 @@ pub fn subtitle(n: &Node) -> String {
     match n.kind {
         // Placed from the palette, not in the text yet (#97).
         None if n.transient.is_some() => crate::instances::TRANSIENT_HINT.into(),
-        None => "input".into(),
+        // A constant shows its value (#177).
+        None => match n.name.as_str() {
+            "pi" => "π = 3.14159".into(),
+            "tau" => "τ = 6.28318".into(),
+            _ => "input".into(),
+        },
         Some(StmtKind::Param) => {
             ty(n.outputs.first()).map_or("param".into(), |t| format!("param {t}"))
         }
@@ -1851,6 +1887,67 @@ out o = height + soft + chain + n + d
         // A splat is not one number per component: it keeps its chip.
         assert_eq!(bw.inputs[1].binding, Binding::Chip("vec2(0.5)".into()));
         assert_eq!(bw.inputs[2].binding, Binding::Expr("vec2(0.1, 0.1)".into()));
+    }
+
+    /// #177: a bare `pi` or `tau` is a wire from the reader's own constant
+    /// node, showing its value; a constant expression of them is a value
+    /// field with no edge; a param's value is never wired.
+    #[test]
+    fn constants_are_nodes_and_constant_expressions_values() {
+        let g = graph(
+            "param turn: float = tau / 4 in 0.0..tau
+             let a = rotate(uv, pi)
+             let b = rotate(uv, tau / 4)
+             let c = sin(uv.x * tau)
+             out o = a.x + b.x + c + turn
+",
+        );
+        let (a, an) = find(&g, "a", Some(StmtKind::Let));
+        assert_eq!(an.inputs[1].binding, Binding::Wire);
+        let from = |to: usize, input: usize| -> Vec<&str> {
+            g.edges
+                .iter()
+                .filter(|e| e.to == to && e.input == input)
+                .map(|e| g.nodes[e.from].name.as_str())
+                .collect()
+        };
+        assert_eq!(from(a, 1), ["pi"]);
+        let pi = g
+            .edges
+            .iter()
+            .find(|e| e.to == a && e.input == 1)
+            .unwrap()
+            .from;
+        assert_eq!(g.nodes[pi].outputs[0].ty, Some(Type::Float));
+        assert_eq!(subtitle(&g.nodes[pi]), "π = 3.14159");
+        // `uv` and `pi` of one reader, without offsets, do not overlap.
+        let at = |name: &str| {
+            let e = g
+                .edges
+                .iter()
+                .find(|e| e.to == a && g.nodes[e.from].name == name);
+            g.nodes[e.unwrap().from].instance.as_ref().unwrap().offset
+        };
+        assert_ne!(at("uv"), at("pi"));
+        let (b, bn) = find(&g, "b", Some(StmtKind::Let));
+        assert_eq!(bn.inputs[1].binding, Binding::Expr("tau / 4".into()));
+        assert!(from(b, 1).is_empty());
+        // Nor a `tau` node of its own.
+        let owned = |name: &str| {
+            g.nodes.iter().any(|n| {
+                n.name == name
+                    && n.instance
+                        .as_ref()
+                        .is_some_and(|i| g.nodes[i.owner].name == "b")
+            })
+        };
+        assert!(owned("uv") && !owned("tau"));
+        // Inside a chip, `tau` is a read like any other.
+        let (c, cn) = find(&g, "c", Some(StmtKind::Let));
+        assert_eq!(cn.inputs[0].binding, Binding::Chip("uv.x * tau".into()));
+        assert_eq!(from(c, 0), ["uv", "tau"]);
+        let (turn, _) = find(&g, "turn", Some(StmtKind::Param));
+        assert!(g.edges.iter().all(|e| e.to != turn));
     }
 
     #[test]

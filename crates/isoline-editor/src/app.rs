@@ -4083,7 +4083,7 @@ Ctrl+Shift+O (NORMAL): choose a file
                                 &format!("{shown:>8}"),
                                 &shown,
                                 like,
-                            ) && let Ok(v) = typed.parse::<f64>()
+                            ) && let Some(v) = widgets::value(&typed)
                             {
                                 change = Some((i, k, v));
                             }
@@ -5101,12 +5101,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "add a node or an out wired from that output (hover the port); on a vec2 input, a uv or texel node of its own wired into it",
             ),
             (
+                "click pi or tau in the list",
+                "under constant: a node of its own showing its value, kept once wired into a float input (saved on that node as #[pi(dx, dy)]); otherwise as a uv node, below",
+            ),
+            (
                 "click uv or texel in the list",
                 "under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. A uv / texel node moves only when selected, not with the nodes it feeds; nodes added or wired from it share it. Del on it disconnects every node it feeds (an argument whose default is uv goes back to its default)",
             ),
             (
                 "↑ / ↓ / Enter / Esc",
-                "in the add-node list: type to filter, pick (or hover), insert, close; or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles",
+                "in the add-node list: type to filter, pick (or hover), insert, close; an operator symbol, + - * / or %, lists its operator first (add, subtract then negate, multiply, divide, mod); or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles",
             ),
         ],
     ),
@@ -5200,7 +5204,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "click a value",
-                "type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); also in the params pane",
+                "type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); a float also takes pi, tau and arithmetic on them (tau / 4), kept as written and shown as its value; also in the params pane",
             ),
             (
                 "Tab / Shift+Tab",

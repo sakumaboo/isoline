@@ -27,7 +27,7 @@ and `mcp`. Every command exits with 0 (success), 1 (diagnostics), 2 (usage) or
   - [`isoline graph rm`](#isoline-graph-rm): Delete nodes by the editor's rules: their readers get a literal default; uv@CONSUMER deletes an implicit value's node
   - [`isoline graph rename`](#isoline-graph-rename): Rename a node and every reference to it, scope-aware
   - [`isoline graph mv`](#isoline-graph-mv): Move a node to canvas position X,Y (snapped to the grid)
-  - [`isoline graph wire`](#isoline-graph-wire): Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv or texel
+  - [`isoline graph wire`](#isoline-graph-wire): Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv, texel, pi or tau
   - [`isoline graph unwire`](#isoline-graph-unwire): Remove the wire into TO.INPUT (or onto TO): the input reverts as in the editor
   - [`isoline graph set`](#isoline-graph-set): Set TO (NODE.INPUT) to a literal, checked like the editor's widgets (`0.25`, `4`, `#ff8800`, `rgb8(255, 136, 0)`, `0.5, 0.5`), or to an expression (`k * 2`, `fbm(uv) * 0.5`)
   - [`isoline graph set-code`](#isoline-graph-set-code): Replace a node's code: its whole statement (`let a = …`, `block b(…) { … }`), or for a let, out, param or pass just the expression after `=`. Checked like every edit: the result must compile
@@ -328,7 +328,7 @@ Arguments:
 
 Options:
       --search <TEXT>
-          List only the builtins whose name or doc contains TEXT (any case)
+          List only the builtins whose name or doc contains TEXT (any case); an operator symbol (+ - * / %) lists its operator nodes
 
       --category <CATEGORY>
           List only the builtins of this category
@@ -363,7 +363,7 @@ Commands:
   rm             Delete nodes by the editor's rules: their readers get a literal default; uv@CONSUMER deletes an implicit value's node
   rename         Rename a node and every reference to it, scope-aware
   mv             Move a node to canvas position X,Y (snapped to the grid)
-  wire           Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv or texel
+  wire           Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv, texel, pi or tau
   unwire         Remove the wire into TO.INPUT (or onto TO): the input reverts as in the editor
   set            Set TO (NODE.INPUT) to a literal, checked like the editor's widgets (`0.25`, `4`, `#ff8800`, `rgb8(255, 136, 0)`, `0.5, 0.5`), or to an expression (`k * 2`, `fbm(uv) * 0.5`)
   set-code       Replace a node's code: its whole statement (`let a = …`, `block b(…) { … }`), or for a let, out, param or pass just the expression after `=`. Checked like every edit: the result must compile
@@ -704,7 +704,7 @@ Options:
 ## isoline graph wire
 
 ```text
-Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv or texel
+Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv, texel, pi or tau
 
 Usage: isoline graph wire [OPTIONS] <FILE> <FROM> <TO>
 

@@ -655,7 +655,7 @@ fn default_at(m: &Model, from: Option<usize>) -> (i64, i64) {
 
 /// `wire SRC[.OUT] DST[.INPUT]`: into an input row (a block, call or
 /// expression node), or onto a plain node's body (an `out`, a plain `let`),
-/// as the canvas decides. `SRC` may be `uv` or `texel`: the consumer gets
+/// as the canvas decides. `SRC` may be `uv`, `texel`, `pi` or `tau`: the consumer gets
 /// its own node of it (#97).
 fn wire(m: &Model, from: &str, to: &str) -> Result<(String, Step), String> {
     let g = &m.graph;
@@ -668,9 +668,10 @@ fn wire(m: &Model, from: &str, to: &str) -> Result<(String, Step), String> {
     {
         let arg = arg.ok_or_else(|| format!("wire {name} into an input: {dst}.INPUT"))?;
         let k = input(g, t, arg)?;
-        if !instances::takes_implicit(&g.nodes[t], k) {
+        if !instances::takes_value(&g.nodes[t], k, name) {
+            let ty = isoline_edit::graph::implicit_type(name).map_or("?", |t| t.name());
             return Err(format!(
-                "{dst}.{arg} doesn't take a {name} node (not a vec2 input, or already wired)"
+                "{dst}.{arg} doesn't take a {name} node (not a {ty} input, or already wired)"
             ));
         }
         let w = Wire::Implicit {

@@ -104,7 +104,10 @@ feeds it.
 - `Tab`, or a double-click on empty canvas, opens the add-node list at the cursor:
   builtins by category, "empty block", the file's `fn`s, params of each type, an
   `out`, and expressions (`add`, `subtract`, `multiply`, `divide`, `mod`, `negate`,
-  `min`, `max`, `mix`). Type to filter, `↑` / `↓` or hover to pick, `Enter` to add.
+  `min`, `max`, `mix`), `uv` and `texel` under **input**, and `pi` and `tau` under
+  **constant**. Type to filter, `↑` / `↓` or hover to pick, `Enter` to add. An
+  operator symbol finds its operator: `+` lists `add`, `-` lists `subtract` then
+  `negate`, and `*`, `/` and `%` list `multiply`, `divide` and `mod`.
 - The `+` on a hovered output port opens the list from that port: it shows only nodes
   with an input that takes the port's type, and wires the new node from it.
   The wire goes into the first input that takes the type as it is; when only an
@@ -174,6 +177,11 @@ Type a formula into the add-node list to add it as a `let`:
   `Ctrl` ×10). An invalid value turns red and is not set: an `int` takes a whole
   number, a `float` any finite number, a colour a hex literal, a `vec2` `vec2(x, y)`
   or `x, y`. The params pane works the same way.
+- **Constants.** A `float` also takes `pi` and `tau` and arithmetic on them: `-pi`,
+  `tau / 4`, `(pi + 1) * 0.5`. The text keeps the expression (formatted: `tau/4` is
+  written `tau / 4`), and the field shows its value, `1.5708`; hover it to see the
+  expression. Scrubbing or nudging writes the number in its place. A bare `pi` is a
+  wire from a `pi` node (see below). In the params pane, the value is used.
 - **Enum arguments** (`basis=perlin`) are dropdowns.
 - **Colours.** Every colour literal and every colour call with literal arguments
   (`rgb8(255, 136, 0)`, `hsv(0.1, 0.8, 0.9)`, `hex("#f80")`) has a swatch: on its node
@@ -251,6 +259,17 @@ of it. The same goes for `texel`.
   argument whose default is `uv` (such as `fbm`'s `p`) goes back to its default.
 - **Adding.** Pick `uv` or `texel` under **input** in the add-node list. The new node
   is kept only once you wire it.
+
+### Constant nodes
+
+`pi` (π = 3.14159…) and `tau` (τ = 2π = 6.28318…) are nodes in the same way, under
+**constant** in the add-node list, and show their value under them. Wire one into a
+`float` input: the text reads `rotate(uv, pi)`, and the node is stored on the reader
+as `#[pi(dx, dy)]`. They are shared, moved and deleted like `uv` nodes. Deleting
+one gives the input a `0.0`. A node that reads `pi` inside an expression
+(`sin(uv.x * tau)`) gets a `tau` node wired into it, below its `uv` node. A
+constant expression given as a value (`tau / 4`) is a value field, not a node, and a
+param's value is never wired.
 
 ## The code pane
 

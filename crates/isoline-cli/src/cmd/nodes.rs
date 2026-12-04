@@ -19,7 +19,8 @@ pub struct NodesArgs {
     target: Option<String>,
     /// With a graph file: the block or `fn` to show
     name: Option<String>,
-    /// List only the builtins whose name or doc contains TEXT (any case)
+    /// List only the builtins whose name or doc contains TEXT (any case); an
+    /// operator symbol (+ - * / %) lists its operator nodes
     #[arg(long, value_name = "TEXT")]
     search: Option<String>,
     /// List only the builtins of this category
@@ -356,13 +357,29 @@ fn builtins(term: &Term, args: &NodesArgs) -> u8 {
                 b.name.to_lowercase().contains(t) || b.doc.to_lowercase().contains(t)
             })
     };
+    // An operator symbol stands for its operator nodes, as in the editor's
+    // add-node list (#166).
+    let ops = match (&args.search, &args.category) {
+        (Some(t), None) => isoline_edit::palette::operator(t),
+        _ => &[],
+    };
     match args.target.as_deref() {
         None if as_json => {
-            let all: Vec<Value> = CATALOGUE.iter().filter(keep).map(builtin_json).collect();
+            let mut all: Vec<Value> = ops
+                .iter()
+                .map(|(name, form)| json!({"name": name, "category": "operator", "form": form}))
+                .collect();
+            all.extend(CATALOGUE.iter().filter(keep).map(builtin_json));
             outln!("{}", Value::Array(all));
             0
         }
         None => {
+            if !ops.is_empty() {
+                outln!("{}", term.dim("── operator "));
+                for (name, form) in ops {
+                    outln!("  {form:<8} {name}");
+                }
+            }
             for cat in Category::ALL {
                 let of: Vec<&Builtin> = CATALOGUE
                     .iter()

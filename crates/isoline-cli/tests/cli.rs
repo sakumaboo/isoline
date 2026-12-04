@@ -393,6 +393,20 @@ fn ir_and_nodes() {
     let (code, _, err) = run(bin().args(["nodes", "smoth_union"]));
     assert_eq!(code, 2);
     assert!(err.contains("did you mean `smooth_union`?"));
+    // #166: an operator symbol lists its operator nodes, as the editor's
+    // add-node list does.
+    let (code, out, _) = run(bin().args(["nodes", "--search", "-"]));
+    assert_eq!(code, 0);
+    let sub = out.find("a - b    subtract").expect(&out);
+    assert!(
+        out.find("-a       negate").is_some_and(|n| n > sub),
+        "{out}"
+    );
+    let (code, out, _) = run(bin().args(["nodes", "--search", "%", "--json"]));
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v[0]["name"], "mod");
+    assert_eq!(v[0]["category"], "operator");
 }
 
 #[test]

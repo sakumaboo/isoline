@@ -349,7 +349,7 @@ diff.
 | `collapsed` | none | Draw the node folded to its header. |
 | `color(#hex)` | one colour literal | Tint the node's header. |
 | `doc("…")` | one string | A description, shown in the node's tooltip and in hover help. |
-| `uv(dx, dy)`, `texel(dx, dy)` | two number literals, possibly negated | Where the item's own `uv` (or `texel`) node sits, relative to the item's node. The default is `(-160, 0)`. Ignored when the item does not read that value. |
+| `uv(dx, dy)`, `texel(dx, dy)`, `pi(dx, dy)`, `tau(dx, dy)` | two number literals, possibly negated | Where the item's own `uv` (or `texel`, `pi`, `tau`) node sits, relative to the item's node. The default is `(-160, 0)`, each further one 60 lower. Ignored when the item does not read that value. |
 
 - Any attribute may appear on any item; the editor ignores those that mean nothing
   there (for example `preview` on a `set`, or `pos` on a `fn`).

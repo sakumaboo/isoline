@@ -324,6 +324,105 @@ fn number(t: &str) -> Option<(f64, bool)> {
     Some((v, !digits.contains('.')))
 }
 
+/// The value of `t` when it is a constant expression of the language's
+/// constants (#177): numbers, `pi` and `tau`, unary minus, `+ - * /` and
+/// parentheses, naming `pi` or `tau` at least once (`pi`, `-pi`, `tau / 4`,
+/// `(pi + 1) * 0.5`). `None` for anything else, a plain number included: a
+/// value field shows the result and keeps the text as written.
+pub fn constant(t: &str) -> Option<f64> {
+    struct Eval<'a> {
+        s: &'a [u8],
+        i: usize,
+        named: bool,
+    }
+    impl Eval<'_> {
+        fn peek(&mut self) -> Option<u8> {
+            while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+                self.i += 1;
+            }
+            self.s.get(self.i).copied()
+        }
+        fn run(&mut self, pred: impl Fn(u8) -> bool) -> &str {
+            let from = self.i;
+            while self.s.get(self.i).is_some_and(|&c| pred(c)) {
+                self.i += 1;
+            }
+            std::str::from_utf8(&self.s[from..self.i]).unwrap_or("")
+        }
+        fn sum(&mut self) -> Option<f64> {
+            let mut v = self.product()?;
+            while let Some(op @ (b'+' | b'-')) = self.peek() {
+                self.i += 1;
+                let r = self.product()?;
+                v = if op == b'+' { v + r } else { v - r };
+            }
+            Some(v)
+        }
+        fn product(&mut self) -> Option<f64> {
+            let mut v = self.unary()?;
+            while let Some(op @ (b'*' | b'/')) = self.peek() {
+                self.i += 1;
+                let r = self.unary()?;
+                v = if op == b'*' { v * r } else { v / r };
+            }
+            Some(v)
+        }
+        fn unary(&mut self) -> Option<f64> {
+            match self.peek()? {
+                b'-' => {
+                    self.i += 1;
+                    Some(-self.unary()?)
+                }
+                b'(' => {
+                    self.i += 1;
+                    let v = self.sum()?;
+                    (self.peek()? == b')').then_some(())?;
+                    self.i += 1;
+                    Some(v)
+                }
+                c if c.is_ascii_digit() || c == b'.' => {
+                    number(self.run(|c| c.is_ascii_digit() || c == b'.')).map(|(v, _)| v)
+                }
+                c if c.is_ascii_alphabetic() => {
+                    let v = match self.run(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                        "pi" => std::f64::consts::PI,
+                        "tau" => std::f64::consts::TAU,
+                        _ => return None,
+                    };
+                    self.named = true;
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+    }
+    let mut e = Eval {
+        s: t.as_bytes(),
+        i: 0,
+        named: false,
+    };
+    let v = e.sum()?;
+    (e.peek().is_none() && e.named && v.is_finite()).then_some(v)
+}
+
+/// Constant expression `t` ([`constant`]) as `isoline fmt` writes it
+/// (`tau/4` → `tau / 4`).
+fn constant_text(t: &str) -> Option<String> {
+    constant(t)?;
+    let f = isoline_lang::fmt::format(&format!("let x = {}\n", t.trim())).ok()?;
+    Some(f.strip_prefix("let x = ")?.trim_end().to_string())
+}
+
+/// The value of number field text `t`: a number, or a constant expression
+/// ([`constant`]).
+pub fn value(t: &str) -> Option<f64> {
+    let t = t.trim();
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .or_else(|| constant(t))
+}
+
 /// The components of vector literal `t` (`vec2(x, y)`, `vec3(…)` or
 /// `vec4(…)`, spaces allowed, one plain number per component: no splat), as
 /// the byte range of each component's text in `t` (a minus included) and
@@ -376,8 +475,9 @@ fn vec_type(n: usize) -> Type {
 /// The widget literal in `text` (a binding's source), for an input of type
 /// `ty`: a number for a `float`, `int` or untyped input, a colour literal
 /// for a `color`, `vec4` or untyped input, a `vec2`/`vec3`/`vec4` literal
-/// ([`components`]) for an input of its type or an untyped one. `None` for
-/// anything else.
+/// ([`components`]) for an input of its type or an untyped one, the value
+/// of a constant expression ([`constant`]) for a `float` or untyped input.
+/// `None` for anything else.
 pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
     let t = text.trim();
     if t.starts_with("vec") {
@@ -392,6 +492,10 @@ pub fn parse(text: &str, ty: Option<Type>) -> Option<Lit> {
             return None;
         }
         return Hex::parse(t).map(Lit::Color);
+    }
+    // `pi`, `tau / 4` (#177): a float, shown as its value.
+    if let Some(v) = constant(t) {
+        return matches!(ty, None | Some(Type::Float)).then_some(Lit::Float(v));
     }
     let (v, int) = number(t)?;
     match ty {
@@ -454,7 +558,8 @@ pub fn format_float(v: f64, q: f64) -> String {
 
 /// The literal text for `typed`, checked against the kind of `like` (#86):
 /// an int takes a whole number, a float any finite number (written with a
-/// decimal point), a colour a hex literal (as typed), a `vecN` `vecN(…)` or
+/// decimal point) or a constant expression of `pi` and `tau` ([`constant`],
+/// written as an expression, #177), a colour a hex literal (as typed), a `vecN` `vecN(…)` or
 /// its components alone (`x, y`). `Err` says what was expected; nothing is
 /// committed then.
 pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
@@ -473,7 +578,11 @@ pub fn checked(typed: &str, like: Lit) -> Result<String, String> {
             }
             Ok((v as i64).to_string())
         }
-        Lit::Float(_) => Ok(shortest(num(t)?)),
+        // A constant expression is kept as written, formatted (#177).
+        Lit::Float(_) => match constant_text(t) {
+            Some(e) => Ok(e),
+            None => Ok(shortest(num(t)?)),
+        },
         Lit::Color(_) => match Hex::parse(t) {
             Some(_) => Ok(t.to_string()),
             None => Err(format!(
@@ -907,6 +1016,54 @@ mod tests {
             .iter()
             .position(|s| s.name.name == name && s.kind == StmtKind::Block)
             .unwrap()
+    }
+
+    /// #177: a constant expression of `pi` and `tau` is a float field
+    /// showing its value; typed, it is kept as an expression, formatted.
+    #[test]
+    fn constants_in_value_fields() {
+        use std::f64::consts::{PI, TAU};
+        for (t, v) in [
+            ("pi", PI),
+            ("tau", TAU),
+            ("-pi", -PI),
+            ("pi / 2", PI / 2.0),
+            ("tau/4", TAU / 4.0),
+            (" (pi + 1) * 0.5 ", (PI + 1.0) * 0.5),
+            ("- -tau", TAU),
+            ("2 * pi - 1", 2.0 * PI - 1.0),
+        ] {
+            assert_eq!(constant(t), Some(v), "{t}");
+            assert_eq!(parse(t, Some(Type::Float)), Some(Lit::Float(v)), "{t}");
+            assert_eq!(parse(t, None), Some(Lit::Float(v)), "{t}");
+            assert_eq!(value(t), Some(v), "{t}");
+        }
+        // No `pi` or `tau`, an unknown name, bad syntax: not a constant.
+        for no in [
+            "0.5", "1 + 2", "pi2", "2pi", "pi(", "(pi", "pi +", "e", "uv.x", "pi % 2", "",
+        ] {
+            assert_eq!(constant(no), None, "{no:?}");
+        }
+        assert_eq!(constant("pi / 0"), None, "not finite");
+        // Only a float (or untyped) input takes one.
+        assert_eq!(parse("pi", Some(Type::Int)), None);
+        assert_eq!(parse("pi", Some(Type::Vec2)), None);
+        assert_eq!(value("0.25"), Some(0.25));
+        let ok = |t: &str| checked(t, Lit::Float(0.5)).unwrap();
+        assert_eq!(ok(" pi "), "pi");
+        assert_eq!(ok("-pi"), "-pi");
+        assert_eq!(ok("tau/4"), "tau / 4");
+        assert_eq!(ok("pi/2"), "pi / 2");
+        assert!(checked("pi", Lit::Int(0)).is_err());
+        assert!(checked("pi * x", Lit::Float(0.0)).is_err());
+        // Written into the file, each compiles and stays fmt-clean.
+        let t = example();
+        let file = compiled(&t).file;
+        let mask = block(&t, "mask");
+        for typed in ["pi", "-pi", "tau/4", "(pi + 1) * 0.5"] {
+            let lit = checked(typed, Lit::Float(0.004)).unwrap();
+            clean(&set_literal(&t, &file, mask, 1, &lit).unwrap());
+        }
     }
 
     /// Typed values written into the file compile and stay fmt-clean.
