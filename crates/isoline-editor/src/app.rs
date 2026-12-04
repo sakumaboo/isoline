@@ -52,7 +52,7 @@ const CODE_ID: &str = "isoline-code";
 const CODE_RENAME_ID: &str = "isoline-code-rename";
 /// The Export dialog's content width, its label column and the room its
 /// folder field leaves for the Browse… button (#156).
-const EXPORT_W: f32 = 620.0;
+const EXPORT_W: f32 = 760.0;
 /// The command palette's width, on a window wide enough for it (#193).
 const PALETTE_W: f32 = 520.0;
 /// The palette's command column, in characters: the marker, `:` and the
@@ -3410,7 +3410,9 @@ Ctrl+Shift+O (NORMAL): choose a file
             | canvas::NodeOp::Materialise(s)
             | canvas::NodeOp::MakePlain(s)
             | canvas::NodeOp::Rename { stmt: s, .. }
-            | canvas::NodeOp::Collapse { stmt: s, .. } => broken(*s),
+            | canvas::NodeOp::Collapse { stmt: s, .. }
+            | canvas::NodeOp::Export { stmt: s, .. }
+            | canvas::NodeOp::Size { stmt: s, .. } => broken(*s),
         };
         if refused {
             self.message = Some((
@@ -3563,6 +3565,23 @@ Ctrl+Shift+O (NORMAL): choose a file
                 let t = placement::set_flag(text, &compiled.file, stmt, "collapsed", on);
                 let verb = if on { "collapsed" } else { "expanded" };
                 Ok((t, format!("{verb} {}", name(stmt)), String::new()))
+            }
+            canvas::NodeOp::Export { stmt, on } => {
+                let t = placement::set_export(text, &compiled.file, stmt, on);
+                let label = if on {
+                    format!("exported {}", name(stmt))
+                } else {
+                    format!("made {} preview-only", name(stmt))
+                };
+                Ok((t, label, String::new()))
+            }
+            canvas::NodeOp::Size { stmt, size } => {
+                let t = placement::set_size(text, &compiled.file, stmt, size);
+                let label = match size {
+                    Some((w, h)) => format!("sized {} {w}×{h}", name(stmt)),
+                    None => format!("{} follows the bake size", name(stmt)),
+                };
+                Ok((t, label, String::new()))
             }
         };
         match result {
@@ -3863,8 +3882,25 @@ Ctrl+Shift+O (NORMAL): choose a file
 
     fn preview_pane(&mut self, ui: &mut Ui) {
         // A horizontal row is at least a control tall (`interact_size`).
-        let tabs_h = theme::row_height(ui).max(theme::ROW_H) + theme::GAP_S;
+        // The output tabs take as many rows as they need (#152, #215).
         let avail = ui.available_rect_before_wrap();
+        let tabs = self.output_tabs();
+        let row = theme::row_height(ui).max(theme::ROW_H);
+        let ch = theme::char_width(ui);
+        let gap = ui.spacing().item_spacing.x;
+        let widths: Vec<f32> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let label = format!("[{}]{}", i + 1, t.name).chars().count() as f32 * ch;
+                let size = t.size.as_ref().map_or(0.0, |s| {
+                    gap + s.chars().count() as f32 * ch * (theme::FONT_SIZE - 2.0)
+                        / theme::FONT_SIZE
+                });
+                TAB_EYE_W + gap + label + size + gap + theme::GAP_S
+            })
+            .collect();
+        let tabs_h = tab_rows(&widths, avail.width()) as f32 * row + theme::GAP_S;
         let (square, img) = preview_rects(avail, tabs_h, self.doc.size);
         let p = ui.painter_at(avail);
         p.rect_filled(img, CornerRadius::ZERO, theme::PANEL);
@@ -3926,7 +3962,9 @@ Ctrl+Shift+O (NORMAL): choose a file
             );
             p.galley(r.min + theme::PAD_BUTTON, g, BG);
         }
-        // Output tabs: [1]height [2]normal …
+        // Output tabs: [1]height [2]normal …, each with its export eye
+        // and size (#152, #215); a preview-only output is dimmed.
+        let mut toggle: Option<canvas::NodeOp> = None;
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
                 pos2(avail.left(), square.bottom() + theme::GAP_S),
@@ -3934,19 +3972,98 @@ Ctrl+Shift+O (NORMAL): choose a file
             )),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, (name, _)) in self.output_names().iter().enumerate() {
-                        let color = if i == self.output { ACCENT } else { DIM };
-                        let text = egui::RichText::new(format!("[{}]{name}", i + 1)).color(color);
-                        if ui
-                            .add(egui::Label::new(text).sense(Sense::click()))
-                            .clicked()
+                    for (i, t) in tabs.iter().enumerate() {
+                        // Each tab wraps as one piece, its eye with its name.
+                        if i > 0 && ui.available_width() < widths[i] {
+                            ui.end_row();
+                        }
+                        let here = i == self.output;
+                        let color = match (here, t.export) {
+                            (true, true) => ACCENT,
+                            (true, false) => ACCENT.gamma_multiply(0.55),
+                            (false, true) => DIM,
+                            (false, false) => DIM.gamma_multiply(0.5),
+                        };
+                        let (eye, resp) =
+                            ui.allocate_exact_size(vec2(TAB_EYE_W, 10.0), Sense::click());
+                        canvas::draw_eye(ui.painter(), eye, t.export, resp.hovered(), 1.0);
+                        let resp = resp.on_hover_text(if t.export {
+                            "exported by build, F5 and Export · click: preview-only"
+                        } else {
+                            "preview-only: build, F5 and Export skip it · click: export"
+                        });
+                        if resp.clicked()
+                            && let Some(stmt) = t.stmt
                         {
+                            toggle = Some(canvas::NodeOp::Export {
+                                stmt,
+                                on: !t.export,
+                            });
+                        }
+                        let text =
+                            egui::RichText::new(format!("[{}]{}", i + 1, t.name)).color(color);
+                        let label = ui.add(egui::Label::new(text).sense(Sense::click()));
+                        let label = match &t.size {
+                            Some(size) => label.on_hover_text(format!("export size: {size}")),
+                            None => label,
+                        };
+                        if label.clicked() {
                             self.set_output(i);
                         }
+                        if let Some(size) = &t.size {
+                            ui.label(
+                                egui::RichText::new(size)
+                                    .color(DIM.gamma_multiply(0.8))
+                                    .size(theme::FONT_SIZE - 2.0),
+                            );
+                        }
+                        ui.add_space(theme::GAP_S);
                     }
                 });
             },
         );
+        if let Some(op) = toggle {
+            self.node_op(op);
+        }
+    }
+
+    /// [`App::output_tabs`] for the session's `state` (#152, #215).
+    pub(crate) fn output_tabs_json(&self) -> serde_json::Value {
+        let file = &self.doc.compiled.file;
+        let own = isoline_lang::outputs::out_settings(file);
+        self.output_tabs()
+            .iter()
+            .map(|t| {
+                let size = own.iter().find(|o| o.name == t.name).and_then(|o| o.size);
+                serde_json::json!({
+                    "output": t.name,
+                    "export": t.export,
+                    "size": size.map(|(w, h)| [w, h]),
+                })
+            })
+            .collect()
+    }
+
+    /// Each output as its preview tab shows it (#152, #215).
+    fn output_tabs(&self) -> Vec<OutputTab> {
+        let file = &self.doc.compiled.file;
+        self.output_names()
+            .into_iter()
+            .map(|(name, _)| {
+                let at = file.stmts.iter().position(|s| {
+                    s.kind == isoline_lang::ast::StmtKind::Out && s.name.name == name
+                });
+                let o = at.map(|k| isoline_lang::outputs::of_stmt(&file.stmts[k]));
+                OutputTab {
+                    export: o.as_ref().is_none_or(|o| o.export),
+                    size: o.as_ref().map(canvas::size_readout),
+                    // Not while the text does not parse: the statements
+                    // may not be the outputs shown.
+                    stmt: at.filter(|_| !self.doc.compiled.outputs.is_empty()),
+                    name,
+                }
+            })
+            .collect()
     }
 
     fn params_pane(&mut self, ui: &mut Ui) {
@@ -4505,10 +4622,13 @@ Ctrl+Shift+O (NORMAL): choose a file
         let stem = graph
             .as_deref()
             .map_or_else(|| "untitled".to_string(), export::stem_of);
+        // Checkboxes and sizes start from the graph's `#[export]` and
+        // `#[size]` (#152, #215).
+        let own = isoline_lang::outputs::out_settings(&self.doc.compiled.file);
         let settings = match self.export_memory.get(&graph) {
             Some(s) => {
                 let mut s = s.clone();
-                s.sync(&stem, &outputs);
+                s.sync(&stem, &outputs, &own);
                 s
             }
             None => {
@@ -4517,14 +4637,14 @@ Ctrl+Shift+O (NORMAL): choose a file
                     export::existing_target(&m, g)
                 });
                 match target {
-                    Some(t) => export::Settings::from_target(&stem, &outputs, &t),
+                    Some(t) => export::Settings::from_target(&stem, &outputs, &own, &t),
                     None => {
                         let backend = match self.backend {
                             PreviewBackend::Cpu => export::BACKENDS[0],
                             PreviewBackend::Gpu => export::BACKENDS[1],
                             PreviewBackend::Auto => export::BACKENDS[2],
                         };
-                        export::Settings::fresh(&stem, &outputs, self.doc.size, backend)
+                        export::Settings::fresh(&stem, &outputs, &own, self.doc.size, backend)
                     }
                 }
             }
@@ -4594,11 +4714,14 @@ Ctrl+Shift+O (NORMAL): choose a file
             .insert(Some(graph.clone()), d.settings.clone());
         let job = export::Job::new(&graph, d.settings);
         let n = job.settings.rows.iter().filter(|r| r.on).count();
-        let what = format!(
+        let mut what = format!(
             "exporting {n} output(s) of {} at {}",
             self.doc.name(),
             export::size_text(job.settings.size).replace('x', "×")
         );
+        if job.settings.scale != 1.0 {
+            what.push_str(&format!(" ×{}", export::scale_text(job.settings.scale)));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(export::run(&job));
@@ -4671,6 +4794,8 @@ Ctrl+Shift+O (NORMAL): choose a file
                 let export::Dialog {
                     settings: s,
                     size: sz,
+                    row_sizes,
+                    scale,
                     stem,
                     graph_dir,
                     remember_at,
@@ -4762,6 +4887,24 @@ Ctrl+Shift+O (NORMAL): choose a file
                             };
                         });
                         ui.end_row();
+                        // The multiplier (#215): every output's size times it.
+                        ui.colored_label(DIM, "scale");
+                        ui.horizontal(|ui| {
+                            for (v, label) in export::SCALES {
+                                if ui.selectable_label(s.scale == v, label).clicked() {
+                                    s.scale = v;
+                                    *scale = export::scale_text(v);
+                                }
+                            }
+                            let t = ui.add(
+                                egui::TextEdit::singleline(scale)
+                                    .hint_text("factor")
+                                    .desired_width(48.0),
+                            )
+                            .on_hover_text("any factor, such as 3 or 1/3");
+                            text_ids.push(t.id);
+                        });
+                        ui.end_row();
                         ui.colored_label(DIM, "backend");
                         ui.horizontal(|ui| {
                             for b in export::BACKENDS {
@@ -4775,13 +4918,19 @@ Ctrl+Shift+O (NORMAL): choose a file
                 ui.add_space(theme::GAP_L);
                 ui.colored_label(DIM, "outputs");
                 ui.add_space(theme::GAP_XS);
+                let (base, factor) = (s.size, s.scale);
                 egui::Grid::new("isoline-export-outputs")
-                    .num_columns(5)
+                    .num_columns(7)
                     .spacing([theme::GAP_L, theme::GAP_S])
                     .show(ui, |ui| {
-                        for r in &mut s.rows {
+                        for (r, size) in s.rows.iter_mut().zip(row_sizes.iter_mut()) {
                             let name = r.name.clone();
-                            ui.checkbox(&mut r.on, name);
+                            let tip = if r.graph_on {
+                                "exported by the graph"
+                            } else {
+                                "preview-only in the graph (#[export(false)])"
+                            };
+                            ui.checkbox(&mut r.on, name).on_hover_text(tip);
                             ui.colored_label(DIM, r.ty.name());
                             ui.horizontal(|ui| {
                                 for f in export::FORMATS {
@@ -4800,6 +4949,24 @@ Ctrl+Shift+O (NORMAL): choose a file
                                     }
                                 }
                             });
+                            // Its own size (#215), empty for the dialog's,
+                            // then what is written after the multiplier.
+                            let z = ui
+                                .add_enabled(
+                                    r.on,
+                                    egui::TextEdit::singleline(size)
+                                        .hint_text(export::size_text(base))
+                                        .desired_width(72.0),
+                                )
+                                .on_hover_text("its own size, N or WxH; empty for the size above");
+                            text_ids.push(z.id);
+                            let at = r.export_size(base, factor);
+                            ui.add_enabled(
+                                r.on,
+                                egui::Label::new(
+                                    egui::RichText::new(format!("→ {}×{}", at.0, at.1)).color(DIM),
+                                ),
+                            );
                             let t = ui.add_enabled(
                                 r.on,
                                 egui::TextEdit::singleline(&mut r.file)
@@ -6141,6 +6308,34 @@ mod help_tests {
     }
 }
 
+/// A preview tab's export eye's width (#152).
+const TAB_EYE_W: f32 = 16.0;
+
+/// The rows tabs `widths` wide take in `room`, each tab whole on its row.
+fn tab_rows(widths: &[f32], room: f32) -> usize {
+    let mut rows = 1;
+    let mut used = 0.0;
+    for &w in widths {
+        if used > 0.0 && used + w > room {
+            rows += 1;
+            used = 0.0;
+        }
+        used += w;
+    }
+    rows
+}
+
+/// One preview tab (#152, #215).
+struct OutputTab {
+    name: String,
+    /// Not `#[export(false)]`.
+    export: bool,
+    /// Its size readout (`auto`, `512²`, `2048×1024`).
+    size: Option<String>,
+    /// Its `out` statement, when the eye can write.
+    stmt: Option<usize>,
+}
+
 /// The preview pane's layout (#148): the square the picture had before
 /// non-square sizes (as large as fits above the output tabs, centred across,
 /// at the top), and the picture at the preview's aspect, centred in that
@@ -6188,6 +6383,18 @@ mod preview_rects_tests {
             tall,
             Rect::from_min_size(pos2(100.0, 10.0), vec2(100.0, 200.0))
         );
+    }
+
+    /// The output tabs (#152, #215) take as many rows as they need, each
+    /// tab whole on one row.
+    #[test]
+    fn tabs_wrap_whole() {
+        assert_eq!(tab_rows(&[], 100.0), 1);
+        assert_eq!(tab_rows(&[40.0, 50.0], 100.0), 1);
+        assert_eq!(tab_rows(&[40.0, 50.0, 20.0], 100.0), 2);
+        // A tab wider than the room still takes one row.
+        assert_eq!(tab_rows(&[150.0, 30.0], 100.0), 2);
+        assert_eq!(tab_rows(&[150.0], 100.0), 1);
     }
 }
 

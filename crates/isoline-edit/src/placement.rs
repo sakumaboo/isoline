@@ -269,6 +269,20 @@ pub fn set_color(text: &str, file: &File, stmt: usize, hex: Option<&str>) -> Str
     set_attr(text, file, stmt, "color", hex.map(Some))
 }
 
+/// `text` with `out` statement `stmt` exported or preview-only (#152):
+/// exporting is the default, so `on` removes `#[export(false)]` and off
+/// writes it.
+pub fn set_export(text: &str, file: &File, stmt: usize, on: bool) -> String {
+    set_attr(text, file, stmt, "export", (!on).then_some(Some("false")))
+}
+
+/// `text` with `out` statement `stmt`'s own size (#215): `#[size(N)]` for a
+/// square, `#[size(W, H)]` otherwise, or removed for `None` (the bake size).
+pub fn set_size(text: &str, file: &File, stmt: usize, size: Option<(u32, u32)>) -> String {
+    let arg = size.map(isoline_lang::outputs::size_attr);
+    set_attr(text, file, stmt, "size", arg.as_deref().map(Some))
+}
+
 /// The column step of the free-space search: about one node's width plus
 /// the canvas's gap between layers.
 const COLUMN: f64 = 280.0;
@@ -755,6 +769,45 @@ out o = two.lo
         );
         // Out of range: nothing.
         assert_eq!(set_positions(src, &p.file, &[(n + 9, 1, 1)]), src);
+    }
+
+    #[test]
+    fn export_and_size_attributes_are_set_and_cleared() {
+        use isoline_lang::outputs::of_stmt;
+        let src = "#[pos(0, 0)]\nout o = uv.x\nout p = uv.y\n";
+        let file = parse(src).file;
+        // Preview-only writes `export(false)`; exported removes it again.
+        let off = set_export(src, &file, 0, false);
+        assert_eq!(
+            off,
+            "#[pos(0, 0), export(false)]\nout o = uv.x\nout p = uv.y\n"
+        );
+        assert!(!of_stmt(&parse(&off).file.stmts[0]).export);
+        assert_eq!(set_export(&off, &parse(&off).file, 0, true), src);
+        // Exporting an output that already is changes nothing.
+        assert_eq!(set_export(src, &file, 0, true), src);
+        // A size: square as one number, then rewritten in place.
+        let sized = set_size(src, &file, 1, Some((512, 512)));
+        assert_eq!(
+            sized,
+            "#[pos(0, 0)]\nout o = uv.x\n#[size(512)]\nout p = uv.y\n"
+        );
+        let wide = set_size(&sized, &parse(&sized).file, 1, Some((2048, 1024)));
+        assert_eq!(
+            wide,
+            "#[pos(0, 0)]\nout o = uv.x\n#[size(2048, 1024)]\nout p = uv.y\n"
+        );
+        let p = parse(&wide);
+        assert_eq!(of_stmt(&p.file.stmts[1]).size, Some((2048, 1024)));
+        assert_eq!(set_size(&wide, &p.file, 1, None), src);
+        // Both compile without warnings.
+        let both = set_export(&wide, &p.file, 1, false);
+        assert_eq!(
+            both,
+            "#[pos(0, 0)]\nout o = uv.x\n#[size(2048, 1024), export(false)]\nout p = uv.y\n"
+        );
+        let c = crate::doc::compile_at(&both, 16);
+        assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
     }
 
     #[test]

@@ -89,8 +89,14 @@ A field the op does not take is an error that lists the ones it does. The names 
  {"op": "dup", "node": "shape"}, {"op": "promote", "node": "height"},
  {"op": "inline", "node": "height"},
  {"op": "collapse", "node": "shape", "on": true},
- {"op": "preview", "node": "shape", "output": "s", "on": false}]
+ {"op": "preview", "node": "shape", "output": "s", "on": false},
+ {"op": "export", "node": "orm", "on": false},
+ {"op": "size", "node": "albedo", "size": "2048x1024"},
+ {"op": "size", "node": "normal", "on": false}]
 ```
+
+`export` makes an `out` preview-only with `"on": false`; `size` takes `"WxH"`,
+`[W, H]` or `N`, and `"on": false` goes back to the bake size.
 
 ## The live session
 
@@ -153,7 +159,7 @@ can't reach an editor, and 1 otherwise.
 | `cmd` | `args` | Answer |
 |---|---|---|
 | `hello` | | `pid`, `file`, `editor`, `protocol`, `permission`, `counter` |
-| `state` | | `file`, `dirty`, `revision`, `generation`, `stale`, `baking` ([freshness](#freshness)), `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, channel, tile, size, aspect, why}` (`size`: the preview's `[W, H]`; `aspect`: W / H) (`why`: ``no outputs: add `out NAME = …` `` for a graph with no `out`, else `null`), `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
+| `state` | | `file`, `dirty`, `revision`, `generation`, `stale`, `baking` ([freshness](#freshness)), `counter`, `permission`, `mode` (`normal` / `insert`), `focus` (`canvas`, `code`, `node_editor`, `params`, `palette`, `command`, `help`), `selection` `{nodes, wire}`, `hover` `{node, input?, output?}`, `code` `{open, cursor {line, col}, selection {from, to, text}}`, `node_editors` `[{node, kind, paused}]`, `canvas` `{zoom, visible {x, y, w, h}, on_screen}`, `preview` `{output, outputs, exports, channel, tile, size, aspect, why}` (`size`: the preview's `[W, H]`; `aspect`: W / H; `exports`: `[{output, export, size}]`, each output's `#[export]` and own `#[size]` as `[W, H]` or `null` for the bake size) (`why`: ``no outputs: add `out NAME = …` `` for a graph with no `out`, else `null`), `diagnostics` `[{severity, code, message, line, col}]`, `marks`, `bake` (below; `null` before the first bake) |
 | `events` | `since`, `wait` (seconds, at most 60; the MCP tool caps it at 30) | `counter`, `events` `[{id, kind, actor?, time, …}]` |
 | `text` | | `text`, `file`, `revision`: the buffer, unsaved edits included |
 | `select` | `nodes` | `selection` |

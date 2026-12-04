@@ -880,6 +880,80 @@ fn erosion_examples_agree() {
 /// coordinate of the tiling guide (from `texel.y / texel.x`) agrees too.
 /// (The threshold is off 0.5: fbm is exactly 0.5 on lattice points, where
 /// the backends' last-bit differences could put a texel on either side.)
+/// #215: two outputs at different sizes, as `build` bakes them: grouped by
+/// size, one compile and one bake per size. Each output's `texel` follows its
+/// own size; an `auto` pass follows the output reading it, and a pass with
+/// its own `res` stays on its grid and is resampled by both. CPU and GPU
+/// agree at both sizes.
+#[test]
+fn outputs_at_their_own_sizes_agree() {
+    let Some(g) = gpu() else { return };
+    let src = "let f = fbm(uv, freq=4, octaves=4)
+        pass a = f * 0.5 + 0.25 with res=auto
+        pass fixed = f with res=32
+        #[size(128, 64)]
+        out wide = blur(a, 0.04) + fixed * 0.25
+        #[size(48)]
+        out small = normal_from_height(f, strength=3.0) * 0.5 + fixed.at(uv + vec2(0.3, 0.1))
+        #[size(128, 64)]
+        out wide_texel = texel
+        out base_texel = texel";
+    let file = isoline_lang::parser::parse(src).file;
+    let own = isoline_lang::outputs::out_settings(&file);
+    let base = (40, 40);
+    let size_of = |n: &str| {
+        own.iter()
+            .find(|o| o.name == n)
+            .and_then(|o| o.size)
+            .unwrap_or(base)
+    };
+    let names: Vec<&str> = own.iter().map(|o| o.name.as_str()).collect();
+    let groups = isoline_lang::outputs::by_size(names, size_of);
+    // Two outputs share 128×64: one bake for both.
+    assert_eq!(
+        groups,
+        [
+            ((128, 64), vec!["wide", "wide_texel"]),
+            ((48, 48), vec!["small"]),
+            ((40, 40), vec!["base_texel"]),
+        ]
+    );
+    for ((w, h), names) in groups {
+        let c = compiled(src, w, h, Vec::new());
+        let cpu_p = c.staged.as_ref().unwrap().select_outputs(&names);
+        let gpu_p = c.gpu_staged.as_ref().unwrap().select_outputs(&names);
+        let cpu = isoline_cpu::bake_staged(&cpu_p, w, h);
+        let gpu = g.bake_staged(&gpu_p, w, h).unwrap();
+        for b in [&cpu, &gpu] {
+            assert_eq!((b.width, b.height), (w, h));
+            let names: Vec<&str> = b.outputs.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(names, names_of(&cpu_p));
+            for t in ["wide_texel", "base_texel"] {
+                if let Some(o) = b.output(t) {
+                    let planes = b.output_planes(o);
+                    assert_eq!(planes[0][0], 1.0 / w as f32, "{t} at {w}×{h}");
+                    assert_eq!(planes[1][0], 1.0 / h as f32, "{t} at {w}×{h}");
+                }
+            }
+        }
+        // `auto` passes follow this bake's size; `res=32` stays 32².
+        for p in &cpu_p.passes {
+            let want = if p.name == "fixed" { (32, 32) } else { (w, h) };
+            assert_eq!(p.res.size(w, h), want, "{} at {w}×{h}", p.name);
+        }
+        for (name, mean, max) in mean_max(&cpu, &gpu) {
+            assert!(
+                max <= 1e-3,
+                "{w}×{h}: `{name}` differs by {max} (mean {mean})"
+            );
+        }
+    }
+}
+
+fn names_of(s: &isoline_core::Staged) -> Vec<&str> {
+    s.main.outputs.iter().map(|o| o.name.as_str()).collect()
+}
+
 #[test]
 fn non_square_bakes_agree() {
     let Some(g) = gpu() else { return };

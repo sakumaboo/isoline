@@ -876,6 +876,15 @@ mod tests {
         assert_eq!(fmt(&once), once);
     }
 
+    /// An `out`'s export settings (#152, #215) format like any attribute.
+    #[test]
+    fn export_and_size_attributes() {
+        assert_fmt(
+            "#[ export( false ),size( 2048,1024 ) ]\nout a = uv.x\n#[size(512)] out b = uv.y\n",
+            "#[export(false), size(2048, 1024)]\nout a = uv.x\n#[size(512)]\nout b = uv.y\n",
+        );
+    }
+
     /// `src` formats to `want`, which is stable, and both compile to the same IR.
     fn assert_fmt(src: &str, want: &str) {
         let out = fmt(src);

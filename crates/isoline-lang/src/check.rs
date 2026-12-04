@@ -1809,7 +1809,7 @@ impl<'a> Checker<'a> {
     /// W0005–W0007: attributes are editor metadata, so problems are warnings
     /// (docs/reference/language.md).
     fn attributes(&mut self, s: &Stmt) {
-        const KNOWN: [&str; 9] = [
+        const KNOWN: [&str; 11] = [
             "pos",
             "preview",
             "collapsed",
@@ -1819,6 +1819,8 @@ impl<'a> Checker<'a> {
             "texel",
             "pi",
             "tau",
+            "export",
+            "size",
         ];
         let number = |e: &Expr| match &e.kind {
             ExprKind::Number { .. } => true,
@@ -1836,7 +1838,7 @@ impl<'a> Checker<'a> {
                 self.diags.push(
                     Diagnostic::warning("W0005", format!("unknown attribute `{n}`"))
                         .at(a.name.span, label)
-                        .note("known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`, `pi`, `tau`"),
+                        .note("known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`, `pi`, `tau`, `export`, `size`"),
                 );
                 continue;
             }
@@ -1863,6 +1865,15 @@ impl<'a> Checker<'a> {
                     "a colour literal",
                 ),
                 "doc" => (matches!(args.as_slice(), [AttrArg::Str(..)]), "a string"),
+                // An `out`'s export settings (#152, #215).
+                "export" => (
+                    crate::outputs::export_arg(a).is_some(),
+                    "no arguments, `true` or `false`",
+                ),
+                "size" => (
+                    crate::outputs::size_arg(a).is_some(),
+                    "one or two whole numbers in 1..=16384",
+                ),
                 // On a block, `preview(name)` picks the output to show.
                 "preview" if let Some(b) = &s.block => match preview_arg(a) {
                     Some(o) if b.output(&o.name).is_none() => {

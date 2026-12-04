@@ -557,6 +557,10 @@ impl Host for App {
             "preview": {
                 "output": outputs.get(self.output),
                 "outputs": outputs,
+                // Each output's export settings (#152, #215): whether
+                // build, F5 and Export write it, and its own size
+                // (`null`: the bake size).
+                "exports": self.output_tabs_json(),
                 // Why there is no picture to show, when there is none to
                 // make (#141).
                 "why": self.no_outputs().then_some(NO_OUTPUTS),

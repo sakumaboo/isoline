@@ -63,6 +63,16 @@ pub enum Edit {
         output: Option<String>,
         on: bool,
     },
+    /// Export an `out`, or make it preview-only (`#[export(false)]`, #152).
+    Export {
+        node: String,
+        on: bool,
+    },
+    /// An `out`'s own size (`#[size(W, H)]`, #215); `None` is the bake size.
+    Size {
+        node: String,
+        size: Option<(u32, u32)>,
+    },
     /// Replace a node's code (#140): a whole statement (`let a = …`,
     /// `block b(…) { … }`), or for a `let`, `out`, `param`, `pass` or `set`
     /// just the expression after `=`.
@@ -89,6 +99,8 @@ pub const OP_FIELDS: &[(&str, &[&str])] = &[
     ("dematerialise", &["node"]),
     ("collapse", &["node", "on"]),
     ("preview", &["node", "output", "on"]),
+    ("export", &["node", "on"]),
+    ("size", &["node", "size", "on"]),
 ];
 
 /// Other names a field is accepted under, as the `graph` subcommands used
@@ -112,6 +124,8 @@ const FIELD_ALIASES: &[(&str, &str, &str)] = &[
     ("dematerialise", "name", "node"),
     ("collapse", "name", "node"),
     ("preview", "name", "node"),
+    ("export", "name", "node"),
+    ("size", "name", "node"),
 ];
 
 /// The error code of a refusal `message`: `not_found` when something it
@@ -146,6 +160,8 @@ impl Edit {
             Edit::Dematerialise(_) => "dematerialise",
             Edit::Collapse { .. } => "collapse",
             Edit::Preview { .. } => "preview",
+            Edit::Export { .. } => "export",
+            Edit::Size { .. } => "size",
             Edit::SetCode { .. } => "set-code",
         }
     }
@@ -271,6 +287,40 @@ impl Edit {
                 output: opt("output"),
                 on: on(),
             },
+            "export" => Edit::Export {
+                node: s("node")?,
+                on: on(),
+            },
+            // `"size": "2048x1024"`, `[2048, 1024]` or `512`; `"on": false`
+            // goes back to the bake size.
+            "size" => Edit::Size {
+                node: s("node")?,
+                size: if !on() {
+                    None
+                } else {
+                    let bad = || {
+                        "`size` needs \"size\": \"WxH\", [W, H] or N, or \"on\": false".to_string()
+                    };
+                    let side = |x: &Value| {
+                        x.as_u64()
+                            .filter(|n| {
+                                (1..=u64::from(isoline_lang::outputs::MAX_SIDE)).contains(n)
+                            })
+                            .map(|n| n as u32)
+                    };
+                    Some(match v.get("size") {
+                        Some(Value::String(t)) => crate::parse_size(t)?,
+                        Some(Value::Array(a)) if a.len() == 2 => {
+                            (side(&a[0]).ok_or_else(bad)?, side(&a[1]).ok_or_else(bad)?)
+                        }
+                        Some(n @ Value::Number(_)) => {
+                            let n = side(n).ok_or_else(bad)?;
+                            (n, n)
+                        }
+                        _ => return Err(bad()),
+                    })
+                },
+            },
             "set-code" => Edit::SetCode {
                 node: s("node")?,
                 code: s("code")?,
@@ -306,6 +356,11 @@ impl Edit {
             Edit::Preview { node, output, on } => {
                 json!({"node": node, "output": output, "on": on})
             }
+            Edit::Export { node, on } => json!({"node": node, "on": on}),
+            Edit::Size { node, size } => match size {
+                Some((w, h)) => json!({"node": node, "size": format!("{w}x{h}")}),
+                None => json!({"node": node, "on": false}),
+            },
             Edit::SetCode { node, code } => json!({"node": node, "code": code}),
         };
         if let Value::Object(o) = &mut v {
@@ -508,10 +563,47 @@ pub fn apply_one(text: &str, path: Option<&Path>, e: &Edit) -> Result<(String, S
             };
             done(placement::set_preview(text, m.file(), s, &want), label)
         }
+        Edit::Export { node, on } => {
+            let s = out_stmt(&m, node)?;
+            let t = placement::set_export(text, m.file(), s, *on);
+            let label = if *on {
+                format!("exported {node}")
+            } else {
+                format!("made {node} preview-only")
+            };
+            done(t, label)
+        }
+        Edit::Size { node, size } => {
+            let s = out_stmt(&m, node)?;
+            let t = placement::set_size(text, m.file(), s, *size);
+            let label = match size {
+                Some((w, h)) => format!("sized {node} {w}×{h}"),
+                None => format!("{node} follows the bake size"),
+            };
+            done(t, label)
+        }
         Edit::SetCode { node, code } => {
             let t = set_code(&m, node, code)?;
             done(t, format!("edited the code of {node}"))
         }
+    }
+}
+
+/// `spec`'s statement, which must be an `out`: only outputs have export
+/// settings (#152, #215).
+fn out_stmt(m: &Model, spec: &str) -> Result<usize, String> {
+    // `height` names the `out` when it shares its name (`out:height`).
+    let s = match m.stmt(&format!("out:{spec}")) {
+        Ok(s) if !spec.contains(':') => s,
+        _ => m.stmt(spec)?,
+    };
+    match m.file().stmts.get(s).map(|st| st.kind) {
+        Some(StmtKind::Out) => Ok(s),
+        Some(k) => Err(format!(
+            "`{spec}` is a {}: only an `out` is exported, with a size of its own",
+            k.keyword()
+        )),
+        None => Err(format!("no node named `{spec}`")),
     }
 }
 

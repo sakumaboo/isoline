@@ -17,6 +17,7 @@ pub mod diag;
 pub mod fmt;
 pub mod lexer;
 pub mod lower;
+pub mod outputs;
 pub mod parser;
 pub mod paths;
 

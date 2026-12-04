@@ -38,6 +38,8 @@ and `mcp`. Every command exits with 0 (success), 1 (diagnostics), 2 (usage) or
   - [`isoline graph dematerialise`](#isoline-graph-dematerialise): Turn a pass back into a plain let (drops its `with` settings)
   - [`isoline graph collapse`](#isoline-graph-collapse): Collapse a node to its header (#[collapsed]); --off expands it
   - [`isoline graph preview`](#isoline-graph-preview): Show a node's thumbnail (#[preview]), of --output for a block; --off hides it
+  - [`isoline graph export`](#isoline-graph-export): Export an output, or with --off make it preview-only (#[export(false)])
+  - [`isoline graph size`](#isoline-graph-size): Give an output its own export size (#[size(W, H)]); --off goes back to the bake size
   - [`isoline graph apply`](#isoline-graph-apply): Apply a list of edits, all or nothing: inline JSON, a JSON file, or `-` for stdin
 - [`isoline session`](#isoline-session): Drive the running editor from outside (a script, an agent, …): see what the user sees, point things out, drive the view (graph … --live edits)
   - [`isoline session ls`](#isoline-session-ls): The running editors: pid, file, dirty flag, what external programs may do
@@ -106,7 +108,10 @@ Arguments:
 
 Options:
       --size <SIZE>
-          Output size: N or WxH
+          Output size: N or WxH (outputs with their own `#[size]` keep it)
+
+      --scale <SCALE>
+          Multiply every output's size by this, keeping their ratios: 0.25, 0.5, 2, 4, or any factor such as 1/3 (default 1)
 
       --out <OUT>
           Output directory (default: the manifest's out_dir, or ./out)
@@ -234,7 +239,10 @@ Arguments:
 
 Options:
       --size <SIZE>
-          Output size: N or WxH
+          Output size: N or WxH (outputs with their own `#[size]` keep it)
+
+      --scale <SCALE>
+          Multiply every output's size by this, keeping their ratios: 0.25, 0.5, 2, 4, or any factor such as 1/3 (default 1)
 
       --out <OUT>
           Output directory (default: the manifest's out_dir, or ./out)
@@ -379,6 +387,8 @@ Commands:
   dematerialise  Turn a pass back into a plain let (drops its `with` settings)
   collapse       Collapse a node to its header (#[collapsed]); --off expands it
   preview        Show a node's thumbnail (#[preview]), of --output for a block; --off hides it
+  export         Export an output, or with --off make it preview-only (#[export(false)])
+  size           Give an output its own export size (#[size(W, H)]); --off goes back to the bake size
   apply          Apply a list of edits, all or nothing: inline JSON, a JSON file, or `-` for stdin
   help           Print this message or the help of the given subcommand(s)
 
@@ -1081,6 +1091,83 @@ Options:
 
       --off
           Hide the thumbnail instead
+
+      --dry-run
+          Don't write: print the change as a unified diff
+
+      --json
+          Print one JSON object: the edits made, new / changed / removed statements, and diagnostics (with --dry-run, the diff too)
+
+      --live
+          Work on the running editor's buffer (unsaved edits included) instead of the file: an edit becomes one undo step labelled "external: …" there (or with the --as name)
+
+      --session <PID|FILE>
+          With --live: the editor, by pid or file (default: the one with FILE open)
+
+      --as <NAME>
+          With --live: who the edit is from, shown in the editor's undo label and event log (1-32 printable characters; default: external)
+
+  -h, --help
+          Print help
+```
+
+## isoline graph export
+
+```text
+Export an output, or with --off make it preview-only (#[export(false)])
+
+Usage: isoline graph export [OPTIONS] <FILE> <NODE>
+
+Arguments:
+  <FILE>
+          The graph file (.isoline); with --live, the editor that has it open
+
+  <NODE>
+          The `out` to export
+
+Options:
+      --off
+          Make it preview-only: build, F5 and Export skip it
+
+      --dry-run
+          Don't write: print the change as a unified diff
+
+      --json
+          Print one JSON object: the edits made, new / changed / removed statements, and diagnostics (with --dry-run, the diff too)
+
+      --live
+          Work on the running editor's buffer (unsaved edits included) instead of the file: an edit becomes one undo step labelled "external: …" there (or with the --as name)
+
+      --session <PID|FILE>
+          With --live: the editor, by pid or file (default: the one with FILE open)
+
+      --as <NAME>
+          With --live: who the edit is from, shown in the editor's undo label and event log (1-32 printable characters; default: external)
+
+  -h, --help
+          Print help
+```
+
+## isoline graph size
+
+```text
+Give an output its own export size (#[size(W, H)]); --off goes back to the bake size
+
+Usage: isoline graph size [OPTIONS] <FILE> <NODE> [SIZE]
+
+Arguments:
+  <FILE>
+          The graph file (.isoline); with --live, the editor that has it open
+
+  <NODE>
+          The `out` to size
+
+  [SIZE]
+          N or WxH
+
+Options:
+      --off
+          Use the bake size instead
 
       --dry-run
           Don't write: print the change as a unified diff

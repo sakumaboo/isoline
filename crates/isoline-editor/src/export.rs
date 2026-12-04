@@ -11,6 +11,7 @@ use egui::Key;
 use isoline_cli::cmd::build::{self, Backend, BuildArgs, OutputSpec, Target};
 use isoline_core::Type;
 use isoline_io::{Format, MANIFEST_NAME, Manifest, default_bits, output_file_name};
+use isoline_lang::outputs::{OutSettings, scaled};
 
 /// The size presets: the longer side, at the dialog's aspect (at 1:1, the
 /// square sizes). Any other size is typed.
@@ -19,6 +20,14 @@ pub const SIZES: [u32; 5] = [256, 512, 1024, 2048, 4096];
 pub const ASPECTS: [(u32, u32); 7] = [(1, 1), (2, 1), (1, 2), (4, 3), (3, 4), (16, 9), (9, 16)];
 /// The largest side `isoline build` takes.
 const MAX_SIDE: u32 = 16384;
+/// The export multipliers offered (#215); any other factor is typed.
+pub const SCALES: [(f64, &str); 5] = [
+    (0.25, "×¼"),
+    (0.5, "×½"),
+    (1.0, "×1"),
+    (2.0, "×2"),
+    (4.0, "×4"),
+];
 /// The backends, in the dialog's order.
 pub const BACKENDS: [Backend; 3] = [Backend::Cpu, Backend::Gpu, Backend::Auto];
 pub const FORMATS: [Format; 2] = [Format::Png, Format::Exr];
@@ -29,6 +38,12 @@ pub fn bit_choices(f: Format) -> [u8; 2] {
         Format::Png => [8, 16],
         Format::Exr => [16, 32],
     }
+}
+
+/// A multiplier as the dialog shows it: `1`, `0.5`, `2`, `0.333`.
+pub fn scale_text(v: f64) -> String {
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// `1024` for a square size, else `1024x512`.
@@ -51,20 +66,43 @@ pub struct Row {
     pub bits: u8,
     /// The file name, relative to the folder.
     pub file: String,
+    /// Its own size (#215); `None` is the dialog's size.
+    pub size: Option<(u32, u32)>,
+    /// What the graph says (`#[export]`, `#[size]`, #152): where the row
+    /// starts, and what "remember settings" need not write.
+    pub graph_on: bool,
+    pub graph_size: Option<(u32, u32)>,
+}
+
+/// The graph's settings for output `name` (exported, its own size).
+fn graph_of(graph: &[OutSettings], name: &str) -> (bool, Option<(u32, u32)>) {
+    graph
+        .iter()
+        .find(|o| o.name == name)
+        .map_or((true, None), |o| (o.export, o.size))
 }
 
 impl Row {
     /// A row with the CLI's defaults: PNG at the type's bit depth, named
-    /// `<graph>_<out>.png`.
-    fn new(stem: &str, name: &str, ty: Type) -> Row {
+    /// `<graph>_<out>.png`, exported and sized as the graph says.
+    fn new(stem: &str, name: &str, ty: Type, graph: &[OutSettings]) -> Row {
+        let (on, size) = graph_of(graph, name);
         Row {
             name: name.to_string(),
             ty,
-            on: true,
+            on,
             format: Format::Png,
             bits: default_bits(Format::Png, ty),
             file: output_file_name(stem, name, Format::Png),
+            size,
+            graph_on: on,
+            graph_size: size,
         }
+    }
+
+    /// The size it is written at: its own or `base`, times `scale`.
+    pub fn export_size(&self, base: (u32, u32), scale: f64) -> (u32, u32) {
+        scaled(self.size.unwrap_or(base), scale)
     }
 
     /// Change the format. The bit depth goes back to the format's default
@@ -92,6 +130,8 @@ pub struct Settings {
     /// relative one is relative to it.
     pub folder: String,
     pub size: (u32, u32),
+    /// The export multiplier (#215): every output's size times this.
+    pub scale: f64,
     pub backend: Backend,
     pub rows: Vec<Row>,
     /// Write these settings as the graph's `[[target]]` in `isoline.toml`.
@@ -104,24 +144,36 @@ impl Settings {
     pub fn fresh(
         stem: &str,
         outputs: &[(String, Type)],
+        graph: &[OutSettings],
         size: (u32, u32),
         backend: Backend,
     ) -> Settings {
         Settings {
             folder: String::new(),
             size,
+            scale: 1.0,
             backend,
-            rows: outputs.iter().map(|(n, t)| Row::new(stem, n, *t)).collect(),
+            rows: outputs
+                .iter()
+                .map(|(n, t)| Row::new(stem, n, *t, graph))
+                .collect(),
             remember: false,
         }
     }
 
     /// Start from the graph's manifest target, as `isoline build` resolves
     /// it (defaults merged in).
-    pub fn from_target(stem: &str, outputs: &[(String, Type)], t: &Target) -> Settings {
+    /// The manifest's `only` and per-output `size` win over the graph's.
+    pub fn from_target(
+        stem: &str,
+        outputs: &[(String, Type)],
+        graph: &[OutSettings],
+        t: &Target,
+    ) -> Settings {
         let rows = outputs
             .iter()
             .map(|(name, ty)| {
+                let (graph_on, graph_size) = graph_of(graph, name);
                 let (format, bits) = build::encoding_for(t, name);
                 let file = t
                     .outputs
@@ -131,18 +183,26 @@ impl Settings {
                 Row {
                     name: name.clone(),
                     ty: *ty,
-                    on: t.only.is_empty() || t.only.contains(name),
+                    on: if t.only.is_empty() {
+                        graph_on
+                    } else {
+                        t.only.contains(name)
+                    },
                     format,
                     bits: bits
                         .filter(|b| bit_choices(format).contains(b))
                         .unwrap_or_else(|| default_bits(format, *ty)),
                     file,
+                    size: t.outputs.get(name).and_then(|o| o.size).or(graph_size),
+                    graph_on,
+                    graph_size,
                 }
             })
             .collect();
         Settings {
             folder: t.out_dir.to_string_lossy().into_owned(),
             size: t.size,
+            scale: t.scale,
             backend: t.backend,
             rows,
             remember: true,
@@ -151,8 +211,9 @@ impl Settings {
 
     /// Follow the graph's outputs: keep the rows of outputs it still has
     /// (with their type updated), add new ones with the defaults, in the
-    /// graph's order.
-    pub fn sync(&mut self, stem: &str, outputs: &[(String, Type)]) {
+    /// graph's order. A row's checkbox or size that was the graph's follows
+    /// the graph's new one; one changed here stays.
+    pub fn sync(&mut self, stem: &str, outputs: &[(String, Type)], graph: &[OutSettings]) {
         let mut old = std::mem::take(&mut self.rows);
         self.rows = outputs
             .iter()
@@ -163,11 +224,28 @@ impl Settings {
                         r.ty = *ty;
                         r.bits = default_bits(r.format, *ty);
                     }
+                    let (on, size) = graph_of(graph, n);
+                    if r.on == r.graph_on {
+                        r.on = on;
+                    }
+                    if r.size == r.graph_size {
+                        r.size = size;
+                    }
+                    (r.graph_on, r.graph_size) = (on, size);
                     r
                 }
-                None => Row::new(stem, n, *ty),
+                None => Row::new(stem, n, *ty, graph),
             })
             .collect();
+    }
+
+    /// Every checked row's name and the size it is written at.
+    pub fn export_sizes(&self) -> Vec<(&str, (u32, u32))> {
+        self.rows
+            .iter()
+            .filter(|r| r.on)
+            .map(|r| (r.name.as_str(), r.export_size(self.size, self.scale)))
+            .collect()
     }
 
     /// The graph was renamed (an untitled graph saved): default file names
@@ -229,10 +307,12 @@ impl Settings {
     }
 
     /// The per-output choices on the target the CLI resolved: `--only` the
-    /// checked outputs (none when all are), and each one's format, bits and
-    /// file as a manifest's `[target.outputs]` entry gives them.
+    /// checked outputs (none when they are the ones the graph exports), and
+    /// each one's format, bits, file and size as a manifest's
+    /// `[target.outputs]` entry gives them; and the multiplier.
     pub fn apply(&self, t: &mut Target) {
-        t.only = if self.rows.iter().all(|r| r.on) {
+        t.scale = self.scale;
+        t.only = if self.follows_graph() {
             Vec::new()
         } else {
             self.rows
@@ -252,10 +332,16 @@ impl Settings {
                         format: Some(r.format),
                         bits: Some(r.bits),
                         file: Some(r.file.trim().to_string()),
+                        size: Some(r.size.unwrap_or(self.size)),
                     },
                 )
             })
             .collect();
+    }
+
+    /// The checked outputs are those the graph exports (#152).
+    pub fn follows_graph(&self) -> bool {
+        self.rows.iter().all(|r| r.on == r.graph_on)
     }
 
     /// The exported files, in output order.
@@ -446,7 +532,7 @@ pub fn remember(
         "out_dir",
         (!same_path(out_dir, &folder)).then(|| relative(out_dir, dir).into()),
     );
-    let only = (!s.rows.iter().all(|r| r.on)).then(|| {
+    let only = (!s.follows_graph()).then(|| {
         let mut only = toml_edit::Array::new();
         for r in s.rows.iter().filter(|r| r.on) {
             only.push(r.name.as_str());
@@ -474,6 +560,16 @@ pub fn remember(
                 .and_then(|e| Format::from_name(&e.to_string_lossy()))
                 .unwrap_or(format);
             let bits = d.bits.unwrap_or_else(|| default_bits(r.format, r.ty));
+            // A size the graph does not give (#215); back to the bake
+            // size over the graph's is written as that size.
+            let own = (r.size != r.graph_size).then(|| {
+                let at = r.size.unwrap_or(s.size);
+                if at.0 == at.1 {
+                    toml_edit::Value::from(i64::from(at.0))
+                } else {
+                    toml_edit::Value::from(size_text(at))
+                }
+            });
             let keys = [
                 (
                     "format",
@@ -481,6 +577,7 @@ pub fn remember(
                 ),
                 ("bits", (r.bits != bits).then(|| i64::from(r.bits).into())),
                 ("file", named.then(|| file.into())),
+                ("size", own),
             ];
             (r, keys)
         })
@@ -538,7 +635,7 @@ pub fn remember(
 
 /// An output's keys in a target, each with its value or `None` to leave it
 /// out.
-type Keys = [(&'static str, Option<toml_edit::Value>); 3];
+type Keys = [(&'static str, Option<toml_edit::Value>); 4];
 
 /// The manifest text of `doc`, once it reads back.
 fn finish(doc: toml_edit::DocumentMut, dir: &Path) -> Result<String, String> {
@@ -590,7 +687,8 @@ pub struct Outcome {
     /// The files written and their sizes in bytes.
     pub files: Vec<(PathBuf, u64)>,
     pub out_dir: PathBuf,
-    pub size: (u32, u32),
+    /// The sizes written, each once, in output order (#215).
+    pub sizes: Vec<(u32, u32)>,
     pub elapsed: Duration,
     /// The manifest written, or why not.
     pub remembered: Option<Result<PathBuf, String>>,
@@ -689,7 +787,15 @@ pub fn run(job: &Job) -> Outcome {
         lines: term.take_lines(),
         files,
         out_dir: job.out_dir.clone(),
-        size: s.size,
+        sizes: {
+            let mut v: Vec<(u32, u32)> = Vec::new();
+            for (_, at) in s.export_sizes() {
+                if !v.contains(&at) {
+                    v.push(at);
+                }
+            }
+            v
+        },
         elapsed: t0.elapsed(),
         remembered,
     }
@@ -712,10 +818,13 @@ impl Outcome {
         }
         let bytes: u64 = self.files.iter().map(|f| f.1).sum();
         let mut s = format!(
-            "exported {} file(s) · {}×{} · {} · {:.2} s → {}/",
+            "exported {} file(s) · {} · {} · {:.2} s → {}/",
             self.files.len(),
-            self.size.0,
-            self.size.1,
+            self.sizes
+                .iter()
+                .map(|(w, h)| format!("{w}×{h}"))
+                .collect::<Vec<_>>()
+                .join(" + "),
             fmt_bytes(bytes),
             self.elapsed.as_secs_f64(),
             // The folder's name: the status line is short; the
@@ -975,6 +1084,11 @@ pub struct Dialog {
     pub settings: Settings,
     /// The width and height fields.
     pub size: SizeFields,
+    /// Each row's own size as typed (`2048`, `2048x1024`); empty is the
+    /// dialog's size (#215).
+    pub row_sizes: Vec<String>,
+    /// The multiplier as typed (`2`, `0.5`, `1/4`).
+    pub scale: String,
     /// The graph's file stem (`untitled` before it is saved).
     pub stem: String,
     /// The folder an empty folder field means.
@@ -1014,6 +1128,12 @@ impl Dialog {
         };
         Dialog {
             size: SizeFields::new(settings.size),
+            row_sizes: settings
+                .rows
+                .iter()
+                .map(|r| r.size.map(size_text).unwrap_or_default())
+                .collect(),
+            scale: scale_text(settings.scale),
             settings,
             stem,
             graph_dir: graph.map(|g| absolute(&graph_dir(g))),
@@ -1026,10 +1146,36 @@ impl Dialog {
         }
     }
 
-    /// Read the size fields; `Err` names the problem.
+    /// Read the size fields, each row's size and the multiplier; `Err`
+    /// names the first problem. What reads is set even so.
     pub fn parse_size(&mut self) -> Result<(), String> {
-        self.settings.size = self.size.get()?;
-        Ok(())
+        let mut first = Ok(());
+        match self.size.get() {
+            Ok(s) => self.settings.size = s,
+            Err(e) => first = Err(e),
+        }
+        for (r, t) in self.settings.rows.iter_mut().zip(&self.row_sizes) {
+            match t.trim() {
+                "" => r.size = None,
+                t => match isoline_io::manifest::parse_size(t) {
+                    Ok(s) => r.size = Some(s),
+                    Err(e) => {
+                        if first.is_ok() {
+                            first = Err(format!("`{}`: {e}", r.name));
+                        }
+                    }
+                },
+            }
+        }
+        match build::parse_scale(&self.scale) {
+            Ok(v) => self.settings.scale = v,
+            Err(e) => {
+                if first.is_ok() {
+                    first = Err(e);
+                }
+            }
+        }
+        first
     }
 }
 
@@ -1047,7 +1193,7 @@ mod tests {
 
     #[test]
     fn defaults_follow_the_cli() {
-        let s = Settings::fresh("cells", &outs(), (512, 512), Backend::Auto);
+        let s = Settings::fresh("cells", &outs(), &[], (512, 512), Backend::Auto);
         assert_eq!(s.size, (512, 512));
         assert_eq!(s.folder, "");
         let files: Vec<&str> = s.rows.iter().map(|r| r.file.as_str()).collect();
@@ -1065,7 +1211,7 @@ mod tests {
 
     #[test]
     fn format_changes_carry_bits_and_names() {
-        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Auto);
+        let mut s = Settings::fresh("cells", &outs(), &[], (512, 512), Backend::Auto);
         let r = &mut s.rows[0];
         r.set_format("cells", Format::Exr);
         assert_eq!((r.file.as_str(), r.bits), ("cells_height.exr", 32));
@@ -1084,7 +1230,7 @@ mod tests {
 
     #[test]
     fn dialog_maps_onto_build_options() {
-        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), &[], (512, 512), Backend::Cpu);
         s.size = (2048, 1024);
         s.rows[1].on = false;
         s.rows[0].set_format("cells", Format::Exr);
@@ -1104,6 +1250,7 @@ mod tests {
         let mut t = Target {
             graph: graph.into(),
             size: (2048, 1024),
+            scale: 1.0,
             out_dir: out.clone(),
             backend: Backend::Cpu,
             format: Format::Png,
@@ -1133,7 +1280,7 @@ mod tests {
 
     #[test]
     fn check_catches_empty_and_clashing_names() {
-        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), &[], (512, 512), Backend::Cpu);
         assert!(s.check().is_ok());
         s.rows[1].file = "CELLS_height.png".into();
         assert!(s.check().unwrap_err().contains("both written"));
@@ -1149,7 +1296,7 @@ mod tests {
 
     #[test]
     fn sync_keeps_rows_and_adds_new_outputs() {
-        let mut s = Settings::fresh("cells", &outs(), (512, 512), Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), &[], (512, 512), Backend::Cpu);
         s.rows[0].on = false;
         s.sync(
             "cells",
@@ -1157,6 +1304,7 @@ mod tests {
                 ("rough".into(), Type::Float),
                 ("height".into(), Type::Float),
             ],
+            &[],
         );
         let names: Vec<_> = s.rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
         assert_eq!(names, [("rough", true), ("height", false)]);
@@ -1197,9 +1345,193 @@ mod tests {
         (out, m)
     }
 
+    /// The graph's `#[export]` and `#[size]` (#152, #215).
+    fn graph_settings() -> Vec<OutSettings> {
+        let o = |name: &str, export, size| OutSettings {
+            name: name.into(),
+            export,
+            size,
+        };
+        vec![
+            o("height", true, Some((2048, 1024))),
+            o("normal", false, None),
+            o("albedo", true, None),
+        ]
+    }
+
+    /// #152, #215: the rows start from the graph; only what differs from
+    /// it becomes `--only`; every row's size and the multiplier reach the
+    /// build.
+    #[test]
+    fn rows_start_from_the_graph() {
+        let graph = graph_settings();
+        let mut s = Settings::fresh("cells", &outs(), &graph, (512, 512), Backend::Cpu);
+        let rows: Vec<_> = s
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.on, r.size))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("height", true, Some((2048, 1024))),
+                ("normal", false, None),
+                ("albedo", true, None),
+            ]
+        );
+        assert!(s.follows_graph());
+        s.scale = 0.5;
+        assert_eq!(
+            s.export_sizes(),
+            [("height", (1024, 512)), ("albedo", (256, 256))]
+        );
+        let mut t = Target {
+            graph: "cells.isoline".into(),
+            size: s.size,
+            scale: 1.0,
+            out_dir: "out".into(),
+            backend: Backend::Cpu,
+            format: Format::Png,
+            bits: None,
+            seed: None,
+            params: Vec::new(),
+            only: vec!["normal".into()],
+            outputs: Default::default(),
+            force: true,
+            tile: None,
+        };
+        s.apply(&mut t);
+        assert!(t.only.is_empty(), "the graph's own choice: no --only");
+        assert_eq!(t.scale, 0.5);
+        assert_eq!(t.outputs["height"].size, Some((2048, 1024)));
+        assert_eq!(t.outputs["albedo"].size, Some((512, 512)));
+        assert!(!t.outputs.contains_key("normal"));
+        // Checking a preview-only output names every checked one.
+        s.rows[1].on = true;
+        s.apply(&mut t);
+        assert_eq!(t.only, ["height", "normal", "albedo"]);
+        // The graph changes: a row that was the graph's follows it, one
+        // changed here stays.
+        let mut graph = graph;
+        graph[0].export = false;
+        graph[0].size = Some((64, 64));
+        graph[1].export = true;
+        s.rows[2].size = Some((32, 32));
+        graph[2].size = Some((128, 128));
+        s.sync("cells", &outs(), &graph);
+        let rows: Vec<_> = s
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.on, r.size))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("height", false, Some((64, 64))),
+                ("normal", true, None),
+                ("albedo", true, Some((32, 32))),
+            ]
+        );
+    }
+
+    /// #152, #215: a manifest target's `only` and per-output `size` win over
+    /// the graph; remembering writes only what differs from the graph.
+    #[test]
+    fn the_manifest_overrides_the_graph() {
+        let graph = graph_settings();
+        let text = "[[target]]\ngraph = \"mat/cells.isoline\"\nonly = [\"normal\"]\n\n[target.outputs.normal]\nsize = \"64x32\"\n";
+        let g = absolute(Path::new("proj/mat/cells.isoline"));
+        let m = Manifest::parse(text, &absolute(Path::new("proj"))).unwrap();
+        let t = existing_target(&m, &g).unwrap();
+        let s = Settings::from_target("cells", &outs(), &graph, &t);
+        let rows: Vec<_> = s
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.on, r.size))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("height", false, Some((2048, 1024))),
+                ("normal", true, Some((64, 32))),
+                ("albedo", false, None),
+            ]
+        );
+        // Remembering: `only` and the size stay, as they differ from the
+        // graph.
+        let (out, back) = remembered(text, &s);
+        let t = &back.targets[0];
+        assert_eq!(t.only, ["normal"], "{out}");
+        assert_eq!(
+            t.outputs["normal"].size.map(|z| z.get()),
+            Some((64, 32)),
+            "{out}"
+        );
+        // As the graph says: neither is written.
+        let mut s = s;
+        for r in &mut s.rows {
+            (r.on, r.size) = (r.graph_on, r.graph_size);
+        }
+        let (out, back) = remembered(text, &s);
+        let t = &back.targets[0];
+        assert!(t.only.is_empty(), "{out}");
+        // (An output that is not exported keeps its entry, as before.)
+        assert!(
+            ["height", "albedo"]
+                .iter()
+                .all(|n| t.outputs.get(*n).is_none_or(|o| o.size.is_none())),
+            "{out}"
+        );
+        // A row back at the bake size over the graph's `#[size]` writes the
+        // bake size.
+        s.rows[0].size = None;
+        let (out, back) = remembered(text, &s);
+        assert_eq!(
+            back.targets[0].outputs["height"].size.map(|z| z.get()),
+            Some((1024, 1024)),
+            "{out}"
+        );
+    }
+
+    /// #215: the dialog's size fields, per row, and its multiplier.
+    #[test]
+    fn dialog_reads_row_sizes_and_the_multiplier() {
+        let s = Settings::fresh(
+            "cells",
+            &outs(),
+            &graph_settings(),
+            (512, 512),
+            Backend::Cpu,
+        );
+        let mut d = Dialog::new(s, "cells".into(), None);
+        assert_eq!(d.row_sizes, ["2048x1024", "", ""]);
+        assert_eq!(d.scale, "1");
+        d.row_sizes[2] = "300x200".into();
+        d.scale = "1/4".into();
+        assert_eq!(d.parse_size(), Ok(()));
+        assert_eq!(d.settings.rows[2].size, Some((300, 200)));
+        assert_eq!(d.settings.scale, 0.25);
+        assert_eq!(
+            d.settings.export_sizes(),
+            [("height", (512, 256)), ("albedo", (75, 50))]
+        );
+        d.row_sizes[0].clear();
+        d.scale = "2".into();
+        d.parse_size().unwrap();
+        assert_eq!(d.settings.rows[0].size, None);
+        assert_eq!(d.settings.export_sizes()[0], ("height", (1024, 1024)));
+        d.row_sizes[2] = "huge".into();
+        assert!(d.parse_size().unwrap_err().contains("`albedo`"));
+        d.row_sizes[2].clear();
+        d.scale = "0".into();
+        assert!(d.parse_size().unwrap_err().contains("invalid scale"));
+        assert_eq!(scale_text(0.25), "0.25");
+        assert_eq!(scale_text(4.0), "4");
+    }
+
     #[test]
     fn remember_creates_a_target() {
-        let mut s = Settings::fresh("cells", &outs(), (1024, 1024), Backend::Cpu);
+        let mut s = Settings::fresh("cells", &outs(), &[], (1024, 1024), Backend::Cpu);
         s.rows[0].set_format("cells", Format::Exr);
         s.rows[0].bits = 16;
         s.rows[1].on = false;
@@ -1233,7 +1565,7 @@ mod tests {
         );
         // Reading it back gives the same settings.
         let back = existing_target(&m, &absolute(Path::new("proj/mat/cells.isoline"))).unwrap();
-        let mut again = Settings::from_target("cells", &outs(), &back);
+        let mut again = Settings::from_target("cells", &outs(), &[], &back);
         again.folder = s.folder.clone();
         assert_eq!(again.rows, s.rows);
         assert_eq!(again.size, s.size);
@@ -1264,7 +1596,7 @@ size  = 64
   [target.outputs.albedo]
   file = \"o.png\"
 ";
-        let mut s = Settings::fresh("cells", &outs(), (2048, 2048), Backend::Gpu);
+        let mut s = Settings::fresh("cells", &outs(), &[], (2048, 2048), Backend::Gpu);
         s.size = (2048, 512);
         let (out, m) = remembered(text, &s);
         assert!(out.starts_with("# my project\n[project]"), "{out}");
@@ -1311,7 +1643,7 @@ graph = \"other.isoline\"
         let graph = dir.join("mat/cells.isoline");
         let m = Manifest::parse(text, &dir).unwrap();
         let t = existing_target(&m, &graph).unwrap();
-        let s = Settings::from_target("cells", &outs(), &t);
+        let s = Settings::from_target("cells", &outs(), &[], &t);
         // Unchanged settings write the same text back.
         let same = remember(text, &dir, &graph, &s, &t.out_dir).unwrap();
         assert_eq!(same, text);
@@ -1349,7 +1681,7 @@ graph = \"other.isoline\"
         );
         // It reads back as the settings it was given.
         let back = existing_target(&m2, &graph).unwrap();
-        let again = Settings::from_target("cells", &outs(), &back);
+        let again = Settings::from_target("cells", &outs(), &[], &back);
         assert_eq!(again.rows, s2.rows);
         assert_eq!(again.size, (512, 512));
         assert_eq!(again.backend, Backend::Gpu);
@@ -1371,7 +1703,7 @@ outputs.albedo.file = \"a.png\"
 
     #[test]
     fn remember_rejects_a_broken_manifest() {
-        let s = Settings::fresh("cells", &outs(), (64, 64), Backend::Cpu);
+        let s = Settings::fresh("cells", &outs(), &[], (64, 64), Backend::Cpu);
         let dir = absolute(Path::new("proj"));
         let g = dir.join("cells.isoline");
         assert!(remember("[[target]\n", &dir, &g, &s, &dir).is_err());
@@ -1472,7 +1804,7 @@ outputs.albedo.file = \"a.png\"
         let root = temp("starter");
         let graph = root.join("starter.isoline");
         std::fs::write(&graph, crate::doc::STARTER).unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), &[], (64, 64), Backend::Cpu);
         s.size = (96, 48);
         s.rows[0].set_format("starter", Format::Exr); // height: exr 32
         s.rows[1].on = false; // normal
@@ -1517,7 +1849,7 @@ outputs.albedo.file = \"a.png\"
             ],
         );
         // Everything at the defaults.
-        let s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
+        let s = Settings::fresh("starter", &outputs_of(&graph), &[], (64, 64), Backend::Cpu);
         export_matches_cli(
             &root.join("c"),
             &graph,
@@ -1542,7 +1874,7 @@ outputs.albedo.file = \"a.png\"
         assert!(!root.join("passes/images").exists());
         for name in ["blur", "image"] {
             let graph = root.join(format!("passes/{name}.isoline"));
-            let s = Settings::fresh(name, &outputs_of(&graph), (64, 64), Backend::Cpu);
+            let s = Settings::fresh(name, &outputs_of(&graph), &[], (64, 64), Backend::Cpu);
             export_matches_cli(
                 &root.join(name),
                 &graph,
@@ -1564,7 +1896,7 @@ outputs.albedo.file = \"a.png\"
         // A manifest above the graph, with a seed default the export uses.
         let manifest = root.join(MANIFEST_NAME);
         std::fs::write(&manifest, "[defaults]\nseed = 7\n").unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), (64, 64), Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), &[], (64, 64), Backend::Cpu);
         s.folder = "../tex".into();
         s.size = (80, 40);
         s.remember = true;
@@ -1600,7 +1932,7 @@ outputs.albedo.file = \"a.png\"
         // The dialog starts from the target next time.
         let mm = Manifest::load(&manifest).unwrap();
         let t = existing_target(&mm, &graph).unwrap();
-        let back = Settings::from_target("starter", &outputs_of(&graph), &t);
+        let back = Settings::from_target("starter", &outputs_of(&graph), &[], &t);
         assert_eq!(back.rows, s.rows);
         assert_eq!(back.size, (80, 40));
         assert!(same_path(&t.out_dir, &root.join("tex")));
@@ -1630,6 +1962,43 @@ outputs.albedo.file = \"a.png\"
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #152, #215: Export writes what the dialog shows: a preview-only
+    /// output is left out, each output is at its own size times the
+    /// multiplier, and the summary names every size.
+    #[test]
+    fn export_follows_the_graph_settings() {
+        let root = temp("own-sizes");
+        let graph = root.join("mix.isoline");
+        std::fs::write(
+            &graph,
+            "#[size(64, 32)]\nout wide = uv.x\nout plain = uv.y\n#[export(false)]\nout debug = uv.x\n",
+        )
+        .unwrap();
+        let own = isoline_lang::outputs::out_settings(
+            &isoline_lang::parser::parse(&std::fs::read_to_string(&graph).unwrap()).file,
+        );
+        let mut s = Settings::fresh("mix", &outputs_of(&graph), &own, (16, 16), Backend::Cpu);
+        s.scale = 2.0;
+        let o = run(&Job::new(&graph, s.clone()));
+        assert_eq!(o.code, 0, "{:#?}", o.log());
+        let size = |n: &str| {
+            let b = std::fs::read(root.join(format!("mix_{n}.png"))).unwrap();
+            let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+            (be(16), be(20))
+        };
+        assert_eq!(size("wide"), (128, 64));
+        assert_eq!(size("plain"), (32, 32));
+        assert!(!root.join("mix_debug.png").exists());
+        assert!(o.summary().contains("128×64 + 32×32"), "{}", o.summary());
+        // Checking it exports it, at the dialog's size.
+        s.rows[2].on = true;
+        s.scale = 1.0;
+        let o = run(&Job::new(&graph, s));
+        assert_eq!(o.code, 0, "{:#?}", o.log());
+        assert_eq!(size("debug"), (16, 16));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// An unwritable folder fails the export with the build's error.
     #[test]
     fn errors_come_back() {
@@ -1639,7 +2008,7 @@ outputs.albedo.file = \"a.png\"
         // A file where the folder should be.
         let blocker = root.join("blocked");
         std::fs::write(&blocker, "").unwrap();
-        let mut s = Settings::fresh("starter", &outputs_of(&graph), (32, 32), Backend::Cpu);
+        let mut s = Settings::fresh("starter", &outputs_of(&graph), &[], (32, 32), Backend::Cpu);
         s.folder = "blocked".into();
         s.remember = true;
         let o = run(&Job::new(&graph, s));
@@ -1711,7 +2080,7 @@ outputs.albedo.file = \"a.png\"
         }
         // The dialog reads the fields into its settings.
         let mut d = Dialog::new(
-            Settings::fresh("cells", &outs(), (512, 256), Backend::Cpu),
+            Settings::fresh("cells", &outs(), &[], (512, 256), Backend::Cpu),
             "cells".into(),
             None,
         );

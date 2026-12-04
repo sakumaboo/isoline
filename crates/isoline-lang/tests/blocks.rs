@@ -517,7 +517,7 @@ fn attribute_warnings() {
     assert_eq!(
         d.notes,
         [
-            "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`, `pi`, `tau`"
+            "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`, `pi`, `tau`, `export`, `size`"
         ]
     );
     assert_eq!(label(&one("#[zzzzz]\nlet a = 1\nout o = a")), "ignored");
@@ -548,6 +548,37 @@ fn attribute_warnings() {
             "attribute `texel` expects two numbers",
             "x, 1",
         ),
+        // An `out`'s export settings (#152, #215).
+        (
+            "export(1)",
+            "attribute `export` expects no arguments, `true` or `false`",
+            "1",
+        ),
+        (
+            "export(true, false)",
+            "attribute `export` expects no arguments, `true` or `false`",
+            "true, false",
+        ),
+        (
+            "size(0)",
+            "attribute `size` expects one or two whole numbers in 1..=16384",
+            "0",
+        ),
+        (
+            "size(1.5, 2)",
+            "attribute `size` expects one or two whole numbers in 1..=16384",
+            "1.5, 2",
+        ),
+        (
+            "size",
+            "attribute `size` expects one or two whole numbers in 1..=16384",
+            "size",
+        ),
+        (
+            "size(16385)",
+            "attribute `size` expects one or two whole numbers in 1..=16384",
+            "16385",
+        ),
     ] {
         let src = format!("#[{attr}]\nlet a = 1\nout o = a");
         let d = one(&src);
@@ -556,6 +587,12 @@ fn attribute_warnings() {
         assert_eq!(primary_text(&src, &d), at);
         assert_eq!(label(&d), "ignored");
     }
+    clean(
+        "#[export(false), size(2048, 1024)]
+out o = uv.x
+#[export, size(64)]
+out p = uv.y",
+    );
     // `uv` and `texel` instances (#94) take two numbers, like `pos`.
     clean("#[pos(200, 0), uv(-160, 0)]\nlet a = uv.x\n#[texel(-1.5, 2)]\nout o = a + texel.x");
     // Valid forms: negative and float positions, every colour form.
