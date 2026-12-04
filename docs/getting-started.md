@@ -189,7 +189,8 @@ Press `?` at any time for the list of keys and mouse actions.
 Press `F5`. The editor bakes every output to disk exactly as `isoline build` does
 for the graph's target in `isoline.toml`: the same folder, size and file names
 (`out/example_BaseColor.png`).
-For more control, press `Ctrl+Shift+E` (File → Export…): choose a folder, a size,
+For more control, press `Ctrl+Shift+E` (File → Export…): choose a folder, a size
+(square or not, such as 2048×1024),
 which outputs, PNG or EXR, and the bit depth. Tick **Remember settings** to save
 these choices in `isoline.toml`, so that `isoline build` reproduces the export.
 

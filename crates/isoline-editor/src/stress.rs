@@ -188,7 +188,12 @@ mod tests {
         println!("graph build: {:.3} ms", t.elapsed().as_secs_f64() * 10.0);
         let t = Instant::now();
         for _ in 0..10 {
-            std::hint::black_box(crate::thumbs::compile(&src, 512, true, Default::default()));
+            std::hint::black_box(crate::thumbs::compile(
+                &src,
+                (512, 512),
+                true,
+                Default::default(),
+            ));
         }
         println!("compile: {:.3} ms", t.elapsed().as_secs_f64() * 100.0);
     }

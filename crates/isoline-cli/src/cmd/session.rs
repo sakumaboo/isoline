@@ -552,8 +552,16 @@ fn state_text(v: &Value) -> String {
     if let Some(t) = v["code"]["selection"]["text"].as_str() {
         s += &format!("selected: {t:?}\n");
     }
+    // The preview's `[W, H]` (#148).
+    let size = match (
+        v["preview"]["size"][0].as_u64(),
+        v["preview"]["size"][1].as_u64(),
+    ) {
+        (Some(w), Some(h)) => format!(" at {w}×{h}"),
+        _ => String::new(),
+    };
     s += &format!(
-        "preview: {}  on screen: {}\n",
+        "preview: {}{size}  on screen: {}\n",
         match v["preview"]["why"].as_str() {
             Some(why) => format!("- ({why})"),
             None => v["preview"]["output"].as_str().unwrap_or("-").to_string(),
@@ -690,5 +698,21 @@ mod tests {
         assert!(parse_line_col("a").is_err());
         assert_eq!(parse_range("2:1-4:5"), Ok(((2, 1), (4, 5))));
         assert!(parse_range("4:1-2:1").is_err());
+    }
+
+    /// The state's preview line says the preview's size, `[W, H]` (#148).
+    #[test]
+    fn state_text_says_the_preview_size() {
+        let v = serde_json::json!({
+            "preview": {"output": "height", "size": [512, 256], "aspect": 2.0},
+            "canvas": {"on_screen": []},
+        });
+        assert!(
+            state_text(&v).contains("preview: height at 512×256  on screen"),
+            "{}",
+            state_text(&v)
+        );
+        let old = serde_json::json!({"preview": {"output": "height"}});
+        assert!(state_text(&old).contains("preview: height  on screen"));
     }
 }

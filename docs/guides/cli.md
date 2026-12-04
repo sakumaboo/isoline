@@ -107,7 +107,8 @@ have is E0209.
 `--tile N` or `--tile NxM` (each 1 to 16) also writes a contact sheet next to each
 file, `NAME.tiled.png`: the output repeated N across and M down. `isoline check
 --seams` measures seams numerically instead, and exits 1 when an output does not
-tile.
+tile. It measures at 256² unless `--size` says otherwise, such as `--size 512x256`
+for a 2:1 texture ([Non-square outputs](tiling-and-outputs.md#non-square-outputs)).
 
 ## Check and format
 

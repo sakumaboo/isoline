@@ -302,7 +302,7 @@ again on a worker thread.
   and `Ctrl+X` cuts it; `Ctrl+V` of that text pastes it above the cursor's line, as
   in VS Code.
 - **Commands** (`:`): `:w`, `:e FILE`, `:q`, `:wq`, `:x`, `:q!`, `:e!`, `:bake [N]`,
-  `:export`, `:size N`, `:backend cpu|gpu|auto`, `:tile N`, `:fmt`, `:cancel`,
+  `:export`, `:size N|WxH|W:H`, `:backend cpu|gpu|auto`, `:tile N`, `:fmt`, `:cancel`,
   `:gpu-reset`, `:path …`, `:paths …`, `:help`. `Ctrl+P` opens the command palette.
 
 Saving (`Ctrl+S`) and `:fmt` format the file with `isoline fmt` (save skips this while
@@ -359,8 +359,13 @@ preview reloads it.
   target (its folder, size, params and file names), and `:bake N` overrides the
   size. It bakes the saved file, so save first.
 - `Ctrl+Shift+E`, File → Export… or `:export` opens the export dialog: a folder
-  (empty means the graph's folder), a size (256 to 4096, or a typed `N` or `WxH`), the
-  backend, and per output a checkbox, PNG or EXR, the bit depth and the file name.
+  (empty means the graph's folder), the size, the backend, and per output a
+  checkbox, PNG or EXR, the bit depth and the file name. The size is a width and a
+  height: the presets 256 to 4096 set the longer side, the aspect presets (1:1, 2:1,
+  1:2, 4:3, 3:4, 16:9, 9:16) keep the longer side, and with **lock** on, typing one
+  side sets the other at the locked aspect. Typing `WxH` in either field sets both.
+  The dialog shows what the size comes to, such as `2048 × 1024 · 2:1 · 2.1 MP`. A
+  non-square size is remembered as `size = "2048x1024"`.
   Unsaved changes are saved first. **Remember settings** writes the choices as the
   graph's `[[target]]` in the nearest `isoline.toml` (or a new one next to the
   graph), so `isoline build` reproduces the export. An existing target is updated in
@@ -370,7 +375,14 @@ preview reloads it.
 ## The preview
 
 - The preview bakes on the GPU when one is available and on the CPU otherwise
-  (`:backend cpu|gpu|auto`, `:size N`).
+  (`:backend cpu|gpu|auto`).
+- **Size and aspect.** `:size N` previews at N², `:size 512x256` at 512×256, and
+  `:size 2:1` at 2:1 keeping the preview's longer side (512² becomes 512×256). A
+  non-square preview is letterboxed in the pane, never stretched, and the node
+  thumbnails take its aspect. A graph whose target in `isoline.toml` has a
+  non-square `size` opens with the preview at that aspect. The status bar and the
+  pane's title show the size (`512²`, `512×256`). What a non-square size does to
+  `uv`, `texel` and tiling: [Non-square outputs](tiling-and-outputs.md#non-square-outputs).
 - **Which edits recompile the GPU shader.** A number or colour written in the graph
   (a block input's value, a call argument, `smoothstep`'s edges, a gradient's stops
   and colours, a `hex("…")`) and a param without `◆` are *uniforms* on the GPU:

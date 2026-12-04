@@ -33,6 +33,9 @@ pub enum Command {
         /// Also measure tiling seams numerically (exit 1 if an output does not tile)
         #[arg(long)]
         seams: bool,
+        /// With --seams: the size to measure at, N or WxH (non-square works)
+        #[arg(long, default_value = "256", value_parser = parse_size, requires = "seams")]
+        size: (u32, u32),
         /// Check the running editor's buffer (unsaved edits included)
         /// instead of files
         #[arg(long)]
@@ -220,6 +223,7 @@ pub fn run(cli: Cli) -> u8 {
         Command::Check {
             paths,
             seams,
+            size,
             live,
             session,
             compile,
@@ -227,7 +231,7 @@ pub fn run(cli: Cli) -> u8 {
         } => cmd::check::run(
             &paths,
             &compile,
-            seams,
+            seams.then_some(size),
             &cmd::graph::Live { live, session },
             message_format,
         ),

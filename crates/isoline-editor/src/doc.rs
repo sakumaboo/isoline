@@ -40,8 +40,9 @@ pub struct Document {
     pub text: String,
     saved: String,
     pub compiled: Compiled,
-    /// Size the program is compiled for (affects `texel`).
-    pub size: u32,
+    /// The preview size `(W, H)` the program is compiled for (affects
+    /// `texel`); not square for a 2:1 preview (#148).
+    pub size: (u32, u32),
     /// Bumped on every change; used to discard stale preview results.
     pub generation: u64,
     /// The node thumbnail program (#14), from the same compile.
@@ -70,12 +71,12 @@ fn image_stamps(compiled: &Compiled) -> Vec<(PathBuf, Option<isoline_io::FileSta
 impl Document {
     /// A new graph from the starter text. It is not dirty: closing it
     /// unchanged loses nothing (#48).
-    pub fn untitled(size: u32) -> Document {
+    pub fn untitled(size: (u32, u32)) -> Document {
         Document::with_text(None, STARTER.to_string(), STARTER.to_string(), size)
     }
 
     /// Open `path`; a missing file becomes a new, empty buffer with that path (like vim).
-    pub fn open(path: &Path, size: u32) -> std::io::Result<Document> {
+    pub fn open(path: &Path, size: (u32, u32)) -> std::io::Result<Document> {
         match std::fs::read_to_string(path) {
             Ok(text) => Ok(Document::with_text(
                 Some(path.to_path_buf()),
@@ -93,7 +94,7 @@ impl Document {
         }
     }
 
-    fn with_text(path: Option<PathBuf>, text: String, saved: String, size: u32) -> Document {
+    fn with_text(path: Option<PathBuf>, text: String, saved: String, size: (u32, u32)) -> Document {
         let images = isoline_cli::images_for(path.as_deref());
         let (compiled, thumbs) = crate::thumbs::compile(&text, size, true, images);
         Document {
@@ -167,7 +168,7 @@ impl Document {
             .any(|(p, s)| isoline_io::FileStamp::of(p) != *s)
     }
 
-    pub fn set_size(&mut self, size: u32) {
+    pub fn set_size(&mut self, size: (u32, u32)) {
         if size != self.size {
             self.size = size;
             self.changed();
@@ -438,7 +439,7 @@ out o = t
 ",
         )
         .unwrap();
-        let mut d = Document::open(&graph, 16).unwrap();
+        let mut d = Document::open(&graph, (16, 16)).unwrap();
         assert!(!d.compiled.has_errors(), "{:?}", d.compiled.diagnostics);
         assert!(d.reads_images() && !d.images_stale());
         let hash = |d: &Document| d.compiled.staged.as_ref().unwrap().to_string();
@@ -477,7 +478,7 @@ out o = t
             None,
             "param gap = 0.03 in 0.0..0.1\nparam n: int = 4\nout o = uv.x * gap * n\n".into(),
             String::new(),
-            64,
+            (64, 64),
         );
         assert!(d.set_param_component(0, 0, 0.05));
         assert!(d.text.starts_with("param gap = 0.05 in 0.0..0.1\n"));
@@ -502,7 +503,7 @@ out o = t
              out n = fbm(uv, freq=4, octaves=o)\n"
                 .into(),
             String::new(),
-            64,
+            (64, 64),
         );
         let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
         let (gap, o) = (&d.compiled.params[0], &d.compiled.params[1]);
@@ -528,7 +529,7 @@ out o = t
             None,
             "let a = uv.x\nlet b = a - 0.4\nout o = b\n".into(),
             String::new(),
-            64,
+            (64, 64),
         );
         let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
         let before = gpu(&d);
@@ -560,7 +561,7 @@ out o = t
              let m = uv * vec2(0.5, 0.5)\nout o = bz + m.x\n"
                 .into(),
             String::new(),
-            64,
+            (64, 64),
         );
         let gpu = |d: &Document| d.compiled.gpu_program.clone().unwrap();
         let before = gpu(&d);
@@ -607,7 +608,7 @@ out o = t
     /// A document holding `src`, formatted.
     fn formatted(src: &str) -> Document {
         let text = isoline_lang::fmt::format(src).unwrap();
-        Document::with_text(None, text, String::new(), 64)
+        Document::with_text(None, text, String::new(), (64, 64))
     }
 
     /// Compiles without errors and `fmt` leaves it unchanged.
@@ -674,7 +675,7 @@ out o = t
             "param o = vec2(0.2, -3.0)\nparam u = vec3(0.1, 0.2, 0.9)\nout x = uv + o + u.xy\n"
                 .into(),
             String::new(),
-            64,
+            (64, 64),
         );
         assert_eq!(param_range(&d.compiled.params[0]), (-6.0, 6.0));
         assert_eq!(param_range(&d.compiled.params[1]), (0.0, 1.0));
@@ -684,7 +685,8 @@ out o = t
 
     #[test]
     fn format_buffer() {
-        let mut d = Document::with_text(None, "let  a=1\nout o=a\n".into(), String::new(), 64);
+        let mut d =
+            Document::with_text(None, "let  a=1\nout o=a\n".into(), String::new(), (64, 64));
         assert_eq!(d.format(), Ok(true));
         assert_eq!(d.text, "let a = 1\nout o = a\n");
         assert_eq!(d.format(), Ok(false));
@@ -715,7 +717,7 @@ out o = t
     /// node and a `#[preview]` (#20).
     #[test]
     fn starter_compiles() {
-        let d = Document::untitled(128);
+        let d = Document::untitled((128, 128));
         assert!(!d.dirty(), "an unchanged new graph has nothing to save");
         assert!(
             d.compiled.diagnostics.is_empty(),

@@ -11,7 +11,6 @@ use crate::{CompileArgs, EXIT_DIAGNOSTICS, EXIT_IO, EXIT_USAGE};
 
 /// Border discontinuity above which `--seams` reports a seam.
 const SEAM_TOLERANCE: f32 = 2e-3;
-const SEAM_SIZE: u32 = 256;
 
 /// A graph to check: a file, or the running editor's buffer (`--live`).
 struct Source {
@@ -39,7 +38,8 @@ fn live_source(file: Option<&Path>, live: &Live) -> Result<Source, Failed> {
 pub fn run(
     paths: &[PathBuf],
     args: &CompileArgs,
-    seams: bool,
+    // `--seams`, with the size to measure at (non-square works, #148).
+    seams: Option<(u32, u32)>,
     live: &Live,
     format: MessageFormat,
 ) -> u8 {
@@ -80,7 +80,7 @@ pub fn run(
     let (mut errors, mut warnings, mut seam_count, mut io) = (0, 0, 0, false);
     for src in &sources {
         let t = Instant::now();
-        let size = (SEAM_SIZE, SEAM_SIZE);
+        let size = seams.unwrap_or((256, 256));
         let loaded = match (&src.live, &src.path) {
             (Some((text, display)), path) => Ok(super::compile_src(
                 &term,
@@ -119,8 +119,10 @@ pub fn run(
                     ),
                 );
                 let mut seam_json = Vec::new();
-                if seams && let Some(p) = &c.staged {
-                    for (output, e) in isoline_cpu::seam_error_staged(p, SEAM_SIZE, SEAM_SIZE) {
+                if seams.is_some()
+                    && let Some(p) = &c.staged
+                {
+                    for (output, e) in isoline_cpu::seam_error_staged(p, size.0, size.1) {
                         let ok = e <= SEAM_TOLERANCE;
                         seam_json
                             .push(json!({"output": output, "max_discontinuity": e, "tiles": ok}));
@@ -143,6 +145,7 @@ pub fn run(
                     "errors": c.error_count(), "warnings": c.warning_count(),
                     "outputs": c.outputs.iter().map(|(n, t)| json!({"name": n, "type": t.name()})).collect::<Vec<_>>(),
                     "seams": seam_json,
+                    "size": seams.map(|(w, h)| [w, h]),
                 }));
             }
             Err(e) => {
@@ -156,7 +159,7 @@ pub fn run(
             "{} file(s) · {errors} error(s) · {warnings} warning(s)",
             sources.len()
         );
-        if seams {
+        if seams.is_some() {
             summary.push_str(&format!(" · {seam_count} seam(s)"));
         }
         term.verb(

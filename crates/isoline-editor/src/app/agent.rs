@@ -562,7 +562,9 @@ impl Host for App {
                 "why": self.no_outputs().then_some(NO_OUTPUTS),
                 "channel": self.channel.name(),
                 "tile": self.tile,
-                "size": self.doc.size,
+                // `[W, H]` (#148), and W / H.
+                "size": [self.doc.size.0, self.doc.size.1],
+                "aspect": f64::from(self.doc.size.0) / f64::from(self.doc.size.1.max(1)),
             },
             "diagnostics": diagnostics,
             // The newest edit waits for its GPU shader to compile (#138);

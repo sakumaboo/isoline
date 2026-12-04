@@ -814,7 +814,7 @@ pub mod headless {
             let p = d.join("g.isoline");
             std::fs::write(&p, text).unwrap();
             Headless {
-                doc: Document::open(&p, 64).unwrap(),
+                doc: Document::open(&p, (64, 64)).unwrap(),
                 history: History::default(),
                 cursor: 0,
                 insert: None,

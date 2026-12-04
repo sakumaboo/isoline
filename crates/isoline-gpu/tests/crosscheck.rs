@@ -871,3 +871,69 @@ fn erosion_examples_agree() {
         }
     }
 }
+
+// ---- non-square bakes (#148) ------------------------------------------------
+
+/// A 2:1 and a 1:2 bake agree on both backends: `texel` is `(1/W, 1/H)`,
+/// `auto` passes are W×H, and `blur`, `distance_transform`, erosion and the
+/// finite differences step one texel per axis. The aspect-corrected
+/// coordinate of the tiling guide (from `texel.y / texel.x`) agrees too.
+/// (The threshold is off 0.5: fbm is exactly 0.5 on lattice points, where
+/// the backends' last-bit differences could put a texel on either side.)
+#[test]
+fn non_square_bakes_agree() {
+    let Some(g) = gpu() else { return };
+    let src = "let aspect = texel.y / texel.x
+        let p = uv * vec2(max(aspect, 1.0), max(1.0 / aspect, 1.0))
+        let f = fbm(p, freq=4, octaves=4)
+        pass a = f * 0.5 + 0.25 with res=auto
+        pass t = erode_thermal(f, steps=6, talus=0.3) with res=auto
+        pass e = erode_hydraulic(f, steps=6, rain=0.02, seed=3) with res=auto
+        out texel_size = texel
+        out ratio = aspect
+        out g = blur(a, 0.04)
+        out d = distance_transform(f, threshold=0.43)
+        out n = normal_from_height(f, strength=3.0)
+        out k = a.at(uv + vec2(0.3, 0.1))
+        out t = t
+        out e = e";
+    for (w, h) in [(128, 64), (64, 128), (90, 30)] {
+        let c = compiled(src, w, h, Vec::new());
+        let cpu = isoline_cpu::bake_staged(c.staged.as_ref().unwrap(), w, h);
+        let gpu = g.bake_staged(c.gpu_staged.as_ref().unwrap(), w, h).unwrap();
+        for b in [&cpu, &gpu] {
+            assert_eq!((b.width, b.height), (w, h));
+            let o = b.output("texel_size").unwrap();
+            let planes = b.output_planes(o);
+            assert_eq!(planes[0][0], 1.0 / w as f32, "{w}×{h}");
+            assert_eq!(planes[1][0], 1.0 / h as f32, "{w}×{h}");
+            let r = b.output_planes(b.output("ratio").unwrap())[0][0];
+            assert!((r - w as f32 / h as f32).abs() < 1e-5, "{w}×{h}: {r}");
+        }
+        for (name, mean, max) in mean_max(&cpu, &gpu) {
+            assert!(
+                max <= 1e-3,
+                "{w}×{h}: `{name}` differs by {max} (mean {mean})"
+            );
+        }
+        // Every pass is baked at the bake's own W×H.
+        for p in &c.staged.as_ref().unwrap().passes {
+            assert_eq!(p.res.size(w, h), (w, h));
+        }
+    }
+    // The examples at 2:1.
+    for path in example_paths() {
+        let src = std::fs::read_to_string(&path).unwrap();
+        if simulates(&src) {
+            continue;
+        }
+        let c = compiled(&src, 128, 64, Vec::new());
+        for (name, d) in compare_compiled(g, &c, 128, 64) {
+            assert!(
+                d <= 1e-3,
+                "{} at 128×64: `{name}` differs by {d}",
+                path.display()
+            );
+        }
+    }
+}

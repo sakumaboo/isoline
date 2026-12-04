@@ -33,6 +33,52 @@ To see seams: press `t` in the editor to tile the preview 2×2 or 3×3; bake wit
 `isoline build --tile 2x2` to write a repeated `NAME.tiled.png`; or run `isoline
 check --seams` to measure them (exit 1 when an output does not tile).
 
+## Non-square outputs
+
+A bake can be any W×H: `isoline build --size 2048x1024`, `size = "2048x1024"` in a
+target, a width and height in the editor's export dialog, and `:size 512x256` or
+`:size 2:1` for the preview. For example, a spherical projection needs 2:1.
+
+- **`uv` is 0..1 on each axis**, whatever the size. On a 2:1 texture one unit of
+  `uv.x` spans twice the pixels of one unit of `uv.y`, so features stretch: a
+  circle of radius 0.25 is an ellipse twice as wide as it is tall, and
+  `fbm(uv, freq=4)` has cells twice as wide as tall. The same graph baked at 1024²
+  and at 2048×1024 computes the same values, sampled more finely across.
+- **`texel` is `(1/W, 1/H)`**: one pixel per axis. Finite differences
+  (`normal_from_height`, `curvature`, `ao_from_height`) step one texel on each axis.
+- **Passes** with `res=auto` (the default) are W×H. A `res=N` pass stays N², and
+  reading it on a W×H texture resamples it. `blur` and `distance_transform` run on
+  a W×H pass too, so a blur radius is in `uv` on each axis: a blur of radius 0.05
+  spans 5% of the width across and 5% of the height down. The erosion builtins
+  simulate on 512² unless they are the value of a `pass` with its own `res`
+  (`with res=auto` for W×H).
+- **Tiling** works at any size: `uv` wraps on each axis, so a graph that tiles at
+  1024² tiles at 2048×1024 too. Noise frequencies are rounded per texture, not per
+  pixel, so a stretched graph needs no change. `isoline check --seams --size
+  2048x1024` measures it at that size.
+
+**Square features.** To keep features round on a non-square texture, scale `uv` by
+the aspect on the longer axis. The aspect is `texel.y / texel.x` (W / H):
+
+```isoline
+let aspect = texel.y / texel.x
+// 2 on a 2:1 texture, 0.5 on 1:2
+let p = uv * vec2(max(aspect, 1.0), max(1.0 / aspect, 1.0))
+out height = fbm(p, freq=4)
+```
+
+On 2:1 this gives 8 cells across and 4 down, all square. It tiles when the aspect
+is a whole number either way (2:1, 1:2, 3:1): the longer axis then covers a whole
+number of periods. At 4:3 or 16:9 it covers 1.33 or 1.78 periods and leaves a
+seam, so either keep the stretched `uv` there or scale by a whole number of your
+choice (`uv * vec2(2.0, 1.0)`), accepting slightly non-square cells.
+
+There is no `aspect` implicit value. `texel.y / texel.x` already gives it, and a
+new implicit name would be reserved in every graph, breaking those that already
+use `aspect` as a param or node name. Because it comes from `texel`, the recipe
+also follows a pass's own grid, and will follow an output's own size if outputs
+get one.
+
 ## Outputs and file formats
 
 Each `out NAME = expr` is one output. The graph decides *what* is computed; the

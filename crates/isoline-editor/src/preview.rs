@@ -70,9 +70,11 @@ pub struct Job {
     pub program: Arc<Staged>,
     /// The same with non-structural params as uniforms (baked on the GPU).
     pub gpu_program: Arc<Staged>,
-    pub size: u32,
+    /// The preview's `(W, H)`, not always square (#148).
+    pub size: (u32, u32),
     pub backend: PreviewBackend,
-    /// The thumbnail programs, baked at [`thumbs::SIZE`]² after the main one.
+    /// The thumbnail programs, baked at [`thumbs::size_for`] the preview's
+    /// size after the main one.
     pub thumbs: Option<Arc<Extra>>,
 }
 
@@ -369,7 +371,7 @@ fn cpu_bytes(w: u32, h: u32, channels: u8) -> u64 {
 /// says whether to stop.
 type Control<'a> = &'a mut dyn FnMut(isoline_core::Progress<'_>) -> bool;
 
-/// Bake at `size`² on `backend`: `program` on the CPU, `gpu_program` on the
+/// Bake at `size` (W, H) on `backend`: `program` on the CPU, `gpu_program` on the
 /// GPU, falling back to the CPU, through the pass caches in `state`, with
 /// `control` asked before each pass. Returns the outcome, the backend used,
 /// how long it took, a one-off note (GPU adapter, fallback or reset) and the
@@ -380,7 +382,7 @@ fn bake(
     backend: PreviewBackend,
     program: &Staged,
     gpu_program: &Staged,
-    size: u32,
+    (w, h): (u32, u32),
     control: Control,
 ) -> Done {
     let t = Instant::now();
@@ -414,12 +416,11 @@ fn bake(
         let mut hooks = passcache::Hooks::new(
             &mut state.gpu_passes,
             gpu_program,
-            (size, size),
+            (w, h),
             isoline_gpu::budget::texture_bytes,
             &mut *control,
         );
-        let (outcome, timing) = match g.bake_staged_with_timed(gpu_program, size, size, &mut hooks)
-        {
+        let (outcome, timing) = match g.bake_staged_with_timed(gpu_program, w, h, &mut hooks) {
             Ok(Some((b, t))) => (Outcome::Baked(b), Some(t)),
             Ok(None) => (Outcome::Cancelled, None),
             Err(e) => (Outcome::Failed(e.to_string()), None),
@@ -427,14 +428,9 @@ fn bake(
         let counts = hooks.counts(gpu_program);
         (outcome, PreviewBackend::Gpu, counts, timing)
     } else {
-        let mut hooks = passcache::Hooks::new(
-            &mut state.cpu_passes,
-            program,
-            (size, size),
-            cpu_bytes,
-            control,
-        );
-        let outcome = match isoline_cpu::bake_staged_with(program, size, size, &mut hooks) {
+        let mut hooks =
+            passcache::Hooks::new(&mut state.cpu_passes, program, (w, h), cpu_bytes, control);
+        let outcome = match isoline_cpu::bake_staged_with(program, w, h, &mut hooks) {
             Some(b) => Outcome::Baked(b),
             None => Outcome::Cancelled,
         };
@@ -517,7 +513,8 @@ fn add_compile(timing: &mut Timing, c: &BakeTiming) {
 
 /// The thumbnails of a main bake, until they are baked: its generation,
 /// backend and programs.
-type ThumbsDue = Option<(u64, PreviewBackend, Arc<Extra>)>;
+/// The thumbnails to bake next: generation, backend, program and size.
+type ThumbsDue = Option<(u64, PreviewBackend, Arc<Extra>, (u32, u32))>;
 
 fn worker(ch: Channels, wake: impl Fn()) {
     let mut state = State::new();
@@ -647,7 +644,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
                 continue;
             }
         }
-        let Some((generation, backend, extra)) = thumbs_due.take() else {
+        let Some((generation, backend, extra, size)) = thumbs_due.take() else {
             continue;
         };
         // Thumbnail pipelines compile in the background too (one compile
@@ -658,7 +655,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
             if inflight.is_none() {
                 inflight = Some(InFlight::start(g, Arc::new(extra.gpu_program.clone())));
             }
-            thumbs_due = Some((generation, backend, extra));
+            thumbs_due = Some((generation, backend, extra, size));
             continue;
         }
         // Thumbnails read the passes the preview kept; a newer job or the
@@ -677,7 +674,7 @@ fn worker(ch: Channels, wake: impl Fn()) {
             backend,
             &extra.program,
             &extra.gpu_program,
-            thumbs::SIZE,
+            size,
             &mut control,
         );
         last_thumbs = Some(Instant::now());
@@ -777,7 +774,12 @@ fn bake_main(
     }
     wake();
     *thumbs_due = match (&job.thumbs, cancelled) {
-        (Some(extra), false) => Some((generation, job.backend, extra.clone())),
+        (Some(extra), false) => Some((
+            generation,
+            job.backend,
+            extra.clone(),
+            thumbs::size_for(job.size),
+        )),
         _ => None,
     };
     true
@@ -832,7 +834,7 @@ mod tests {
         size: u32,
         control: Control,
     ) -> (Outcome, PreviewBackend, Timing, Option<String>) {
-        let d = bake(state, backend, program, gpu_program, size, control);
+        let d = bake(state, backend, program, gpu_program, (size, size), control);
         (d.outcome, d.backend, d.timing, d.note)
     }
 
@@ -918,7 +920,7 @@ mod tests {
             PreviewBackend::Auto,
             &st(&a),
             &st(&b),
-            8,
+            (8, 8),
             &mut go,
         );
         let dev = d.device.unwrap();
@@ -939,7 +941,7 @@ mod tests {
             PreviewBackend::Auto,
             &st(&a),
             &st(&b),
-            8,
+            (8, 8),
             &mut go,
         );
         assert!(matches!(d.outcome, Outcome::Failed(_)), "{:?}", d.outcome);
@@ -953,7 +955,7 @@ mod tests {
             PreviewBackend::Auto,
             &st(&a),
             &st(&b),
-            8,
+            (8, 8),
             &mut go,
         );
         assert!(matches!(d.outcome, Outcome::Baked(_)), "{:?}", d.outcome);
@@ -1115,7 +1117,7 @@ out o = p.at(uv * 2)",
             generation,
             program: s.clone(),
             gpu_program: s.clone(),
-            size: 8,
+            size: (8, 8),
             backend: PreviewBackend::Cpu,
             thumbs: None,
         };
@@ -1152,7 +1154,7 @@ out o = p.at(uv * 2)",
             generation: 0,
             program: Arc::new(c.staged.unwrap()),
             gpu_program: Arc::new(c.gpu_staged.unwrap()),
-            size: 32,
+            size: (32, 32),
             backend: PreviewBackend::Gpu,
             thumbs: None,
         }

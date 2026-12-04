@@ -36,8 +36,8 @@ pub enum Command {
     Bake(Option<(u32, u32)>),
     /// `:export`: File → Export… (#64).
     Export,
-    /// `:size N`: preview size.
-    Size(u32),
+    /// `:size N`, `:size WxH` or `:size W:H`: the preview size (#148).
+    Size(PreviewSize),
     /// `:backend cpu|gpu|auto`: preview backend.
     Backend(PreviewBackend),
     /// `:tile 1|2|3`
@@ -58,6 +58,63 @@ pub enum Command {
     Path(Option<isoline_lang::paths::Mode>),
 }
 
+/// The largest preview side (each axis).
+pub const MAX_PREVIEW: u32 = 4096;
+
+/// What `:size` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewSize {
+    /// `N` or `WxH`: these pixels.
+    Exact(u32, u32),
+    /// `W:H`: this aspect, keeping the preview's longer side.
+    Aspect(u32, u32),
+}
+
+impl PreviewSize {
+    /// The preview's new `(W, H)`, from its current size `now`: each side
+    /// between 1 and [`MAX_PREVIEW`]. An aspect keeps the longer side of
+    /// `now` (512² at `2:1` is 512×256, at `1:2` 256×512).
+    pub fn resolve(self, now: (u32, u32)) -> (u32, u32) {
+        let clamp = |n: u32| n.clamp(1, MAX_PREVIEW);
+        match self {
+            PreviewSize::Exact(w, h) => (clamp(w), clamp(h)),
+            PreviewSize::Aspect(a, b) => {
+                let long = u64::from(clamp(now.0.max(now.1)));
+                let (a, b) = (u64::from(a.max(1)), u64::from(b.max(1)));
+                let side = |x: u64, y: u64| clamp(((long * x + y / 2) / y) as u32);
+                if a >= b {
+                    (long as u32, side(b, a))
+                } else {
+                    (side(a, b), long as u32)
+                }
+            }
+        }
+    }
+}
+
+/// `"512"`, `"512x256"` or `"2:1"` as a [`PreviewSize`].
+pub fn parse_preview_size(s: &str) -> Result<PreviewSize, String> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once(':') {
+        let n = |t: &str| t.trim().parse::<u32>().ok().filter(|n| *n > 0);
+        return match (n(a), n(b)) {
+            (Some(a), Some(b)) => Ok(PreviewSize::Aspect(a, b)),
+            _ => Err(format!("`{s}` is not an aspect: write W:H, such as 2:1")),
+        };
+    }
+    let (w, h) = isoline_io::manifest::parse_size(s)?;
+    Ok(PreviewSize::Exact(w, h))
+}
+
+/// `512²` for a square size, else `512×256`: how the editor shows a size.
+pub fn size_label((w, h): (u32, u32)) -> String {
+    if w == h {
+        format!("{w}²")
+    } else {
+        format!("{w}×{h}")
+    }
+}
+
 /// Palette entries: (command text, description).
 pub const PALETTE: &[(&str, &str)] = &[
     ("w", "save the graph"),
@@ -76,6 +133,9 @@ pub const PALETTE: &[(&str, &str)] = &[
     ("size 256", "preview at 256²"),
     ("size 512", "preview at 512²"),
     ("size 1024", "preview at 1024²"),
+    ("size 512x256", "preview at 512×256 (2:1)"),
+    ("size 2:1", "preview at 2:1, keeping the longer side"),
+    ("size 1:1", "preview square, keeping the longer side"),
     ("backend cpu", "preview on the CPU (deterministic; default)"),
     ("backend gpu", "preview on the GPU (faster at large sizes)"),
     (
@@ -108,13 +168,9 @@ pub fn parse(input: &str) -> Result<Command, String> {
         "wq" | "x" => Command::WriteQuit,
         "bake" => Command::Bake(arg.map(size).transpose()?),
         "export" => Command::Export,
-        "size" => {
-            let (w, h) = size(arg.ok_or("usage: :size N")?)?;
-            if w != h {
-                return Err("the preview is square; use :size N".into());
-            }
-            Command::Size(w.min(4096))
-        }
+        "size" => Command::Size(parse_preview_size(
+            arg.ok_or("usage: :size N, :size WxH or :size W:H")?,
+        )?),
         "backend" => match arg {
             Some("cpu") => Command::Backend(PreviewBackend::Cpu),
             Some("gpu") => Command::Backend(PreviewBackend::Gpu),
@@ -177,7 +233,10 @@ mod tests {
             Command::Bake(Some((2048, 2048)))
         );
         assert_eq!(parse(":bake").unwrap(), Command::Bake(None));
-        assert_eq!(parse(":size 256").unwrap(), Command::Size(256));
+        assert_eq!(
+            parse(":size 256").unwrap(),
+            Command::Size(PreviewSize::Exact(256, 256))
+        );
         assert_eq!(
             parse(":backend gpu").unwrap(),
             Command::Backend(PreviewBackend::Gpu)
@@ -204,5 +263,29 @@ mod tests {
         for (c, _) in PALETTE {
             assert!(parse(c).is_ok(), "{c}");
         }
+    }
+
+    /// `:size` takes a non-square size and an aspect (#148): `WxH` as
+    /// given, `W:H` from the preview's longer side, each side clamped.
+    #[test]
+    fn preview_sizes() {
+        let size = |a: &str| match parse(&format!(":size {a}")).unwrap() {
+            Command::Size(s) => s,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(size("512x256"), PreviewSize::Exact(512, 256));
+        assert_eq!(size("2:1"), PreviewSize::Aspect(2, 1));
+        assert_eq!(size("512x256").resolve((64, 64)), (512, 256));
+        assert_eq!(size("2:1").resolve((512, 512)), (512, 256));
+        assert_eq!(size("1:2").resolve((512, 512)), (256, 512));
+        assert_eq!(size("16:9").resolve((1024, 512)), (1024, 576));
+        assert_eq!(size("1:1").resolve((512, 256)), (512, 512));
+        assert_eq!(size("9000x2").resolve((1, 1)), (MAX_PREVIEW, 2));
+        assert_eq!(size("1000:1").resolve((512, 512)), (512, 1));
+        for bad in [":size", ":size 2:0", ":size a:b", ":size 0x5", ":size 2:"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(size_label((512, 512)), "512²");
+        assert_eq!(size_label((512, 256)), "512×256");
     }
 }

@@ -129,3 +129,57 @@ fn baking_passes_is_deterministic() {
     let g = compiled(&src, size).gpu_staged.unwrap();
     assert_eq!(isoline_cpu::bake_staged(&g, size, size), one);
 }
+
+/// Non-square bakes (#148): `uv` is 0..1 on each axis, so a stretched graph
+/// tiles at any W×H; passes, `blur`, `distance_transform` and erosion wrap
+/// at W×H; and the aspect-corrected coordinate of the tiling guide
+/// (`uv` times the aspect on the longer axis) tiles when the aspect is a
+/// whole number either way, and not at 4:3.
+#[test]
+fn non_square_bakes_tile() {
+    let graph = |p: &str| {
+        format!(
+            "let aspect = texel.y / texel.x
+            let p = {p}
+            let f = fbm(p, freq=4, octaves=4)
+            pass a = f with res=auto
+            out f = f
+            out a = a.at(uv + vec2(0.25, 0.5))
+            out b = blur(a, 0.05)
+            out d = distance_transform(f, threshold=0.43)
+            out n = normal_from_height(f, strength=2.0)
+            out t = erode_thermal(f, steps=4)"
+        )
+    };
+    let tiles = |src: &str, w: u32, h: u32| {
+        let c = compile(
+            src,
+            &Options {
+                width: w,
+                height: h,
+                ..Options::default()
+            },
+        );
+        assert!(!c.has_errors(), "{src}: {:?}", c.diagnostics);
+        let s = c.staged.unwrap();
+        let baked = isoline_cpu::bake_staged(&s, w, h);
+        assert_eq!((baked.width, baked.height), (w, h));
+        isoline_cpu::seam_error_staged(&s, w, h)
+    };
+    let stretched = graph("uv");
+    let corrected = graph("uv * vec2(max(aspect, 1.0), max(1.0 / aspect, 1.0))");
+    for (w, h) in [(96, 48), (48, 96), (90, 30)] {
+        for src in [&stretched, &corrected] {
+            for (name, e) in tiles(src, w, h) {
+                assert!(e < 2e-3, "{w}×{h}: `{name}` jumps by {e}\n{src}");
+            }
+        }
+    }
+    // 4:3: the stretched graph still tiles; a 4/3 cell count across does not.
+    for (name, e) in tiles(&stretched, 64, 48) {
+        assert!(e < 2e-3, "64×48: `{name}` jumps by {e}");
+    }
+    let seams = tiles(&corrected, 64, 48);
+    let f = seams.iter().find(|(n, _)| n == "f").unwrap().1;
+    assert!(f > 1e-2, "an aspect of 4/3 does not tile: {f}");
+}
