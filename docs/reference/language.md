@@ -523,7 +523,10 @@ field, `image("h.exr").r` is a float field, and alpha is `.a`.
   identical. The effective seed combines the graph's `set seed`, the CLI's `--seed`
   and the node's `seed=`.
 - **SDF shapes** are exact signed distances in uv units, centred on the origin of
-  `p`: draw a circle in the middle of the texture with `circle(uv - 0.5, 0.3)`.
+  `p`. The centred ones (`circle`, `box`, `ngon`, `ellipse`, `arc`, `star`, `heart`)
+  take an optional `center`, subtracted from `p` first: draw a circle in the middle
+  of the texture with `circle(uv, 0.3, center=vec2(0.5, 0.5))`, the same as
+  `circle(uv - 0.5, 0.3)`. `segment` and `bezier` take their points explicitly.
   `repeat(uv, n)` returns cell-local coordinates centred on 0. "Up" is −v, the top of
   the image.
 - **`round`** is two functions, picked by the type of the first argument:

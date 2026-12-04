@@ -1096,6 +1096,32 @@ out o = height + soft + edge + chain + n
         assert_eq!(basis.default.as_deref(), Some("perlin"));
     }
 
+    /// #178: a shape's `center` row shows its default as a `vec2`, so the
+    /// node has a vector widget for it; setting it adds it by name, and
+    /// removing it leaves the shape at its origin.
+    #[test]
+    fn center_row_is_a_vec2_widget() {
+        let src = "let c = circle(uv, 0.2)\nout o = c\n";
+        let ps = params(&compile(src).file, src, "circle", &[]).unwrap();
+        let center = ps.iter().find(|p| p.name == "center").unwrap();
+        assert_eq!(center.ty, Some(Type::Vec2));
+        assert_eq!(center.default.as_deref(), Some("vec2(0.0, 0.0)"));
+        assert!(matches!(
+            crate::literal::parse(center.default.as_deref().unwrap(), center.ty),
+            Some(crate::literal::Lit::Vec(2, _))
+        ));
+        let moved = set(src, "c", 2, Some("vec2(0.5, 0.5)"));
+        assert_eq!(
+            moved,
+            "let c = circle(uv, 0.2, center=vec2(0.5, 0.5))\nout o = c\n"
+        );
+        sound(&moved);
+        assert_eq!(set(&moved, "c", 2, None), src);
+        // `box`'s `size` shows as a vector too.
+        let ps = params(&compile(src).file, src, "box", &[]).unwrap();
+        assert_eq!(ps[1].default.as_deref(), Some("vec2(0.5, 0.5)"));
+    }
+
     #[test]
     fn rewrite_positional_named_and_piped_arguments() {
         // A positional argument, in place.

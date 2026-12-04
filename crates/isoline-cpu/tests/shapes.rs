@@ -373,3 +373,63 @@ fn scatter_density_rounds_when_tiling() {
     );
     assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
 }
+
+/// #178: a centred shape's `center` is subtracted from `p` first, so
+/// `shape(uv, …, center=c)` is `shape(uv - c, …)` at every point, and the
+/// default leaves the shape where it was.
+#[test]
+fn center_offsets_p() {
+    let shapes = [
+        ("circle", "0.2"),
+        ("box", "vec2(0.3, 0.2)"),
+        ("ngon", "0.2, 5"),
+        ("ellipse", "0.3, 0.15"),
+        ("arc", "0.25, 2.0, 0.03"),
+        ("star", "0.3, 5, 0.5"),
+        ("heart", "0.2"),
+    ];
+    let pts = points();
+    for (f, args) in shapes {
+        let moved = program(&format!("out d = {f}(uv, {args}, center=vec2(0.2, -0.1))"));
+        let by_hand = program(&format!("out d = {f}(uv - vec2(0.2, -0.1), {args})"));
+        let at_origin = program(&format!("out d = {f}(uv, {args}, center=vec2(0.0, 0.0))"));
+        let plain = program(&format!("out d = {f}(uv, {args})"));
+        assert_eq!(
+            isoline_cpu::eval_points(&moved, &pts),
+            isoline_cpu::eval_points(&by_hand, &pts),
+            "{f}"
+        );
+        assert_eq!(
+            isoline_cpu::eval_points(&at_origin, &pts),
+            isoline_cpu::eval_points(&plain, &pts),
+            "{f}"
+        );
+        // The default folds away: the program is the one without `center`.
+        let default = program(&format!("out d = {f}(uv, {args}, center=0.0)"));
+        assert_eq!(format!("{default:?}"), format!("{plain:?}"), "{f}");
+    }
+    // Positionally too, after the shape's own arguments.
+    let a = program("out d = circle(uv, 0.2, vec2(0.5, 0.5))");
+    let b = program("out d = circle(uv - 0.5, 0.2)");
+    assert_eq!(
+        isoline_cpu::eval_points(&a, &pts),
+        isoline_cpu::eval_points(&b, &pts)
+    );
+}
+
+/// #178: with tiling on, a centred shape near an edge wraps like one placed
+/// by hand: `wrap` evaluates it at `uv + k`, and `center` moves with `p`.
+#[test]
+fn center_composes_with_wrap() {
+    let pts = points();
+    let a = program("set tile = true\nout d = wrap(circle(uv, 0.2, center=vec2(0.95, 0.5)))");
+    let b = program("set tile = true\nout d = wrap(circle(uv - vec2(0.95, 0.5), 0.2))");
+    let (ga, gb) = (
+        isoline_cpu::eval_points(&a, &pts),
+        isoline_cpu::eval_points(&b, &pts),
+    );
+    assert_eq!(ga, gb);
+    // The copy one tile to the left reaches the point across the edge.
+    let at = isoline_cpu::eval_points(&a, &[(0.0, 0.5)]);
+    assert!((at[0][0] - (0.05 - 0.2)).abs() < 1e-6, "{at:?}");
+}

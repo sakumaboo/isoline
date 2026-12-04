@@ -34,18 +34,18 @@ param soften = 0.02 in 0.0..0.08
 let axis = vec2(0.70710678, 0.70710678)
 
 // the tile, with rounded corners
-let tile = box(uv - 0.5, 1.0 - 2.0 * (margin + corner)) |> round(corner)
+let tile = box(uv, 1.0 - 2.0 * (margin + corner), center=vec2(0.5, 0.5)) |> round(corner)
 
 // the horizon: the gap between two large circles centred on the diagonal
-let sky = circle(uv - axis * (horizon - band * 0.5 - 2.0), r=2.0)
-let land = circle(uv - axis * (horizon + band * 0.5 + 2.0), r=2.0)
+let sky = circle(uv, r=2.0, center=axis * (horizon - band * 0.5 - 2.0))
+let land = circle(uv, r=2.0, center=axis * (horizon + band * 0.5 + 2.0))
 
 // the i: the dot bites the top-left corner; the stem runs off the bottom-right one
-let tittle = circle(uv - axis * dot_at, r=dot_r)
+let tittle = circle(uv, r=dot_r, center=axis * dot_at)
 let stem = segment(uv, axis * stem_at, axis * 2.0)
 let ring = onion(stem - (ring_in + ring_out) * 0.5, w=ring_out - ring_in)
 // a white circle inside the dot, so the dot reads as a ring like the stem
-let seed = circle(uv - axis * (dot_at + seed_at), r=seed_r)
+let seed = circle(uv, r=seed_r, center=axis * (dot_at + seed_at))
 
 let mark = smooth_intersect(tile, union(sky, land), k=soften)
     |> smooth_subtract(tittle, k=soften)

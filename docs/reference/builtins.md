@@ -206,18 +206,18 @@ Copies of `shape` on a jittered grid of `density` cells per axis: `star(uv, 0.03
 ### `circle`
 
 ```text
-circle(p: vec2, r: float = 0.25) -> sdf
+circle(p: vec2, r: float = 0.25, center: vec2 = 0) -> sdf
 ```
 
-Circle of radius `r` centred at the origin of `p` (e.g. `circle(uv - 0.5, 0.3)`).
+Circle of radius `r` centred at `center` (e.g. `circle(uv, 0.3, center=vec2(0.5, 0.5))`).
 
 ### `box`
 
 ```text
-box(p: vec2, size: vec2 = 0.5) -> sdf
+box(p: vec2, size: vec2 = 0.5, center: vec2 = 0) -> sdf
 ```
 
-Axis-aligned box of full extent `size` centred at the origin of `p`.
+Axis-aligned box of full extent `size` centred at `center`.
 
 ### `segment`
 
@@ -230,26 +230,26 @@ Distance to the line segment from `a` to `b` (use `round`/`onion` for thickness)
 ### `ngon`
 
 ```text
-ngon(p: vec2, r: float = 0.25, n: int = 6) -> sdf
+ngon(p: vec2, r: float = 0.25, n: int = 6, center: vec2 = 0) -> sdf
 ```
 
-Regular polygon with `n` sides and circumradius `r`, centred at the origin of `p`.
+Regular polygon with `n` sides and circumradius `r`, centred at `center`.
 
 ### `ellipse`
 
 ```text
-ellipse(p: vec2, rx: float = 0.3, ry: float = 0.2) -> sdf
+ellipse(p: vec2, rx: float = 0.3, ry: float = 0.2, center: vec2 = 0) -> sdf
 ```
 
-Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at the origin of `p`. Exact distance: the nearest point is found by six trig-free iterations.
+Axis-aligned ellipse with semi-axes `rx` and `ry`, centred at `center`. Exact distance: the nearest point is found by six trig-free iterations.
 
 ### `arc`
 
 ```text
-arc(p: vec2, r: float = 0.25, angle: float = 2, width: float = 0.02) -> sdf
+arc(p: vec2, r: float = 0.25, angle: float = 2, width: float = 0.02, center: vec2 = 0) -> sdf
 ```
 
-Arc of the circle of radius `r` centred at the origin of `p`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.
+Arc of the circle of radius `r` centred at `center`, spanning `angle` radians centred on +x (`tau` is a full ring), as a stroke of `width` with round caps.
 
 ### `bezier`
 
@@ -262,18 +262,18 @@ Quadratic bezier stroke from `a` to `c` with control point `b`, of full `width`.
 ### `star`
 
 ```text
-star(p: vec2, r: float = 0.25, points: int = 5, inner: float = 0.5) -> sdf
+star(p: vec2, r: float = 0.25, points: int = 5, inner: float = 0.5, center: vec2 = 0) -> sdf
 ```
 
-Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at the origin of `p`. Exact distance.
+Star with `points` points of radius `r` (one pointing up) and inner vertices at `inner * r`, centred at `center`. Exact distance.
 
 ### `heart`
 
 ```text
-heart(p: vec2, r: float = 0.25) -> sdf
+heart(p: vec2, r: float = 0.25, center: vec2 = 0) -> sdf
 ```
 
-Upright heart about `2r` tall, centred at the origin of `p`. Exact distance (Inigo Quilez's heart).
+Upright heart about `2r` tall, centred at `center`. Exact distance (Inigo Quilez's heart).
 
 
 ## sdf operator
