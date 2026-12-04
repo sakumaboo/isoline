@@ -201,10 +201,15 @@ pub fn give_new(file: &File, text: &str, name: &str) -> Vec<Change> {
         .iter()
         .filter(|(n, _)| reads_beyond_stand_ins(s, text, n))
         .filter(|(n, _)| !s.attrs.iter().any(|a| a.name.name == *n))
-        .map(|(n, _)| Change::Set {
+        .enumerate()
+        // One below the other (`uv`, then `pi`).
+        .map(|(k, (n, _))| Change::Set {
             owner,
             name: n.to_string(),
-            at: NEW_OFFSET,
+            at: (
+                NEW_OFFSET.0,
+                NEW_OFFSET.1 + k as i64 * DUPLICATE_STEP as i64,
+            ),
         })
         .collect()
 }
@@ -349,12 +354,21 @@ pub fn label(changes: &[Change], file: &File) -> String {
 /// Whether input `k` of `n` may take a fresh `uv` / `texel` node (#97): a
 /// vec2 row of a node with a statement, not wired yet.
 pub fn takes_implicit(n: &Node, k: usize) -> bool {
-    n.stmt.is_some()
+    takes_value(n, k, "uv")
+}
+
+/// Whether input `k` of `n` may take a fresh node of implicit value `name`
+/// (#97, #177): a row of its type (vec2 for `uv` and `texel`, float for
+/// `pi` and `tau`) of a node with a statement, not wired yet.
+pub fn takes_value(n: &Node, k: usize, name: &str) -> bool {
+    let ty = crate::graph::implicit_type(name);
+    ty.is_some()
+        && n.stmt.is_some()
         && n.broken.is_none()
         && crate::args::row(n, k).is_some()
         && n.inputs
             .get(k)
-            .is_some_and(|p| p.ty == Some(isoline_core::Type::Vec2) && p.binding != Binding::Wire)
+            .is_some_and(|p| p.ty == ty && p.binding != Binding::Wire)
 }
 
 #[cfg(test)]
@@ -546,5 +560,39 @@ out o = n
             &give_new(&parse("let n = uv.x\n").file, "let n = uv.x\n", "n"),
         );
         assert_eq!(t, "#[uv(-160, 0)]\nlet n = uv.x\n");
+    }
+
+    /// #177: a `pi` node is wired into a float row only, as `pi`, and
+    /// saved like a `uv` one; deleting it gives the row back its value.
+    #[test]
+    fn constant_nodes_wire_into_float_rows() {
+        let src = "#[pos(200, 0)]\nlet r = rotate(uv * 2.0, 0.5)\nout o = r.x\n";
+        let c = compile(src);
+        let g = crate::graph::build(src, &c);
+        let r = g.nodes.iter().position(|n| n.name == "r").unwrap();
+        // `p` is a vec2 row: `uv`, not `pi`; `angle` a float row: `pi`.
+        assert!(takes_value(&g.nodes[r], 0, "uv") && !takes_value(&g.nodes[r], 0, "pi"));
+        assert!(takes_value(&g.nodes[r], 1, "tau") && !takes_value(&g.nodes[r], 1, "texel"));
+        assert!(!takes_value(&g.nodes[r], 1, "e"));
+        let row = crate::args::row(&g.nodes[r], 1).unwrap();
+        let t = connect_new(src, &c, "pi", 0, &row, g.nodes[r].inputs[1].ty).unwrap();
+        let t = apply(&t, &give_new(&parse(&t).file, &t, "r"));
+        assert_eq!(
+            t,
+            "#[pos(200, 0), uv(-160, 0), pi(-160, 60)]\nlet r = rotate(uv * 2.0, pi)\nout o = r.x\n"
+        );
+        sound(&t);
+        // `#[pi(…)]` is a known attribute: no warning either.
+        assert!(compile(&t).diagnostics.is_empty(), "{t}");
+        let g = crate::graph::build(&t, &compile(&t));
+        let pi = g.nodes.iter().position(|n| n.name == "pi").unwrap();
+        assert_eq!(
+            g.nodes[pi].instance.as_ref().unwrap().offset,
+            Offset { x: -160.0, y: 60.0 }
+        );
+        let d = delete(&t, &[target(&g, pi).unwrap()]).unwrap();
+        assert!(d.contains("let r = rotate(uv * 2.0, 0.0)\n"), "{d}");
+        assert!(!d.contains("pi("), "{d}");
+        sound(&d);
     }
 }

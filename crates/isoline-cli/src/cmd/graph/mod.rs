@@ -196,7 +196,7 @@ pub enum GraphCmd {
         #[command(flatten)]
         out: EditOut,
     },
-    /// Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv or texel
+    /// Wire FROM[.OUTPUT] into TO.INPUT (or onto a plain node: TO); FROM may be uv, texel, pi or tau
     Wire {
         /// The graph file (.isoline); with --live, the editor that has it open
         file: PathBuf,

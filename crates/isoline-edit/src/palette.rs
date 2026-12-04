@@ -26,8 +26,9 @@ pub enum Entry {
     Fn(usize),
     /// An expression preset: index into [`crate::args::PRESETS`] (#85).
     Expr(usize),
-    /// An implicit value's node, `uv` or `texel` (#97): placed as a transient
-    /// node, saved once wired; from an input, wired into it.
+    /// An implicit value's node, `uv` or `texel` (#97), or a constant's, `pi`
+    /// or `tau` (#177): placed as a transient node, saved once wired; from
+    /// an input, wired into it.
     Input(&'static str),
 }
 
@@ -87,6 +88,8 @@ pub const IO_GROUP: &str = "param / out";
 pub const FN_GROUP: &str = "functions";
 /// The heading of the implicit values `uv` and `texel` (#97).
 pub const INPUT_GROUP: &str = "input";
+/// The heading of the constants `pi` and `tau` (#177).
+pub const CONSTANT_GROUP: &str = "constant";
 /// The heading of "expression" and the arithmetic presets (#85).
 pub const EXPR_GROUP: &str = "expression";
 /// The palette entry `hex` (#98): it inserts a colour literal,
@@ -145,7 +148,7 @@ pub const IO_ENTRIES: [(&str, Entry); 8] = [
 /// Every entry, in palette order: "empty block", the param and out
 /// entries, the expression presets, the builtins by category (in the
 /// catalogue's category order), one per name, then `uv` and `texel` under
-/// "input" (#97).
+/// "input" (#97) and `pi` and `tau` under "constant" (#177).
 pub fn items() -> Vec<Item> {
     let mut v = vec![Item {
         name: "empty block".into(),
@@ -205,12 +208,20 @@ pub fn items() -> Vec<Item> {
             });
         }
     }
-    for (name, _) in crate::graph::IMPLICIT {
+    for (name, ty) in crate::graph::IMPLICIT {
+        let (group, value) = match name {
+            "pi" => (CONSTANT_GROUP, "π = 3.14159…, half a turn in radians. "),
+            "tau" => (
+                CONSTANT_GROUP,
+                "τ = 2π = 6.28318…, a full turn in radians. ",
+            ),
+            _ => (INPUT_GROUP, ""),
+        };
         v.push(Item {
             name: name.into(),
-            group: INPUT_GROUP,
+            group,
             doc: format!(
-                "A {name} node of its own. Wire it into an input to keep it: it is saved on that node as #[{name}(dx, dy)]; unwired, it is gone on reload."
+                "{value}A {name} node of its own. Wire it into a {ty} input to keep it: it is saved on that node as #[{name}(dx, dy)]; unwired, it is gone on reload."
             ),
             entry: Entry::Input(name),
         });
@@ -292,12 +303,45 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
     Some(score * 4 - s.len() as i32)
 }
 
+/// The arithmetic operators by symbol (#166): the operator nodes (the
+/// expression presets, [`crate::args::PRESETS`]) each one stands for, best
+/// first, with how each is written. `isoline nodes --search` reads them too.
+pub const OPERATORS: [(&str, &[(&str, &str)]); 5] = [
+    ("+", &[("add", "a + b")]),
+    ("-", &[("subtract", "a - b"), ("negate", "-a")]),
+    ("*", &[("multiply", "a * b")]),
+    ("/", &[("divide", "a / b")]),
+    ("%", &[("mod", "a % b")]),
+];
+
+/// The operator nodes `query` names when it is an operator symbol
+/// ([`OPERATORS`]), as their names and forms; empty for any other query.
+pub fn operator(query: &str) -> &'static [(&'static str, &'static str)] {
+    OPERATORS
+        .iter()
+        .find(|(sym, _)| *sym == query.trim())
+        .map_or(&[], |(_, ops)| ops)
+}
+
 /// The items matching `query`, best first (indices into `items`). An empty
 /// query lists everything in palette order. A query that matches no name
 /// may still match a category heading (`noise`), ranked below name matches.
+/// An operator symbol (`+`, `-`, `*`, `/`, `%`) finds its operator nodes
+/// ([`operator`], #166).
 pub fn search(items: &[Item], query: &str) -> Vec<usize> {
     if query.trim().is_empty() {
         return (0..items.len()).collect();
+    }
+    let ops = operator(query);
+    if !ops.is_empty() {
+        return ops
+            .iter()
+            .filter_map(|(name, _)| {
+                items
+                    .iter()
+                    .position(|it| it.group == EXPR_GROUP && it.name == *name)
+            })
+            .collect();
     }
     let mut hits: Vec<(i32, usize)> = items
         .iter()
@@ -313,11 +357,15 @@ pub fn search(items: &[Item], query: &str) -> Vec<usize> {
 }
 
 /// The matches of a palette opened on an input taking `ty` (#97): the
-/// implicit values it takes, `uv` first.
+/// implicit values of its type, `uv` first on a vec2 input, `pi` first on a
+/// float one (#177).
 pub fn visible_into(items: &[Item], query: &str, ty: Option<Type>) -> Vec<usize> {
     search(items, query)
         .into_iter()
-        .filter(|&i| matches!(items[i].entry, Entry::Input(_)) && ty == Some(Type::Vec2))
+        .filter(|&i| match items[i].entry {
+            Entry::Input(n) => ty.is_some() && crate::graph::implicit_type(n) == ty,
+            _ => false,
+        })
         .collect()
 }
 
@@ -1033,12 +1081,46 @@ let color = #ffffff
         assert_eq!(unique_name(&file, "o"), "o_1");
     }
 
+    /// #166: an operator symbol finds its operator nodes, the binary one
+    /// before `negate`; `pi` and `tau` are found by name.
+    #[test]
+    fn operator_symbols_find_their_operators() {
+        let items = items();
+        let found = |q: &str| -> Vec<&str> {
+            search(&items, q)
+                .iter()
+                .map(|&i| items[i].name.as_str())
+                .collect()
+        };
+        assert_eq!(found("+"), ["add"]);
+        assert_eq!(found("-"), ["subtract", "negate"]);
+        assert_eq!(found(" * "), ["multiply"]);
+        assert_eq!(found("/"), ["divide"]);
+        assert_eq!(found("%"), ["mod"]);
+        for (sym, ops) in OPERATORS {
+            for &i in &search(&items, sym) {
+                assert_eq!(items[i].group, EXPR_GROUP, "{sym}");
+                assert!(ops.iter().any(|(n, _)| *n == items[i].name));
+            }
+        }
+        // Not an operator alone: searched as usual.
+        assert!(operator("+1").is_empty() && operator("add").is_empty());
+        assert_eq!(found("add")[0], "add");
+        assert_eq!(found("pi")[0], "pi");
+        assert_eq!(found("tau")[0], "tau");
+        let pi = search(&items, "pi")[0];
+        assert_eq!(items[pi].group, CONSTANT_GROUP);
+    }
+
     #[test]
     fn every_builtin_inserts_compiling_fmt_clean_text() {
         let t = example();
         let file = compiled(&t).file;
         // Implicit values have no statement of their own (#97).
-        for it in items().into_iter().filter(|it| it.group != INPUT_GROUP) {
+        for it in items()
+            .into_iter()
+            .filter(|it| !matches!(it.entry, Entry::Input(_)))
+        {
             let r = insert(&t, &file, it.entry, (40, 600), None)
                 .unwrap_or_else(|e| panic!("{}: {e}", it.name));
             clean(&r.text);

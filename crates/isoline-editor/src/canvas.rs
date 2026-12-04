@@ -408,6 +408,12 @@ pub fn widget_choice(p: &Port) -> Option<&str> {
     p.options.contains(&t).then_some(t)
 }
 
+/// How a value field shows constant expression value `v` (#177): rounded
+/// to five decimals (`tau / 4` → `1.5708`).
+pub fn constant_text(v: f64) -> String {
+    widgets::format_float(v, 1e-5)
+}
+
 /// Width of the widget for `lit`, in characters.
 fn widget_chars(lit: Lit) -> f32 {
     match lit {
@@ -1142,7 +1148,11 @@ pub fn port_tip(g: &Graph, h: Hit) -> Option<String> {
                 .collect();
             let name = if n.has_rows() { p.name.as_str() } else { "in" };
             Some(match &p.binding {
-                Binding::Expr(t) => format!("{name}: {} = {t}", ty(p)),
+                // A constant expression shows its value too (#177).
+                Binding::Expr(t) => match widgets::constant(t) {
+                    Some(v) => format!("{name}: {} = {t} = {}", ty(p), constant_text(v)),
+                    None => format!("{name}: {} = {t}", ty(p)),
+                },
                 Binding::Default(t) => format!("{name}: {} = {t} (default)", ty(p)),
                 // Read-only on the node (#173): edited in code.
                 Binding::Chip(t) if from.is_empty() => {
@@ -4416,10 +4426,14 @@ impl Canvas {
                             StrokeKind::Inside,
                         );
                         let fits = (fr.width() / ch).floor() as usize;
+                        // A constant expression (`tau / 4`) shows its value;
+                        // hovering shows the expression (#177).
+                        let constant = widgets::constant(t);
+                        let shown = constant.map_or_else(|| t.clone(), constant_text);
                         painter.text(
                             fr.center(),
                             Align2::CENTER_CENTER,
-                            cut(t, fits.max(1)),
+                            cut(&shown, fits.max(1)),
                             font.clone(),
                             if dragging {
                                 ACCENT
@@ -4430,7 +4444,7 @@ impl Canvas {
                             },
                         );
                         // The scrub arrows, where the field has room.
-                        if hot && fits > t.chars().count() + 1 {
+                        if hot && fits > shown.chars().count() + 1 {
                             let arrow = |at: Pos2, a: Align2, s: &str| {
                                 painter.text(at, a, s, font.clone(), DIM);
                             };
@@ -4445,6 +4459,8 @@ impl Canvas {
                             let axis = ["x", "y", "z", "w"][j.min(3)];
                             let p = n.inputs.get(k).map_or("", |p| p.name.as_str());
                             resp.on_hover_text(format!("{}.{p}.{axis}", n.name));
+                        } else if constant.is_some() && resp.hovered() {
+                            resp.on_hover_text(format!("{t} = {}", shown));
                         }
                     }
                 }
@@ -5658,6 +5674,29 @@ out o = mix2
             "in: float ← mix2.m"
         );
         assert_eq!(port_tip(&g, Hit::Body(o)), None);
+    }
+
+    /// #177: a constant expression is a number field showing its value,
+    /// the expression in its tip; a bare `pi` is a wire from a `pi` node.
+    #[test]
+    fn constant_expressions_show_their_value() {
+        let src = "let r = rotate(uv, tau / 4)
+let s = rotate(uv, pi)
+out o = r.x + s.x
+";
+        let g = graph::build(src, &crate::doc::compile_at(src, 16));
+        let idx = |n: &str| g.nodes.iter().position(|x| x.name == n).unwrap();
+        let (r, s) = (idx("r"), idx("s"));
+        let angle = &g.nodes[r].inputs[1];
+        let v = std::f64::consts::TAU / 4.0;
+        assert_eq!(widget_lit(angle), Some(Lit::Float(v)));
+        assert_eq!(constant_text(v), "1.5708");
+        assert_eq!(
+            port_tip(&g, Hit::Input(r, 1)).unwrap(),
+            "angle: float = tau / 4 = 1.5708"
+        );
+        assert_eq!(port_tip(&g, Hit::Input(s, 1)).unwrap(), "angle: float ← pi");
+        assert!(widget_lit(&g.nodes[s].inputs[1]).is_none());
     }
 
     /// #191: a new node's unwired shape and field inputs are empty ports

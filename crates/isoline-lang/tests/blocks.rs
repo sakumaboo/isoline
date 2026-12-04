@@ -516,7 +516,9 @@ fn attribute_warnings() {
     assert_eq!(label(&d), "did you mean `pos`?");
     assert_eq!(
         d.notes,
-        ["known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`"]
+        [
+            "known attributes: `pos`, `preview`, `collapsed`, `color`, `doc`, `uv`, `texel`, `pi`, `tau`"
+        ]
     );
     assert_eq!(label(&one("#[zzzzz]\nlet a = 1\nout o = a")), "ignored");
 

@@ -82,7 +82,7 @@ being set or wired into, `from` the source, `node` the node acted on.
 | `rm FILE NODE…` | delete; readers get a literal or default. `uv@C` deletes a `uv` node. |
 | `rename FILE NODE TO` | rename, updating every reference |
 | `mv FILE NODE X,Y` | move, snapped to the grid |
-| `wire FILE FROM[.OUT] TO[.INPUT]` | drop a wire on an input row, or on a plain node's body. `uv` or `texel` as FROM gives TO its own node. |
+| `wire FILE FROM[.OUT] TO[.INPUT]` | drop a wire on an input row, or on a plain node's body. `uv`, `texel`, `pi` or `tau` as FROM gives TO its own node. |
 | `unwire FILE TO[.INPUT] [--from FROM]` | remove a wire; the input reverts as on the canvas |
 | `set FILE TO.INPUT VALUE` | set an inline value: a number, `x, y` or `vec2(x, y)`, or a colour, checked as the widget checks it; or an expression (`k * 2`, `fbm(uv)`), which wires what it names |
 | `set-code FILE NODE CODE` | edit a node's code, as its node editor does: CODE is a whole statement (`let a = …`, `block b(…) { … }`), or for a `let`, `out`, `param` or `pass` just the expression after `=` |

@@ -25,8 +25,9 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | right-click empty | menu: fit view, show / hide all previews, add a param (int, float, vec2/3/4, color) or an out |
 | `p` | show / hide every node's preview thumbnail (a view setting, remembered; hidden ones are not baked) |
 | click + on a port | add a node or an out wired from that output (hover the port); on a vec2 input, a uv or texel node of its own wired into it |
+| click pi or tau in the list | under constant: a node of its own showing its value, kept once wired into a float input (saved on that node as #[pi(dx, dy)]); otherwise as a uv node, below |
 | click uv or texel in the list | under input: a node of its own, kept once wired (saved on that node as #[uv(dx, dy)]); unwired, it is not saved. A uv / texel node moves only when selected, not with the nodes it feeds; nodes added or wired from it share it. Del on it disconnects every node it feeds (an argument whose default is uv goes back to its default) |
-| `↑` / `↓` / `Enter` / `Esc` | in the add-node list: type to filter, pick (or hover), insert, close; or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles |
+| `↑` / `↓` / `Enter` / `Esc` | in the add-node list: type to filter, pick (or hover), insert, close; an operator symbol, + - * / or %, lists its operator first (add, subtract then negate, multiply, divide, mod); or type an expression, (_ + 7) / 4, fbm(_, 5, 7) or *3+2, where _ is the port's output (or a placeholder) and a leading operator puts it first; Enter adds it once it compiles |
 
 ## nodes
 
@@ -60,7 +61,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | drag wired input to input | move the wire to another input row |
 | `Esc` | while dragging a wire: cancel it |
 | drag a value | scrub a literal input (Shift: finer); one undo step |
-| click a value | type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); also in the params pane |
+| click a value | type a literal input, text selected (Enter sets, Esc cancels; an invalid value shows in red and is not set); a float also takes pi, tau and arithmetic on them (tau / 4), kept as written and shown as its value; also in the params pane |
 | `Tab` / `Shift+Tab` | while typing a value: set it and type the next / previous value of the node, then the next node |
 | `↑` / `↓` | while typing a number: nudge it one step (Shift ×0.1, Ctrl ×10); each is one undo step |
 | click a swatch | pick a colour: any colour literal or colour call (rgb8, hsv, …, written back in its own form), on its node, in the params or in code |
