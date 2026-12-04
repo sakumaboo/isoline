@@ -1264,7 +1264,7 @@ struct LitPress {
 /// The inline name editor of a node being renamed (#17).
 /// How an inline text field on the canvas ends this frame (#168).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FieldEnd {
+pub(crate) enum FieldEnd {
     /// Still being typed into.
     Open,
     /// Enter, or the field lost the keyboard (a click on the canvas,
@@ -1275,7 +1275,7 @@ enum FieldEnd {
 }
 
 /// [`FieldEnd`] for the field `resp` this frame.
-fn field_end(ui: &Ui, resp: &egui::Response) -> FieldEnd {
+pub(crate) fn field_end(ui: &Ui, resp: &egui::Response) -> FieldEnd {
     let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
     if esc {
         FieldEnd::Cancel
