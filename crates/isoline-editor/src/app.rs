@@ -1539,7 +1539,24 @@ impl App {
             egui::Modal::new(Id::unique("isoline-disk-conflict"))
                 .frame(frame)
                 .show(ctx, |ui| {
-                    theme::fit_dialog(ui, theme::PAD_DIALOG);
+                    // As wide as the hint, or the diff while it shows (#203).
+                    let hint =
+                        "keep mine: saving overwrites the disk · take disk: Ctrl+Z gets yours back";
+                    let diff_cols = c.diff.as_ref().map_or(0.0, |d| {
+                        d.iter()
+                            .map(|l| match l {
+                                reload::Line::Same(t)
+                                | reload::Line::Ours(t)
+                                | reload::Line::Theirs(t) => t.chars().count() as f32 + 3.0,
+                                reload::Line::Skip(_) => 0.0,
+                            })
+                            .fold(0.0, f32::max)
+                    });
+                    theme::fit_dialog(
+                        ui,
+                        theme::PAD_DIALOG,
+                        theme::line_cols(&[hint]).max(diff_cols),
+                    );
                     ui.colored_label(WARNING, "changed on disk");
                     theme::rule(ui);
                     ui.colored_label(
@@ -1574,10 +1591,7 @@ impl App {
                         ui.colored_label(DIM, "- yours (the buffer) · + the disk's");
                     }
                     ui.add_space(theme::GAP_M);
-                    ui.colored_label(
-                        DIM,
-                        "keep mine: saving overwrites the disk · take disk: Ctrl+Z gets yours back",
-                    );
+                    ui.colored_label(DIM, hint);
                     // No primary button: neither side is the safe default.
                     theme::footer(ui, |ui| {
                         if ui.button("take disk").clicked() {
@@ -1608,7 +1622,8 @@ impl App {
             let r = egui::Modal::new(Id::unique("isoline-save-warn"))
                 .frame(frame)
                 .show(ctx, |ui| {
-                    theme::fit_dialog(ui, theme::PAD_DIALOG);
+                    let hint = "merge: take the disk's changes into the buffer first · Esc cancels";
+                    theme::fit_dialog(ui, theme::PAD_DIALOG, theme::line_cols(&[hint]));
                     ui.colored_label(WARNING, "newer on disk");
                     theme::rule(ui);
                     ui.colored_label(
@@ -1616,10 +1631,7 @@ impl App {
                         format!("{name} changed on disk since it was loaded or saved."),
                     );
                     ui.add_space(theme::GAP_M);
-                    ui.colored_label(
-                        DIM,
-                        "merge: take the disk's changes into the buffer first · Esc cancels",
-                    );
+                    ui.colored_label(DIM, hint);
                     // Right to left: merge, the safe choice, is the primary.
                     theme::footer(ui, |ui| {
                         if ui.add(theme::primary("merge")).clicked() {
@@ -4724,34 +4736,10 @@ Ctrl+Shift+O (NORMAL): choose a file
             _ => "exiting",
         };
         let mut choice = self.confirm_key.take();
+        let name = self.doc.name();
         let r = egui::Modal::new(Id::unique("isoline-confirm"))
             .frame(theme::dialog_frame())
-            .show(ctx, |ui| {
-                theme::fit_dialog(ui, theme::PAD_DIALOG);
-                theme::dialog_title(ui, "unsaved changes");
-                ui.colored_label(TEXT, format!("save {} before {what}?", self.doc.name()));
-                ui.add_space(theme::GAP_M);
-                ui.colored_label(
-                    DIM,
-                    "Enter save · Tab, then Enter / Space, picks a button · Esc cancel",
-                );
-                let mut ids = Vec::new();
-                // Save, the first choice, is the primary: rightmost.
-                theme::footer(ui, |ui| {
-                    for (k, c) in Choice::ALL.into_iter().enumerate() {
-                        let b = if k == 0 {
-                            ui.add(theme::primary(c.label()))
-                        } else {
-                            ui.button(c.label())
-                        };
-                        ids.push((b.id, c));
-                        if b.clicked() {
-                            choice = Some(c);
-                        }
-                    }
-                });
-                ids
-            });
+            .show(ctx, |ui| confirm_body(ui, &name, what, &mut choice));
         if r.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
         }
@@ -4869,6 +4857,39 @@ Ctrl+Shift+O (NORMAL): choose a file
             _ => {}
         }
     }
+}
+
+/// The "save changes?" dialog's contents: the question, the key hint and the
+/// buttons, as wide as the hint (#203), or the window less a margin if that
+/// is narrower (#193). Returns each button's id and choice, for Tab focus.
+fn confirm_body(
+    ui: &mut Ui,
+    name: &str,
+    what: &str,
+    choice: &mut Option<Choice>,
+) -> Vec<(Id, Choice)> {
+    let hint = "Enter save · Tab, then Enter / Space, picks a button · Esc cancel";
+    theme::fit_dialog(ui, theme::PAD_DIALOG, theme::line_cols(&[hint]));
+    theme::dialog_title(ui, "unsaved changes");
+    ui.colored_label(TEXT, format!("save {name} before {what}?"));
+    ui.add_space(theme::GAP_M);
+    ui.colored_label(DIM, hint);
+    let mut ids = Vec::new();
+    // Save, the first choice, is the primary: rightmost.
+    theme::footer(ui, |ui| {
+        for (k, c) in Choice::ALL.into_iter().enumerate() {
+            let b = if k == 0 {
+                ui.add(theme::primary(c.label()))
+            } else {
+                ui.button(c.label())
+            };
+            ids.push((b.id, c));
+            if b.clicked() {
+                *choice = Some(c);
+            }
+        }
+    });
+    ids
 }
 
 /// The key column of the `?` help, in characters (two of indent).
@@ -5981,6 +6002,62 @@ mod help_modal_tests {
         // The cap, not the window, sets the width: the longest rows wrap.
         assert!(r.width() >= HELP_MAX_COLS * cw * 0.9, "{r:?}");
         assert!(r.left() > 0.0 && r.right() < 2560.0, "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod confirm_modal_tests {
+    //! The unsaved-changes dialog is as wide as its text on a wide window
+    //! (#203) and still fits a narrow one (#193).
+    use super::confirm_body;
+    use crate::theme;
+    use egui::{Id, Pos2, Rect, vec2};
+
+    /// The dialog's outer rect, and the char width, in a window `w`×`h`.
+    fn confirm_rect(w: f32, h: f32) -> (Rect, f32) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        let mut cw = 0.0;
+        // A few frames: the modal sizes itself, then centres.
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                cw = theme::char_width(ui);
+                egui::Modal::new(Id::unique("confirm-test"))
+                    .frame(theme::dialog_frame())
+                    .show(ui.ctx(), |ui| {
+                        confirm_body(ui, "untitled.iso", "opening another file", &mut None)
+                    });
+            });
+            out.textures_delta.clear();
+        }
+        let r = ctx
+            .memory(|m| m.area_rect(Id::unique("confirm-test")))
+            .expect("the modal was drawn");
+        (r, cw)
+    }
+
+    #[test]
+    fn confirm_is_compact_on_a_wide_window() {
+        let (r, cw) = confirm_rect(2560.0, 1440.0);
+        // Its longest line, the key hint, is 66 characters.
+        assert!(r.width() <= 90.0 * cw, "{r:?}");
+        assert!(r.width() < 2560.0 / 3.0, "{r:?}");
+        assert!(r.width() >= 40.0 * cw, "{r:?}");
+    }
+
+    #[test]
+    fn confirm_fits_a_narrow_window() {
+        let (r, _) = confirm_rect(400.0, 600.0);
+        assert!(r.left() >= theme::DIALOG_MARGIN - 0.5, "{r:?}");
+        assert!(r.right() <= 400.0 - theme::DIALOG_MARGIN + 0.5, "{r:?}");
+        let (r, _) = confirm_rect(700.0, 900.0);
+        assert!(r.left() >= theme::DIALOG_MARGIN - 0.5, "{r:?}");
+        assert!(r.right() <= 700.0 - theme::DIALOG_MARGIN + 0.5, "{r:?}");
     }
 }
 
