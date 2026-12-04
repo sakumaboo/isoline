@@ -17,6 +17,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | `f` | fit all nodes in view (also right-click on empty canvas) |
 | click | select a node and jump to its statement; on empty canvas, clear |
 | Shift+click | add / remove a node from the selection |
+| `Ctrl+A` | select every node (the code pane, a node editor or a text field with the keyboard keeps its own select-all) |
 | hover | help: a node, port, builtin, palette entry or a name in code shows what it is |
 | drag empty | box-select nodes (Shift+drag adds, Ctrl+drag removes) |
 | drag node | move it (or the selection); writes #[pos], snapped to 20 |
@@ -54,6 +55,7 @@ INSERT are the code pane's modes: INSERT while you type, NORMAL otherwise.
 | drag wired input to empty | unplug it: a block input or argument reverts to its literal or default, an expression / out reference to a literal |
 | click a wire | select it (dashed wires come from params and uv) |
 | `Del` / `Backspace` | remove the selected wire |
+| Alt+click a wire | disconnect it in one step, as Del does a selected wire (with Alt held, the wire under the cursor turns red) |
 | right-click a wire or input | menu: disconnect (and go to source, on a wire) |
 | drag wired input to input | move the wire to another input row |
 | `Esc` | while dragging a wire: cancel it |

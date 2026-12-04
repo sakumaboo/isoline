@@ -81,7 +81,9 @@ feeds it.
   every node in view.
 - Click a node to select it and move the code cursor to its statement. `Shift+click`
   toggles a node. Drag on empty canvas to box-select (`Shift+drag` adds,
-  `Ctrl+drag` removes).
+  `Ctrl+drag` removes). `Ctrl+A` selects every node; the selection then moves,
+  deletes, duplicates and copies like any other. When the code pane, a node editor
+  or a text field has the keyboard, `Ctrl+A` selects its text instead.
 - What a node's outline means:
 
   | Look | Meaning |
@@ -148,7 +150,9 @@ Type a formula into the add-node list to add it as a `let`:
   what it reads) up, so the file stays define-before-use. It refuses only a wire
   that would make a cycle.
 - **Unplug** a wire by dragging it off an input onto empty canvas, by selecting it
-  and pressing `Del`, or with "disconnect" in a right-click menu. A block input or a
+  and pressing `Del`, by `Alt+click`ing it, or with "disconnect" in a right-click
+  menu. While `Alt` is held, the wire under the cursor turns red; the click
+  disconnects it in one undo step, as `Del` does. A block input or a
   call argument reverts to the literal it had before you wired it in this session,
   else to its default; an expression or `out` reference becomes a literal (a param's
   value, or zero of the right type). Drop a picked-up wire on another input to move

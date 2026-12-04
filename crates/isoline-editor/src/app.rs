@@ -4947,6 +4947,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Shift+click", "add / remove a node from the selection"),
             (
+                "Ctrl+A",
+                "select every node (the code pane, a node editor or a text field with the keyboard keeps its own select-all)",
+            ),
+            (
                 "hover",
                 "help: a node, port, builtin, palette entry or a name in code shows what it is",
             ),
@@ -5055,6 +5059,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "select it (dashed wires come from params and uv)",
             ),
             ("Del / Backspace", "remove the selected wire"),
+            (
+                "Alt+click a wire",
+                "disconnect it in one step, as Del does a selected wire (with Alt held, the wire under the cursor turns red)",
+            ),
             (
                 "right-click a wire or input",
                 "menu: disconnect (and go to source, on a wire)",
